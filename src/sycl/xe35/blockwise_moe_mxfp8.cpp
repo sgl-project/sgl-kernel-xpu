@@ -72,9 +72,7 @@ struct BlockScaledMoETypes {
   // Stages>2 exceeds L1 residency for these tile sizes on Xe3P CRI; a simulator
   // sweep showed +47% LSC bytes and +22% runtime at Stages=3.
   static constexpr int PipelineStages = 2;
-  // ...GroupImpl (not the ...Group alias): the alias takes an `int` GroupSize,
-  // while the variants here pass a type (cute::Int<32> or a cute::tuple).
-  using GEMMDispatchPolicy = cutlass::gemm::MainloopIntelXeXMX16BlockScaledGroupImpl<
+  using GEMMDispatchPolicy = cutlass::gemm::MainloopIntelXeXMX16BlockScaledGroup<
       PipelineStages, GroupSize_>;
   using EpilogueDispatchPolicy = cutlass::epilogue::IntelXeGenericGroup;
 

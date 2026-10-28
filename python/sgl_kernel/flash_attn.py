@@ -174,14 +174,10 @@ def flash_attn_with_kvcache(
     alibi_slopes=None,
 ):
     """
-    If k and v are not None, k_cache and v_cache will be updated *inplace* with the new values from
-    k and v. This is useful for incremental decoding: you can pass in the cached keys/values from
-    the previous step, and update them with the new keys/values from the current step, and do
-    attention with the updated cache, all in 1 kernel.
-
-    If you pass in k / v, you must make sure that the cache is large enough to hold the new values.
-    For example, the KV cache could be pre-allocated with the max sequence length, and you can use
-    cache_seqlens to keep track of the current sequence lengths of each sequence in the batch.
+    NOTE: fused new-KV cache append (passing k/v to update k_cache/v_cache
+    in-place as part of this call) is NOT supported by the sgl-kernel-xpu
+    `fwd` kernel; passing k or v raises NotImplementedError. Update
+    k_cache/v_cache yourself before calling this function.
 
     Also apply rotary embedding if rotary_cos and rotary_sin are passed in. The key @k will be
     rotated by rotary_cos and rotary_sin at indices cache_seqlens, cache_seqlens + 1, etc.
@@ -219,12 +215,12 @@ def flash_attn_with_kvcache(
         q: (batch_size, seqlen, nheads, headdim)
         k_cache: (batch_size_cache, seqlen_cache, nheads_k, headdim) if there's no page_table,
             or (num_blocks, page_block_size, nheads_k, headdim) if there's a page_table (i.e. paged KV cache)
-            page_block_size must be a multiple of 256.
+            page_block_size must be 64 or 128 (see the `params.page_size == 64 ||
+            params.page_size == 128` check in src/sycl/flash_attention.cpp).
         v_cache: (batch_size_cache, seqlen_cache, nheads_k, headdim_v) if there's no page_table,
             or (num_blocks, page_block_size, nheads_k, headdim_v) if there's a page_table (i.e. paged KV cache)
-        k [optional]: (batch_size, seqlen_new, nheads_k, headdim). If not None, we concatenate
-            k with k_cache, starting at the indices specified by cache_seqlens.
-        v [optional]: (batch_size, seqlen_new, nheads_k, headdim_v). Similar to k.
+        k, v: not supported (fused new-KV cache append); must be None or this
+            function raises NotImplementedError.
         qv [optional]: (batch_size, seqlen, nheads, headdim_v)
         rotary_cos [optional]: (seqlen_ro, rotary_dim / 2). If not None, we apply rotary embedding
             to k and q. Only applicable if k and v are passed in. rotary_dim must be divisible by 16.
@@ -280,13 +276,24 @@ def flash_attn_with_kvcache(
     """
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
+    assert (
+        cache_seqlens is not None
+    ), "flash_attn_with_kvcache requires cache_seqlens to be provided"
+    if k is not None or v is not None:
+        raise NotImplementedError(
+            "flash_attn_with_kvcache: fused new-KV cache append (k/v) is not "
+            "supported by the sgl-kernel-xpu fwd kernel; update k_cache/v_cache "
+            "before calling"
+        )
     if softmax_scale is None:
         softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (
             -0.5
         )
-    if cache_seqlens is not None and isinstance(cache_seqlens, int):
+
+    batch_size = cu_seqlens_q.size(0) - 1 if cu_seqlens_q is not None else q.size(0)
+    if isinstance(cache_seqlens, int):
         cache_seqlens = torch.full(
-            (k_cache.shape[0],), cache_seqlens, dtype=torch.int32, device=k_cache.device
+            (batch_size,), cache_seqlens, dtype=torch.int32, device=k_cache.device
         )
         cache_seqlens = maybe_contiguous(cache_seqlens)
 
@@ -333,15 +340,13 @@ def flash_attn_with_kvcache(
             out=out,
         )
 
-    q, k_cache, k, v = [maybe_contiguous(x) for x in (q, k_cache, k, v)]
+    q, k_cache = [maybe_contiguous(x) for x in (q, k_cache)]
     v_cache = (
         v_cache.contiguous()
         if v_cache.stride(-1) != 1 and v_cache.stride(-3) != 1
         else v_cache
     )
-    cu_seqlens_q, cu_seqlens_k_new = [
-        maybe_contiguous(x) for x in (cu_seqlens_q, cu_seqlens_k_new)
-    ]
+    cu_seqlens_q = maybe_contiguous(cu_seqlens_q)
     page_table, cache_batch_idx, cache_leftpad = [
         maybe_contiguous(x) for x in (page_table, cache_batch_idx, cache_leftpad)
     ]
@@ -354,10 +359,14 @@ def flash_attn_with_kvcache(
         ) * q.size(1)
         max_seqlen_q = q.size(1)
         q = q.view(-1, q.size(-2), q.size(-1)).contiguous()
-    if cache_seqlens is not None:
-        assert cache_seqlens.size(0) + 1 == cu_seqlens_q.size(0)
-        cu_seqlens_k = cache_seqlens
-
+    assert cache_seqlens.size(0) + 1 == cu_seqlens_q.size(0)
+    cu_seqlens_k = cache_seqlens
+    if not max_seqlen_k:
+        # page_table branch in the SYCL kernel derives seqlen_k from the page
+        # table shape and ignores this value, but the non-paged branch uses it
+        # directly (src/sycl/flash_attention.cpp: `seqlen_k = max_seqlen_k`), so
+        # it must reflect the real cache capacity, not be left at 0/1.
+        max_seqlen_k = k_cache.shape[1]
     out, softmax_lse = torch.ops.sgl_kernel.fwd.default(
         q,
         k_cache,

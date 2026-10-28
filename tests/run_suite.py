@@ -109,6 +109,16 @@ suites = {
         TestFile("test_mono_decode.py", 240),
         TestFile("test_mono_decode_tp2.py", 240),
         TestFile("test_monokernel_frontend.py", 10),
+        TestFile("deepklox/test_flash_attn_deepklox_api.py"),
+        TestFile("deepklox/test_deepklox_api_parity.py"),
+        TestFile("deepklox/test_mhc_deepklox.py"),
+        TestFile("deepklox/test_deepklox_backends.py"),
+        TestFile("deepklox/test_deepklox_gdn_numerics.py"),
+        TestFile("deepklox/test_deepklox_qsa_numerics.py"),
+        TestFile("deepklox/test_deepklox_hc_ops.py"),
+        TestFile("deepklox/test_deepklox_mhc_numerics.py"),
+        TestFile("deepklox/test_deepklox_hc_numerics.py"),
+        TestFile("deepklox/test_moe_deepklox.py"),
     ],
     # Nightly suite: exercises the wheel installed in the intel/sgl-kernel-xpu-dev
     # nightly image. Populate with longer-running or full-shape tests that are

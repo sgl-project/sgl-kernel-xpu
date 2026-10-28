@@ -1,9 +1,11 @@
 from typing import Optional, Tuple
 
 import torch
+from sgl_kernel.deepklox_flag import use_deepklox_api
+from sgl_kernel.deepklox_utils import import_deepklox
 
 
-def hc_silu(input: torch.Tensor, hc_count: int) -> torch.Tensor:
+def _hc_silu_legacy(input: torch.Tensor, hc_count: int) -> torch.Tensor:
     r"""HyperConnection mix activation: ``silu(input / hc_count)``.
 
     ``input`` is a contiguous BF16 tensor of any shape.
@@ -13,7 +15,7 @@ def hc_silu(input: torch.Tensor, hc_count: int) -> torch.Tensor:
     return out
 
 
-def hc_gate_mix(input: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
+def _hc_gate_mix_legacy(input: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
     r"""HyperConnection input mix: ``mean_s(sigmoid(gate_s) * input_s)``.
 
     ``input`` and ``gate`` are contiguous BF16 ``(tokens, hc_count * hidden)``;
@@ -26,7 +28,7 @@ def hc_gate_mix(input: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch
     return out
 
 
-def hc_combine(
+def _hc_combine_legacy(
     residual: torch.Tensor,
     block_output: torch.Tensor,
     injection: Optional[torch.Tensor],
@@ -46,7 +48,7 @@ def hc_combine(
     return out
 
 
-def hc_combine_norm(
+def _hc_combine_norm_legacy(
     residual: torch.Tensor,
     block_output: torch.Tensor,
     injection: Optional[torch.Tensor],
@@ -67,3 +69,61 @@ def hc_combine_norm(
         combined, normalized, residual, block_output, injection, weight, eps, hc_count
     )
     return combined, normalized
+
+
+def _hc_silu_deepklox(input: torch.Tensor, hc_count: int) -> torch.Tensor:
+    return import_deepklox().hc_silu(input, hc_count)
+
+
+def _hc_gate_mix_deepklox(
+    input: torch.Tensor, gate: torch.Tensor, hc_count: int
+) -> torch.Tensor:
+    return import_deepklox().hc_gate_mix(input, gate, hc_count)
+
+
+def _hc_combine_deepklox(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: Optional[torch.Tensor],
+    hc_count: int,
+) -> torch.Tensor:
+    return import_deepklox().hc_combine(residual, block_output, injection, hc_count)
+
+
+def _hc_combine_norm_deepklox(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: Optional[torch.Tensor],
+    weight: torch.Tensor,
+    eps: float,
+    hc_count: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return import_deepklox().hc_combine_norm(
+        residual, block_output, injection, weight, eps, hc_count
+    )
+
+
+def hc_silu(*args, **kwargs):
+    """Native kernel by default, deepklox's with `use_deepklox_api()`."""
+    impl = _hc_silu_deepklox if use_deepklox_api() else _hc_silu_legacy
+    return impl(*args, **kwargs)
+
+
+def hc_gate_mix(*args, **kwargs):
+    """Native kernel by default, deepklox's with `use_deepklox_api()`."""
+    impl = _hc_gate_mix_deepklox if use_deepklox_api() else _hc_gate_mix_legacy
+    return impl(*args, **kwargs)
+
+
+def hc_combine(*args, **kwargs):
+    """Native kernel by default, deepklox's with `use_deepklox_api()`."""
+    impl = _hc_combine_deepklox if use_deepklox_api() else _hc_combine_legacy
+    return impl(*args, **kwargs)
+
+
+def hc_combine_norm(*args, **kwargs):
+    """Native kernel by default, deepklox's with `use_deepklox_api()`."""
+    impl = (
+        _hc_combine_norm_deepklox if use_deepklox_api() else _hc_combine_norm_legacy
+    )
+    return impl(*args, **kwargs)

@@ -1,6 +1,8 @@
 from typing import Dict, Optional
 
 import torch
+from sgl_kernel.deepklox_flag import use_deepklox_api
+from sgl_kernel.deepklox_utils import import_deepklox
 
 # Headroom applied when (re)growing the cached workspace buffer, so a call
 # that needs slightly more than the previous largest call doesn't force a
@@ -153,7 +155,7 @@ def gdn_attention(
     )
 
 
-def gated_delta_rule(
+def _gated_delta_rule_legacy(
     core_attn_out: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -221,7 +223,7 @@ def gated_delta_rule(
     )
 
 
-def gated_delta_rule_verify(
+def _gated_delta_rule_verify_legacy(
     core_attn_out: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -292,3 +294,200 @@ def gated_delta_rule_verify(
         token_indx,
         retrieve_parent_token,
     )
+
+
+# ---------------------------------------------------------------------------
+# deepklox backends of gated_delta_rule / gated_delta_rule_verify, selected
+# with USE_DEEPKLOX. Same parameters and in-place results as the native ops;
+# both normalize q/k per head and use scale 1/sqrt(head_k_dim), as deepklox's
+# kernels do with use_qk_l2norm and the default scale.
+# ---------------------------------------------------------------------------
+
+
+def _copy_result(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Put a deepklox op's returned output into `dst`. The ops take a
+    pre-allocated `output`, but some deepklox versions return a tensor of
+    their own instead of writing into it."""
+    if src.data_ptr() != dst.data_ptr():
+        dst.copy_(src.view_as(dst))
+
+
+def _gated_delta_rule_deepklox(
+    core_attn_out: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: torch.Tensor,
+    num_prefills: int,
+    num_decodes: int,
+    token_indx: Optional[torch.Tensor] = None,
+    has_initial_state: Optional[torch.Tensor] = None,
+) -> None:
+    """Same contract as `_gated_delta_rule_legacy`. Prefill sequences run
+    deepklox's chunk_gated_delta_rule and decode sequences its
+    gated_delta_rule_decode, both with the gating fused in-kernel.
+
+    Decode sequences follow the prefill sequences and hold one token each, so
+    the decode tokens are the last `num_decodes` rows; no offsets are read
+    back to the host.
+    """
+    deepklox = import_deepklox()
+    # deepklox reads contiguous inputs; q/k/v/a/b may be views of a projection.
+    q, k, v, a, b = (t.contiguous() for t in (q, k, v, a, b))
+    num_tokens = q.shape[0]
+    num_prefill_tokens = num_tokens - num_decodes
+    out = core_attn_out if token_indx is None else torch.empty_like(core_attn_out)
+
+    if num_prefills:
+        tokens = slice(0, num_prefill_tokens)
+        slots = cache_indices[:num_prefills].long()
+        # The prefill kernel reads a contiguous float32 state and writes the
+        # end state per sequence, so gather the slots here and scatter after.
+        initial = ssm_state.index_select(0, slots).float()
+        if has_initial_state is not None:
+            fresh = ~has_initial_state[:num_prefills]
+            initial.masked_fill_(fresh.view(-1, 1, 1, 1), 0.0)
+        final = torch.empty_like(initial)
+        prefill_out, final = deepklox.chunk_gated_delta_rule(
+            q[tokens],
+            k[tokens],
+            v[tokens],
+            g=a[tokens],
+            beta=b[tokens],
+            initial_state=initial,
+            output_final_state=True,
+            cu_seqlens=query_start_loc[: num_prefills + 1].long(),
+            use_qk_l2norm_in_kernel=True,
+            output=out[tokens],
+            output_state=final,
+            use_fused_gdn_gating=True,
+            A_log=A_log,
+            dt_bias=dt_bias,
+        )
+        _copy_result(out[tokens], prefill_out)
+        ssm_state.index_copy_(0, slots, final.to(ssm_state.dtype))
+
+    if num_decodes:
+        tokens = slice(num_prefill_tokens, num_tokens)
+        slots = cache_indices[num_prefills:]
+        if has_initial_state is not None:
+            # deepklox's decode takes a negative read slot as padding (zero
+            # output, no write), not as "no history", so zero the slots of the
+            # sequences that start without a state instead.
+            keep = has_initial_state[num_prefills:].view(-1, 1, 1, 1)
+            decode_slots = slots.long()
+            ssm_state.index_copy_(
+                0,
+                decode_slots,
+                ssm_state.index_select(0, decode_slots) * keep.to(ssm_state.dtype),
+            )
+        decode_out, _ = deepklox.gated_delta_rule_decode(
+            q=q[tokens].unsqueeze(1),
+            k=k[tokens].unsqueeze(1),
+            v=v[tokens].unsqueeze(1),
+            state=None,
+            A_log=A_log,
+            a=a[tokens].unsqueeze(1),
+            dt_bias=dt_bias,
+            b=b[tokens].unsqueeze(1),
+            output=out[tokens].unsqueeze(1),
+            use_qk_l2norm=True,
+            initial_state=ssm_state,
+            initial_state_indices=slots,
+            output_state_indices=slots,
+        )
+        _copy_result(out[tokens], decode_out)
+
+    if token_indx is not None:
+        core_attn_out.index_copy_(0, token_indx.long(), out)
+
+
+def _gated_delta_rule_verify_deepklox(
+    core_attn_out: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_state: torch.Tensor,
+    cache_indices: torch.Tensor,
+    intermediate_states_buffer: torch.Tensor,
+    intermediate_state_indices: torch.Tensor,
+    cache_steps: int,
+    token_indx: Optional[torch.Tensor] = None,
+    retrieve_parent_token: Optional[torch.Tensor] = None,
+) -> None:
+    """Same contract as `_gated_delta_rule_verify_legacy`, for a linear draft
+    chain, on deepklox's gated_delta_rule_mtp. deepklox has no EAGLE-tree
+    verify, so `retrieve_parent_token` raises NotImplementedError.
+    """
+    if retrieve_parent_token is not None:
+        raise NotImplementedError(
+            "gated_delta_rule_verify: tree verify (retrieve_parent_token) is "
+            "not supported by deepklox"
+        )
+    q, k, v, a, b = (t.contiguous() for t in (q, k, v, a, b))
+    num_seqs = cache_indices.shape[0]
+    num_steps = q.shape[0] // num_seqs
+    num_v_heads, head_v_dim, head_k_dim = ssm_state.shape[1:]
+    # deepklox captures every step's state per sequence; the native op writes
+    # them to intermediate_state_indices rows of the scratch buffer.
+    steps = torch.empty(
+        (num_seqs, num_steps, num_v_heads, head_v_dim, head_k_dim),
+        dtype=ssm_state.dtype,
+        device=ssm_state.device,
+    )
+    out = torch.empty_like(core_attn_out)
+    mtp_out, _ = import_deepklox().gated_delta_rule_mtp(
+        q=q.view(num_seqs, num_steps, *q.shape[1:]),
+        k=k.view(num_seqs, num_steps, *k.shape[1:]),
+        v=v.view(num_seqs, num_steps, *v.shape[1:]),
+        initial_state=ssm_state,
+        initial_state_indices=cache_indices,
+        A_log=A_log,
+        a=a.view(num_seqs, num_steps, -1),
+        dt_bias=dt_bias,
+        b=b.view(num_seqs, num_steps, -1),
+        output=out.view(num_seqs, num_steps, *out.shape[1:]),
+        intermediate_states_buffer=steps,
+        disable_state_update=True,
+        use_qk_l2norm=True,
+    )
+    _copy_result(out, mtp_out)
+    intermediate_states_buffer[intermediate_state_indices.long(), :num_steps] = (
+        steps.to(intermediate_states_buffer.dtype)
+    )
+    if token_indx is None:
+        core_attn_out.copy_(out)
+    else:
+        core_attn_out.index_copy_(0, token_indx.long(), out)
+
+
+def gated_delta_rule(*args, **kwargs) -> None:
+    """GDN recurrent op over mixed prefill and decode sequences; see
+    `_gated_delta_rule_legacy`. Native kernel by default, deepklox's with
+    `use_deepklox_api()`."""
+    impl = (
+        _gated_delta_rule_deepklox if use_deepklox_api() else _gated_delta_rule_legacy
+    )
+    return impl(*args, **kwargs)
+
+
+def gated_delta_rule_verify(*args, **kwargs) -> None:
+    """GDN target-verify op for speculative decoding; see
+    `_gated_delta_rule_verify_legacy`. Native kernel by default, deepklox's
+    with `use_deepklox_api()` (linear draft chains only)."""
+    impl = (
+        _gated_delta_rule_verify_deepklox
+        if use_deepklox_api()
+        else _gated_delta_rule_verify_legacy
+    )
+    return impl(*args, **kwargs)

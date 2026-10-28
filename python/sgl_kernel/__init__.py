@@ -199,20 +199,23 @@ from sgl_kernel.mamba import (
     causal_conv1d_fn_xpu,
     causal_conv1d_update_verify_xpu,
     causal_conv1d_update_xpu,
+    prepack_causal_conv1d_weight,
     qwen4_short_conv_state,
     qwen4_verify_conv,
 )
 from sgl_kernel.memory import weak_ref_tensor
 from sgl_kernel.mhc import (
+    fused_hc_head,
     hc_post,
     hc_pre_big_fuse,
     hc_pre_gemm_sqr_sum,
     hc_split_sinkhorn,
+    mhc_fused_post_pre,
+    mhc_fused_post_pre_delayed,
+    mhc_post,
     mhc_pre,
+    mhc_pre_delayed,
 )
-
-fused_hc_head = torch.ops.sgl_kernel.fused_hc_head.default
-mhc_fused_post_pre = torch.ops.sgl_kernel.mhc_fused_post_pre.default
 from sgl_kernel.minimax import minimax_decode_topk, minimax_decode_topk_page_table
 from sgl_kernel.moe import (
     apply_shuffle_mul_sum,
@@ -228,6 +231,8 @@ from sgl_kernel.moe import (
     moe_sum,
     moe_sum_reduce,
     mxfp4_blockwise_scaled_grouped_mm,
+    prepack_moe_weight_scales_xe3,
+    prepack_moe_weights_xe3,
     prepare_moe_input,
     scatter_tokens_to_experts,
     swiglu_gpt_oss_sigmoid_alpha,
@@ -235,15 +240,12 @@ from sgl_kernel.moe import (
     topk_softmax,
 )
 from sgl_kernel.nsa import fp4_paged_mqa_logits, fp8_mqa_logits, fp8_paged_mqa_logits
+from sgl_kernel.qsa_mqa import qsa_mqa_decode, qsa_mqa_prefill
 from sgl_kernel.qsa_prepare import (
     qsa_index_k_compress_store,
     qsa_index_q_norm_rope_store,
 )
-from sgl_kernel.qsa_sparse_attention import (
-    qsa_mqa_decode,
-    qsa_mqa_prefill,
-    qsa_sparse_attention,
-)
+from sgl_kernel.qsa_sparse_attention import qsa_sparse_attention
 from sgl_kernel.sampling import (
     min_p_sampling_from_probs,
     top_k_renorm_prob,

@@ -3,39 +3,57 @@
 from typing import Optional
 
 import torch
+from sgl_kernel.deepklox_flag import use_deepklox_api
+from sgl_kernel.deepklox_utils import import_deepklox
 
 
-def qsa_sparse_attention(
+def _qsa_sparse_attention_legacy(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     token_slots: torch.Tensor,
     softmax_scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """Apply sparse attention over physical K/V cache slots."""
     return torch.ops.sgl_kernel.qsa_sparse_attention(
         q, k_cache, v_cache, token_slots, softmax_scale
     )
 
 
-def qsa_mqa_prefill(
+def _qsa_sparse_attention_deepklox(
     q: torch.Tensor,
-    k: torch.Tensor,
-    starts: torch.Tensor,
-    ends: torch.Tensor,
-    scale: Optional[float] = None,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    token_slots: torch.Tensor,
+    softmax_scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """Compute the attention scores for prefill with MQA."""
-    return torch.ops.sgl_kernel.qsa_mqa_prefill(q, k, starts, ends, scale)
+    """Same contract as `_qsa_sparse_attention_legacy`, on deepklox's
+    qsa_sparse_paged_attention.
+
+    deepklox addresses a paged cache through logical indices and a block
+    table. Viewing the [slots, kv_heads, dim] cache as one page with block
+    table [[0]] makes every logical index the physical slot itself, and -1
+    pads a row in both APIs.
+    """
+    if token_slots.shape[1] == 0:
+        return torch.zeros_like(q)
+    rows = q.shape[0]
+    return import_deepklox().qsa_sparse_paged_attention(
+        q,
+        k_cache.unsqueeze(0),
+        v_cache.unsqueeze(0),
+        token_slots,
+        torch.zeros((1, 1), dtype=torch.int32, device=q.device),
+        torch.zeros(rows, dtype=torch.int32, device=q.device),
+        sm_scale=softmax_scale or None,
+    )
 
 
-def qsa_mqa_decode(
-    q: torch.Tensor,
-    cache: torch.Tensor,
-    pages: torch.Tensor,
-    lengths: torch.Tensor,
-    columns: int,
-    scale: Optional[float] = None,
-) -> torch.Tensor:
-    """Compute the attention scores for decode with MQA."""
-    return torch.ops.sgl_kernel.qsa_mqa_decode(q, cache, pages, lengths, columns, scale)
+def qsa_sparse_attention(*args, **kwargs) -> torch.Tensor:
+    """Apply sparse attention over physical K/V cache slots. Native kernel by
+    default, deepklox's with `use_deepklox_api()`."""
+    impl = (
+        _qsa_sparse_attention_deepklox
+        if use_deepklox_api()
+        else _qsa_sparse_attention_legacy
+    )
+    return impl(*args, **kwargs)

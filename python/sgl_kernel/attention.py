@@ -1,6 +1,18 @@
 from typing import Optional, Tuple, Union
 
 import torch
+from sgl_kernel.deepklox_flag import DEEPKLOX_API_ENV_VAR, use_deepklox_api
+
+# Runtime flag (shared across all deepklox-ported kernel families, see
+# sgl_kernel/deepklox_flag.py) that selects between sgl-kernel-xpu's own
+# native MLA kernel (default) and applications.ai.gpu.deepklox's MLA kernel,
+# called directly via `from deepklox import flash_mla_with_kvcache,
+# flash_mla_sparse_fwd` -- a real integration of deepklox's own compiled
+# kernel, not a Python-level re-implementation of its API on top of
+# sgl-kernel-xpu's own kernel. `deepklox` must be installed for the
+# deepklox path to work; existing callers are unaffected until they opt in,
+# since the flag defaults to off and `deepklox` is only imported when the
+# deepklox path actually runs.
 
 
 def lightning_attention_decode(q, k, v, past_kv, slope, output, new_kv):
@@ -305,7 +317,7 @@ def flash_mla_prefill_get_workspace_size(
     )
 
 
-def flash_mla_with_kvcache(
+def _flash_mla_with_kvcache_legacy(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     block_table: Optional[torch.Tensor] = None,
@@ -411,7 +423,7 @@ def flash_mla_with_kvcache(
     return out, lse
 
 
-def flash_mla_sparse_fwd(
+def _flash_mla_sparse_fwd_legacy(
     q: torch.Tensor,
     kv: torch.Tensor,
     indices: torch.Tensor,
@@ -453,3 +465,128 @@ def flash_mla_sparse_fwd(
         output, max_logits, lse, q, kv, indices, sm_scale, d_v, attn_sink, topk_length
     )
     return output, max_logits, lse
+
+
+# ---------------------------------------------------------------------------
+# API integration with applications.ai.gpu.deepklox (gated behind
+# `use_deepklox_api()`, see the flag defined above). Calls deepklox's own
+# compiled `deepklox` package directly -- see the module-level comment for
+# `DEEPKLOX_API_ENV_VAR` in deepklox_flag.py.
+# ---------------------------------------------------------------------------
+
+
+def _import_deepklox_flash_mla():
+    try:
+        from deepklox import flash_mla_sparse_fwd, flash_mla_with_kvcache
+    except ImportError as e:
+        raise ImportError(
+            f"{DEEPKLOX_API_ENV_VAR} is enabled but the `deepklox` package "
+            "(applications.ai.gpu.deepklox) is not installed. Install it, or "
+            "disable the deepklox MLA API."
+        ) from e
+    return flash_mla_with_kvcache, flash_mla_sparse_fwd
+
+
+def _flash_mla_with_kvcache_deepklox(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    block_table: Optional[torch.Tensor] = None,
+    cache_seqlens: Optional[torch.Tensor] = None,
+    head_dim_v: int = 512,
+    tile_scheduler_metadata: Optional[torch.Tensor] = None,
+    num_splits: Optional[torch.Tensor] = None,
+    softmax_scale: Optional[float] = None,
+    causal: bool = False,
+    is_fp8_kvcache: bool = False,
+    indices: Optional[torch.Tensor] = None,
+    attn_sink: Optional[torch.Tensor] = None,
+    extra_k_cache: Optional[torch.Tensor] = None,
+    extra_indices_in_kvcache: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Same signature and return as `_flash_mla_with_kvcache_legacy`:
+    `(out, softmax_lse)`, lse shaped (batch, num_heads_q, seq_len_q). Calls
+    applications.ai.gpu.deepklox's own flash_mla_with_kvcache, which accepts
+    block_table / cache_seqlens = None for sparse attention like legacy."""
+    deepklox_flash_mla_with_kvcache, _ = _import_deepklox_flash_mla()
+    out, lse = deepklox_flash_mla_with_kvcache(
+        q,
+        k_cache,
+        block_table,
+        cache_seqlens,
+        head_dim_v,
+        tile_scheduler_metadata=tile_scheduler_metadata,
+        num_splits=num_splits,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        is_fp8_kvcache=is_fp8_kvcache,
+        indices=indices,
+        attn_sink=attn_sink,
+        extra_k_cache=extra_k_cache,
+        extra_indices_in_kvcache=extra_indices_in_kvcache,
+        topk_length=topk_length,
+        extra_topk_length=extra_topk_length,
+        # legacy always returns the lse; deepklox returns None unless asked.
+        return_softmax_lse=True,
+    )
+    # deepklox lays the lse out (batch, seq_len_q, num_heads_q).
+    return out, lse.transpose(1, 2).contiguous()
+
+
+def _flash_mla_sparse_fwd_deepklox(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Calls applications.ai.gpu.deepklox's own flash_mla_sparse_fwd directly.
+
+    No `return_softmax_lse` param here (unlike deepklox's own function, which
+    defaults it to False and returns a bare tensor in that case): legacy's
+    `_flash_mla_sparse_fwd_legacy` has no such switch and always returns the
+    fixed 3-tuple `(output, max_logits, lse)` -- every real caller
+    (`dsa_backend.py`, `deepseek_v4_backend.py`) relies on that and always
+    unpacks `o, _, _ = flash_mla_sparse_fwd(...)`. So this wrapper always
+    passes `return_softmax_lse=True` to deepklox to match that fixed contract;
+    exposing the toggle here would make deepklox's default return a bare
+    tensor and break every existing 3-way unpack with a `TypeError`.
+    """
+    _, deepklox_flash_mla_sparse_fwd = _import_deepklox_flash_mla()
+    return deepklox_flash_mla_sparse_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        d_v=d_v,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+        return_softmax_lse=True,
+    )
+
+
+def flash_mla_with_kvcache(*args, **kwargs):
+    """Dispatches to the deepklox-ported or legacy sgl-kernel-xpu MLA
+    sparse-decode implementation depending on `use_deepklox_api()`. Both take
+    the same parameters and return `(out, softmax_lse)`."""
+    impl = (
+        _flash_mla_with_kvcache_deepklox
+        if use_deepklox_api()
+        else _flash_mla_with_kvcache_legacy
+    )
+    return impl(*args, **kwargs)
+
+
+def flash_mla_sparse_fwd(*args, **kwargs):
+    """Dispatches to the deepklox-ported or legacy sgl-kernel-xpu MLA
+    sparse-prefill implementation depending on `use_deepklox_api()`. See
+    `flash_mla_with_kvcache`."""
+    impl = (
+        _flash_mla_sparse_fwd_deepklox
+        if use_deepklox_api()
+        else _flash_mla_sparse_fwd_legacy
+    )
+    return impl(*args, **kwargs)

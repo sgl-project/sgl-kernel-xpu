@@ -2,6 +2,8 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from .deepklox_flag import use_deepklox_api
+from .deepklox_utils import import_deepklox
 from .elementwise import silu_and_mul
 from .gemm import sgl_per_token_group_quant_8bit, sgl_per_token_group_quant_fp4
 from .utils import is_xe2_arch, is_xe3_arch
@@ -15,6 +17,228 @@ _MOE_BIASED_TOPK_SCORING_MAP = {
     "sigmoid": 0,
     "sqrtsoftplus": 1,
 }
+
+
+# ---------------------------------------------------------------------------
+# deepklox grouped GEMM behind fused_experts (USE_DEEPKLOX=1, Xe3P only).
+#
+# deepklox.moe_gemm reads B as a prepacked register image and its scales as
+# padded device "surfaces" (deepklox/moe_scales.py). The caller packs the
+# weights and their scales once, at weight-load time, with
+# prepack_moe_weights_xe3 and prepack_moe_weight_scales_xe3; fused_experts
+# never packs them. The A scales depend on each call's per-expert token
+# counts, so they are packed per call on the device, without reading the
+# counts back to the host.
+# ---------------------------------------------------------------------------
+
+_FP8_E4M3_MAX = 448.0
+_FP8_BLOCK = 128  # deepklox fp8_block_moe: 1x128 A groups, 128x128 B blocks.
+_MXFP4_GROUP = 32  # deepklox mxfp4_moe: 1x32 groups on A and B.
+_DEEPKLOX_SCALE_ALIGN = 64  # cutlass::moe::kScaleAlign
+_DEEPKLOX_DIM_ALIGN = 32  # moe_gemm requires N % 32 == 0 and K % 32 == 0.
+_DEEPKLOX_MXFP4_K_ALIGN = 128  # moe_gemm requires K % 128 == 0 for mxfp4.
+
+
+def _round_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def _deepklox_moe_quant(
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: Optional[torch.Tensor],
+    w2_scale: Optional[torch.Tensor],
+    use_fp8_weight: bool,
+    use_mxfp4_w4a16: bool,
+    has_bias: bool,
+) -> Optional[str]:
+    """The deepklox moe_gemm dtype path ("fp8_block" or "mxfp4") this call can
+    run on, or None to keep sgl-kernel-xpu's own grouped GEMM.
+
+    fp8_block takes float8_e4m3fn weights with float32 128x128 block scales
+    (grid [E, ceil(N/128), K/128]); mxfp4 takes packed weights with E8M0
+    group-32 scales (grid [E, N, K/32], uint8 or float8_e8m0fnu). Weights and
+    scales must already be packed by prepack_moe_weights_xe3 and
+    prepack_moe_weight_scales_xe3.
+    """
+    if not (use_deepklox_api() and is_xe3_arch()) or has_bias:
+        return None
+    if use_fp8_weight:
+        quant, k_align, scale_dtypes = "fp8_block", _FP8_BLOCK, (torch.float32,)
+    elif use_mxfp4_w4a16:
+        quant, k_align = "mxfp4", _DEEPKLOX_MXFP4_K_ALIGN
+        scale_dtypes = (torch.uint8, torch.float8_e8m0fnu)
+    else:
+        return None
+    for w, w_scale in ((w1, w1_scale), (w2, w2_scale)):
+        if quant == "fp8_block" and w.dtype != torch.float8_e4m3fn:
+            return None
+        E, N, K = w.shape
+        if quant == "mxfp4":
+            K *= 2
+            scale_grid = (E, N, K // _MXFP4_GROUP)
+        else:
+            scale_grid = (E, -(-N // _FP8_BLOCK), K // _FP8_BLOCK)
+        if (
+            N % _DEEPKLOX_DIM_ALIGN
+            or K % k_align
+            or w_scale is None
+            or w_scale.dtype not in scale_dtypes
+        ):
+            return None
+        if tuple(w_scale.shape) == scale_grid:
+            raise ValueError(
+                "fused_experts with USE_DEEPKLOX: pack the weights and scales at "
+                "load time with prepack_moe_weights_xe3 and "
+                "prepack_moe_weight_scales_xe3"
+            )
+        if tuple(w_scale.shape) != (_deepklox_b_scale_numel(scale_grid),):
+            return None
+    return quant
+
+
+def _deepklox_b_scale_numel(scale_grid: Tuple[int, int, int]) -> int:
+    E, scale_n, scale_k = scale_grid
+    return E * scale_k * _round_up(scale_n, _DEEPKLOX_SCALE_ALIGN)
+
+
+def prepack_moe_weights_xe3(w: torch.Tensor) -> torch.Tensor:
+    """Pack fused_experts' w1 or w2 for the deepklox grouped GEMM.
+
+    Call once at weight-load time, when fused_experts will run on deepklox
+    (USE_DEEPKLOX=1 on Xe3, FP8 block or MXFP4 weights). Takes [E, N, K]
+    float8_e4m3fn or [E, N, K/2] MXFP4 (int8 or uint8) weights and returns a
+    tensor of the same shape and dtype holding deepklox's register image
+    (deepklox.prepack_moe_weights_xe3). Packing twice gives wrong results.
+    """
+    store = w.view(torch.uint8) if w.dtype == torch.int8 else w
+    return import_deepklox().prepack_moe_weights_xe3(store).view(w.dtype)
+
+
+def prepack_moe_weight_scales_xe3(scale_grid: torch.Tensor) -> torch.Tensor:
+    """Pack fused_experts' w1_scale or w2_scale for the deepklox grouped GEMM.
+
+    Call once at weight-load time, next to prepack_moe_weights_xe3. Takes the
+    scale grid fused_experts documents ([E, ceil(N/128), K/128] float32 for
+    FP8 block, [E, N, K/32] E8M0 for MXFP4) and returns the flat per-expert
+    [scale_k, padded_n] stripes of deepklox.moe_scales.pack_moe_scales_xe3
+    (B surface, block path), in the same dtype.
+    """
+    E, scale_n, scale_k = scale_grid.shape
+    packed = torch.zeros(
+        (E, scale_k, _round_up(scale_n, _DEEPKLOX_SCALE_ALIGN)),
+        dtype=scale_grid.dtype,
+        device=scale_grid.device,
+    )
+    packed[:, :, :scale_n] = scale_grid.transpose(1, 2)
+    return packed.reshape(-1)
+
+
+def _deepklox_pack_a_scales(a_scale: torch.Tensor, m_counts: torch.Tensor):
+    """Pack the [rows, scale_k] A scales into deepklox's A surface on the device.
+
+    Rows are grouped by expert in m_counts order. Expert e owns a block of
+    scale_k * padded_e entries (padded_e = m_counts[e] rounded up to 64) in
+    which (row j, k) sits at j + k * padded_e. The surface is sized for the
+    worst-case padding, rows + 63 * E (rounded down to 64), so its size does
+    not depend on the counts; moe_gemm only bounds-checks the size and reads
+    each expert's block from the device counts.
+    """
+    rows, scale_k = a_scale.shape
+    num_experts = m_counts.numel()
+    surface_rows = (
+        (rows + (_DEEPKLOX_SCALE_ALIGN - 1) * num_experts)
+        // _DEEPKLOX_SCALE_ALIGN
+        * _DEEPKLOX_SCALE_ALIGN
+    )
+    store = a_scale.view(torch.uint8) if a_scale.element_size() == 1 else a_scale
+    surface = torch.zeros(
+        scale_k * surface_rows, dtype=store.dtype, device=a_scale.device
+    )
+    if rows:
+        counts = m_counts.to(torch.int64)
+        padded = (counts + _DEEPKLOX_SCALE_ALIGN - 1) // _DEEPKLOX_SCALE_ALIGN
+        padded = padded * _DEEPKLOX_SCALE_ALIGN
+        row_end = torch.cumsum(counts, 0)
+        row = torch.arange(rows, device=a_scale.device)
+        expert = torch.searchsorted(row_end, row, right=True)
+        row_in_expert = row - (row_end - counts)[expert]
+        block_start = scale_k * (torch.cumsum(padded, 0) - padded)
+        k = torch.arange(scale_k, device=a_scale.device)
+        index = (block_start[expert] + row_in_expert).unsqueeze(1) + padded[
+            expert
+        ].unsqueeze(1) * k.unsqueeze(0)
+        surface[index.reshape(-1)] = store.reshape(-1)
+    return surface.view(a_scale.dtype).unsqueeze(0)
+
+
+def _deepklox_grouped_gemm(
+    out: torch.Tensor,
+    a: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    m_counts: torch.Tensor,
+    quant: str,
+) -> None:
+    """out[rows of expert e] = quant(a)[rows of e] @ w[e].T via deepklox.moe_gemm.
+    w and w_scale are prepacked."""
+    a = a.contiguous()
+    if quant == "mxfp4":
+        w = w.view(torch.uint8)
+        w_scale = w_scale.view(torch.float8_e8m0fnu)
+        a_q, a_scale = sgl_per_token_group_quant_fp4(a, group_size=_MXFP4_GROUP)
+        a_scale = a_scale.view(torch.float8_e8m0fnu)
+    else:
+        a_q = torch.empty(a.shape, device=a.device, dtype=torch.float8_e4m3fn)
+        a_scale = torch.empty(
+            (a.shape[0], a.shape[1] // _FP8_BLOCK), device=a.device, dtype=torch.float32
+        )
+        sgl_per_token_group_quant_8bit(
+            a,
+            a_q,
+            a_scale,
+            _FP8_BLOCK,
+            1e-10,
+            -_FP8_E4M3_MAX,
+            _FP8_E4M3_MAX,
+            False,  # scale_ue8m0
+            False,  # fuse_silu_and_mul
+            None,  # masked_m
+            False,  # enable_v2: v1 writes row-major scales
+        )
+    import_deepklox().moe_gemm(
+        a_q,
+        w,
+        a_scale=_deepklox_pack_a_scales(a_scale, m_counts),
+        b_scale=w_scale,
+        m_counts=m_counts,
+        out=out,
+    )
+
+
+def _deepklox_activation(
+    gemm1_out: torch.Tensor,
+    activation: str,
+    gemm1_alpha: Optional[float],
+    gemm1_limit: Optional[float],
+    swiglu_limit: Optional[float],
+) -> torch.Tensor:
+    """The activation between the two deepklox grouped GEMMs (moe_gemm has
+    none fused), with the same kernels as fused_experts' unfused path."""
+    if activation == "relu2":
+        return torch.square(torch.relu(gemm1_out))
+    if activation == "silu" and gemm1_alpha is not None:
+        return torch.ops.sgl_kernel.swiglu_gpt_oss_sigmoid_alpha(
+            gemm1_out, gemm1_alpha, gemm1_limit
+        )
+    out = gemm1_out.new_empty(gemm1_out.shape[0], gemm1_out.shape[1] // 2)
+    if activation == "gelu":
+        torch.ops.sgl_kernel.gelu_tanh_and_mul(out, gemm1_out)
+    elif swiglu_limit is not None:
+        torch.ops.sgl_kernel.silu_and_mul_clamp(out, gemm1_out, swiglu_limit)
+    else:
+        torch.ops.sgl_kernel.silu_and_mul(out, gemm1_out)
+    return out
 
 
 def _mxfp4_e8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
@@ -576,6 +800,11 @@ def fused_experts(
     This function computes a Mixture of Experts (MoE) layer using two sets of
     weights, w1 and w2, and top-k gating mechanism.
 
+    The deepklox path (USE_DEEPKLOX=1 on Xe3, see use_fp8_w8a8 and
+    use_mxfp4_w4a16) takes w1, w2 and their scales prepacked at weight-load
+    time: the weights with prepack_moe_weights_xe3, the scales with
+    prepack_moe_weight_scales_xe3. fused_experts does not pack them.
+
     Parameters:
     - hidden_states [num_tokens, hidden_dim] (torch.Tensor): The input tensor to the MoE layer.
     - w1 [num_experts, hidden_dim, output_channel] (torch.Tensor): The first set of expert weights.
@@ -588,8 +817,11 @@ def fused_experts(
     - activation (str): The activation function to use ('silu' or 'gelu'). Defaults to 'silu'.
     - use_fp8_w8a8 (bool): If True, use FP8 E4M3 expert weights from a W8A8
         checkpoint. Xe2 currently has no native FP8-A MoE kernel, so this
-        path falls back to BF16 activations and the W8A16 operator. Defaults
-        to False.
+        path falls back to BF16 activations and the W8A16 operator. Xe3 (CRI)
+        has no native FP8 MoE: there it runs on the deepklox grouped GEMM
+        (USE_DEEPKLOX=1, no bias, float32 128x128 block scales
+        [E, ceil(N/128), K/128], prepacked), which quantizes activations per 1x128 group
+        (W8A8). Defaults to False.
     - use_mxfp4_w4a16 (bool): If True, w1 and w2 are in MXFP4 packed format
         (int8 or uint8, two E2M1 nibbles per byte) with corresponding E8M0 block
         scales supplied via w1_scale and w2_scale. Scales may be represented
@@ -605,7 +837,9 @@ def fused_experts(
         src/GroupGemmMxfp4W4A16Xe35.cmake); the E8M0 scale bytes are
         decoded to fp32 direct multipliers on the host before the call,
         since unlike the Xe2 kernel this one expects pre-decoded scales.
-        use_int4_w4a16 is not supported on Xe3. Defaults to False.
+        use_int4_w4a16 is not supported on Xe3. With USE_DEEPKLOX=1 on Xe3 (no
+        bias, K % 128 == 0) it runs the deepklox MXFP4 grouped GEMM instead,
+        which also quantizes the activations to MXFP4 (W4A4). Defaults to False.
     - use_int4_w4a16 (bool): If True, w1 and w2 are in INT4 packed format
         (int8 or uint8, two 4-bit values per byte) with BF16 or FP16 block scales
         (direct multiplier) matching hidden_states.dtype, supplied via
@@ -664,9 +898,21 @@ def fused_experts(
 
     # Automatically detect FP8 expert weights from flag or tensor dtype.
     use_fp8_weight = use_fp8_w8a8 or (w1.dtype == torch.float8_e4m3fn)
-    assert not (
-        use_fp8_weight and is_xe3_arch()
-    ), "the W8A16 grouped GEMM (moe_grouped_mm_nt_xe20_w8a16) is not yet ported to CRI (Xe3)"
+    deepklox_quant = _deepklox_moe_quant(
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        use_fp8_weight,
+        use_mxfp4_w4a16,
+        has_bias=b1 is not None or b2 is not None,
+    )
+    assert not (use_fp8_weight and is_xe3_arch()) or deepklox_quant is not None, (
+        "the W8A16 grouped GEMM (moe_grouped_mm_nt_xe20_w8a16) is not yet ported "
+        "to CRI (Xe3); FP8 MoE on Xe3 runs on deepklox (USE_DEEPKLOX=1, no bias, "
+        "float32 128x128 block scales, weights and scales prepacked with "
+        "prepack_moe_weights_xe3 and prepack_moe_weight_scales_xe3)"
+    )
     assert a1_scale is None, (
         "prequantized FP8 activation input is not supported: " "a1_scale must be None"
     )
@@ -791,40 +1037,44 @@ def fused_experts(
         assert (
             w1.is_contiguous() and w2.is_contiguous()
         ), "FP8 weight-only MoE requires contiguous expert weights"
-        _validate_fp8_weight_scale(w1_scale, w1, "w1_scale", allow_scalar=True)
-        _validate_fp8_weight_scale(w2_scale, w2, "w2_scale", allow_scalar=True)
-        if w1_scale.ndim == 1:
-            w1_scale = w1_scale.unsqueeze(1)
-        if w2_scale.ndim == 1:
-            w2_scale = w2_scale.unsqueeze(1)
-        w1_scale_is_mxfp8 = w1_scale.ndim == 3 and w1_scale.dtype in (
-            torch.uint8,
-            torch.float8_e8m0fnu,
-        )
-        w2_scale_is_mxfp8 = w2_scale.ndim == 3 and w2_scale.dtype in (
-            torch.uint8,
-            torch.float8_e8m0fnu,
-        )
-        assert (
-            w1_scale.ndim == w2_scale.ndim and w1_scale_is_mxfp8 == w2_scale_is_mxfp8
-        ), "w1_scale and w2_scale must use the same scalar, MXFP8, or 128x128 block layout"
-        if block_shape is not None:
-            norm_block_shape = list(block_shape)
-            if w1_scale_is_mxfp8:
-                assert norm_block_shape in (
-                    [1, 32],
-                    [32],
-                ), f"MXFP8 scales require block_shape=[1, 32] or [32], got {block_shape}"
-            elif w1_scale.ndim == 3:
-                assert norm_block_shape == [
-                    128,
-                    128,
-                ], f"Standard FP8 block scales require block_shape=[128, 128], got {block_shape}"
-            else:
-                assert False, (
-                    f"block_shape is only valid for 3D block scales, got {block_shape} "
-                    f"with scalar scales (w1_scale.shape={w1_scale.shape})"
-                )
+        # The deepklox path takes its own packed scale layout, checked by
+        # _deepklox_moe_quant.
+        if deepklox_quant is None:
+            _validate_fp8_weight_scale(w1_scale, w1, "w1_scale", allow_scalar=True)
+            _validate_fp8_weight_scale(w2_scale, w2, "w2_scale", allow_scalar=True)
+            if w1_scale.ndim == 1:
+                w1_scale = w1_scale.unsqueeze(1)
+            if w2_scale.ndim == 1:
+                w2_scale = w2_scale.unsqueeze(1)
+            w1_scale_is_mxfp8 = w1_scale.ndim == 3 and w1_scale.dtype in (
+                torch.uint8,
+                torch.float8_e8m0fnu,
+            )
+            w2_scale_is_mxfp8 = w2_scale.ndim == 3 and w2_scale.dtype in (
+                torch.uint8,
+                torch.float8_e8m0fnu,
+            )
+            assert (
+                w1_scale.ndim == w2_scale.ndim
+                and w1_scale_is_mxfp8 == w2_scale_is_mxfp8
+            ), "w1_scale and w2_scale must use the same scalar, MXFP8, or 128x128 block layout"
+            if block_shape is not None:
+                norm_block_shape = list(block_shape)
+                if w1_scale_is_mxfp8:
+                    assert norm_block_shape in (
+                        [1, 32],
+                        [32],
+                    ), f"MXFP8 scales require block_shape=[1, 32] or [32], got {block_shape}"
+                elif w1_scale.ndim == 3:
+                    assert norm_block_shape == [
+                        128,
+                        128,
+                    ], f"Standard FP8 block scales require block_shape=[128, 128], got {block_shape}"
+                else:
+                    assert False, (
+                        f"block_shape is only valid for 3D block scales, got {block_shape} "
+                        f"with scalar scales (w1_scale.shape={w1_scale.shape})"
+                    )
         assert hidden_states.dtype == torch.bfloat16, "hidden_states must be bfloat16"
     if b1 is not None:
         assert (
@@ -869,8 +1119,10 @@ def fused_experts(
         # w1/w2 last dims are packed (H//2, I//2); recover actual dims
         K = K * 2
         N = N * 2
+    if use_4bit_w4a16 and deepklox_quant is None:
         # scales are [E, N, K/group_size] N-outer; recover group_size per GEMM
-        # (GEMM1 contracts over K=H, GEMM2 over N=I).
+        # (GEMM1 contracts over K=H, GEMM2 over N=I). The deepklox path takes
+        # packed 1D scales and has no group size to recover.
         w1_group_size = K // w1_scale.shape[2]
         w2_group_size = N // w2_scale.shape[2]
         if use_mxfp4_xe3:
@@ -908,7 +1160,9 @@ def fused_experts(
         "expert_offsets", (E,), torch.int32, hidden_states.device
     )
     use_small_prepare = (
-        _should_use_small_moe_prepare(M, TopK, hidden_dims, E) and use_fp8_weight
+        _should_use_small_moe_prepare(M, TopK, hidden_dims, E)
+        and use_fp8_weight
+        and deepklox_quant is None
     )
     c_map = _get_moe_ws("c_map", (topk_ids.numel(),), torch.int32, hidden_states.device)
     input_A_shuffle = _get_moe_ws(
@@ -968,6 +1222,41 @@ def fused_experts(
         hidden_states.dtype,
         hidden_states.device,
     )
+
+    if deepklox_quant is not None:
+        # deepklox.moe_gemm fuses no activation: GEMM1 -> activation -> GEMM2.
+        intermediate_cache1 = torch.empty(
+            (M * TopK, w1.shape[1]),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        _deepklox_grouped_gemm(
+            intermediate_cache1,
+            input_A_shuffle,
+            w1,
+            w1_scale,
+            expert_offsets,
+            deepklox_quant,
+        )
+        intermediate_cache2 = _deepklox_activation(
+            intermediate_cache1, activation, gemm1_alpha, gemm1_limit, swiglu_limit
+        )
+        _deepklox_grouped_gemm(
+            intermediate_cache3,
+            intermediate_cache2,
+            w2,
+            w2_scale,
+            expert_offsets,
+            deepklox_quant,
+        )
+        torch.ops.sgl_kernel.apply_shuffle_mul_sum.default(
+            intermediate_cache3,
+            out_hidden_states,
+            c_map,
+            1.0 if routed_scaling_factor is None else routed_scaling_factor,
+            topk_weights,
+        )
+        return out_hidden_states
 
     if use_fp8_weight:
         if activation == "gelu":

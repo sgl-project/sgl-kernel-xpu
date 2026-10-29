@@ -184,16 +184,18 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
       "128, and 256");
 
   c10::DeviceGuard device_guard(q.device());
-  at::Tensor out = out_.has_value() ? *out_ : at::empty({total_q, num_heads_q, head_dim}, q.options());
+  // FP8 inputs produce a BF16 output.
+  at::Tensor out =
+      out_.has_value() ? *out_ : at::empty({total_q, num_heads_q, head_dim}, q.options().dtype(at::kBFloat16));
   TORCH_CHECK(
       out.dim() == 3 && out.size(0) == total_q && out.size(1) == num_heads_q && out.size(2) == head_dim,
       "flash_attentionXe35: output shape must be [total_q, num_heads_q, head_dim]");
   TORCH_CHECK(out.device() == q.device(), "flash_attentionXe35: output must be on the same device as q");
   TORCH_CHECK(out.stride(-1) == 1, "flash_attentionXe35: output must have a contiguous last dimension");
-  TORCH_CHECK(out.scalar_type() == q_dtype, "flash_attentionXe35: output dtype must match q");
+  TORCH_CHECK(out.scalar_type() == at::kBFloat16, "flash_attentionXe35: output dtype must be bf16");
   // Zero the non-paged output: the split-decode path can leave parts unwritten
   // and read stale memory from a prior launch, giving NaN/non-deterministic output.
-  at::Tensor out_dense = is_fp8 ? at::empty(out.sizes(), q.options().dtype(at::kBFloat16)) : out;
+  at::Tensor out_dense = out;
   if (!is_paged) {
     out_dense.zero_();
   }
@@ -240,7 +242,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
           // drastically reduces execution stalls, boosting effective bandwidth to 850+ GB/s.
           if (gqa_ratio >= 4 && is_paged) {
             if (max_seqlen_k >= 8192) {
-              return is_fp8 ? std::min(4, total_blocks) : std::min(8, total_blocks);
+              return std::min(4, total_blocks);
             } else if (max_seqlen_k >= 4096) {
               return std::min(4, total_blocks);
             } else {
@@ -338,8 +340,5 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
       sinks_.has_value(),
       num_kv_splits);
 
-  if (is_fp8) {
-    out.copy_(out_dense);
-  }
   return {out, c10::nullopt};
 }

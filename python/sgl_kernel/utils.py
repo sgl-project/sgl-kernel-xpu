@@ -70,3 +70,16 @@ def ceil_div(x: int, y: int) -> int:
 
 def ceil_align(x: int, y: int) -> int:
     return ceil_div(x, y) * y
+
+
+def quantize_per_tensor_fp8(
+    tensor: torch.Tensor, fp8_dtype: torch.dtype
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    tensor = tensor.contiguous()
+    quantized = torch.empty_like(tensor, dtype=fp8_dtype)
+    # Dynamic mode accumulates the absmax via atomics, so the scale must start at 0.
+    dequant_scale = torch.zeros(1, dtype=torch.float32, device=tensor.device)
+    torch.ops.sgl_kernel.sgl_per_tensor_quant_fp8.default(
+        tensor, quantized, dequant_scale, False
+    )
+    return quantized, dequant_scale

@@ -3,6 +3,7 @@ from typing import List, Optional, Sequence, Tuple, Union
 import torch
 import torch.nn as nn
 from sgl_kernel.deepklox_flag import DEEPKLOX_API_ENV_VAR, use_deepklox_api
+from sgl_kernel.utils import is_xe3_arch, quantize_per_tensor_fp8
 
 
 def build_bidirectional_block_ids(
@@ -68,6 +69,17 @@ def is_fa3_supported(device=None) -> bool:
         return torch.xpu.get_device_properties().has_fp64
     else:
         return False
+
+
+def _maybe_quantize_q_for_fp8_kv(q, q_descale, kv_dtype):
+    # Xe3 attention requires full-QKV FP8.
+    if (
+        q.dtype == torch.bfloat16
+        and kv_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        and is_xe3_arch()
+    ):
+        q, q_descale = quantize_per_tensor_fp8(q, kv_dtype)
+    return q, q_descale
 
 
 def maybe_contiguous(x):
@@ -246,6 +258,9 @@ def _flash_attn_with_kvcache_legacy(
                  might come from any of the duplicate indices.
         cache_leftpad: (batch_size,), dtype torch.int32. The index that the KV cache starts. If None, assume 0.
         page_table [optional]: (batch_size, max_num_blocks_per_seq), dtype torch.int32.
+        q_descale [optional]: float32 scalar (CPU or XPU) used to dequantize FP8 query values.
+        k_descale [optional]: float32 scalar (CPU or XPU) used to dequantize FP8 key values.
+        v_descale [optional]: float32 scalar (CPU or XPU) used to dequantize FP8 value values.
         softmax_scale: float. The scaling of QK^T before applying softmax.
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
@@ -266,7 +281,8 @@ def _flash_attn_with_kvcache_legacy(
             it there raises a ``RuntimeError``.
         out [optional]: a preallocated output buffer. When provided, the native
             operator writes into and returns this buffer; otherwise it allocates
-            the output tensor.
+            the output tensor. Its dtype matches q for BF16 input and is BF16 for
+            FP8 input.
         rel_bias [optional]: device-resident Inkling relative logits with shape
             ``(total_q, nheads, extent)``. The kernel shears this source on the
             current XPU stream for its fixed 256x32 relative-attention tiles. Its
@@ -309,6 +325,8 @@ def _flash_attn_with_kvcache_legacy(
             (batch_size,), cache_seqlens, dtype=torch.int32, device=k_cache.device
         )
         cache_seqlens = maybe_contiguous(cache_seqlens)
+
+    q, q_descale = _maybe_quantize_q_for_fp8_kv(q, q_descale, k_cache.dtype)
 
     # The paged decode kernel has no page_size == 1 variant (only 64/128), so
     # gather the scattered per-token cache slots into a dense ragged buffer and
@@ -375,11 +393,12 @@ def _flash_attn_with_kvcache_legacy(
     assert cache_seqlens.size(0) + 1 == cu_seqlens_q.size(0)
     cu_seqlens_k = cache_seqlens
     if not max_seqlen_k:
-        # page_table branch in the SYCL kernel derives seqlen_k from the page
-        # table shape and ignores this value, but the non-paged branch uses it
-        # directly (src/sycl/flash_attention.cpp: `seqlen_k = max_seqlen_k`), so
-        # it must reflect the real cache capacity, not be left at 0/1.
-        max_seqlen_k = k_cache.shape[1]
+        # Kernels use this for split-KV / window decisions, so it must be the
+        # real cache capacity, not the page size.
+        if page_table is not None:
+            max_seqlen_k = page_table.shape[1] * k_cache.shape[1]
+        elif k_cache.dim() == 4:
+            max_seqlen_k = k_cache.shape[1]
     out, softmax_lse = torch.ops.sgl_kernel.fwd.default(
         q,
         k_cache,
@@ -820,6 +839,8 @@ def _flash_attn_with_kvcache_deepklox(
         max_seqlen_q = q.size(1)
         q = q.view(-1, q.size(-2), q.size(-1)).contiguous()
     assert cache_seqlens.size(0) + 1 == cu_seqlens_q.size(0)
+
+    q, q_descale = _maybe_quantize_q_for_fp8_kv(q, q_descale, k_cache.dtype)
 
     if not max_seqlen_k:
         # Both deepklox call targets below always pass cache_seqlens (as

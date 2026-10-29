@@ -3428,9 +3428,12 @@ def test_flash_attention_paged_smoke(
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
 @pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("seqlen_q", [1, 16])
+@pytest.mark.parametrize("seqlen_q", [1, 16, 128, 2048])
 @pytest.mark.parametrize("capture_graph", [False, True])
-def test_flash_attention_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, capture_graph):
+@pytest.mark.parametrize("bf16_q_input", [False, True])
+def test_flash_attention_fp8_full_qkv(
+    fp8_dtype, head_dim, seqlen_q, capture_graph, bf16_q_input
+):
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
     skip_unsupported_attention_case(head_dim, True, fp8_dtype, full_fp8=True)
@@ -3456,12 +3459,14 @@ def test_flash_attention_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, capture_gra
     q_fp8, q_descale = quantize(q_bf16)
     k_cache, k_descale = quantize(k_bf16)
     v_cache, v_descale = quantize(v_bf16)
+    q_in = q_bf16 if bf16_q_input else q_fp8
+    q_descale_in = None if bf16_q_input else q_descale
     page_table = torch.tensor([[1, 0]], dtype=torch.int32, device=device)
     cache_seqlens = torch.tensor([seqlen_k], dtype=torch.int32, device=device)
     cu_seqlens_q = torch.tensor([0, seqlen_q], dtype=torch.int32, device=device)
 
     out = flash_attn_with_kvcache(
-        q_fp8.view(batch * seqlen_q, nheads_q, head_dim),
+        q_in.view(batch * seqlen_q, nheads_q, head_dim),
         k_cache,
         v_cache,
         cache_seqlens=cache_seqlens,
@@ -3469,7 +3474,7 @@ def test_flash_attention_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, capture_gra
         cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
-        q_descale=q_descale,
+        q_descale=q_descale_in,
         k_descale=k_descale,
         v_descale=v_descale,
         softmax_scale=head_dim**-0.5,
@@ -3481,7 +3486,7 @@ def test_flash_attention_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, capture_gra
         graph = torch.xpu.XPUGraph()
         with torch.xpu.graph(graph):
             captured_out = flash_attn_with_kvcache(
-                q_fp8.view(batch * seqlen_q, nheads_q, head_dim),
+                q_in.view(batch * seqlen_q, nheads_q, head_dim),
                 k_cache,
                 v_cache,
                 cache_seqlens=cache_seqlens,
@@ -3489,7 +3494,7 @@ def test_flash_attention_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, capture_gra
                 cu_seqlens_q=cu_seqlens_q,
                 max_seqlen_q=seqlen_q,
                 max_seqlen_k=seqlen_k,
-                q_descale=q_descale,
+                q_descale=q_descale_in,
                 k_descale=k_descale,
                 v_descale=v_descale,
                 softmax_scale=head_dim**-0.5,
@@ -3511,7 +3516,7 @@ def test_flash_attention_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, capture_gra
         .to(torch.bfloat16)
     )
     expected, _ = attention_ref(q_ref, k_ref, v_ref, head_dim**-0.5, upcast=True)
-    assert out.dtype == fp8_dtype
+    assert out.dtype == torch.bfloat16
     torch.testing.assert_close(
         out.view_as(expected).float().cpu(),
         expected.float(),

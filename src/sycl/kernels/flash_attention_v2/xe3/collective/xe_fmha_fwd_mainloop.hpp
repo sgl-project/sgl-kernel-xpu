@@ -1114,7 +1114,7 @@ struct FMHAFwdMainloop<
           }
         }
       }
-      asm volatile("fence_sw");
+      // fence_sw removed: DPAS is synchronous on Xe3, softmax reads tSrS directly
       // Fold Q*K  scale into params.scale
       ElementS qk_scale = params.scale;
       if constexpr (PerTensorScale) {
@@ -1179,7 +1179,7 @@ struct FMHAFwdMainloop<
       } else {
         reorder(tSrS, tArP);
       }
-      asm volatile("fence_sw");
+      // fence_sw removed: P conversion is synchronous register-to-register
 
       /* GEMM 2: A += P * V, split in v dimension.
         tArA rescaling is fused to per-VTile */

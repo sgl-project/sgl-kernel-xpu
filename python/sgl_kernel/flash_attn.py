@@ -380,12 +380,10 @@ def flash_attn_with_kvcache(
     assert cache_seqlens.size(0) + 1 == cu_seqlens_q.size(0)
     cu_seqlens_k = cache_seqlens
     if not max_seqlen_k:
-        # Kernels use this for split-KV / window decisions, so it must be the
-        # real cache capacity, not the page size.
         if page_table is not None:
-            max_seqlen_k = page_table.shape[1] * k_cache.shape[1]
-        elif k_cache.dim() == 4:
-            max_seqlen_k = k_cache.shape[1]
+            max_seqlen_k = int(page_table.shape[1] * k_cache.shape[1])
+        elif k_cache is not None and k_cache.dim() == 4:
+            max_seqlen_k = int(k_cache.shape[1])
     out, softmax_lse = torch.ops.sgl_kernel.fwd.default(
         q,
         k_cache,

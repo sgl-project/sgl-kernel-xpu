@@ -170,6 +170,13 @@ class XeFMHAFwdKernel {
     StrideO dExp_sums{};
     float* max_logits = nullptr;
     StrideO dMax_logits{};
+    // Softmax LSE output laid out as [num_heads_q, total_q]; nullptr disables it.
+    float* lse = nullptr;
+    int lse_head_stride = 0;
+    // Optional device-resident per-tensor scales; override scale_q/k/v when non-null.
+    const float* scale_q_ptr = nullptr;
+    const float* scale_k_ptr = nullptr;
+    const float* scale_v_ptr = nullptr;
   };
   using KernelParams = KernelArguments;
 
@@ -264,9 +271,9 @@ class XeFMHAFwdKernel {
     using namespace sycl::ext::oneapi::this_work_item;
     auto& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
     auto& p = params.kernel;
-    const float scale_q = p.scaleQ ? p.scaleQ[0] : p.scale_q;
-    const float scale_k = p.scaleK ? p.scaleK[0] : p.scale_k;
-    const float scale_v = p.scaleV ? p.scaleV[0] : p.scale_v;
+    const float rt_scale_q = p.scale_q_ptr ? *p.scale_q_ptr : p.scale_q;
+    const float rt_scale_k = p.scale_k_ptr ? *p.scale_k_ptr : p.scale_k;
+    const float rt_scale_v = p.scale_v_ptr ? *p.scale_v_ptr : p.scale_v;
     const int head_group_q = p.shape.num_heads_q / p.shape.num_heads_kv;
     const int num_kv_splits = params.scheduler.num_kv_splits;
     const int thr_id = int(ThreadIdxX());
@@ -381,13 +388,21 @@ class XeFMHAFwdKernel {
           gqa_fusion_q_per_head,
           K_cache(_, _, head, l_coord),
           V_cache(_, _, head, l_coord),
-          scale_q,
-          scale_k,
-          scale_v);
+          rt_scale_q,
+          rt_scale_k,
+          rt_scale_v);
       if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
         sycl::group_barrier(get_work_group<3>());
       }
       CollectiveEpilogue epilogue(params.epilogue, shared_storage.epilogue);
+      float* lse_group = nullptr;
+      if (p.lse != nullptr) {
+        int q_start = idx_b;
+        if constexpr (is_var_len) {
+          q_start = p.shape.seq_len_qo.cumulative_length[idx_b];
+        }
+        lse_group = p.lse + int64_t(head) * head_group_q * p.lse_head_stride + q_start;
+      }
       epilogue(
           O(_, _, head, idx_kv_split, l_coord),
           tArA,
@@ -400,7 +415,10 @@ class XeFMHAFwdKernel {
           idx_kv_split,
           head_group_q,
           num_kv_splits,
-          is_single_split);
+          is_single_split,
+          rt_scale_v,
+          lse_group,
+          p.lse_head_stride);
     }
   }
 
@@ -416,10 +434,10 @@ class XeFMHAFwdKernel {
 
     auto& p = params.kernel;
     ProblemShape const& s = p.shape;
-    const float per_tensor_scale_q = p.scaleQ ? p.scaleQ[0] : p.scale_q;
-    const float per_tensor_scale_k = p.scaleK ? p.scaleK[0] : p.scale_k;
-    const float per_tensor_scale_v = p.scaleV ? p.scaleV[0] : p.scale_v;
     int head_group_q = s.num_heads_q / s.num_heads_kv;
+    const float rt_scale_q = p.scale_q_ptr ? *p.scale_q_ptr : p.scale_q;
+    const float rt_scale_k = p.scale_k_ptr ? *p.scale_k_ptr : p.scale_k;
+    const float rt_scale_v = p.scale_v_ptr ? *p.scale_v_ptr : p.scale_v;
 
     int thr_id = int(ThreadIdxX());
 
@@ -681,9 +699,9 @@ class XeFMHAFwdKernel {
               gqa_fusion_q_per_head,
               slice_2d_wide(K_cache, head, l_coord),
               slice_2d_wide(V_cache, head, l_coord),
-              per_tensor_scale_q,
-              per_tensor_scale_k,
-              per_tensor_scale_v);
+              rt_scale_q,
+              rt_scale_k,
+              rt_scale_v);
 
           if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
             sycl::group_barrier(get_work_group<3>());
@@ -696,7 +714,7 @@ class XeFMHAFwdKernel {
               tA_sum,
               blk_qv,
               thr_id,
-              per_tensor_scale_v,
+              rt_scale_v,
               p.sm_sink == nullptr ? ElementQ{} : p.sm_sink[head_q]);
         }
         return;
@@ -761,9 +779,9 @@ class XeFMHAFwdKernel {
             0,
             slice_2d_wide(K_cache, head, l_coord),
             slice_2d_wide(V_cache, head, l_coord),
-            per_tensor_scale_q,
-            per_tensor_scale_k,
-            per_tensor_scale_v,
+            rt_scale_q,
+            rt_scale_k,
+            rt_scale_v,
             ScaleQ_head,
             ScaleK_head,
             ScaleV_head);
@@ -790,15 +808,23 @@ class XeFMHAFwdKernel {
             0,
             slice_2d_wide(K_cache, head, l_coord),
             slice_2d_wide(V_cache, head, l_coord),
-            per_tensor_scale_q,
-            per_tensor_scale_k,
-            per_tensor_scale_v);
+            rt_scale_q,
+            rt_scale_k,
+            rt_scale_v);
       }
       if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
         sycl::group_barrier(get_work_group<3>());
       }
 
       // Epilogue
+      float* lse_head = nullptr;
+      if (p.lse != nullptr) {
+        int q_start = idx_b * seq_len_qo;
+        if constexpr (is_var_len) {
+          q_start = s.seq_len_qo.cumulative_length[idx_b];
+        }
+        lse_head = p.lse + int64_t(head_q) * p.lse_head_stride + q_start;
+      }
       epilogue(
           O(_, _, head_q, l_coord),
           tArA,
@@ -806,8 +832,10 @@ class XeFMHAFwdKernel {
           tA_sum,
           blk_qv,
           thr_id,
-          per_tensor_scale_v,
-          p.sm_sink == nullptr ? ElementQ{} : p.sm_sink[head_q]);
+          rt_scale_v,
+          p.sm_sink == nullptr ? ElementQ{} : p.sm_sink[head_q],
+          lse_head,
+          seq_len_qo);
     }
   }
 };

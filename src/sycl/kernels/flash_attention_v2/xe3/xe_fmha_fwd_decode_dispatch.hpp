@@ -1,6 +1,6 @@
 #pragma once
 
-#include "sycl/kernels/flash_attention_v2/xe35/xe_fmha_fwd_decode_runner.hpp"
+#include "sycl/kernels/flash_attention_v2/xe3/xe_fmha_fwd_decode_runner.hpp"
 
 Xe35DispatchFn dispatch_xe35_decode_64_bf16;
 Xe35DispatchFn dispatch_xe35_decode_64_fp8_e4m3;

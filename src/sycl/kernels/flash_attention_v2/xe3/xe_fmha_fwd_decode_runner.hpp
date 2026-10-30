@@ -20,9 +20,9 @@ inline void run_xe35_decode(
     int max_seqlen_q,
     int max_seqlen_kv_cache,
     int page_size,
-    const float* q_descale,
-    const float* k_descale,
-    const float* v_descale,
+    float q_descale,
+    float k_descale,
+    float v_descale,
     float softmax_scale,
     bool is_causal,
     bool is_local,
@@ -30,7 +30,9 @@ inline void run_xe35_decode(
     int window_size_right,
     const cutlass::bfloat16_t* sm_sink,
     bool use_sink,
-    int num_kv_splits = 1) {
+    int num_kv_splits = 1,
+    float* lse = nullptr,
+    Xe35DescalePtrs descale_ptrs = {}) {
   dispatch_xe3_kernel<HeadDim, true, Paged, Element, cutlass::bfloat16_t>(
       q_dense,
       k_pool,
@@ -56,7 +58,9 @@ inline void run_xe35_decode(
       window_size_right,
       sm_sink,
       use_sink,
-      num_kv_splits);
+      num_kv_splits,
+      lse,
+      descale_ptrs);
 }
 
 }  // namespace xe35_fmha

@@ -2115,9 +2115,9 @@ def test_flash_attention_xe3_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, bf16_q_
     )
     torch.xpu.synchronize()
 
-    q_ref = (q_fp8.float().cpu() * q_descale).to(torch.bfloat16)
-    k_dequant = (k_cache.float().cpu() * k_descale).to(torch.bfloat16)
-    v_dequant = (v_cache.float().cpu() * v_descale).to(torch.bfloat16)
+    q_ref = (q_fp8.float().cpu() * q_descale.cpu()).to(torch.bfloat16)
+    k_dequant = (k_cache.float().cpu() * k_descale.cpu()).to(torch.bfloat16)
+    v_dequant = (v_cache.float().cpu() * v_descale.cpu()).to(torch.bfloat16)
     k_ref, v_ref, key_padding_mask = unpack_paged_kv(
         k_dequant, v_dequant, page_table, cache_seqlens
     )
@@ -2212,7 +2212,7 @@ def test_flash_attention_xe3_softmax_lse(
 
     def dequant(x, name):
         x = x.float().cpu()
-        return x * kwargs[name].float() if name in kwargs else x
+        return x * kwargs[name].float().cpu() if name in kwargs else x
 
     q_ref = dequant(q, "q_descale").view(batch, seqlen_q, nheads_q, head_dim)
     k_ref = dequant(k, "k_descale").view(

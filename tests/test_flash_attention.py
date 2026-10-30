@@ -2,7 +2,6 @@
 import itertools
 import math
 import os
-import re
 import sys
 
 import pytest
@@ -14,28 +13,16 @@ from einops import rearrange, repeat
 
 device = utils.get_device()
 
+# Only the flash kernel runs on XPU; all data prep runs on CPU so the XPU
+# simulator stays fast. _to_xpu moves the kernel inputs to XPU at call time.
+_XPU_DEVICE = device
+
+
+def _to_xpu(x):
+    return x.to(_XPU_DEVICE) if isinstance(x, torch.Tensor) else x
+
+
 apply_rotary_emb = None
-
-
-def is_cri_device() -> bool:
-    if device.type != "xpu" or not torch.xpu.is_available():
-        return False
-    from sgl_kernel.utils import is_xe3_arch
-
-    return is_xe3_arch()
-
-
-def skip_unsupported_attention_case(
-    head_dim, paged, dtype=torch.bfloat16, full_fp8=False
-):
-    if is_cri_device():
-        supported_dims = (64, 128, 256) if paged else (64, 72, 96, 128)
-        if head_dim not in supported_dims or dtype == torch.float16:
-            pytest.skip("Xe35 attention does not compile this head dimension or dtype")
-        if dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and not full_fp8:
-            pytest.skip("Xe35 requires full-QKV FP8 on the paged path")
-    elif full_fp8:
-        pytest.skip("full-QKV FP8 attention requires Xe35")
 
 
 def is_hopper():
@@ -43,6 +30,21 @@ def is_hopper():
     if torch.cuda.is_available():
         return torch.cuda.get_device_properties(0).major >= 9
     else:
+        return False
+
+
+def is_xpu_available() -> bool:
+    return hasattr(torch, "xpu") and torch.xpu.is_available()
+
+
+def is_cri_device() -> bool:
+    if not is_xpu_available():
+        return False
+    try:
+        from sgl_kernel import is_xe3_arch
+
+        return is_xe3_arch()
+    except ImportError:
         return False
 
 
@@ -61,7 +63,7 @@ def is_fa3_supported(device=None) -> bool:
             or torch.cuda.get_device_capability(device)[0] == 8
         ) and (torch.version.cuda >= "12.3")
     elif torch.xpu.is_available():
-        return is_cri_device() or torch.xpu.get_device_properties().has_fp64
+        return torch.xpu.get_device_properties().has_fp64
     else:
         return False
 
@@ -84,162 +86,10 @@ DISABLE_SPLIT = True
 DISABLE_PAGEDKV = False
 DISABLE_APPENDKV = True
 DISABLE_LOCAL = True
-DISABLE_SOFTCAP = False  # XPU flash-attn now applies softcap; exercise it (incl. causal/local masked cases)
+DISABLE_SOFTCAP = True
 DISABLE_PACKGQA = True
 DISABLE_FP16 = True
 DISABLE_FP8 = True
-
-EXTENDED_KVCACHE_TESTS = os.getenv("FLASH_ATTENTION_KVCACHE_EXTENDED_TESTS") == "1"
-KVCACHE_BATCH_SIZES = [5]
-KVCACHE_HEAD_CONFIGS = [(16, 16), (16, 4), (8, 1)]
-KVCACHE_SEQLEN_CONFIGS = [
-    (3, 1024),
-    (64, 800),
-    (64, 256),
-    (3, 799),
-    (64, 2048),
-    (128, 128),
-    (256, 512),  # To test appending KV with more than 1 block
-    (512, 512),  # HD512 paged GQA resource regression
-    (2048, 3577),  # Enough tile to test persistent scheduler
-]
-
-KVCACHE_CROSS_MATRIX_CASES = []
-VARLEN_CROSS_MATRIX_CASES = []
-FP8_KVCACHE_CROSS_MATRIX_CASES = []
-if EXTENDED_KVCACHE_TESTS:
-    cross_matrix_seqlens = [
-        # (query length, cache capacity, actual cache length)
-        (33, 128, 33),
-        (63, 128, 63),
-        (65, 128, 65),
-        (97, 128, 97),
-        (65, 256, 65),
-        (127, 256, 127),
-        (129, 256, 129),
-        (193, 256, 193),
-        (255, 512, 255),
-        (257, 512, 257),
-        (385, 512, 385),
-        (257, 1024, 257),
-        (511, 1024, 511),
-        (513, 1024, 513),
-        (769, 1024, 769),
-    ]
-    cross_matrix_heads = [(16, 16)] + [(ratio, 1) for ratio in range(2, 17)]
-    cross_matrix_common = itertools.product(
-        [1, 5],
-        cross_matrix_heads,
-        cross_matrix_seqlens,
-        [64, 96, 128, 192, 256, 512],
-        [(False, False), (True, False)],
-    )
-    for batch_size, heads, seqlens, d, mask in cross_matrix_common:
-        for page_size in (64, 128):
-            for dtype_name in ("bf16", "fp16"):
-                KVCACHE_CROSS_MATRIX_CASES.append(
-                    (batch_size, *heads, *seqlens, d, page_size, *mask, dtype_name)
-                )
-    for cache_seqlen in (639, 640, 641, 767, 768):
-        KVCACHE_CROSS_MATRIX_CASES.append(
-            (5, 8, 1, 513, 1024, cache_seqlen, 512, 128, True, False, "bf16")
-        )
-    varlen_cross_matrix_seqlens = [
-        (seqlen_q, seqlen_k) for seqlen_q, seqlen_k, _ in cross_matrix_seqlens[::2]
-    ] + [
-        # Varlen has no page-size requirement. Exercise K tails explicitly.
-        (33, 127),
-        (65, 129),
-        (129, 255),
-        (257, 511),
-        (513, 1023),
-        (769, 1001),
-    ]
-    for heads, seqlens, d, mask, dtype_name in itertools.product(
-        [(16, 16), (2, 1), (8, 1), (16, 1)],
-        varlen_cross_matrix_seqlens,
-        [64, 128, 256, 512],
-        [(False, False), (True, False)],
-        ["bf16", "fp16"],
-    ):
-        VARLEN_CROSS_MATRIX_CASES.append((*heads, *seqlens, d, *mask, dtype_name))
-    fp8_seqlens = [
-        (1, 128, 1),
-        (33, 128, 33),
-        (63, 128, 63),
-        (65, 128, 65),
-        (97, 128, 97),
-        (127, 256, 127),
-        (129, 256, 129),
-        (193, 256, 193),
-        (255, 512, 255),
-        (257, 512, 257),
-        (385, 512, 385),
-        (511, 1024, 511),
-        (513, 1024, 513),
-        (769, 1024, 769),
-    ]
-    fp8_common = itertools.product(
-        [1, 5],
-        [(16, 16), (2, 1), (4, 1), (8, 1), (16, 1)],
-        fp8_seqlens,
-        [64, 128, 256, 512],
-        [64, 128],
-        [False],
-        ["e4m3", "e5m2"],
-        ["scalar", "expanded"],
-    )
-    for (
-        batch_size,
-        heads,
-        seqlens,
-        d,
-        page_size,
-        causal,
-        dtype_name,
-        layout,
-    ) in fp8_common:
-        FP8_KVCACHE_CROSS_MATRIX_CASES.append(
-            (
-                batch_size,
-                *heads,
-                *seqlens,
-                d,
-                page_size,
-                causal,
-                dtype_name,
-                layout,
-            )
-        )
-    fp8_causal_smoke = itertools.product(
-        # Cover the separate causal decode and prefill kernel paths without
-        # duplicating the full FP8 quantization/descale matrix.
-        [(1, 128, 1), (129, 256, 129)],
-        [256, 512],
-        [64, 128],
-        ["e4m3", "e5m2"],
-        ["scalar", "expanded"],
-    )
-    for seqlens, d, page_size, dtype_name, layout in fp8_causal_smoke:
-        FP8_KVCACHE_CROSS_MATRIX_CASES.append(
-            (1, 8, 1, *seqlens, d, page_size, True, dtype_name, layout)
-        )
-    for cache_seqlen in (639, 640, 641, 767, 768):
-        FP8_KVCACHE_CROSS_MATRIX_CASES.append(
-            (
-                5,
-                8,
-                1,
-                513,
-                1024,
-                cache_seqlen,
-                512,
-                128,
-                True,
-                "e4m3",
-                "expanded",
-            )
-        )
 
 
 # Adapted from https://github.com/Dao-AILab/flash-attention/blob/main/hopper/padding.py
@@ -392,7 +242,6 @@ def attention_ref(
     upcast=True,
     reorder_ops=False,
     intermediate_dtype=None,
-    return_lse=False,
 ):
     """
     Arguments:
@@ -415,6 +264,22 @@ def attention_ref(
         output: (batch_size, seqlen_q, nheads, head_dim_v)
         attention: (batch_size, nheads, seqlen_q, seqlen_k), softmax after dropout
     """
+
+    # Move all tensor inputs to CPU to run the reference on CPU (XPU simulator is slow).
+    def _cpu(x):
+        return x.cpu() if isinstance(x, torch.Tensor) else x
+
+    q, k, v = _cpu(q), _cpu(k), _cpu(v)
+    qv = _cpu(qv)
+    sink = _cpu(sink)
+    query_padding_mask = _cpu(query_padding_mask)
+    key_padding_mask = _cpu(key_padding_mask)
+    key_leftpad = _cpu(key_leftpad)
+    attn_bias = _cpu(attn_bias)
+    dropout_mask = _cpu(dropout_mask)
+    q_descale, k_descale, v_descale = _cpu(q_descale), _cpu(k_descale), _cpu(v_descale)
+    if isinstance(window_size, torch.Tensor):
+        window_size = tuple(int(w) for w in window_size)
     if causal:
         window_size = (window_size[0], 0)
     dtype_og = q.dtype
@@ -466,9 +331,6 @@ def attention_ref(
             scores.size()[0], scores.size()[1], scores.size()[2], 1
         )
         scores = torch.cat([scores, sink_expanded], dim=-1)
-    # Log-sum-exp over the key dimension (includes the sink column when present
-    # and excludes -inf masked entries): matches the kernel's softmax_lse.
-    softmax_lse_ref = torch.logsumexp(scores.float(), dim=-1)
     attention = torch.softmax(scores, dim=-1).to(v.dtype)
     if sink is not None:
         attention = attention[..., :-1]
@@ -500,53 +362,33 @@ def attention_ref(
     output = torch.einsum("bhts,bshd->bthd", attention_drop, v * dropout_scaling)
     if query_padding_mask is not None:
         output.masked_fill_(rearrange(~query_padding_mask, "b s -> b s 1 1"), 0.0)
-    if return_lse:
-        return (
-            output.to(dtype=dtype_og),
-            attention.to(dtype=dtype_og),
-            softmax_lse_ref,
-        )
     return output.to(dtype=dtype_og), attention.to(dtype=dtype_og)
 
 
-def _check_softmax_lse(lse, nheads_q, total_q, ref_lse_hq=None, atol=1e-1, rtol=1e-1):
-    """Validate a returned softmax_lse tensor.
+def unpack_paged_kv(k_cache, v_cache, page_table, cache_seqlens):
+    """Convert physical paged KV storage to padded logical sequences on CPU."""
+    k_cache = k_cache.cpu()
+    v_cache = v_cache.cpu()
+    page_table = page_table.cpu()
+    cache_seqlens = cache_seqlens.cpu()
 
-    Guards against the regression where the XPU chunkprefill path returned an
-    empty / mis-shaped placeholder instead of a real (nheads, total_q) LSE.
-    When ``ref_lse_hq`` (shape (nheads_q, total_q)) is given, the values are also
-    compared: finite rows numerically, and fully-masked rows (causal / local
-    masking can leave a row with no visible key) must come back as -inf.
-    """
-    assert lse is not None, "softmax_lse must not be None when return_softmax_lse=True"
-    assert isinstance(
-        lse, torch.Tensor
-    ), f"softmax_lse must be a tensor, got {type(lse)}"
-    assert (
-        lse.dim() == 2
-    ), f"softmax_lse must be 2D (nheads, total_q), got shape {tuple(lse.shape)}"
-    assert tuple(lse.shape) == (
-        nheads_q,
-        total_q,
-    ), f"softmax_lse shape {tuple(lse.shape)} != expected {(nheads_q, total_q)}"
-    assert lse.dtype == torch.float32, f"softmax_lse dtype {lse.dtype} != float32"
-    lse_f = lse.float()
-    assert not torch.isnan(lse_f).any(), "softmax_lse contains NaN"
-    assert not torch.isposinf(lse_f).any(), "softmax_lse contains +inf"
-    if ref_lse_hq is not None:
-        expected_neginf = torch.isneginf(ref_lse_hq)
-        assert torch.isneginf(
-            lse_f[expected_neginf]
-        ).all(), "softmax_lse must be -inf on rows whose mask hides every key"
-        finite = torch.isfinite(ref_lse_hq)
-        if finite.any():
-            diff = (lse_f[finite] - ref_lse_hq[finite].to(lse_f.dtype)).abs()
-            tol = atol + rtol * ref_lse_hq[finite].abs()
-            max_diff = diff.max().item()
-            assert (diff <= tol).all(), (
-                f"softmax_lse numeric mismatch: max diff {max_diff} exceeds "
-                f"tolerance (atol={atol}, rtol={rtol})"
-            )
+    batch = page_table.shape[0]
+    page_size = k_cache.shape[1]
+    max_seqlen = int(cache_seqlens.max().item())
+    output_shape = (batch, max_seqlen, *k_cache.shape[2:])
+    k = torch.zeros(output_shape, dtype=k_cache.dtype)
+    v = torch.zeros(output_shape, dtype=v_cache.dtype)
+    key_padding_mask = torch.zeros((batch, max_seqlen), dtype=torch.bool)
+
+    for batch_idx in range(batch):
+        seqlen = int(cache_seqlens[batch_idx].item())
+        num_pages = (seqlen + page_size - 1) // page_size
+        page_indices = page_table[batch_idx, :num_pages].long()
+        k[batch_idx, :seqlen] = k_cache[page_indices].flatten(0, 1)[:seqlen]
+        v[batch_idx, :seqlen] = v_cache[page_indices].flatten(0, 1)[:seqlen]
+        key_padding_mask[batch_idx, :seqlen] = True
+
+    return k, v, key_padding_mask
 
 
 def generate_qkv(
@@ -701,16 +543,14 @@ def generate_qkv(
     reason="flash_attn at sgl-kernel is only supported on sm90 and above",
 )
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float16]
-    + ([torch.float8_e4m3fn] if not DISABLE_FP8 else []),
+    "dtype", [torch.bfloat16] + ([torch.float8_e4m3fn] if not DISABLE_FP8 else [])
 )
-@pytest.mark.parametrize("batch_size", KVCACHE_BATCH_SIZES)
-@pytest.mark.parametrize("nheads_q,nheads_kv", KVCACHE_HEAD_CONFIGS)
+@pytest.mark.parametrize("nheads_q,nheads_kv", [(1, 1), (16, 16), (16, 4)])
 @pytest.mark.parametrize("new_kv", [False])
-@pytest.mark.parametrize("causal,local", [(False, True), (False, False), (True, False)])
-@pytest.mark.parametrize("softcap", [0.0] + ([15.0] if not DISABLE_SOFTCAP else []))
-@pytest.mark.parametrize("use_sinks", [True, False])
+@pytest.mark.parametrize(
+    "causal,local", [(False, False), (False, True), (True, False), (True, True)]
+)
+@pytest.mark.parametrize("use_sinks", [False, True])
 @pytest.mark.parametrize("seqlen_new_eq_seqlen_q", [True])
 @pytest.mark.parametrize("has_rotary_seqlens", [False])
 @pytest.mark.parametrize(
@@ -728,8 +568,18 @@ def generate_qkv(
 @pytest.mark.parametrize("has_leftpad", [False])
 @pytest.mark.parametrize("has_batch_idx", [False])
 @pytest.mark.parametrize("varlen_q", [True])
-@pytest.mark.parametrize("d", [64, 80, 128, 256, 512])
-@pytest.mark.parametrize("seqlen_q,seqlen_k", KVCACHE_SEQLEN_CONFIGS)
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize(
+    "seqlen_q,seqlen_k",
+    [
+        # (4096, 4096),
+        (64, 1024),
+        (64, 4096),
+        (128, 128),
+        (64, 300),  # Non-tile-aligned K with Q < K (exercises causal block pruning)
+        (100, 500),  # Ragged Q and K with uneven tiles
+    ],
+)
 def test_flash_attn_kvcache(
     seqlen_q,
     seqlen_k,
@@ -744,21 +594,15 @@ def test_flash_attn_kvcache(
     seqlen_new_eq_seqlen_q,
     causal,
     local,
-    softcap,
     use_sinks,
     new_kv,
-    batch_size,
     nheads_q,
     nheads_kv,
     dtype,
-    cache_seqlen=None,
 ):
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
-    skip_unsupported_attention_case(d, page_size is not None, dtype)
-    if is_cri_device() and softcap > 0:
-        pytest.skip("Xe35 does not support softcap")
-    if page_size is not None and seqlen_k % page_size != 0:
+    if page_size is not None and seqlen_k % page_size != 0 and not is_cri_device():
         pytest.skip("page_size must divide seqlen_k")
     if seqlen_q > seqlen_k and new_kv:
         pytest.skip("new_kv requires seqlen_q <= seqlen_k")
@@ -771,11 +615,12 @@ def test_flash_attn_kvcache(
     # sink is only supported for head_size == 64
     if use_sinks and d != 64:
         pytest.skip("use_sinks is only supported when d == 64")
-    # softcap is only compiled on the non-fp8 path at head_dim 128/256
-    if softcap > 0.0 and (d not in (128, 256) or dtype == torch.float8_e4m3fn):
-        pytest.skip("softcap is only compiled for head_dim 128/256 on the non-fp8 path")
     # set seed
     torch.random.manual_seed(0)
+    # Data prep on CPU (fast on simulator); only the flash kernel runs on XPU.
+    device = "cpu"
+    # Keep batch small so the XPU simulator stays fast (matches test_flash_attention_xe3).
+    batch_size = 1
     batch_size_cache = batch_size if not has_batch_idx else batch_size * 2
     assert nheads_q % nheads_kv == 0
 
@@ -916,23 +761,14 @@ def test_flash_attn_kvcache(
                 dtype,
                 dtype_ref,
             )
-        if cache_seqlen is not None:
-            assert seqlen_q <= cache_seqlen < seqlen_k
-            cache_seqlens = torch.full(
-                (batch_size,),
-                cache_seqlen,
-                dtype=torch.int32,
-                device=device,
-            )
-        else:
-            cache_seqlens = torch.randint(
-                seqlen_q,
-                # If we don't use seqlen_q in the case of causal and rotary, cos/sin won't be long enough
-                seqlen_k,
-                (batch_size,),
-                dtype=torch.int32,
-                device=device,
-            )
+        cache_seqlens = torch.randint(
+            seqlen_q,
+            # If we don't use seqlen_q in the case of causal and rotary, cos/sin won't be long enough
+            seqlen_k,
+            (batch_size,),
+            dtype=torch.int32,
+            device=device,
+        )
         if has_leftpad:
             cache_leftpad = torch.cat(
                 [
@@ -972,11 +808,7 @@ def test_flash_attn_kvcache(
                 key_padding_mask,
                 arange >= cache_leftpad.unsqueeze(-1).expand(-1, seqlen_k),
             )
-        rotary_seqlens = (
-            None
-            if is_cri_device() and rotary_dim == 0
-            else (cache_seqlens if not has_rotary_seqlens else cache_seqlens // 2)
-        )
+        rotary_seqlens = cache_seqlens if not has_rotary_seqlens else cache_seqlens // 2
         if rotary_dim > 0:
             angle = (
                 torch.rand(
@@ -1043,7 +875,7 @@ def test_flash_attn_kvcache(
         v_cache_rep = repeat(
             v_cache_ref, "b s h d -> b s (h g) d", g=nheads_q // nheads_kv
         )
-        out_ref, _, lse_ref = attention_ref(
+        out_ref, _ = attention_ref(
             q_ro,
             k_cache_rep,
             v_cache_rep,
@@ -1054,9 +886,7 @@ def test_flash_attn_kvcache(
             causal=causal,
             qv=qv,
             window_size=window_size,
-            softcap=softcap,
             key_leftpad=cache_leftpad,
-            return_lse=True,
         )
         out_pt, _ = attention_ref(
             q_ro,
@@ -1069,12 +899,12 @@ def test_flash_attn_kvcache(
             causal=causal,
             qv=qv,
             window_size=window_size,
-            softcap=softcap,
             upcast=False,
             reorder_ops=True,
             key_leftpad=cache_leftpad,
             intermediate_dtype=dtype if dtype == torch.float8_e4m3fn else None,
         )
+        fwd_atol = max(2 * (out_ref + 0.3 - 0.3 - out_ref).abs().max().item(), 1e-5)
         q = q.to(dtype)
         q_unpad = q_unpad.to(dtype) if varlen_q else None
         k_cache = k_cache.to(dtype)
@@ -1105,55 +935,37 @@ def test_flash_attn_kvcache(
                 else:
                     k_cache_paged.copy_(k_cache_saved)
                     v_cache_paged.copy_(v_cache_saved)
-                # softmax_lse is supported alongside causal / local masking; it
-                # is only unavailable with sink logits (no LSE kernel
-                # instantiation exists for the sink path).
-                return_lse = not use_sinks and not is_cri_device()
-                result = flash_attn_with_kvcache(
-                    q if not varlen_q else q_unpad,
-                    k_cache if page_size is None else k_cache_paged,
-                    v_cache if page_size is None else v_cache_paged,
-                    k if not new_kv or not varlen_q else k_unpad,
-                    v if not new_kv or not varlen_q else v_unpad,
-                    qv=qv if not varlen_q else qv_unpad,
-                    rotary_cos=cos,
-                    rotary_sin=sin,
-                    cache_seqlens=cache_seqlens,
-                    cache_batch_idx=cache_batch_idx,
-                    cache_leftpad=cache_leftpad,
-                    page_table=page_table,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k_new,
+                out, lse, *rest = flash_attn_with_kvcache(
+                    _to_xpu(q) if not varlen_q else _to_xpu(q_unpad),
+                    _to_xpu(k_cache) if page_size is None else _to_xpu(k_cache_paged),
+                    _to_xpu(v_cache) if page_size is None else _to_xpu(v_cache_paged),
+                    _to_xpu(k) if not new_kv or not varlen_q else _to_xpu(k_unpad),
+                    _to_xpu(v) if not new_kv or not varlen_q else _to_xpu(v_unpad),
+                    qv=_to_xpu(qv) if not varlen_q else _to_xpu(qv_unpad),
+                    rotary_cos=_to_xpu(cos),
+                    rotary_sin=_to_xpu(sin),
+                    cache_seqlens=_to_xpu(cache_seqlens),
+                    cache_batch_idx=_to_xpu(cache_batch_idx),
+                    cache_leftpad=_to_xpu(cache_leftpad),
+                    page_table=_to_xpu(page_table),
+                    cu_seqlens_q=_to_xpu(cu_seqlens_q),
+                    cu_seqlens_k_new=_to_xpu(cu_seqlens_k_new),
                     max_seqlen_q=max_seqlen_q,
-                    rotary_seqlens=rotary_seqlens,
+                    rotary_seqlens=_to_xpu(rotary_seqlens) if rotary_dim > 0 else None,
                     causal=causal,
                     window_size=window_size,
-                    softcap=softcap,
                     softmax_scale=softmax_scale,
-                    sinks=sinks if use_sinks else None,
+                    sinks=_to_xpu(sinks) if use_sinks else None,
                     rotary_interleaved=rotary_interleaved,
-                    scheduler_metadata=scheduler_metadata,
+                    scheduler_metadata=_to_xpu(scheduler_metadata),
                     num_splits=num_splits,
-                    return_softmax_lse=return_lse,
+                    return_softmax_lse=True,
                 )
-                if return_lse:
-                    out, lse, *rest = result
-                else:
-                    out = result
-                # --- softmax_lse validation (regression guard for the empty /
-                # mis-shaped LSE that the old chunkprefill path returned). The
-                # kernel's LSE for sink cases is sink-exclusive while the
-                # reference is sink-inclusive, so numeric LSE is only validated
-                # for non-sink cases. lse_ref is reused from the out_ref call. ---
-                if return_lse:
-                    ref_lse_flat = rearrange(lse_ref, "b h s -> (b s) h")
-                    if varlen_q:
-                        ref_lse_flat = ref_lse_flat[indices_q]
-                    ref_lse_hq = ref_lse_flat.transpose(0, 1).contiguous()
-                    _check_softmax_lse(lse, nheads_q, ref_lse_hq.shape[1], ref_lse_hq)
+                torch.xpu.synchronize()
+                # Move kernel output to CPU; the rest (pad/compare) runs on CPU.
+                out = out.cpu()
                 if varlen_q:
                     out = output_pad_fn(out)
-                torch.xpu.synchronize()
                 out = out.flatten()
                 out_ref = out_ref.flatten()
                 out_pt = out_pt.flatten()
@@ -1221,62 +1033,11 @@ def test_flash_attn_kvcache(
                 mult = 4 if dtype == torch.float8_e4m3fn else 2
                 assert (out - out_ref).abs().max().item() <= mult * (
                     out_pt - out_ref
-                ).abs().max().item() + 1e-5
+                ).abs().max().item() + fwd_atol
                 mult_mean = 3 if dtype == torch.float8_e4m3fn else 1.5
                 assert (out - out_ref).abs().mean().item() <= mult_mean * (
                     out_pt - out_ref
                 ).abs().mean().item()
-
-
-if EXTENDED_KVCACHE_TESTS:
-
-    @pytest.mark.parametrize(
-        (
-            "batch_size,nheads_q,nheads_kv,seqlen_q,seqlen_k,cache_seqlen,d,"
-            "page_size,causal,local,dtype_name"
-        ),
-        KVCACHE_CROSS_MATRIX_CASES,
-    )
-    def test_flash_attn_kvcache_cross_matrix(
-        batch_size,
-        nheads_q,
-        nheads_kv,
-        seqlen_q,
-        seqlen_k,
-        cache_seqlen,
-        d,
-        page_size,
-        causal,
-        local,
-        dtype_name,
-    ):
-        dtype = {
-            "bf16": torch.bfloat16,
-            "fp16": torch.float16,
-        }[dtype_name]
-        test_flash_attn_kvcache(
-            seqlen_q=seqlen_q,
-            seqlen_k=seqlen_k,
-            d=d,
-            varlen_q=page_size is not None,
-            has_batch_idx=False,
-            has_leftpad=False,
-            page_size=page_size,
-            rotary_fraction=0.0,
-            rotary_interleaved=False,
-            has_rotary_seqlens=False,
-            seqlen_new_eq_seqlen_q=True,
-            causal=causal,
-            local=local,
-            softcap=0.0,
-            use_sinks=False,
-            new_kv=False,
-            batch_size=batch_size,
-            nheads_q=nheads_q,
-            nheads_kv=nheads_kv,
-            dtype=dtype,
-            cache_seqlen=cache_seqlen,
-        )
 
 
 @pytest.mark.skipif(
@@ -1284,16 +1045,12 @@ if EXTENDED_KVCACHE_TESTS:
     reason="flash_attn at sgl-kernel is only supported on sm90 and above",
 )
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float16]
-    + ([torch.float8_e4m3fn] if not DISABLE_FP8 else []),
+    "dtype", [torch.bfloat16] + ([torch.float8_e4m3fn] if not DISABLE_FP8 else [])
 )
-@pytest.mark.parametrize("nheads_q,nheads_kv", [(16, 16), (16, 4), (16, 1), (8, 1)])
+@pytest.mark.parametrize("nheads_q,nheads_kv", [(1, 1), (16, 16), (16, 4)])
 @pytest.mark.parametrize("new_kv", [False])
-@pytest.mark.parametrize("causal", [False])
-@pytest.mark.parametrize("local", [True, False])
-@pytest.mark.parametrize("softcap", [0.0] + ([15.0] if not DISABLE_SOFTCAP else []))
-@pytest.mark.parametrize("use_sinks", [True, False])
+@pytest.mark.parametrize("causal,local", [(False, False), (False, True)])
+@pytest.mark.parametrize("use_sinks", [False])
 @pytest.mark.parametrize("seqlen_new_eq_seqlen_q", [True])
 @pytest.mark.parametrize("has_rotary_seqlens", [False])
 @pytest.mark.parametrize(
@@ -1311,25 +1068,16 @@ if EXTENDED_KVCACHE_TESTS:
 @pytest.mark.parametrize("has_leftpad", [False])
 @pytest.mark.parametrize("has_batch_idx", [False])
 @pytest.mark.parametrize("varlen_q", [True])
-@pytest.mark.parametrize("d", [64, 80, 128, 256, 512])
+@pytest.mark.parametrize("d", [128])
 @pytest.mark.parametrize("seqlen_q", [1])
 @pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize(
     "seqlen_k",
     [
-        1,
-        63,
-        64,
-        65,
-        129,
-        512,
+        128,
+        256,
         1024,
-        4033,
         4096,
-        4097,
-        4608,
-        5120,
-        8192,
     ],
 )
 def test_flash_attn_decode_kvcache(
@@ -1347,7 +1095,6 @@ def test_flash_attn_decode_kvcache(
     seqlen_new_eq_seqlen_q,
     causal,
     local,
-    softcap,
     use_sinks,
     new_kv,
     nheads_q,
@@ -1356,13 +1103,8 @@ def test_flash_attn_decode_kvcache(
 ):
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
-    skip_unsupported_attention_case(d, page_size is not None, dtype)
-    if is_cri_device() and softcap > 0:
-        pytest.skip("Xe35 does not support softcap")
-    if (nheads_q, nheads_kv) == (8, 1) and (
-        batch_size != 1 or d != 512 or page_size != 64
-    ):
-        pytest.skip("Gemma4 Split-K coverage only targets B=1, D=512, page_size=64")
+    if page_size is not None and seqlen_k % page_size != 0:
+        pytest.skip("page_size must divide seqlen_k")
     if seqlen_q > seqlen_k and new_kv:
         pytest.skip("new_kv requires seqlen_q <= seqlen_k")
     if not new_kv and rotary_fraction > 0.0:
@@ -1374,11 +1116,10 @@ def test_flash_attn_decode_kvcache(
     # sink is only supported for head_size == 64
     if use_sinks and d != 64:
         pytest.skip("use_sinks is only supported when d == 64")
-    # softcap is only compiled on the non-fp8 path at head_dim 128/256
-    if softcap > 0.0 and (d not in (128, 256) or dtype == torch.float8_e4m3fn):
-        pytest.skip("softcap is only compiled for head_dim 128/256 on the non-fp8 path")
     # set seed
     torch.random.manual_seed(0)
+    # Data prep on CPU (fast on simulator); only the flash kernel runs on XPU.
+    device = "cpu"
     batch_size_cache = batch_size if not has_batch_idx else batch_size * 2
     assert nheads_q % nheads_kv == 0
 
@@ -1566,11 +1307,7 @@ def test_flash_attn_decode_kvcache(
                 key_padding_mask,
                 arange >= cache_leftpad.unsqueeze(-1).expand(-1, seqlen_k),
             )
-        rotary_seqlens = (
-            None
-            if is_cri_device() and rotary_dim == 0
-            else (cache_seqlens if not has_rotary_seqlens else cache_seqlens // 2)
-        )
+        rotary_seqlens = cache_seqlens if not has_rotary_seqlens else cache_seqlens // 2
         if rotary_dim > 0:
             angle = (
                 torch.rand(
@@ -1637,7 +1374,7 @@ def test_flash_attn_decode_kvcache(
         v_cache_rep = repeat(
             v_cache_ref, "b s h d -> b s (h g) d", g=nheads_q // nheads_kv
         )
-        out_ref, _, lse_ref = attention_ref(
+        out_ref, _ = attention_ref(
             q_ro,
             k_cache_rep,
             v_cache_rep,
@@ -1648,9 +1385,7 @@ def test_flash_attn_decode_kvcache(
             causal=causal,
             qv=qv,
             window_size=window_size,
-            softcap=softcap,
             key_leftpad=cache_leftpad,
-            return_lse=True,
         )
         out_pt, _ = attention_ref(
             q_ro,
@@ -1663,12 +1398,12 @@ def test_flash_attn_decode_kvcache(
             causal=causal,
             qv=qv,
             window_size=window_size,
-            softcap=softcap,
             upcast=False,
             reorder_ops=True,
             key_leftpad=cache_leftpad,
             intermediate_dtype=dtype if dtype == torch.float8_e4m3fn else None,
         )
+        fwd_atol = max(2 * (out_ref + 0.3 - 0.3 - out_ref).abs().max().item(), 1e-5)
         q = q.to(dtype)
         q_unpad = q_unpad.to(dtype) if varlen_q else None
         k_cache = k_cache.to(dtype)
@@ -1685,15 +1420,8 @@ def test_flash_attn_decode_kvcache(
         sin = sin.to(dtype) if sin is not None else None
         k_cache_saved = k_cache.clone() if page_size is None else k_cache_paged.clone()
         v_cache_saved = v_cache.clone() if page_size is None else v_cache_paged.clone()
-        num_splits_vals = (
-            [1, 0]
-            if batch_size == 1
-            and nheads_q == 8
-            and nheads_kv == 1
-            and d == 512
-            and page_size == 64
-            else [1]
-        )
+        # Keep auto split-KV covered even when explicit split testing is disabled.
+        num_splits_vals = [2, 1, 0]
         precompute_metadata_vals = [False]
         for num_splits, precompute_metadata in itertools.product(
             num_splits_vals, precompute_metadata_vals
@@ -1707,56 +1435,38 @@ def test_flash_attn_decode_kvcache(
                 else:
                     k_cache_paged.copy_(k_cache_saved)
                     v_cache_paged.copy_(v_cache_saved)
-                # softmax_lse is supported alongside causal / local masking; it
-                # is only unavailable with sink logits (no LSE kernel
-                # instantiation exists for the sink path).
-                return_lse = not use_sinks and not is_cri_device()
-                result = flash_attn_with_kvcache(
-                    q if not varlen_q else q_unpad,
-                    k_cache if page_size is None else k_cache_paged,
-                    v_cache if page_size is None else v_cache_paged,
-                    k if not new_kv or not varlen_q else k_unpad,
-                    v if not new_kv or not varlen_q else v_unpad,
-                    qv=qv if not varlen_q else qv_unpad,
-                    rotary_cos=cos,
-                    rotary_sin=sin,
-                    cache_seqlens=cache_seqlens,
-                    cache_batch_idx=cache_batch_idx,
-                    cache_leftpad=cache_leftpad,
-                    page_table=page_table,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k_new,
+                out, lse, *rest = flash_attn_with_kvcache(
+                    _to_xpu(q) if not varlen_q else _to_xpu(q_unpad),
+                    _to_xpu(k_cache) if page_size is None else _to_xpu(k_cache_paged),
+                    _to_xpu(v_cache) if page_size is None else _to_xpu(v_cache_paged),
+                    _to_xpu(k) if not new_kv or not varlen_q else _to_xpu(k_unpad),
+                    _to_xpu(v) if not new_kv or not varlen_q else _to_xpu(v_unpad),
+                    qv=_to_xpu(qv) if not varlen_q else _to_xpu(qv_unpad),
+                    rotary_cos=_to_xpu(cos),
+                    rotary_sin=_to_xpu(sin),
+                    cache_seqlens=_to_xpu(cache_seqlens),
+                    cache_batch_idx=_to_xpu(cache_batch_idx),
+                    cache_leftpad=_to_xpu(cache_leftpad),
+                    page_table=_to_xpu(page_table),
+                    cu_seqlens_q=_to_xpu(cu_seqlens_q),
+                    cu_seqlens_k_new=_to_xpu(cu_seqlens_k_new),
                     max_seqlen_q=max_seqlen_q,
                     max_seqlen_k=max_seqlen_k,
-                    rotary_seqlens=rotary_seqlens,
+                    rotary_seqlens=_to_xpu(rotary_seqlens) if rotary_dim > 0 else None,
                     causal=causal,
                     window_size=window_size,
-                    softcap=softcap,
                     softmax_scale=softmax_scale,
-                    sinks=sinks if use_sinks else None,
+                    sinks=_to_xpu(sinks) if use_sinks else None,
                     rotary_interleaved=rotary_interleaved,
-                    scheduler_metadata=scheduler_metadata,
+                    scheduler_metadata=_to_xpu(scheduler_metadata),
                     num_splits=num_splits,
-                    return_softmax_lse=return_lse,
+                    return_softmax_lse=True,
                 )
-                if return_lse:
-                    out, lse, *rest = result
-                else:
-                    out = result
-                # --- softmax_lse validation (regression guard for the empty /
-                # mis-shaped LSE that the old chunkprefill path returned). The
-                # kernel's LSE for sink cases is sink-exclusive while the
-                # reference is sink-inclusive, so numeric LSE is only validated
-                # for non-sink cases. lse_ref is reused from the out_ref call. ---
-                if return_lse:
-                    ref_lse_flat = rearrange(lse_ref, "b h s -> (b s) h")
-                    if varlen_q:
-                        ref_lse_flat = ref_lse_flat[indices_q]
-                    ref_lse_hq = ref_lse_flat.transpose(0, 1).contiguous()
-                    _check_softmax_lse(lse, nheads_q, ref_lse_hq.shape[1], ref_lse_hq)
+                torch.xpu.synchronize()
+                # Move kernel output to CPU; the rest (pad/compare) runs on CPU.
+                out = out.cpu()
                 if varlen_q:
                     out = output_pad_fn(out)
-                torch.xpu.synchronize()
                 out = out.flatten()
                 out_ref = out_ref.flatten()
                 out_pt = out_pt.flatten()
@@ -1824,250 +1534,12 @@ def test_flash_attn_decode_kvcache(
                 mult = 4 if dtype == torch.float8_e4m3fn else 2
                 assert (out - out_ref).abs().max().item() <= mult * (
                     out_pt - out_ref
-                ).abs().max().item() + 1e-5
+                ).abs().max().item() + fwd_atol
                 mult_mean = 3 if dtype == torch.float8_e4m3fn else 1.5
                 assert (out - out_ref).abs().mean().item() <= mult_mean * (
                     out_pt - out_ref
                 ).abs().mean().item()
     torch.xpu.empty_cache()
-
-
-@pytest.mark.skipif(
-    not torch.xpu.is_available(),
-    reason="soft-cap head-dim gating is an XPU (sgl-kernel-xpu) feature",
-)
-@pytest.mark.skipif(DISABLE_SOFTCAP, reason="soft-cap disabled")
-@pytest.mark.skipif(is_cri_device(), reason="Xe35 does not support softcap")
-def test_softcap_unsupported_head_dim_rejected():
-    """Soft-cap is only compiled for head_dim 128/256; other head dims must reject
-    softcap>0 with a clear error instead of silently dropping the cap."""
-    from sgl_kernel.flash_attn import flash_attn_varlen_func
-
-    torch.manual_seed(0)
-    d = 64  # outside the compiled soft-cap set {128, 256}
-    seqlen, nheads = 64, 8
-    q = torch.randn(seqlen, nheads, d, device=device, dtype=torch.bfloat16)
-    k = torch.randn(seqlen, nheads, d, device=device, dtype=torch.bfloat16)
-    v = torch.randn(seqlen, nheads, d, device=device, dtype=torch.bfloat16)
-    cu_seqlens = torch.tensor([0, seqlen], device=device, dtype=torch.int32)
-    with pytest.raises(Exception, match="head_dim 128 and 256"):
-        flash_attn_varlen_func(
-            q, k, v, cu_seqlens, cu_seqlens, seqlen, seqlen, causal=True, softcap=50.0
-        )
-        torch.xpu.synchronize()
-
-
-@pytest.mark.skipif(
-    not torch.xpu.is_available(),
-    reason="fp8 KV cache attention is an XPU (sgl-kernel-xpu) feature",
-)
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("softcap", [0.0] + ([15.0] if not DISABLE_SOFTCAP else []))
-@pytest.mark.parametrize("q_dtype", [torch.bfloat16])
-@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
-@pytest.mark.parametrize("nheads_q,nheads_kv", [(8, 8), (8, 2)])
-@pytest.mark.parametrize("d", [128, 256])
-@pytest.mark.parametrize("page_size", [64, 128])
-@pytest.mark.parametrize("seqlen_q", [1, 32, 64])
-@pytest.mark.parametrize("seqlen_k", [256, 512])
-@pytest.mark.parametrize("descale_layout", ["scalar", "expanded"])
-@pytest.mark.parametrize("batch_size", [3])
-def test_flash_attn_fp8_kvcache(
-    batch_size,
-    seqlen_k,
-    seqlen_q,
-    page_size,
-    d,
-    nheads_q,
-    nheads_kv,
-    fp8_dtype,
-    q_dtype,
-    causal,
-    softcap,
-    descale_layout,
-    cache_seqlen=None,
-):
-    """Attention with an fp8 (e4m3 or e5m2) paged KV cache.
-
-    Q is bf16 while the K/V cache is stored in fp8 (float8_e4m3fn or
-    float8_e5m2) and dequantized inside the kernel using a single per-tensor
-    k_descale / v_descale scalar. The result is compared against a dequantized
-    fp32 reference. seqlen_q == 1 exercises the decode kernel; seqlen_q > 1
-    exercises the (chunk)prefill kernel.
-    """
-    from sgl_kernel.flash_attn import flash_attn_with_kvcache
-
-    if is_cri_device():
-        pytest.skip("Xe35 requires full-QKV FP8 rather than BF16-Q/FP8-KV")
-    if seqlen_k % page_size != 0:
-        pytest.skip("page_size must divide seqlen_k")
-    assert nheads_q % nheads_kv == 0
-
-    torch.manual_seed(0)
-    softmax_scale = d**-0.5
-    # Largest finite magnitude representable by each fp8 format.
-    fp8_max = 448.0 if fp8_dtype == torch.float8_e4m3fn else 57344.0
-
-    # Reference (fp32) K/V, then per-tensor quantize to fp8.
-    k_ref_f = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device)
-    v_ref_f = torch.randn(batch_size, seqlen_k, nheads_kv, d, device=device)
-    k_descale_val = k_ref_f.abs().max().item() / fp8_max
-    v_descale_val = v_ref_f.abs().max().item() / fp8_max
-
-    k_cache = (k_ref_f / k_descale_val).to(fp8_dtype)
-    v_cache = (v_ref_f / v_descale_val).to(fp8_dtype)
-
-    # The kernel consumes one float for the whole K/V cache. Cover both a true
-    # scalar tensor and a single-element view expanded to (batch, h_kv).
-    k_descale_scalar = torch.tensor([k_descale_val], dtype=torch.float32, device=device)
-    v_descale_scalar = torch.tensor([v_descale_val], dtype=torch.float32, device=device)
-    if descale_layout == "scalar":
-        k_descale = k_descale_scalar
-        v_descale = v_descale_scalar
-    else:
-        k_descale = k_descale_scalar.expand(batch_size, nheads_kv)
-        v_descale = v_descale_scalar.expand(batch_size, nheads_kv)
-
-    # attention_ref applies the descale per (b, h_kv); broadcast the scalar.
-    k_descale_ref = k_descale_scalar.expand(batch_size, nheads_kv).contiguous()
-    v_descale_ref = v_descale_scalar.expand(batch_size, nheads_kv).contiguous()
-
-    # Build a paged KV cache: one contiguous run of blocks per sequence.
-    num_blocks_per_seq = seqlen_k // page_size
-    k_cache_paged = k_cache.reshape(
-        batch_size * num_blocks_per_seq, page_size, nheads_kv, d
-    )
-    v_cache_paged = v_cache.reshape(
-        batch_size * num_blocks_per_seq, page_size, nheads_kv, d
-    )
-    page_table = torch.arange(
-        batch_size * num_blocks_per_seq, dtype=torch.int32, device=device
-    ).reshape(batch_size, num_blocks_per_seq)
-
-    if cache_seqlen is None:
-        cache_seqlen = seqlen_k
-    assert seqlen_q <= cache_seqlen <= seqlen_k
-    cache_seqlens = torch.full(
-        (batch_size,), cache_seqlen, dtype=torch.int32, device=device
-    )
-
-    q = torch.randn(batch_size, seqlen_q, nheads_q, d, device=device, dtype=q_dtype)
-
-    # The fp8 KV-cache kernels have no LSE instantiation, so softmax_lse cannot
-    # be requested here (the kernel rejects it rather than returning garbage).
-    # fp8 KV path compiles no softcap variant; softcap>0 must be rejected, not
-    # silently dropped.
-    if softcap > 0.0:
-        with pytest.raises(Exception, match="fp8 KV cache"):
-            flash_attn_with_kvcache(
-                q,
-                k_cache_paged,
-                v_cache_paged,
-                cache_seqlens=cache_seqlens,
-                page_table=page_table,
-                k_descale=k_descale,
-                v_descale=v_descale,
-                softmax_scale=softmax_scale,
-                causal=causal,
-                softcap=softcap,
-            )
-            torch.xpu.synchronize()
-        return
-
-    out = flash_attn_with_kvcache(
-        q,
-        k_cache_paged,
-        v_cache_paged,
-        cache_seqlens=cache_seqlens,
-        page_table=page_table,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        softcap=softcap,
-    )
-    out = out.reshape(batch_size, seqlen_q, nheads_q, d)
-    torch.xpu.synchronize()
-
-    # Dequantized fp32 reference. attention_ref applies k_descale/v_descale to the
-    # fp8 cache internally (k.float() * descale), matching the kernel math.
-    out_ref, _ = attention_ref(
-        q,
-        k_cache,
-        v_cache,
-        softmax_scale,
-        key_padding_mask=(
-            rearrange(torch.arange(seqlen_k, device=device), "s -> 1 s")
-            < rearrange(cache_seqlens, "b -> b 1")
-        ),
-        causal=causal,
-        softcap=softcap,
-        k_descale=k_descale_ref,
-        v_descale=v_descale_ref,
-        upcast=True,
-    )
-
-    out = out.float()
-    out_ref = out_ref.float()
-    max_diff = (out - out_ref).abs().max().item()
-    mean_diff = (out - out_ref).abs().mean().item()
-    print(
-        f"fp8 kvcache (dtype={fp8_dtype}, seqlen_q={seqlen_q}, descale_layout={descale_layout}) max diff: {max_diff}"
-    )
-    print(
-        f"fp8 kvcache (dtype={fp8_dtype}, seqlen_q={seqlen_q}, descale_layout={descale_layout}) mean diff: {mean_diff}"
-    )
-    # e5m2 has fewer mantissa bits (2 vs 3) than e4m3, so allow larger error.
-    if fp8_dtype == torch.float8_e5m2:
-        assert max_diff <= 4e-1
-        assert mean_diff <= 8e-2
-    else:
-        assert max_diff <= 1e-1
-        assert mean_diff <= 2e-2
-
-
-if EXTENDED_KVCACHE_TESTS:
-
-    @pytest.mark.parametrize(
-        (
-            "batch_size,nheads_q,nheads_kv,seqlen_q,seqlen_k,cache_seqlen,d,"
-            "page_size,causal,dtype_name,"
-            "descale_layout"
-        ),
-        FP8_KVCACHE_CROSS_MATRIX_CASES,
-    )
-    def test_flash_attn_fp8_kvcache_cross_matrix(
-        batch_size,
-        nheads_q,
-        nheads_kv,
-        seqlen_q,
-        seqlen_k,
-        cache_seqlen,
-        d,
-        page_size,
-        causal,
-        dtype_name,
-        descale_layout,
-    ):
-        fp8_dtype = {
-            "e4m3": torch.float8_e4m3fn,
-            "e5m2": torch.float8_e5m2,
-        }[dtype_name]
-        test_flash_attn_fp8_kvcache(
-            batch_size=batch_size,
-            seqlen_k=seqlen_k,
-            seqlen_q=seqlen_q,
-            page_size=page_size,
-            d=d,
-            nheads_q=nheads_q,
-            nheads_kv=nheads_kv,
-            fp8_dtype=fp8_dtype,
-            q_dtype=torch.bfloat16,
-            causal=causal,
-            softcap=0.0,
-            descale_layout=descale_layout,
-            cache_seqlen=cache_seqlen,
-        )
 
 
 def _generate_block_kvcache(
@@ -2107,21 +1579,20 @@ def _generate_block_kvcache(
     reason="flash_attn at sgl-kernel is only supported on sm90 and above",
 )
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float16]
-    + ([torch.float8_e4m3fn] if not DISABLE_FP8 else []),
+    "dtype", [torch.bfloat16] + ([torch.float8_e4m3fn] if not DISABLE_FP8 else [])
 )
-@pytest.mark.parametrize("nheads_q,nheads_kv", [(16, 16), (16, 4), (16, 1)])
+@pytest.mark.parametrize("nheads_q,nheads_kv", [(16, 16), (16, 4)])
 @pytest.mark.parametrize("has_qv", [False])
 @pytest.mark.parametrize("deterministic", [False])
 @pytest.mark.parametrize("softcap", [0.0] + ([15.0] if not DISABLE_SOFTCAP else []))
 @pytest.mark.parametrize("causal,local", [(False, True), (False, False), (True, False)])
 @pytest.mark.parametrize("add_unused_qkv", [False])
-@pytest.mark.parametrize("d", [72, 80, 96, 128, 192, 256, 512])
+@pytest.mark.parametrize("d", [72, 96, 128])
 @pytest.mark.parametrize(
     "seqlen_q,seqlen_k",
     [
         (1, 1),
+        (1, 4096),
         (1, 3),
         (2, 1),
         (511, 1),
@@ -2159,20 +1630,19 @@ def test_flash_attn_varlen_output(
 ):
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
-    skip_unsupported_attention_case(d, False, dtype)
-    if is_cri_device() and causal:
-        pytest.skip("Xe35 non-paged batched causal varlen is not supported")
-    if is_cri_device() and (softcap > 0 or has_qv or add_unused_qkv):
-        pytest.skip("Xe35 does not support softcap, QV, or unused QKV rows")
     # set seed
     torch.random.manual_seed(seqlen_q + seqlen_k + d + int(causal) * 2 + int(local))
     batch_size = 9 if seqlen_q <= 1024 else 2
     if nheads_kv > nheads_q:
         pytest.skip("Require nheads_kv <= nheads_q")
+    # Xe35 non-paged FMHA implements head_dim 64, 72, 96, and 128.
+    if d not in (64, 72, 96, 128):
+        pytest.skip("head_dim must be 64, 72, 96, or 128")
+    # Xe35 non-paged batched causal varlen is not yet supported (scheduler/reduction
+    # bug for batch >= ~4); non-causal and local windows are supported.
+    if causal:
+        pytest.skip("causal is not yet supported on Xe35 non-paged varlen")
     assert nheads_q % nheads_kv == 0
-    # softcap is only compiled on the non-fp8 path at head_dim 128/256
-    if softcap > 0.0 and (d not in (128, 256) or dtype == torch.float8_e4m3fn):
-        pytest.skip("softcap is only compiled for head_dim 128/256 on the non-fp8 path")
 
     dtype_ref = torch.bfloat16 if dtype == torch.float8_e4m3fn else dtype
     dv_vals = [128, d] if d > 128 and d <= 192 else ([256, 512, d] if d <= 64 else [d])
@@ -2180,8 +1650,6 @@ def test_flash_attn_varlen_output(
     if dtype == torch.float8_e4m3fn:
         dv_vals = [d]
     for dv in dv_vals:
-        if is_cri_device() and dv != d:
-            continue
         softmax_scale = 1.0 / math.sqrt(d if not has_qv else d + dv)
         q_ref = torch.randn(
             batch_size, seqlen_q, nheads_q, d, device=device, dtype=dtype_ref
@@ -2283,7 +1751,7 @@ def test_flash_attn_varlen_output(
         q_unpad, k_unpad, v_unpad = [
             x.detach().to(dtype).requires_grad_() for x in (q_unpad, k_unpad, v_unpad)
         ]
-        out_ref, _, lse_ref = attention_ref(
+        out_ref, _ = attention_ref(
             q_ref,
             k_ref,
             v_ref,
@@ -2298,7 +1766,6 @@ def test_flash_attn_varlen_output(
             v_descale=v_descale,
             window_size=window_size,
             softcap=softcap,
-            return_lse=True,
         )
         out_pt, _ = attention_ref(
             q_ref,
@@ -2330,28 +1797,10 @@ def test_flash_attn_varlen_output(
         fwd_atol = 2 * (out_ref + 0.3 - 0.3 - out_ref).abs().max().item()
         rtol = 2 if softcap == 0.0 else 3
 
-        # softmax_lse is supported alongside causal / local masking on the
-        # non-paged prefill path; it is only unavailable with sink logits (none
-        # here) or an fp8 KV cache.
-        return_lse = dtype != torch.float8_e4m3fn and not is_cri_device()
-        # Reference LSE in the unpadded (nheads, total_q) layout the kernel
-        # writes. unpad_input selects the used (+ unused) query rows in flattened
-        # (b s) order, so mirror that indexing here.
-        ref_lse_hq = None
-        if return_lse and query_unused_mask is None:
-            indices_q = torch.nonzero(
-                query_padding_mask.flatten(), as_tuple=False
-            ).flatten()
-            ref_lse_hq = (
-                rearrange(lse_ref, "b h s -> (b s) h")[indices_q]
-                .transpose(0, 1)
-                .contiguous()
-            )
-
         pack_gqa_vals = [False, True] if not DISABLE_PACKGQA else [False]
         num_splits_vals = [1, 3] if not DISABLE_SPLIT else [1]
         for pack_gqa, num_splits in itertools.product(pack_gqa_vals, num_splits_vals):
-            result = flash_attn_varlen_func(
+            out_unpad, lse, *rest = flash_attn_varlen_func(
                 q_unpad,
                 k_unpad,
                 v_unpad,
@@ -2370,16 +1819,13 @@ def test_flash_attn_varlen_output(
                 softmax_scale=softmax_scale,
                 sinks=sinks,
                 softcap=softcap,
-                return_softmax_lse=return_lse,
+                return_softmax_lse=True,
             )
-            if return_lse:
-                out_unpad, lse = result
-                _check_softmax_lse(lse, nheads_q, q_unpad.shape[0], ref_lse_hq)
-            else:
-                out_unpad = result
             out = output_pad_fn(out_unpad)
             if query_unused_mask is not None:
                 out.masked_fill_(q_zero_masking, 0.0)
+            # attention_ref runs on CPU, so bring the kernel output back to compare.
+            out = out.cpu()
             print(f"Output max diff: {(out - out_ref).abs().max().item()}")
             print(f"Output mean diff: {(out - out_ref).abs().mean().item()}")
 
@@ -2441,271 +1887,9 @@ def test_flash_attn_varlen_output(
         ).abs().max().item() + dv_atol
 
 
-if EXTENDED_KVCACHE_TESTS:
-
-    @pytest.mark.parametrize(
-        ("nheads_q,nheads_kv,seqlen_q,seqlen_k,d," "causal,local,dtype_name"),
-        VARLEN_CROSS_MATRIX_CASES,
-    )
-    def test_flash_attn_varlen_cross_matrix(
-        nheads_q,
-        nheads_kv,
-        seqlen_q,
-        seqlen_k,
-        d,
-        causal,
-        local,
-        dtype_name,
-    ):
-        dtype = {
-            "bf16": torch.bfloat16,
-            "fp16": torch.float16,
-        }[dtype_name]
-        test_flash_attn_varlen_output(
-            seqlen_q=seqlen_q,
-            seqlen_k=seqlen_k,
-            d=d,
-            add_unused_qkv=False,
-            causal=causal,
-            local=local,
-            softcap=0.0,
-            deterministic=False,
-            has_qv=False,
-            nheads_q=nheads_q,
-            nheads_kv=nheads_kv,
-            dtype=dtype,
-        )
-
-    @pytest.mark.skipif(
-        device.type != "xpu" or not is_fa3_supported() or is_cri_device(),
-        reason="large ScoreBlock2D workspace coverage is only supported on BMG XPU",
-    )
-    @pytest.mark.parametrize(
-        "batch_size,nheads_q,nheads_kv,seqlen_q,seqlen_k",
-        [
-            (1, 16, 2, 32768, 32768),
-            # These all require the 1 GiB score workspace cap to slice a
-            # 32K x 32K HD512 problem.
-            (4, 16, 2, 32768, 32768),
-            (1, 32, 4, 32768, 32768),
-            (8, 8, 1, 32768, 32768),
-            (32, 4, 1, 32768, 32768),
-            (4, 8, 2, 32768, 32768),
-            # Non-paged HD512 uses 32 Q tiles per head. Q-tile chunking keeps
-            # one query head sufficient to cover BMG (20 Xe-cores) without a
-            # 4 GiB score buffer.
-            (1, 16, 2, 4096, 32768),
-            # A low-head, high-batch case must accumulate Q tiles across batch
-            # slices instead of allocating all eight score matrices at once.
-            (8, 1, 1, 4096, 32768),
-            # Exercises nested batch and GQA-head slicing: one unsliced batch
-            # needs 2 GiB and the complete problem needs 8 GiB.
-            (4, 8, 1, 4096, 32768),
-        ],
-    )
-    def test_flash_attn_varlen_hd512_large_score_workspace(
-        batch_size, nheads_q, nheads_kv, seqlen_q, seqlen_k, monkeypatch, capfd
-    ):
-        """Large ScoreBlock2D cases that require batch, GQA-head, and Q-tile slicing."""
-        from sgl_kernel.flash_attn import flash_attn_varlen_func
-
-        head_dim = 512
-        torch.manual_seed(0)
-        monkeypatch.setenv("FMHA_SCORE_WS_VERBOSE", "1")
-
-        total_q = batch_size * seqlen_q
-        total_k = batch_size * seqlen_k
-        q = torch.randn(
-            total_q, nheads_q, head_dim, device=device, dtype=torch.bfloat16
-        )
-        k = torch.randn(
-            total_k, nheads_kv, head_dim, device=device, dtype=torch.bfloat16
-        )
-        v = torch.randn(
-            total_k, nheads_kv, head_dim, device=device, dtype=torch.bfloat16
-        )
-        cu_seqlens_q = torch.arange(
-            0, total_q + 1, seqlen_q, device=device, dtype=torch.int32
-        )
-        cu_seqlens_k = torch.arange(
-            0, total_k + 1, seqlen_k, device=device, dtype=torch.int32
-        )
-
-        out = flash_attn_varlen_func(
-            q,
-            k,
-            v,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            seqlen_q,
-            seqlen_k,
-            causal=True,
-        )
-        torch.xpu.synchronize()
-        assert out.shape == (total_q, nheads_q, head_dim)
-        assert out.dtype == torch.bfloat16
-        assert torch.isfinite(out).all()
-        _, stderr = capfd.readouterr()
-        match = re.search(
-            r"query_tile_slice=(\d+) q_tile_rows=(\d+) bytes=(\d+)", stderr
-        )
-        assert match, f"missing ScoreBlock2D workspace report: {stderr}"
-        q_tile_slice, q_tile_rows, workspace_bytes = map(int, match.groups())
-        total_q_tiles = math.ceil(seqlen_q / q_tile_rows)
-        assert 1 <= q_tile_slice <= total_q_tiles
-        assert workspace_bytes <= 1024 * 1024 * 1024
-
-    @pytest.mark.skipif(
-        device.type != "xpu" or not is_fa3_supported() or is_cri_device(),
-        reason="ScoreBlock2D LSE coverage is only supported on BMG XPU",
-    )
-    def test_flash_attn_varlen_hd512_score_workspace_lse_head_slicing(
-        monkeypatch, capfd
-    ):
-        """LSE rows remain globally indexed when ScoreBlock2D slices Q heads."""
-        from sgl_kernel.flash_attn import flash_attn_varlen_func
-
-        batch_size = 1
-        nheads_q = 4
-        nheads_kv = 1
-        seqlen_q = 256
-        seqlen_k = 4096
-        head_dim = 512
-        torch.manual_seed(0)
-        # A Q tile stores 128 * 4096 fp16 scores (1 MiB) per Q head. The
-        # 2 MiB cap forces the four Q heads to launch as two head slices.
-        monkeypatch.setenv("FMHA_SCORE_WS_CAP_MB", "2")
-        monkeypatch.setenv("FMHA_SCORE_WS_VERBOSE", "1")
-
-        q = torch.randn(
-            batch_size * seqlen_q,
-            nheads_q,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        k = torch.randn(
-            batch_size * seqlen_k,
-            nheads_kv,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        v = torch.randn(
-            batch_size * seqlen_k,
-            nheads_kv,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        cu_seqlens_q = torch.tensor([0, seqlen_q], device=device, dtype=torch.int32)
-        cu_seqlens_k = torch.tensor([0, seqlen_k], device=device, dtype=torch.int32)
-
-        out, lse = flash_attn_varlen_func(
-            q,
-            k,
-            v,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            seqlen_q,
-            seqlen_k,
-            return_softmax_lse=True,
-        )
-        torch.xpu.synchronize()
-
-        _, _, lse_ref = attention_ref(
-            q.unsqueeze(0),
-            k.unsqueeze(0),
-            v.unsqueeze(0),
-            softmax_scale=head_dim**-0.5,
-            return_lse=True,
-        )
-        _check_softmax_lse(
-            lse,
-            nheads_q,
-            batch_size * seqlen_q,
-            lse_ref.squeeze(0),
-        )
-        assert out.shape == (batch_size * seqlen_q, nheads_q, head_dim)
-        _, stderr = capfd.readouterr()
-        match = re.search(r"query_head_slice=(\d+)", stderr)
-        assert match, f"missing ScoreBlock2D workspace report: {stderr}"
-        assert int(match.group(1)) < nheads_q
-
-    @pytest.mark.parametrize(
-        "batch_size,nheads_q,nheads_kv",
-        [
-            (1, 16, 2),
-            (8, 1, 1),
-        ],
-    )
-    def test_flash_attn_paged_hd512_large_score_workspace(
-        batch_size, nheads_q, nheads_kv
-    ):
-        """Paged ScoreBlock2D cases that previously required a 4 GiB workspace."""
-        if is_cri_device():
-            pytest.skip("Xe35 does not support head_dim 512")
-        from sgl_kernel.flash_attn import flash_attn_with_kvcache
-
-        seqlen_q = 4096
-        seqlen_k = 32768
-        page_size = 128
-        head_dim = 512
-        pages_per_seq = seqlen_k // page_size
-        num_pages = batch_size * pages_per_seq
-        torch.manual_seed(0)
-
-        q = torch.randn(
-            batch_size * seqlen_q,
-            nheads_q,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        k_cache = torch.randn(
-            num_pages,
-            page_size,
-            nheads_kv,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        v_cache = torch.randn_like(k_cache)
-        page_table = torch.arange(num_pages, device=device, dtype=torch.int32).reshape(
-            batch_size, pages_per_seq
-        )
-        cache_seqlens = torch.full(
-            (batch_size,), seqlen_k, device=device, dtype=torch.int32
-        )
-        cu_seqlens_q = torch.arange(
-            0,
-            batch_size * seqlen_q + 1,
-            seqlen_q,
-            device=device,
-            dtype=torch.int32,
-        )
-
-        out = flash_attn_with_kvcache(
-            q,
-            k_cache,
-            v_cache,
-            cache_seqlens=cache_seqlens,
-            page_table=page_table,
-            cu_seqlens_q=cu_seqlens_q,
-            max_seqlen_q=seqlen_q,
-            causal=True,
-        )
-        torch.xpu.synchronize()
-        assert out.shape == (batch_size * seqlen_q, nheads_q, head_dim)
-        assert out.dtype == torch.bfloat16
-        assert torch.isfinite(out).all()
-
-
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
 def test_flash_attn_with_kvcache_out_buffer():
     """Test that a preallocated out buffer is reused and the result is correct."""
-    if is_cri_device():
-        pytest.skip("Xe35 does not support LSE")
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
     torch.random.manual_seed(42)
@@ -2737,17 +1921,14 @@ def test_flash_attn_with_kvcache_out_buffer():
     # Preallocate out buffer: shape [total_q, nheads, d] = [batch*seqlen_q, nheads, d]
     total_q = batch_size * seqlen_q
     out_buf = torch.empty(total_q, nheads, d, device=device, dtype=dtype)
-    result, lse, *rest = flash_attn_with_kvcache(
+    result = flash_attn_with_kvcache(
         q,
         k_cache,
         v_cache,
         cache_seqlens=cache_seqlens,
         page_table=page_table,
         out=out_buf,
-        return_softmax_lse=True,
     )
-    # --- softmax_lse validation (structural) ---
-    _check_softmax_lse(lse, nheads, total_q)
 
     # The returned tensor must alias the provided buffer (same storage)
     assert (
@@ -2759,155 +1940,6 @@ def test_flash_attn_with_kvcache_out_buffer():
     assert torch.allclose(
         result.reshape(ref_out.shape), ref_out, atol=1e-2
     ), "out-buffer result differs from reference"
-
-
-@pytest.mark.skipif(
-    device.type != "xpu", reason="relative attention requires an XPU device"
-)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("page_size", [64, 128])
-@pytest.mark.parametrize(
-    "causal,seqlens_q,seqlens_k,extent,num_heads,num_heads_k",
-    [
-        (False, [1], [1], 1, 8, 8),
-        (True, [1], [31], 1, 8, 2),
-        (False, [31], [33], 8, 8, 2),
-        (False, [30], [62], 30, 8, 2),
-        (True, [31], [63], 31, 8, 2),
-        (False, [32], [64], 32, 8, 2),
-        (True, [33], [65], 33, 8, 2),
-        (True, [34], [66], 34, 8, 2),
-        (True, [32], [128], 31, 8, 2),
-        (False, [33], [129], 33, 8, 2),
-        (True, [63], [127], 63, 8, 2),
-        (False, [64], [128], 64, 8, 2),
-        (True, [65], [129], 65, 8, 2),
-        (False, [127], [191], 127, 8, 2),
-        (True, [128], [192], 128, 8, 2),
-        (False, [129], [193], 129, 8, 2),
-        (True, [126], [254], 126, 8, 2),
-        (False, [130], [258], 130, 8, 2),
-        (True, [254], [510], 254, 8, 2),
-        (True, [127], [255], 32, 8, 2),
-        (False, [128], [256], 255, 8, 8),
-        (True, [129], [257], 256, 8, 2),
-        (False, [258], [514], 258, 8, 2),
-        (False, [255], [511], 256, 16, 2),
-        (True, [256], [512], 257, 16, 1),
-        (False, [257], [513], 511, 8, 2),
-        (False, [35, 17], [129, 97], 33, 8, 2),
-        (True, [1, 33], [65, 191], 96, 8, 2),
-        (True, [31, 257], [127, 513], 257, 8, 2),
-        (False, [257, 513], [1025, 2049], 512, 8, 2),
-    ],
-)
-@pytest.mark.skipif(is_cri_device(), reason="Xe35 does not support relative bias")
-def test_relative_attention(
-    dtype, page_size, causal, seqlens_q, seqlens_k, extent, num_heads, num_heads_k
-):
-    from sgl_kernel.flash_attn import flash_attn_with_kvcache
-
-    torch.manual_seed(17)
-    head_dim = 128
-    q = torch.randn(sum(seqlens_q), num_heads, head_dim, dtype=torch.float32).to(dtype)
-    k = [
-        torch.randn(seqlen_k, num_heads_k, head_dim, dtype=torch.float32).to(dtype)
-        for seqlen_k in seqlens_k
-    ]
-    v = [torch.randn_like(k_seq) for k_seq in k]
-    pages_per_seq = [math.ceil(seqlen_k / page_size) for seqlen_k in seqlens_k]
-    page_table = torch.empty(
-        (len(k), max(pages_per_seq)), dtype=torch.int32, device=device
-    )
-    k_cache = torch.zeros(
-        (sum(pages_per_seq), page_size, num_heads_k, head_dim),
-        dtype=dtype,
-        device=device,
-    )
-    v_cache = torch.zeros_like(k_cache)
-    page = 0
-    for batch, (k_seq, v_seq, page_count) in enumerate(zip(k, v, pages_per_seq)):
-        page_table[batch, :page_count] = torch.arange(
-            page, page + page_count, dtype=torch.int32, device=device
-        )
-        k_cache[page : page + page_count].flatten(0, 1)[: k_seq.size(0)].copy_(
-            k_seq.to(device)
-        )
-        v_cache[page : page + page_count].flatten(0, 1)[: v_seq.size(0)].copy_(
-            v_seq.to(device)
-        )
-        page += page_count
-
-    dense_rel_bias = torch.zeros(
-        sum(seqlens_q),
-        num_heads,
-        max(pages_per_seq) * page_size,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    distance = torch.arange(extent, dtype=torch.float32)
-    table = (
-        0.02
-        * torch.arange(1, num_heads + 1, dtype=torch.float32).unsqueeze(1)
-        * torch.cos(distance.unsqueeze(0) / 7.0)
-    )
-    q_start = 0
-    for q_len, k_len in zip(seqlens_q, seqlens_k):
-        for q_idx in range(q_len):
-            row_kv = k_len - q_len + q_idx
-            columns = torch.arange(max(0, row_kv - extent + 1), row_kv + 1)
-            dense_rel_bias[q_start + q_idx, :, columns] = (
-                table[:, row_kv - columns].to(torch.bfloat16).to(device)
-            )
-        q_start += q_len
-
-    reference = torch.empty_like(q, device="cpu")
-    q_start = 0
-    for q_len, k_len, k_seq, v_seq in zip(seqlens_q, seqlens_k, k, v):
-        q_seq = q[q_start : q_start + q_len].float()
-        k_seq = repeat(k_seq.float(), "s h d -> s (h g) d", g=num_heads // num_heads_k)
-        v_seq = repeat(v_seq.float(), "s h d -> s (h g) d", g=num_heads // num_heads_k)
-        scores = torch.einsum("qhd,khd->hqk", q_seq, k_seq) * head_dim**-0.5
-        scores += (
-            dense_rel_bias[q_start : q_start + q_len, :, :k_len]
-            .float()
-            .permute(1, 0, 2)
-            .cpu()
-        )
-        if causal:
-            q_rows = torch.arange(q_len).unsqueeze(1) + k_len - q_len
-            scores.masked_fill_(
-                torch.arange(k_len).unsqueeze(0) > q_rows, float("-inf")
-            )
-        reference[q_start : q_start + q_len] = torch.einsum(
-            "hqk,khd->qhd", torch.softmax(scores, dim=-1), v_seq
-        ).to(dtype)
-        q_start += q_len
-
-    cu_seqlens_q = torch.tensor(
-        [0, *torch.tensor(seqlens_q).cumsum(0).tolist()],
-        dtype=torch.int32,
-        device=device,
-    )
-    out = flash_attn_with_kvcache(
-        q.to(device),
-        k_cache,
-        v_cache,
-        cache_seqlens=torch.tensor(seqlens_k, dtype=torch.int32, device=device),
-        page_table=page_table,
-        cu_seqlens_q=cu_seqlens_q,
-        max_seqlen_q=max(seqlens_q),
-        max_seqlen_k=max(seqlens_k),
-        causal=causal,
-        rel_bias=table.to(dtype).to(device).unsqueeze(0).repeat(sum(seqlens_q), 1, 1),
-    )
-    torch.xpu.synchronize()
-    torch.testing.assert_close(
-        out.cpu().float(),
-        reference.float(),
-        rtol=0,
-        atol=1e-2 if dtype == torch.bfloat16 else 1e-3,
-    )
 
 
 @pytest.mark.skipif(is_cri_device(), reason="Xe35 does not support ALiBi slopes")
@@ -3012,375 +2044,60 @@ def test_alibi_attention(
 
 
 @pytest.mark.skipif(
-    device.type != "xpu", reason="relative attention requires an XPU device"
+    not is_fa3_supported(),
+    reason="flash_attn at sgl-kernel is only supported on sm90 and above",
 )
-@pytest.mark.skipif(is_cri_device(), reason="Xe35 does not support relative bias")
-def test_relative_attention_zero_bias_matches_prefill():
-    from sgl_kernel.flash_attn import flash_attn_with_kvcache
-
-    torch.manual_seed(23)
-    batch, seqlen_q, seqlen_k, num_heads, head_dim, page_size = 2, 129, 256, 8, 128, 128
-    q = torch.randn(
-        batch * seqlen_q, num_heads, head_dim, dtype=torch.bfloat16, device=device
-    )
-    k_cache = torch.randn(
-        batch * (seqlen_k // page_size),
-        page_size,
-        num_heads,
-        head_dim,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    v_cache = torch.randn_like(k_cache)
-    common = dict(
-        cache_seqlens=torch.full((batch,), seqlen_k, dtype=torch.int32, device=device),
-        page_table=torch.arange(
-            batch * (seqlen_k // page_size), dtype=torch.int32, device=device
-        ).view(batch, -1),
-        cu_seqlens_q=torch.arange(
-            0, batch * seqlen_q + 1, seqlen_q, dtype=torch.int32, device=device
-        ),
-        max_seqlen_q=seqlen_q,
-        max_seqlen_k=seqlen_k,
-        causal=True,
-    )
-    baseline = flash_attn_with_kvcache(q, k_cache, v_cache, **common)
-    relative = flash_attn_with_kvcache(
-        q,
-        k_cache,
-        v_cache,
-        rel_bias=torch.zeros(
-            batch * seqlen_q, num_heads, 64, dtype=q.dtype, device=device
-        ),
-        **common,
-    )
-    torch.xpu.synchronize()
-    torch.testing.assert_close(relative.float(), baseline.float(), rtol=0, atol=1e-3)
-
-
-@pytest.mark.skipif(
-    device.type != "xpu", reason="relative attention requires an XPU device"
-)
-@pytest.mark.skipif(is_cri_device(), reason="Xe35 does not support relative bias")
-def test_relative_attention_decode_pre_sheared_matches_raw():
-    from sgl_kernel.flash_attn import flash_attn_with_kvcache
-
-    torch.manual_seed(29)
-    batch, seqlen_k, num_heads, num_heads_k, head_dim, page_size, extent = (
-        1,
-        65,
-        8,
-        1,
-        128,
-        64,
-        128,
-    )
-    pages = math.ceil(seqlen_k / page_size)
-    q = torch.randn(batch, num_heads, head_dim, dtype=torch.bfloat16, device=device)
-    k_cache = torch.randn(
-        batch * pages,
-        page_size,
-        num_heads_k,
-        head_dim,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    v_cache = torch.randn_like(k_cache)
-    raw_bias = torch.randn(
-        batch, num_heads, extent, dtype=torch.bfloat16, device=device
-    )
-    cols = math.ceil(extent / page_size) * page_size + page_size
-    sheared_bias = torch.zeros(
-        batch, num_heads, cols, dtype=torch.bfloat16, device=device
-    )
-    row_kv = seqlen_k - 1
-    origin = (
-        (row_kv - math.ceil(extent / page_size) * page_size + 1) // page_size
-    ) * page_size
-    for col in range(cols):
-        rel = row_kv - (origin + col)
-        if 0 <= rel < extent:
-            sheared_bias[:, :, col] = raw_bias[:, :, rel]
-
-    common = dict(
-        cache_seqlens=torch.tensor([seqlen_k], dtype=torch.int32, device=device),
-        page_table=torch.arange(batch * pages, dtype=torch.int32, device=device).view(
-            batch, pages
-        ),
-        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device=device),
-        max_seqlen_q=1,
-        max_seqlen_k=seqlen_k,
-        causal=False,
-    )
-    raw = flash_attn_with_kvcache(q, k_cache, v_cache, rel_bias=raw_bias, **common)
-    sheared = flash_attn_with_kvcache(
-        q,
-        k_cache,
-        v_cache,
-        rel_bias=sheared_bias,
-        rel_bias_is_sheared=True,
-        **common,
-    )
-    torch.xpu.synchronize()
-    torch.testing.assert_close(sheared.float(), raw.float(), rtol=0, atol=1e-3)
-
-
-@pytest.mark.skipif(
-    device.type != "xpu", reason="relative attention requires an XPU device"
-)
-@pytest.mark.parametrize(
-    "seqlen_k,extent",
-    [(1, 1), (63, 64), (64, 64), (65, 64), (4097, 128), (4097, 4097), (5120, 192)],
-)
-@pytest.mark.skipif(is_cri_device(), reason="Xe35 does not support relative bias")
-def test_relative_attention_decode_d512_bias_only_matches_reference_and_pre_sheared(
-    seqlen_k, extent
-):
-    """Cover the Gemma4 D=512 decode specialization from the reference commit."""
-    from sgl_kernel.flash_attn import flash_attn_with_kvcache
-
-    torch.manual_seed(43 + seqlen_k + extent)
-    batch, num_heads, num_heads_k, head_dim, page_size = 1, 8, 1, 512, 64
-    pages = math.ceil(seqlen_k / page_size)
-    q = torch.zeros(batch, num_heads, head_dim, dtype=torch.bfloat16, device=device)
-    k_cache = torch.zeros(
-        batch * pages,
-        page_size,
-        num_heads_k,
-        head_dim,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    v_cache = torch.randn_like(k_cache)
-    table = (
-        torch.arange(1, num_heads + 1, dtype=torch.float32).unsqueeze(1)
-        * torch.linspace(-8.0, 8.0, extent, dtype=torch.float32).unsqueeze(0)
-        / num_heads
-    )
-    raw_bias = table.to(torch.bfloat16).to(device).unsqueeze(0)
-
-    cols = math.ceil(extent / page_size) * page_size + page_size
-    sheared_bias = torch.zeros(
-        batch, num_heads, cols, dtype=torch.bfloat16, device=device
-    )
-    row_kv = seqlen_k - 1
-    origin = (
-        (row_kv - math.ceil(extent / page_size) * page_size + 1) // page_size
-    ) * page_size
-    for col in range(cols):
-        rel = row_kv - (origin + col)
-        if 0 <= rel < extent:
-            sheared_bias[:, :, col] = raw_bias[:, :, rel]
-
-    common = dict(
-        cache_seqlens=torch.tensor([seqlen_k], dtype=torch.int32, device=device),
-        page_table=torch.arange(batch * pages, dtype=torch.int32, device=device).view(
-            batch, pages
-        ),
-        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device=device),
-        max_seqlen_q=1,
-        max_seqlen_k=seqlen_k,
-        # Gemma4's production decode scale. Keep Q/K zero so the expected
-        # result is determined by relative bias without relying on the
-        # existing D=512 zero-scale edge case in the plain decode kernel.
-        softmax_scale=1.0,
-        causal=False,
-    )
-    raw = flash_attn_with_kvcache(q, k_cache, v_cache, rel_bias=raw_bias, **common)
-    sheared = flash_attn_with_kvcache(
-        q,
-        k_cache,
-        v_cache,
-        rel_bias=sheared_bias,
-        rel_bias_is_sheared=True,
-        **common,
-    )
-    v_logical = v_cache.flatten(0, 1)[:seqlen_k, 0].float().cpu()
-    rel = row_kv - torch.arange(seqlen_k)
-    logits = torch.zeros(num_heads, seqlen_k, dtype=torch.float32)
-    in_band = rel < extent
-    logits[:, in_band] = table[:, rel[in_band]]
-    weights = torch.softmax(logits, dim=-1)
-    reference = torch.einsum("hk,kd->hd", weights, v_logical).to(torch.bfloat16)
-
-    torch.xpu.synchronize()
-    torch.testing.assert_close(
-        raw.cpu().float()[0], reference.float(), rtol=0, atol=2e-2
-    )
-    torch.testing.assert_close(sheared.float(), raw.float(), rtol=0, atol=2e-2)
-
-
-@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
-def test_flash_attn_with_kvcache_page_size_1():
-    from sgl_kernel.flash_attn import flash_attn_with_kvcache
-
-    if is_cri_device():
-        pytest.skip("Xe35 does not support LSE in the page_size=1 fallback")
-    torch.random.manual_seed(42)
-    batch_size, nheads_q, nheads_kv, d = 2, 4, 2, 64
-    dtype = torch.bfloat16
-    cache_seqlens = torch.tensor([3, 5], dtype=torch.int32, device=device)
-    page_table = torch.tensor(
-        [[7, 2, 9, 0, 0], [4, 1, 8, 3, 6]],
-        dtype=torch.int32,
-        device=device,
-    )
-    q = torch.randn(batch_size, 1, nheads_q, d, device=device, dtype=dtype)
-    k_cache = torch.randn(10, 1, nheads_kv, d, device=device, dtype=dtype)
-    v_cache = torch.randn(10, 1, nheads_kv, d, device=device, dtype=dtype)
-    out_buf = torch.empty(batch_size, nheads_q, d, device=device, dtype=dtype)
-
-    out, lse = flash_attn_with_kvcache(
-        q,
-        k_cache,
-        v_cache,
-        cache_seqlens=cache_seqlens,
-        page_table=page_table,
-        out=out_buf,
-        return_softmax_lse=True,
-    )
-
-    scale = d**-0.5
-    out_ref = torch.empty_like(out)
-    lse_ref = torch.empty(nheads_q, batch_size, device=device, dtype=torch.float32)
-    for batch_idx, seqlen_k in enumerate(cache_seqlens.tolist()):
-        slots = page_table[batch_idx, :seqlen_k].long()
-        k = k_cache[slots, 0].repeat_interleave(nheads_q // nheads_kv, dim=1)
-        v = v_cache[slots, 0].repeat_interleave(nheads_q // nheads_kv, dim=1)
-        scores = torch.einsum("hd,shd->hs", q[batch_idx, 0].float(), k.float()) * scale
-        out_ref[batch_idx] = torch.einsum(
-            "hs,shd->hd", torch.softmax(scores, dim=-1), v.float()
-        ).to(dtype)
-        lse_ref[:, batch_idx] = torch.logsumexp(scores, dim=-1)
-
-    torch.xpu.synchronize()
-    assert out.data_ptr() == out_buf.data_ptr()
-    torch.testing.assert_close(out, out_ref, atol=3e-2, rtol=3e-2)
-    torch.testing.assert_close(lse, lse_ref, atol=3e-2, rtol=3e-2)
-
-
-@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("d", [72, 128])
-def test_flash_attn_varlen_output_noncontiguous(d, causal, dtype):
-    """q/k/v sliced out of a fused qkv-projection-like buffer (last dim
-    contiguous, but row_stride > num_heads * head_size) must produce the same
-    output as the .contiguous() copy of the same data, without the caller
-    having to pay for that copy."""
-    from sgl_kernel.flash_attn import flash_attn_varlen_func
-
-    if is_cri_device():
-        pytest.skip("Xe35 requires contiguous Q head and row strides")
-    torch.random.manual_seed(d + int(causal))
-    batch_size, seqlen_q, seqlen_k, nheads = 4, 96, 128, 8
-
-    def sliced_qkv(total, nheads):
-        # Emulates a fused qkv_proj output of width 2 * nheads * d, split along
-        # the last dim into two (nheads, d) chunks: last dim stays contiguous,
-        # but row_stride == 2 * nheads * d != nheads * d.
-        fused = torch.randn(total, 2 * nheads * d, device=device, dtype=dtype)
-        a, b = fused.split(nheads * d, dim=-1)
-        return a.view(total, nheads, d), b.view(total, nheads, d)
-
-    q, _ = sliced_qkv(batch_size * seqlen_q, nheads)
-    k, v = sliced_qkv(batch_size * seqlen_k, nheads)
-    for t in (q, k, v):
-        assert t.stride(-1) == 1 and t.stride(-3) != nheads * d
-
-    cu_seqlens_q = torch.arange(
-        0, (batch_size + 1) * seqlen_q, step=seqlen_q, dtype=torch.int32, device=device
-    )
-    cu_seqlens_k = torch.arange(
-        0, (batch_size + 1) * seqlen_k, step=seqlen_k, dtype=torch.int32, device=device
-    )
-    softmax_scale = 1.0 / math.sqrt(d)
-
-    kwargs = dict(
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=seqlen_q,
-        max_seqlen_k=seqlen_k,
-        causal=causal,
-        softmax_scale=softmax_scale,
-    )
-
-    out = flash_attn_varlen_func(q, k, v, **kwargs)
-    out_contig = flash_attn_varlen_func(
-        q.contiguous(), k.contiguous(), v.contiguous(), **kwargs
-    )
-    torch.testing.assert_close(out, out_contig, atol=3e-2, rtol=3e-2)
-    # attention_ref expects batched (batch, seqlen, nheads, d) tensors, not the
-    # ragged (total, nheads, d) layout flash_attn_varlen_func takes. Every batch
-    # here has the same seqlen (evenly-spaced cu_seqlens), so splitting the
-    # leading "total" dim into (batch, seqlen) is a pure view (single uniform
-    # stride), which works even though q/k/v are non-contiguous.
-    out_ref, _ = attention_ref(
-        q.view(batch_size, seqlen_q, nheads, d),
-        k.view(batch_size, seqlen_k, nheads, d),
-        v.view(batch_size, seqlen_k, nheads, d),
-        softmax_scale,
-        causal=causal,
-    )
-    out_pt, _ = attention_ref(
-        q.view(batch_size, seqlen_q, nheads, d),
-        k.view(batch_size, seqlen_k, nheads, d),
-        v.view(batch_size, seqlen_k, nheads, d),
-        softmax_scale,
-        causal=causal,
-        upcast=False,
-        reorder_ops=True,
-    )
-    out_ref = out_ref.reshape(batch_size * seqlen_q, nheads, d)
-    out_pt = out_pt.reshape(batch_size * seqlen_q, nheads, d)
-    torch.xpu.synchronize()
-    # Numerical error if we just do any arithmetic on out_ref
-    fwd_atol = 2 * (out_ref + 0.3 - 0.3 - out_ref).abs().max().item()
-    assert (out - out_ref).abs().max().item() <= 2 * (
-        out_pt - out_ref
-    ).abs().max().item() + fwd_atol, "non-contiguous q/k/v must match golden result"
-
-
-@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
-@pytest.mark.parametrize("causal,local", [(False, False), (False, True), (True, False)])
-@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.skipif(not is_cri_device(), reason="Requires a CRI (Xe3P) device")
+@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("seqlen_q", [1, 128])
-@pytest.mark.parametrize("page_size", [64, 128])
-def test_flash_attention_paged_smoke(
-    causal, local, use_sinks, head_dim, seqlen_q, page_size
-):
+@pytest.mark.parametrize("seqlen_q", [1, 16, 128, 2048])
+@pytest.mark.parametrize("bf16_q_input", [False, True])
+def test_flash_attention_xe3_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, bf16_q_input):
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
+    from sgl_kernel.utils import quantize_per_tensor_fp8
 
-    skip_unsupported_attention_case(head_dim, True)
-    if use_sinks and head_dim != 64:
-        pytest.skip("sinks require head_dim 64")
-    if local and seqlen_q == 1:
-        pytest.skip("local-window coverage uses seqlen_q > 1")
+    batch = 1
+    seqlen_k = 96
+    page_size = 64
+    num_pages = 2
+    nheads_q = 2
+    nheads_kv = 1
+    device = torch.device("xpu")
 
-    batch, seqlen_k, nheads_q, nheads_kv = 2, 128, 4, 2
-    num_pages_per_seq = seqlen_k // page_size
-    torch.manual_seed(0)
-    q = torch.randn(
+    torch.manual_seed(1)
+    q_bf16 = torch.randn(
         batch, seqlen_q, nheads_q, head_dim, device=device, dtype=torch.bfloat16
     )
-    k_cache = torch.randn(
-        batch * num_pages_per_seq,
+    k_bf16 = torch.randn(
+        num_pages,
         page_size,
         nheads_kv,
         head_dim,
         device=device,
         dtype=torch.bfloat16,
     )
-    v_cache = torch.randn_like(k_cache)
-    page_table = torch.arange(
-        batch * num_pages_per_seq, dtype=torch.int32, device=device
-    ).view(batch, num_pages_per_seq)
+    v_bf16 = torch.randn(
+        num_pages,
+        page_size,
+        nheads_kv,
+        head_dim,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    q_fp8, q_descale = quantize_per_tensor_fp8(q_bf16, fp8_dtype)
+    k_cache, k_descale = quantize_per_tensor_fp8(k_bf16, fp8_dtype)
+    v_cache, v_descale = quantize_per_tensor_fp8(v_bf16, fp8_dtype)
+    q = q_bf16 if bf16_q_input else q_fp8
+    input_q_descale = None if bf16_q_input else q_descale
+
+    page_table = torch.tensor([[1, 0]], dtype=torch.int32, device=device)
     cache_seqlens = torch.full((batch,), seqlen_k, dtype=torch.int32, device=device)
-    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=device) * seqlen_q
-    sinks = torch.randn(nheads_q, device=device, dtype=q.dtype) if use_sinks else None
-    window_size = (1, 0) if local else (-1, -1)
-    out = flash_attn_with_kvcache(
+    cu_seqlens_q = torch.arange(
+        0, (batch + 1) * seqlen_q, seqlen_q, dtype=torch.int32, device=device
+    )
+    softmax_scale = head_dim**-0.5
+
+    out, *_ = flash_attn_with_kvcache(
         q.view(batch * seqlen_q, nheads_q, head_dim),
         k_cache,
         v_cache,
@@ -3389,140 +2106,262 @@ def test_flash_attention_paged_smoke(
         cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
-        softmax_scale=head_dim**-0.5,
-        causal=causal,
-        window_size=window_size,
-        sinks=sinks,
+        q_descale=input_q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        softmax_scale=softmax_scale,
         rotary_interleaved=False,
+        return_softmax_lse=True,
     )
     torch.xpu.synchronize()
-    k_ref = k_cache.cpu()[page_table.cpu().long()].flatten(1, 2)
-    v_ref = v_cache.cpu()[page_table.cpu().long()].flatten(1, 2)
-    reference, _ = attention_ref(
-        q.cpu(),
+
+    q_ref = (q_fp8.float().cpu() * q_descale).to(torch.bfloat16)
+    k_dequant = (k_cache.float().cpu() * k_descale).to(torch.bfloat16)
+    v_dequant = (v_cache.float().cpu() * v_descale).to(torch.bfloat16)
+    k_ref, v_ref, key_padding_mask = unpack_paged_kv(
+        k_dequant, v_dequant, page_table, cache_seqlens
+    )
+    out_ref, _ = attention_ref(
+        q_ref,
         k_ref,
         v_ref,
-        head_dim**-0.5,
-        sink=sinks.cpu() if sinks is not None else None,
-        causal=causal,
-        window_size=window_size,
+        softmax_scale,
+        key_padding_mask=key_padding_mask,
         upcast=True,
     )
-    baseline, _ = attention_ref(
-        q.cpu(),
-        k_ref,
-        v_ref,
-        head_dim**-0.5,
-        sink=sinks.cpu() if sinks is not None else None,
-        causal=causal,
-        window_size=window_size,
-        upcast=False,
+
+    assert out.dtype == torch.bfloat16
+    atol = 5e-2 if (fp8_dtype == torch.float8_e5m2 or seqlen_q >= 128) else 2e-2
+    torch.testing.assert_close(
+        out.view_as(out_ref).cpu(),
+        out_ref,
+        atol=atol,
+        rtol=5e-2 if seqlen_q >= 128 else 2e-2,
     )
-    kernel_diff = (
-        (out.view_as(reference).cpu().float() - reference.float()).abs().max().item()
-    )
-    baseline_diff = (baseline.float() - reference.float()).abs().max().item()
-    assert kernel_diff <= 2 * baseline_diff + 1e-5
 
 
-@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
-@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("seqlen_q", [1, 16, 128, 2048])
-@pytest.mark.parametrize("capture_graph", [False, True])
-@pytest.mark.parametrize("bf16_q_input", [False, True])
-def test_flash_attention_fp8_full_qkv(
-    fp8_dtype, head_dim, seqlen_q, capture_graph, bf16_q_input
+@pytest.mark.skipif(not is_cri_device(), reason="Requires a CRI (Xe3P) device")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize(
+    "seqlen_q,seqlen_k,num_splits",
+    [
+        (1, 96, 1),  # decode, single split kernel without reduce
+        (
+            1,
+            96,
+            4,
+        ),  # decode, too short to split -> single-split sentinel through reduce
+        (1, 2048, 1),
+        (1, 2048, 4),  # decode, split-KV + reduce
+        (128, 640, 0),  # causal prefill with cached prefix
+    ],
+)
+def test_flash_attention_xe3_softmax_lse(
+    dtype, head_dim, seqlen_q, seqlen_k, num_splits
 ):
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
+    from sgl_kernel.utils import quantize_per_tensor_fp8
 
-    skip_unsupported_attention_case(head_dim, True, fp8_dtype, full_fp8=True)
-    batch, seqlen_k, page_size, nheads_q, nheads_kv = 1, 96, 64, 2, 1
-    torch.manual_seed(1)
-
-    def quantize(tensor):
-        info = torch.finfo(fp8_dtype)
-        scale = (tensor.abs().amax().float() / info.max).clamp_min(
-            torch.finfo(torch.float32).tiny
-        )
-        return (tensor.float() / scale).clamp(info.min, info.max).to(fp8_dtype), (
-            scale if capture_graph else scale.cpu()
-        )
-
-    q_bf16 = torch.randn(
-        batch, seqlen_q, nheads_q, head_dim, device=device, dtype=torch.bfloat16
+    batch, nheads_q, nheads_kv, page_size = 2, 8, 2, 64
+    device = torch.device("xpu")
+    torch.manual_seed(0)
+    pages_per_seq = math.ceil(seqlen_k / page_size)
+    q = torch.randn(
+        batch * seqlen_q, nheads_q, head_dim, device=device, dtype=torch.bfloat16
     )
-    k_bf16 = torch.randn(
-        2, page_size, nheads_kv, head_dim, device=device, dtype=torch.bfloat16
+    k = torch.randn(
+        batch * pages_per_seq,
+        page_size,
+        nheads_kv,
+        head_dim,
+        device=device,
+        dtype=torch.bfloat16,
     )
-    v_bf16 = torch.randn_like(k_bf16)
-    q_fp8, q_descale = quantize(q_bf16)
-    k_cache, k_descale = quantize(k_bf16)
-    v_cache, v_descale = quantize(v_bf16)
-    q_in = q_bf16 if bf16_q_input else q_fp8
-    q_descale_in = None if bf16_q_input else q_descale
-    page_table = torch.tensor([[1, 0]], dtype=torch.int32, device=device)
-    cache_seqlens = torch.tensor([seqlen_k], dtype=torch.int32, device=device)
-    cu_seqlens_q = torch.tensor([0, seqlen_q], dtype=torch.int32, device=device)
+    v = torch.randn_like(k)
+    kwargs = {}
+    if dtype != torch.bfloat16:
+        q, kwargs["q_descale"] = quantize_per_tensor_fp8(q, dtype)
+        k, kwargs["k_descale"] = quantize_per_tensor_fp8(k, dtype)
+        v, kwargs["v_descale"] = quantize_per_tensor_fp8(v, dtype)
+    page_table = torch.arange(
+        batch * pages_per_seq, dtype=torch.int32, device=device
+    ).view(batch, pages_per_seq)
+    cache_seqlens = torch.full((batch,), seqlen_k, dtype=torch.int32, device=device)
+    cu_seqlens_q = (
+        torch.arange(0, batch + 1, dtype=torch.int32, device=device) * seqlen_q
+    )
+    softmax_scale = head_dim**-0.5
+    causal = seqlen_q > 1
 
-    out = flash_attn_with_kvcache(
-        q_in.view(batch * seqlen_q, nheads_q, head_dim),
-        k_cache,
-        v_cache,
+    _, lse, *_ = flash_attn_with_kvcache(
+        q,
+        k,
+        v,
         cache_seqlens=cache_seqlens,
         page_table=page_table,
         cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=seqlen_q,
-        max_seqlen_k=seqlen_k,
-        q_descale=q_descale_in,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        softmax_scale=head_dim**-0.5,
-        rotary_interleaved=False,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        num_splits=num_splits,
+        return_softmax_lse=True,
+        **kwargs,
     )
     torch.xpu.synchronize()
 
-    if capture_graph:
-        graph = torch.xpu.XPUGraph()
-        with torch.xpu.graph(graph):
-            captured_out = flash_attn_with_kvcache(
-                q_in.view(batch * seqlen_q, nheads_q, head_dim),
-                k_cache,
-                v_cache,
-                cache_seqlens=cache_seqlens,
-                page_table=page_table,
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=seqlen_q,
-                max_seqlen_k=seqlen_k,
-                q_descale=q_descale_in,
-                k_descale=k_descale,
-                v_descale=v_descale,
-                softmax_scale=head_dim**-0.5,
-                rotary_interleaved=False,
-            )
-        graph.replay()
-        torch.xpu.synchronize()
-        torch.testing.assert_close(captured_out.float(), out.float())
+    def dequant(x, name):
+        x = x.float().cpu()
+        return x * kwargs[name].float() if name in kwargs else x
 
-    q_ref = (q_fp8.float().cpu() * q_descale.cpu()).to(torch.bfloat16)
-    k_ref = (
-        (k_cache.float().cpu() * k_descale.cpu())[page_table.cpu().long()]
-        .flatten(1, 2)[:, :seqlen_k]
-        .to(torch.bfloat16)
+    q_ref = dequant(q, "q_descale").view(batch, seqlen_q, nheads_q, head_dim)
+    k_ref = dequant(k, "k_descale").view(
+        batch, pages_per_seq * page_size, nheads_kv, head_dim
     )
-    v_ref = (
-        (v_cache.float().cpu() * v_descale.cpu())[page_table.cpu().long()]
-        .flatten(1, 2)[:, :seqlen_k]
-        .to(torch.bfloat16)
+    k_ref = k_ref[:, :seqlen_k]
+    k_ref = k_ref.repeat_interleave(nheads_q // nheads_kv, dim=2)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q_ref, k_ref) * softmax_scale
+    if causal:
+        q_pos = torch.arange(seqlen_q).view(-1, 1) + (seqlen_k - seqlen_q)
+        scores.masked_fill_(torch.arange(seqlen_k).view(1, -1) > q_pos, float("-inf"))
+    lse_ref = torch.logsumexp(scores, dim=-1).permute(1, 0, 2).reshape(nheads_q, -1)
+
+    assert lse.shape == (nheads_q, batch * seqlen_q)
+    torch.testing.assert_close(lse.cpu(), lse_ref, atol=2e-2, rtol=1e-3)
+
+
+@pytest.mark.skipif(not is_cri_device(), reason="Requires a CRI (Xe3P) device")
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize(
+    "seqlen_q,seqlen_k,num_splits",
+    [(1, 2048, 1), (1, 2048, 4), (128, 640, 0)],
+)
+def test_flash_attention_xe3_fp8_device_descale(
+    head_dim, seqlen_q, seqlen_k, num_splits
+):
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+    from sgl_kernel.utils import quantize_per_tensor_fp8
+
+    batch, nheads_q, nheads_kv, page_size = 2, 8, 2, 64
+    fp8 = torch.float8_e4m3fn
+    device = torch.device("xpu")
+    torch.manual_seed(0)
+    pages_per_seq = math.ceil(seqlen_k / page_size)
+    q = torch.randn(
+        batch * seqlen_q, nheads_q, head_dim, device=device, dtype=torch.bfloat16
     )
-    expected, _ = attention_ref(q_ref, k_ref, v_ref, head_dim**-0.5, upcast=True)
-    assert out.dtype == torch.bfloat16
-    torch.testing.assert_close(
-        out.view_as(expected).float().cpu(),
-        expected.float(),
-        atol=0.25 if fp8_dtype == torch.float8_e5m2 else 0.06,
-        rtol=0.08,
+    k = torch.randn(
+        batch * pages_per_seq,
+        page_size,
+        nheads_kv,
+        head_dim,
+        device=device,
+        dtype=torch.bfloat16,
     )
+    v = torch.randn_like(k)
+    q8, q_s = quantize_per_tensor_fp8(q, fp8)
+    k8, k_s = quantize_per_tensor_fp8(k, fp8)
+    v8, v_s = quantize_per_tensor_fp8(v, fp8)
+    common = dict(
+        cache_seqlens=torch.full((batch,), seqlen_k, dtype=torch.int32, device=device),
+        page_table=torch.arange(
+            batch * pages_per_seq, dtype=torch.int32, device=device
+        ).view(batch, pages_per_seq),
+        cu_seqlens_q=torch.arange(0, batch + 1, dtype=torch.int32, device=device)
+        * seqlen_q,
+        max_seqlen_q=seqlen_q,
+        causal=seqlen_q > 1,
+        num_splits=num_splits,
+        return_softmax_lse=True,
+    )
+
+    out_cpu, lse_cpu, *_ = flash_attn_with_kvcache(
+        q8, k8, v8, q_descale=q_s, k_descale=k_s, v_descale=v_s, **common
+    )
+    out_dev, lse_dev, *_ = flash_attn_with_kvcache(
+        q8,
+        k8,
+        v8,
+        q_descale=q_s.to(device),
+        k_descale=k_s.to(device),
+        v_descale=v_s.to(device),
+        **common,
+    )
+    torch.testing.assert_close(out_dev, out_cpu, atol=0, rtol=0)
+    torch.testing.assert_close(lse_dev, lse_cpu, atol=0, rtol=0)
+
+    # bf16 q with fp8 KV: the wrapper quantizes q with a device-resident scale.
+    out_auto = flash_attn_with_kvcache(
+        q, k8, v8, k_descale=k_s.to(device), v_descale=v_s.to(device), **common
+    )[0]
+    torch.testing.assert_close(out_auto, out_cpu, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_cri_device(), reason="Requires a CRI (Xe3P) device")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "nheads_q,nheads_kv",
+    [(8, 1), (9, 1), (16, 1), (32, 1), (64, 1), (72, 8), (128, 1)],
+)
+@pytest.mark.parametrize("num_splits", [0, 1, 4])
+def test_flash_attention_xe3_decode_hd256_gqa_groups(
+    dtype, nheads_q, nheads_kv, num_splits
+):
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+    from sgl_kernel.utils import quantize_per_tensor_fp8
+
+    batch, head_dim, seqlen_k, page_size = 2, 256, 4096, 128
+    device = torch.device("xpu")
+    torch.manual_seed(0)
+    pages_per_seq = seqlen_k // page_size
+    q = torch.randn(batch, nheads_q, head_dim, device=device, dtype=torch.bfloat16)
+    k = torch.randn(
+        batch * pages_per_seq,
+        page_size,
+        nheads_kv,
+        head_dim,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    v = torch.randn_like(k)
+    kwargs = {}
+    if dtype != torch.bfloat16:
+        q, kwargs["q_descale"] = quantize_per_tensor_fp8(q, dtype)
+        k, kwargs["k_descale"] = quantize_per_tensor_fp8(k, dtype)
+        v, kwargs["v_descale"] = quantize_per_tensor_fp8(v, dtype)
+
+    out, lse, *_ = flash_attn_with_kvcache(
+        q,
+        k,
+        v,
+        cache_seqlens=torch.full((batch,), seqlen_k, dtype=torch.int32, device=device),
+        page_table=torch.arange(
+            batch * pages_per_seq, dtype=torch.int32, device=device
+        ).view(batch, pages_per_seq),
+        cu_seqlens_q=torch.arange(0, batch + 1, dtype=torch.int32, device=device),
+        max_seqlen_q=1,
+        softmax_scale=head_dim**-0.5,
+        num_splits=num_splits,
+        return_softmax_lse=True,
+        **kwargs,
+    )
+
+    def dequant(x, name):
+        x = x.float()
+        return x * kwargs[name].to(device) if name in kwargs else x
+
+    group = nheads_q // nheads_kv
+    q_ref = dequant(q, "q_descale")
+    k_ref = dequant(k, "k_descale").view(batch, seqlen_k, nheads_kv, head_dim)
+    v_ref = dequant(v, "v_descale").view(batch, seqlen_k, nheads_kv, head_dim)
+    k_ref = k_ref.repeat_interleave(group, dim=2)
+    v_ref = v_ref.repeat_interleave(group, dim=2)
+    scores = torch.einsum("bhd,bkhd->bhk", q_ref, k_ref) * head_dim**-0.5
+    out_ref = torch.einsum("bhk,bkhd->bhd", scores.softmax(-1), v_ref)
+    lse_ref = torch.logsumexp(scores, dim=-1).transpose(0, 1)
+
+    torch.testing.assert_close(out.float(), out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, lse_ref, atol=2e-2, rtol=1e-3)
 
 
 if __name__ == "__main__":

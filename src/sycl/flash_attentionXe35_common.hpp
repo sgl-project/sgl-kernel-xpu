@@ -18,15 +18,22 @@
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
 #include <cutlass/util/sycl_event_manager.hpp>
 #endif
-#include "kernels/flash_attention_v2/xe35/collective/xe_fmha_fwd_epilogue.hpp"
-#include "kernels/flash_attention_v2/xe35/collective/xe_fmha_fwd_mainloop.hpp"
-#include "kernels/flash_attention_v2/xe35/kernel/xe_fmha_fwd_kernel.hpp"
-#include "kernels/flash_attention_v2/xe35/kernel/xe_reduce_split_k.hpp"
-#include "kernels/flash_attention_v2/xe35/kernel/xe_tile_scheduler.hpp"
+#include "kernels/flash_attention_v2/xe3/collective/xe_fmha_fwd_epilogue.hpp"
+#include "kernels/flash_attention_v2/xe3/collective/xe_fmha_fwd_mainloop.hpp"
+#include "kernels/flash_attention_v2/xe3/kernel/xe_fmha_fwd_kernel.hpp"
+#include "kernels/flash_attention_v2/xe3/kernel/xe_reduce_split_k.hpp"
+#include "kernels/flash_attention_v2/xe3/kernel/xe_tile_scheduler.hpp"
 
 #define SYCL_INTEL_TARGET 35
 
 using namespace cute;
+
+// Optional device-resident per-tensor FP8 descales; a non-null pointer overrides the host float.
+struct Xe35DescalePtrs {
+  const float* q = nullptr;
+  const float* k = nullptr;
+  const float* v = nullptr;
+};
 
 namespace xe35_fmha {
 
@@ -103,14 +110,16 @@ struct Xe3FmhaConfig {
       int max_seqlen_kv_cache,
       int head_dim,
       int page_size,
-      const float* q_descale,
-      const float* k_descale,
-      const float* v_descale,
+      float q_descale,
+      float k_descale,
+      float v_descale,
       float softmax_scale,
       int window_size_left,
       int window_size_right,
       const ElementInput* sm_sink,
-      int num_kv_splits = 1) {
+      int num_kv_splits = 1,
+      float* lse = nullptr,
+      Xe35DescalePtrs descale_ptrs = {}) {
     static constexpr bool BlockScale = false;
     static constexpr bool F8kvF16mma = false;
     static constexpr bool PerTensorScale = sizeof_bits_v<ElementInput> == 8;
@@ -231,15 +240,15 @@ struct Xe3FmhaConfig {
             stride_v,
             static_cast<ElementOutput*>(out_dense.data_ptr()),
             stride_o,
+            nullptr,
+            {},
+            nullptr,
+            {},
+            nullptr,
+            {},
             q_descale,
-            {},
             k_descale,
-            {},
             v_descale,
-            {},
-            1.0f,
-            1.0f,
-            1.0f,
             32,
             static_cast<const ElementInput*>(k_pool.data_ptr()),
             stride_k,
@@ -259,8 +268,79 @@ struct Xe3FmhaConfig {
         {},
         hw_info,
     };
+    const int lse_head_stride = static_cast<int>(q_dense.size(0));
+    arguments.kernel.lse = lse;
+    arguments.kernel.lse_head_stride = lse_head_stride;
+    arguments.kernel.scale_q_ptr = descale_ptrs.q;
+    arguments.kernel.scale_k_ptr = descale_ptrs.k;
+    arguments.kernel.scale_v_ptr = descale_ptrs.v;
 
     if constexpr (!Sink) {
+      if (num_kv_splits == 1 && max_seqlen_q == 1) {
+        const auto shape = arguments.kernel.shape;
+        auto split_stride_o = cutlass::make_cute_packed_stride(
+            typename SplitKernel::StrideO{}, cute::make_shape(max_seqlen_q, head_dim, num_heads_q, batch));
+        auto split_stride_lse = cutlass::make_cute_packed_stride(
+            typename SplitKernel::StrideO{}, cute::make_shape(max_seqlen_q, 1, num_heads_q, batch));
+        auto& cache = detail::get_split_kv_cache();
+        cache.ensure(1, 1, out_dense.options(), q_dense.options().dtype(at::kFloat));
+        auto dummy_lse = cache.exp_sums.data_ptr<float>();
+
+        typename SplitKernel::Arguments split_arguments{
+            {shape,
+             static_cast<const ElementInput*>(q_dense.data_ptr()),
+             stride_q,
+             static_cast<const ElementInput*>(k_pool.data_ptr()),
+             stride_k,
+             static_cast<const ElementInput*>(v_pool.data_ptr()),
+             stride_v,
+             static_cast<ElementOutput*>(out_dense.data_ptr()),
+             stride_o,
+             nullptr,
+             {},
+             nullptr,
+             {},
+             nullptr,
+             {},
+             q_descale,
+             k_descale,
+             v_descale,
+             32,
+             static_cast<const ElementInput*>(k_pool.data_ptr()),
+             stride_k,
+             static_cast<const ElementInput*>(v_pool.data_ptr()),
+             stride_v,
+             nullptr,
+             static_cast<ElementOutput*>(out_dense.data_ptr()),
+             split_stride_o,
+             dummy_lse,
+             split_stride_lse,
+             dummy_lse,
+             split_stride_lse},
+            arguments.mainloop,
+            arguments.epilogue,
+            hw_info,
+            1};
+        split_arguments.kernel.lse = lse;
+        split_arguments.kernel.lse_head_stride = lse_head_stride;
+        split_arguments.kernel.scale_q_ptr = descale_ptrs.q;
+        split_arguments.kernel.scale_k_ptr = descale_ptrs.k;
+        split_arguments.kernel.scale_v_ptr = descale_ptrs.v;
+        typename SplitKernel::Params split_params = SplitKernel::to_underlying_arguments(split_arguments, nullptr);
+        namespace syclex = sycl::ext::oneapi::experimental;
+        namespace intelex = sycl::ext::intel::experimental;
+        compat::dim3 const block = SplitKernel::get_block_shape();
+        compat::dim3 const grid = SplitKernel::get_grid_shape(split_params);
+        compat::experimental::launch_properties launch_props{
+            syclex::work_group_scratch_size(SplitKernel::SharedStorageSize)};
+        compat::experimental::kernel_properties kernel_props{
+            syclex::sub_group_size<cute::intel::sg_size>, intelex::grf_size<512>};
+        compat::experimental::launch_policy policy{
+            compat::dim3(grid.x, grid.y, grid.z), compat::dim3(block.x, block.y, block.z), launch_props, kernel_props};
+        compat::experimental::launch<cutlass::device_kernel<SplitKernel>, SplitKernel, false>(
+            policy, at::xpu::getCurrentXPUStream().queue(), split_params);
+        return;
+      }
       if (num_kv_splits > 1) {
         TORCH_CHECK(
             num_kv_splits <= SplitKernel::max_num_kv_splits,
@@ -290,15 +370,15 @@ struct Xe3FmhaConfig {
              stride_v,                                              // dV
              static_cast<ElementOutput*>(temp_out.data_ptr()),      // O
              stride_o,                                              // dO
-             q_descale,                                             // scaleQ
+             nullptr,                                               // scaleQ
              {},                                                    // dScaleQ
-             k_descale,                                             // scaleK
+             nullptr,                                               // scaleK
              {},                                                    // dScaleK
-             v_descale,                                             // scaleV
+             nullptr,                                               // scaleV
              {},                                                    // dScaleV
-             1.0f,                                                  // scale_q
-             1.0f,                                                  // scale_k
-             1.0f,                                                  // scale_v
+             q_descale,                                             // scale_q
+             k_descale,                                             // scale_k
+             v_descale,                                             // scale_v
              32,                                                    // group_size
              static_cast<const ElementInput*>(k_pool.data_ptr()),   // K_cache
              stride_k,                                              // dK_cache
@@ -326,10 +406,15 @@ struct Xe3FmhaConfig {
              max_logits.data_ptr<float>(),
              stride_o,
              window_size_left,
-             1.0f,
              v_descale},
             hw_info,
             num_kv_splits};
+        reduce_arguments.kernel.lse = lse;
+        reduce_arguments.kernel.lse_head_stride = lse_head_stride;
+        reduce_arguments.kernel.scale_v_ptr = descale_ptrs.v;
+        split_arguments.kernel.scale_q_ptr = descale_ptrs.q;
+        split_arguments.kernel.scale_k_ptr = descale_ptrs.k;
+        split_arguments.kernel.scale_v_ptr = descale_ptrs.v;
 
         typename SplitKernel::Params split_params = SplitKernel::to_underlying_arguments(split_arguments, nullptr);
         typename ReduceKernel::Params reduce_params = ReduceKernel::to_underlying_arguments(reduce_arguments, nullptr);
@@ -362,8 +447,12 @@ struct Xe3FmhaConfig {
     size_t workspace_size = FMHAKernel::get_workspace_size(arguments);
     // Zero-init: the split-reduction workspace is otherwise read while partially
     // uninitialized, giving non-deterministic results across launches.
-    at::Tensor workspace = at::zeros({static_cast<long>(workspace_size)}, q_dense.options().dtype(at::kByte));
-    auto* workspace_ptr = workspace_size > 0 ? workspace.data_ptr() : nullptr;
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (workspace_size > 0) {
+      workspace = at::zeros({static_cast<long>(workspace_size)}, q_dense.options().dtype(at::kByte));
+      workspace_ptr = workspace.data_ptr();
+    }
     auto status = FMHAKernel::initialize_workspace(arguments, workspace_ptr);
     TORCH_CHECK(status == cutlass::Status::kSuccess, "flash_attentionXe35: FMHA workspace initialization failed");
 
@@ -405,9 +494,9 @@ void dispatch_xe3_kernel(
     int max_seqlen_q,
     int max_seqlen_kv_cache,
     int page_size,
-    const float* q_descale,
-    const float* k_descale,
-    const float* v_descale,
+    float q_descale,
+    float k_descale,
+    float v_descale,
     float softmax_scale,
     bool is_causal,
     bool is_local,
@@ -415,7 +504,9 @@ void dispatch_xe3_kernel(
     int window_size_right,
     const cutlass::bfloat16_t* sm_sink,
     bool use_sink,
-    int num_kv_splits = 1) {
+    int num_kv_splits = 1,
+    float* lse = nullptr,
+    Xe35DescalePtrs descale_ptrs = {}) {
   const int gqa_group = num_heads_kv > 0 ? num_heads_q / num_heads_kv : 1;
   const int total_rows = gqa_group * max_seqlen_q;
 
@@ -445,7 +536,9 @@ void dispatch_xe3_kernel(
       window_size_left,                                                                                            \
       window_size_right,                                                                                           \
       SINKPTR,                                                                                                     \
-      num_kv_splits)
+      num_kv_splits,                                                                                               \
+      lse,                                                                                                         \
+      descale_ptrs)
 
 #define XE35_RUN(CAUSAL, LOCAL, STAGES, GQA, QK, PV, OUT, SGL)                     \
   do {                                                                             \
@@ -460,22 +553,62 @@ void dispatch_xe3_kernel(
     }                                                                              \
   } while (false)
 
+/* Decode variant: FP8 tiles are half the size of BF16, so double the pipeline
+   stages to keep the same number of bytes in flight and saturate memory BW.
+   FP8 preloads V into registers (no SLM for V), so total SLM usage is unchanged. */
+#define XE35_RUN_DECODE(CAUSAL, LOCAL, STAGES, GQA, QK, PV, OUT, SGL)                \
+  do {                                                                               \
+    if constexpr (std::is_same_v<Element, cutlass::bfloat16_t>) {                    \
+      if (use_sink)                                                                  \
+        XE35_INVOKE(CAUSAL, LOCAL, true, STAGES, GQA, QK, PV, OUT, SGL, sm_sink);    \
+      else                                                                           \
+        XE35_INVOKE(CAUSAL, LOCAL, false, STAGES, GQA, QK, PV, OUT, SGL, nullptr);   \
+    } else {                                                                         \
+      TORCH_CHECK(!use_sink, "flash_attentionXe35: FP8 does not support sinks");     \
+      XE35_INVOKE(CAUSAL, LOCAL, false, STAGES * 2, GQA, QK, PV, OUT, SGL, nullptr); \
+    }                                                                                \
+  } while (false)
+
   if constexpr (HeadDim == 256) {
     if constexpr (UseDecode) {
+      // 64-row Q tile (8 rows per SG) avoids the 128-row tile's register spill (BF16 ~9KB, FP8 ~1.5-3KB/thread).
+      // Split-KV decode only processes Q tile 0, so packed rows must fit in the tile.
+      if (total_rows <= 64) {
+        using ShapeQK = Shape<_64, _64, _64>;
+        using ShapePV = Shape<_64, _64, _64>;
+        using ShapeOut = Shape<_64, _256>;
+        using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+        if (is_local)
+          XE35_RUN_DECODE(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        else if (is_causal)
+          XE35_RUN_DECODE(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        else
+          XE35_RUN_DECODE(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        return;
+      }
       using ShapeQK = Shape<_128, _64, _64>;
       using ShapePV = Shape<_128, _64, _64>;
       using ShapeOut = Shape<_128, _256>;
       using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
       if (is_local)
-        XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        XE35_RUN_DECODE(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       else if (is_causal)
-        XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        XE35_RUN_DECODE(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       else
-        XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        XE35_RUN_DECODE(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       return;
     }
 
     if constexpr (std::is_same_v<Element, cutlass::bfloat16_t>) {
+      // Short causal prefill: 64-row Q tile halves the heaviest (last) causal tile; 8-11% faster here.
+      if (is_causal && !is_local && max_seqlen_q <= 1024) {
+        using ShapeQK = Shape<_64, _64, _64>;
+        using ShapePV = Shape<_64, _64, _64>;
+        using ShapeOut = Shape<_64, _256>;
+        using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+        XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        return;
+      }
       using ShapeQK = Shape<_128, _64, _64>;
       using ShapePV = Shape<_128, _32, _64>;
       using ShapeOut = Shape<_128, _256>;
@@ -504,7 +637,7 @@ void dispatch_xe3_kernel(
       const int num_xe_cores = 32;
       const int num_q_tiles_128 = (max_seqlen_q + 127) / 128;
       const int total_wgs = num_q_tiles_128 * num_heads_q * batch;
-      const bool use_small = (total_wgs < 2 * num_xe_cores) && (max_seqlen_q <= 1024);
+      const bool use_small = (total_wgs <= 2 * num_xe_cores) && (max_seqlen_q <= 1024);
 
       if (is_local) {
         if (use_small)
@@ -527,17 +660,21 @@ void dispatch_xe3_kernel(
   }
 
   if constexpr (HeadDim == 128 || ((HeadDim == 72 || HeadDim == 96) && !Paged)) {
+    // Short causal prefill with <= 128 workgroups at 128-row tiles: a 64-row tile halves the heaviest
+    // causal tile (q1024 16Q: bf16 32.3 -> 29.4us, fp8 28.4 -> 24.8us); more workgroups make it slower.
+    [[maybe_unused]] const bool short_causal_prefill = Paged && is_causal && !is_local && max_seqlen_q <= 1024 &&
+                                                       ((max_seqlen_q + 127) / 128) * num_heads_q * batch <= 128;
     if constexpr (UseDecode) {
       using ShapeQK = Shape<_128, _64, _64>;
       using ShapePV = Shape<_128, _64, _64>;
       using ShapeOut = Shape<_128, _128>;
       using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
       if (is_local)
-        XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        XE35_RUN_DECODE(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       else if (is_causal)
-        XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        XE35_RUN_DECODE(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       else
-        XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        XE35_RUN_DECODE(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       return;
     }
 
@@ -546,12 +683,35 @@ void dispatch_xe3_kernel(
       using ShapePV = Shape<_128, _64, _64>;
       using ShapeOut = Shape<_128, _128>;
       using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+
+      using ShapeQK_Large = Shape<_256, _64, _64>;
+      using ShapePV_Large = Shape<_256, _64, _64>;
+      using ShapeOut_Large = Shape<_256, _128>;
+      using SubgroupLayoutQK_Large = Layout<Shape<_16, _1, _1>>;
+
+      if (short_causal_prefill) {
+        using ShapeQK_Short = Shape<_64, _64, _64>;
+        using ShapeOut_Short = Shape<_64, _128>;
+        XE35_RUN(true, false, 2, false, ShapeQK_Short, ShapeQK_Short, ShapeOut_Short, SubgroupLayoutQK);
+        return;
+      }
+      const bool use_large = (max_seqlen_q >= 2048);
+
       if (is_local) {
-        XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        if (use_large)
+          XE35_RUN(false, true, 2, false, ShapeQK_Large, ShapePV_Large, ShapeOut_Large, SubgroupLayoutQK_Large);
+        else
+          XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       } else if (is_causal) {
-        XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        if (use_large)
+          XE35_RUN(true, false, 2, false, ShapeQK_Large, ShapePV_Large, ShapeOut_Large, SubgroupLayoutQK_Large);
+        else
+          XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       } else {
-        XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        if (use_large)
+          XE35_RUN(false, false, 2, false, ShapeQK_Large, ShapePV_Large, ShapeOut_Large, SubgroupLayoutQK_Large);
+        else
+          XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       }
       return;
     } else {
@@ -568,10 +728,17 @@ void dispatch_xe3_kernel(
       using ShapeOut_Small = Shape<_128, _128>;
       using SubgroupLayoutQK_Small = Layout<Shape<_8, _1, _1>>;
 
+      if (short_causal_prefill) {
+        using ShapeQK_Short = Shape<_64, _64, _128>;
+        using ShapePV_Short = Shape<_64, _32, _64>;
+        using ShapeOut_Short = Shape<_64, _128>;
+        XE35_RUN(true, false, 2, false, ShapeQK_Short, ShapePV_Short, ShapeOut_Short, SubgroupLayoutQK_Small);
+        return;
+      }
       const int num_xe_cores = 32;
       const int num_q_tiles_256 = (max_seqlen_q + 255) / 256;
       const int total_wgs_256 = num_q_tiles_256 * num_heads_q * batch;
-      const bool use_small = (total_wgs_256 < 2 * num_xe_cores) && (max_seqlen_q <= 2048);
+      const bool use_small = (total_wgs_256 <= 4 * num_xe_cores) || (max_seqlen_q <= 1024);
 
       if (is_local) {
         if (use_small)
@@ -612,11 +779,11 @@ void dispatch_xe3_kernel(
       using ShapeOut = Shape<_128, _64>;
       using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
       if (is_local)
-        XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        XE35_RUN_DECODE(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       else if (is_causal)
-        XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        XE35_RUN_DECODE(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       else
-        XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        XE35_RUN_DECODE(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       return;
     }
 
@@ -659,9 +826,9 @@ using Xe35DispatchFn = void(
     int,
     int,
     int,
-    const float*,
-    const float*,
-    const float*,
+    float,
+    float,
+    float,
     float,
     bool,
     bool,
@@ -669,7 +836,9 @@ using Xe35DispatchFn = void(
     int,
     const cutlass::bfloat16_t*,
     bool,
-    int);
+    int,
+    float*,
+    Xe35DescalePtrs);
 #pragma once
 
 #include <ATen/ATen.h>
@@ -689,10 +858,10 @@ using Xe35DispatchFn = void(
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
 #include <cutlass/util/sycl_event_manager.hpp>
 #endif
-#include "kernels/flash_attention_v2/xe35/collective/xe_fmha_fwd_epilogue.hpp"
-#include "kernels/flash_attention_v2/xe35/collective/xe_fmha_fwd_mainloop.hpp"
-#include "kernels/flash_attention_v2/xe35/kernel/xe_fmha_fwd_kernel.hpp"
-#include "kernels/flash_attention_v2/xe35/kernel/xe_tile_scheduler.hpp"
+#include "kernels/flash_attention_v2/xe3/collective/xe_fmha_fwd_epilogue.hpp"
+#include "kernels/flash_attention_v2/xe3/collective/xe_fmha_fwd_mainloop.hpp"
+#include "kernels/flash_attention_v2/xe3/kernel/xe_fmha_fwd_kernel.hpp"
+#include "kernels/flash_attention_v2/xe3/kernel/xe_tile_scheduler.hpp"
 
 #define SYCL_INTEL_TARGET 35
 

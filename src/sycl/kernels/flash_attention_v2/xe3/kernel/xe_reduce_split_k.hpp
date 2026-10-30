@@ -3,7 +3,7 @@
 #include "cute/util/type_traits.hpp"
 #include "cutlass/cutlass.h"
 #include "cutlass/kernel_hardware_info.hpp"
-#include "sycl/kernels/flash_attention_v2/xe35/kernel/xe_tile_scheduler.hpp"
+#include "sycl/kernels/flash_attention_v2/xe3/kernel/xe_tile_scheduler.hpp"
 
 namespace cutlass::reduction::kernel {
 
@@ -37,7 +37,10 @@ class ReduceSplitK {
     StrideO dMax_logits;
     int window_size_left = -1;
     float scale_v = 1.0f;
-    const float* scaleV = nullptr;
+    // Softmax LSE output laid out as [num_heads_q, total_q]; nullptr disables it.
+    float* lse = nullptr;
+    int lse_head_stride = 0;
+    const float* scale_v_ptr = nullptr;  // overrides scale_v when non-null
   };
   using KernelParams = KernelArguments;
 
@@ -98,6 +101,7 @@ class ReduceSplitK {
 
   CUTLASS_DEVICE void operator()(Params const& params, char*) {
     auto& p = params.kernel;
+    const float rt_scale_v = p.scale_v_ptr ? *p.scale_v_ptr : p.scale_v;
     auto splits = params.scheduler.num_kv_splits;
     auto scheduler = TileScheduler{params.scheduler};
     const int batch_dim = is_var_len ? 1 : p.shape.batch;
@@ -161,10 +165,19 @@ class ReduceSplitK {
         global_sum += local_rescale[split] * s;
         local_rescale[split] = s;
       }
-      ElementLSE inv_global_sum =
-          global_sum > 0 ? (ElementLSE(p.scaleV ? p.scaleV[0] : p.scale_v) / global_sum) : ElementLSE(0);
+      ElementLSE inv_global_sum = global_sum > 0 ? (ElementLSE(rt_scale_v) / global_sum) : ElementLSE(0);
       for (int split = 0; split < active_splits; ++split) {
         local_rescale[split] *= inv_global_sum;
+      }
+
+      if (p.lse != nullptr && ThreadIdxX() == 0) {
+        int q_idx = idx_b * seq_len_q + seq_idx;
+        if constexpr (is_var_len) {
+          q_idx = p.shape.seq_len_qo.cumulative_length[idx_b] + seq_idx;
+        }
+        constexpr ElementLSE kLn2 = 0.69314718055994530942f;
+        p.lse[int64_t(head_q) * p.lse_head_stride + q_idx] =
+            global_sum > 0 ? (global_max + sycl::log2(global_sum)) * kLn2 : INFINITY;
       }
 
       for (int value = int(ThreadIdxX()); value < p.shape.head_size_vo; value += SGPerWG::value * intel::sg_size) {

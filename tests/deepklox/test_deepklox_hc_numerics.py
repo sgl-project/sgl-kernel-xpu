@@ -1,5 +1,5 @@
-"""Numerics of the deepklox-only HC ops (hc_silu, hc_gate_mix, hc_combine),
-called through sgl_kernel.
+"""Numerics of the deepklox HC ops (hc_silu, hc_gate_mix, hc_combine) selected
+with set_deepklox_api(True), called through sgl_kernel.
 
 test_deepklox_hc_ops.py checks the API contract; this checks the results
 against torch references on an Xe3P device. The references and tolerances
@@ -12,6 +12,7 @@ import pytest
 import torch
 import utils
 from sgl_kernel import hc_combine, hc_gate_mix, hc_silu, is_xe3_arch
+from sgl_kernel.deepklox_flag import set_deepklox_api, use_deepklox_api
 
 device = utils.get_device()
 
@@ -33,6 +34,14 @@ pytestmark = pytest.mark.skipif(
     not (torch.xpu.is_available() and is_xe3_arch() and _deepklox_installed()),
     reason="needs an Xe3P device and the deepklox package",
 )
+
+@pytest.fixture(autouse=True)
+def _use_deepklox():
+    orig = use_deepklox_api()
+    set_deepklox_api(True)
+    yield
+    set_deepklox_api(orig)
+
 
 # 1 and 17 tokens take the decode configuration, 64 the prefill one; 1284 (not
 # a multiple of 8) and 259 with odd stream counts take the scalar tails.

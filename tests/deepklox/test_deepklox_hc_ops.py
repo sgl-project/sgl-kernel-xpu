@@ -1,5 +1,5 @@
 """Contract tests for the sgl_kernel ops that only deepklox implements today
-(the DeepSeek V4.1 delayed mHC ops and the Qwen3.8 HC ops).
+(the DeepSeek V4.1 delayed mHC ops).
 
 These ops take deepklox's API as their own and always call deepklox. The tests
 check that contract without needing an XPU:
@@ -19,7 +19,6 @@ import sys
 import types
 
 import pytest
-import sgl_kernel.hc as hc_mod
 import sgl_kernel.mhc as mhc_mod
 
 # fused_hc_head and mhc_fused_post_pre have native kernels, so they keep the
@@ -27,9 +26,6 @@ import sgl_kernel.mhc as mhc_mod
 DEEPKLOX_ONLY_OPS = [
     (mhc_mod, "mhc_pre_delayed"),
     (mhc_mod, "mhc_fused_post_pre_delayed"),
-    (hc_mod, "hc_silu"),
-    (hc_mod, "hc_gate_mix"),
-    (hc_mod, "hc_combine"),
 ]
 
 OP_IDS = [name for _, name in DEEPKLOX_ONLY_OPS]

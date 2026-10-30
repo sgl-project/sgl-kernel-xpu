@@ -15,6 +15,7 @@ import pytest
 import sgl_kernel.attention as attention_mod
 import sgl_kernel.flash_attn as flash_attn_mod
 import sgl_kernel.gdn_attn as gdn_mod
+import sgl_kernel.hc as hc_mod
 import sgl_kernel.mamba as mamba_mod
 import sgl_kernel.mhc as mhc_mod
 import sgl_kernel.qsa_mqa as qsa_mqa_mod
@@ -53,6 +54,10 @@ PAIRS = [
         "_causal_conv1d_update_xpu_legacy",
         "_causal_conv1d_update_xpu_deepklox",
     ),
+    (hc_mod, "_hc_silu_legacy", "_hc_silu_deepklox"),
+    (hc_mod, "_hc_gate_mix_legacy", "_hc_gate_mix_deepklox"),
+    (hc_mod, "_hc_combine_legacy", "_hc_combine_deepklox"),
+    (hc_mod, "_hc_combine_norm_legacy", "_hc_combine_norm_deepklox"),
     (qsa_attn_mod, "_qsa_sparse_attention_legacy", "_qsa_sparse_attention_deepklox"),
     (qsa_mqa_mod, "_qsa_mqa_prefill_legacy", "_qsa_mqa_prefill_deepklox"),
     (qsa_mqa_mod, "_qsa_mqa_decode_legacy", "_qsa_mqa_decode_deepklox"),
@@ -165,6 +170,21 @@ def test_mhc_fused_post_pre_deepklox_results(monkeypatch):
     assert result == (residual, post, comb, layer_input)
     with pytest.raises(NotImplementedError, match="n_splits"):
         mhc_mod._mhc_fused_post_pre_deepklox(*args, n_splits=2)
+
+
+@pytest.mark.parametrize(
+    "name", ["hc_silu", "hc_gate_mix", "hc_combine", "hc_combine_norm"]
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_hc_dispatch(monkeypatch, name, enabled):
+    calls = []
+    monkeypatch.setattr(hc_mod, "use_deepklox_api", lambda: enabled)
+    monkeypatch.setattr(hc_mod, f"_{name}_legacy", lambda *a: calls.append("legacy"))
+    monkeypatch.setattr(
+        hc_mod, f"_{name}_deepklox", lambda *a: calls.append("deepklox")
+    )
+    getattr(hc_mod, name)(1, 2)
+    assert calls == ["deepklox" if enabled else "legacy"]
 
 
 if __name__ == "__main__":

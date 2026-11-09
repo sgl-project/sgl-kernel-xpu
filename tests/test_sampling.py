@@ -796,5 +796,142 @@ def test_muse_sampling_deterministic_with_generator(kind):
         assert not torch.equal(first, run(4321))
 
 
+# Edge cases for top_k_renorm_probs with tight tolerances and exact kept sets.
+# The public wrapper upcasts to FP32, so the FP16/BF16 kernels are called
+# through the raw op. The reference keeps every value >= the k-th largest
+# (ties included) and divides in float64.
+
+TOPK_RENORM_DTYPES = [torch.float32, torch.bfloat16, torch.float16]
+# Per-dtype (rtol, atol): one output rounding plus FP32 summation error.
+TOPK_RENORM_TOL = {
+    torch.float32: (1e-5, 0.0),
+    torch.bfloat16: (8e-3, 0.0),
+    torch.float16: (1e-3, 2.0**-24),  # FP16 subnormal spacing
+}
+
+
+def _topk_renorm_raw_op(probs, top_k):
+    out = torch.empty_like(probs)
+    if isinstance(top_k, torch.Tensor):
+        torch.ops.sgl_kernel.top_k_renorm_probs.default(probs, out, top_k, 0)
+    else:
+        torch.ops.sgl_kernel.top_k_renorm_probs.default(probs, out, None, top_k)
+    return out
+
+
+def _topk_renorm_reference(probs, top_k):
+    x = probs.cpu().double()
+    batch, vocab = x.shape
+    ks = top_k.cpu().tolist() if isinstance(top_k, torch.Tensor) else [top_k] * batch
+    out = torch.zeros_like(x)
+    for row, k in enumerate(ks):
+        k = min(k, vocab)
+        pivot = torch.topk(x[row], k).values[-1]
+        kept = torch.where(x[row] >= pivot, x[row], 0.0)
+        total = kept.sum()
+        if total > 0:
+            out[row] = kept / total
+    return out.to(probs.dtype)
+
+
+def _skewed_probs(batch, vocab, dtype, seed=0):
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    raw = torch.exp(torch.randn(batch, vocab, generator=generator) * 3)
+    return (raw / raw.sum(-1, keepdim=True)).to(dtype).to(device)
+
+
+def _check_topk_renorm(probs, top_k, out=None):
+    snapshot = probs.clone()
+    if out is None:
+        out = _topk_renorm_raw_op(probs, top_k)
+    assert torch.equal(probs, snapshot), "operator mutated its input"
+    expected = _topk_renorm_reference(probs, top_k)
+    out = out.cpu()
+    assert not torch.isnan(out).any()
+    assert torch.equal(out != 0, expected != 0), "kept-token set differs"
+    rtol, atol = TOPK_RENORM_TOL[probs.dtype]
+    torch.testing.assert_close(out, expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", TOPK_RENORM_DTYPES)
+@pytest.mark.parametrize("vocab", [1, 3, 111, 1023, 1025, 4097, 202048])
+@pytest.mark.parametrize("k_case", ["one", "ten", "vocab", "over_vocab"])
+def test_top_k_renorm_probs_scalar_k_shapes(dtype, vocab, k_case):
+    k = dict(one=1, ten=10, vocab=vocab, over_vocab=vocab + 7)[k_case]
+    _check_topk_renorm(_skewed_probs(3, vocab, dtype, seed=vocab), k)
+
+
+@pytest.mark.parametrize("dtype", TOPK_RENORM_DTYPES)
+def test_top_k_renorm_probs_per_row_k(dtype):
+    vocab = 202048
+    probs = _skewed_probs(8, vocab, dtype, seed=1)
+    top_k = torch.tensor(
+        [1, 2, 37, 10000, vocab - 1, vocab, vocab + 100, 50],
+        dtype=torch.int64,
+        device=device,
+    )
+    _check_topk_renorm(probs, top_k)
+
+
+def test_top_k_renorm_probs_public_wrapper_fp32():
+    probs = _skewed_probs(8, 202048, torch.float32, seed=2)
+    _check_topk_renorm(probs, 50, out=sgl_kernel.top_k_renorm_prob(probs, 50))
+    top_k = torch.tensor([1, 10, 50, 100, 500, 1000, 5000, 10000], device=device)
+    _check_topk_renorm(probs, top_k, out=sgl_kernel.top_k_renorm_prob(probs, top_k))
+
+
+@pytest.mark.parametrize("dtype", TOPK_RENORM_DTYPES)
+def test_top_k_renorm_probs_ties_at_pivot_are_kept(dtype):
+    # Constant row: every entry ties with the pivot, so all are kept.
+    constant = torch.full((2, 4097), 1.0 / 4097, dtype=dtype, device=device)
+    _check_topk_renorm(constant, 5)
+    # Few distinct levels: the k-th value falls inside a run of ties.
+    generator = torch.Generator(device="cpu").manual_seed(3)
+    levels = torch.randint(1, 5, (4, 30000), generator=generator).to(dtype)
+    _check_topk_renorm((levels / 30000).to(dtype).to(device), 1000)
+
+
+@pytest.mark.parametrize("dtype", TOPK_RENORM_DTYPES)
+def test_top_k_renorm_probs_fewer_nonzeros_than_k(dtype):
+    probs = torch.zeros(2, 1025, dtype=dtype)
+    probs[0, [3, 500, 1024]] = torch.tensor([0.5, 0.25, 0.125], dtype=dtype)
+    probs[1, 7] = 0.75
+    _check_topk_renorm(probs.to(device), 10)
+
+
+@pytest.mark.parametrize("dtype", TOPK_RENORM_DTYPES)
+def test_top_k_renorm_probs_all_zero_row(dtype):
+    probs = _skewed_probs(3, 4097, dtype, seed=4)
+    probs[1] = 0
+    out = _topk_renorm_raw_op(probs, 20)
+    assert torch.equal(out[1].cpu(), torch.zeros(4097, dtype=dtype))
+    _check_topk_renorm(probs, 20, out=out)
+
+
+@pytest.mark.parametrize("dtype", TOPK_RENORM_DTYPES)
+def test_top_k_renorm_probs_rows_independent_of_batch_position(dtype):
+    probs = _skewed_probs(8, 202048, dtype, seed=5)
+    batched = _topk_renorm_raw_op(probs, 10000)
+    for row in (0, 3, 7):
+        alone = _topk_renorm_raw_op(probs[row : row + 1].contiguous(), 10000)
+        assert torch.equal(batched[row], alone[0]), f"row {row} differs"
+
+
+@pytest.mark.parametrize("dtype", TOPK_RENORM_DTYPES)
+@pytest.mark.parametrize("vocab", [1025, 202048])
+@pytest.mark.parametrize("per_row", [False, True], ids=["scalar_k", "per_row_k"])
+def test_top_k_renorm_probs_bitwise_repeatability(dtype, vocab, per_row):
+    probs = _skewed_probs(8, vocab, dtype, seed=6)
+    top_k = (
+        torch.tensor([1, 10, 50, 100, 500, 1000, vocab // 2, vocab], device=device)
+        if per_row
+        else min(10000, vocab // 2)
+    )
+    baseline = _topk_renorm_raw_op(probs, top_k)
+    for call in range(20):
+        result = _topk_renorm_raw_op(probs, top_k)
+        assert torch.equal(result, baseline), f"call {call} differed"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

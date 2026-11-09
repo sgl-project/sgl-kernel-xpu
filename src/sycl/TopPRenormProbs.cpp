@@ -58,15 +58,13 @@ struct TopPRenormProbsRadixCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
 
   sycl::local_accessor<float, 1> sg_hist_;
   sycl::local_accessor<uint32_t, 1> prefix_;
-  // Mass above the bucket being refined, excluding and including that bucket.
+  // Mass above the bucket being refined (excluding that bucket).
   sycl::local_accessor<float, 1> mass_excl_;
-  sycl::local_accessor<float, 1> mass_incl_;
 
   void sycl_ker_config_convention(sycl::handler& cgh) {
     sg_hist_ = sycl::local_accessor<float, 1>(sycl::range<1>(kHistElems), cgh);
     prefix_ = sycl::local_accessor<uint32_t, 1>(sycl::range<1>(1), cgh);
     mass_excl_ = sycl::local_accessor<float, 1>(sycl::range<1>(1), cgh);
-    mass_incl_ = sycl::local_accessor<float, 1>(sycl::range<1>(1), cgh);
   }
 
   TopPRenormProbsRadixCTA(
@@ -114,7 +112,7 @@ struct TopPRenormProbsRadixCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
       }
 
       const float row_sum = sycl::reduce_over_group(grp, thread_sum, sycl::plus<float>());
-      const float normalizer = (row_sum <= 1e-8f) ? 1.0f : sycl::native::recip(row_sum);
+      const float normalizer = (row_sum <= 1e-8f) ? 1.0f : 1.0f / row_sum;
       write_scaled(
           tid,
           row_offset,
@@ -132,7 +130,6 @@ struct TopPRenormProbsRadixCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
     if (tid == 0) {
       prefix_[0] = 0u;
       mass_excl_[0] = 0.0f;
-      mass_incl_[0] = 1.0f;
     }
     item.barrier(sycl::access::fence_space::local_space);
 
@@ -181,14 +178,19 @@ struct TopPRenormProbsRadixCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
         }
         prefix_[0] = cur_prefix | (chosen << shift);
         mass_excl_[0] = mass_above + (suffix - sg_hist_[chosen]);
-        mass_incl_[0] = mass_above + suffix;
       }
       item.barrier(sycl::access::fence_space::local_space);
     }
 
     const float pivot = top_p_from_ordered(prefix_[0]);
-    const float nucleus = mass_incl_[0];
-    const float normalizer = sycl::native::recip((nucleus > 1e-8f) ? nucleus : 1e-8f);
+    // The histogram masses only steer the pivot search. They are built from
+    // serial FP32 atomics into a few bins: when many tokens share one bucket
+    // (e.g. a flat row, all 202048 tokens in one bin) that sum drifts by ~1e-4
+    // relative. Recompute the nucleus mass over the exact kept set
+    // (val >= pivot) with per-thread partials and a work-group tree reduction,
+    // so the output matches probs / sum(kept probs) to FP32 rounding.
+    const float nucleus = nucleus_mass(grp, tid, row_offset, vocab_u32, num_vec_elems, vec_tail_start, pivot);
+    const float normalizer = 1.0f / ((nucleus > 1e-8f) ? nucleus : 1e-8f);
 
     write_scaled(tid, row_offset, vocab_u32, num_vec_elems, vec_tail_start, pivot, normalizer);
   }
@@ -196,6 +198,33 @@ struct TopPRenormProbsRadixCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
   inline void load_vec(sycl::vec<float, kVecSize>& v, size_t row_offset, uint32_t i) const {
     const sycl::vec<float, kVecSize>* q = (const sycl::vec<float, kVecSize>*)(&(probs[row_offset + i * kVecSize]));
     v = *q;
+  }
+
+  inline float nucleus_mass(
+      sycl::group<1> grp,
+      uint32_t tid,
+      size_t row_offset,
+      uint32_t vocab_u32,
+      uint32_t num_vec_elems,
+      uint32_t vec_tail_start,
+      float pivot) const {
+    float thread_sum = 0.0f;
+#pragma unroll 2
+    for (uint32_t i = tid; i < num_vec_elems; i += kWgSize) {
+      sycl::vec<float, kVecSize> v;
+      load_vec(v, row_offset, i);
+      float vec_sum = 0.0f;
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j) {
+        vec_sum += (v[j] >= pivot) ? v[j] : 0.0f;
+      }
+      thread_sum += vec_sum;
+    }
+    for (uint32_t col = vec_tail_start + tid; col < vocab_u32; col += kWgSize) {
+      const float val = probs[row_offset + col];
+      thread_sum += (val >= pivot) ? val : 0.0f;
+    }
+    return sycl::reduce_over_group(grp, thread_sum, sycl::plus<float>());
   }
 
   template <bool kBallot>

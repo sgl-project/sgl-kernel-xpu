@@ -57,6 +57,7 @@ export USE_DEEPKLOX=1
 | mHC | `mhc_pre`, `mhc_post`, `fused_hc_head`, `mhc_fused_post_pre` |
 | GDN | `gated_delta_rule`, `gated_delta_rule_verify` (linear draft chains), `causal_conv1d_fn_xpu`, `causal_conv1d_update_xpu` |
 | QSA | `qsa_sparse_attention`, `qsa_mqa_prefill`, `qsa_mqa_decode` |
+| Indexer | `fp4_paged_mqa_logits`, `fp8_paged_mqa_logits` |
 | MoE GEMM | `fused_experts` (FP8 block and MXFP4 on Xe3, no bias) |
 
 ### Weight prepack
@@ -69,6 +70,14 @@ With the flag on, MoE and conv1d read their weights in deepklox's layout. The ca
 Packing a weight twice gives wrong results.
 
 The native QSA kernels are built for BMG only, so on CRI the QSA ops run only on deepklox.
+
+The FP4 indexer uses deepklox's `fp8_fp4_paged_mqa_logits` entry point,
+preserving packed query/scales layouts and returning FP32 logits. The FP8
+indexer uses `fp8_paged_mqa_logits`; non-paged `fp8_mqa_logits` is unchanged.
+Both paged APIs retain their existing parameter names and defaults. Their
+DeepKloX paths ignore `schedule_metadata` and use `clean_logits=False`;
+the public `clean_logits` argument is retained for compatibility.
+With the flag off, the existing native kernels and their arguments are unchanged.
 
 ## Tests
 

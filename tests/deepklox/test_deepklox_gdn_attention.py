@@ -131,7 +131,9 @@ def _run(inputs, nk, nv, reorder_input, dim_major_conv, use_deepklox):
     return out, z, ssm_state, conv_state.contiguous()
 
 
-@pytest.mark.parametrize("dim_major_conv", [False, True], ids=["conv_contig", "conv_dim_major"])
+@pytest.mark.parametrize(
+    "dim_major_conv", [False, True], ids=["conv_contig", "conv_dim_major"]
+)
 @pytest.mark.parametrize("reorder_input", [False, True], ids=["interleaved", "flat"])
 @pytest.mark.parametrize("has_init_mode", ["all", "mixed"])
 @pytest.mark.parametrize(

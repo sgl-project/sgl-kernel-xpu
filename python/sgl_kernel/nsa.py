@@ -1,6 +1,8 @@
 from typing import Optional, Tuple
 
 import torch
+from sgl_kernel.deepklox_flag import use_deepklox_api
+from sgl_kernel.deepklox_utils import import_deepklox
 
 _VALID_FP8_DTYPES = (torch.uint8, torch.float8_e4m3fn)
 
@@ -142,6 +144,37 @@ def fp8_mqa_logits(
     return _fp8_mqa_logits_impl(q_fp8, k_fp8, k_scale, weights, ks, ke)
 
 
+def _zero_invalid_logits(
+    logits: torch.Tensor, seq_lens: torch.Tensor, next_n: int
+) -> torch.Tensor:
+    """Zero positions without a valid logit, in place.
+
+    The native kernels zero-initialize their outputs, so invalid positions
+    are 0. DeepKloX leaves them unspecified (its clean_logits=True writes
+    -inf, not 0). Row i*next_n+j is causally limited to positions
+    < seq_len[i] - next_n + j + 1.
+    """
+    if next_n == 1:
+        limits = seq_lens
+    else:
+        steps = torch.arange(
+            1, next_n + 1, device=seq_lens.device, dtype=seq_lens.dtype
+        )
+        limits = (seq_lens.unsqueeze(1) - next_n + steps).flatten()
+    positions = torch.arange(logits.shape[-1], device=logits.device)
+    return logits.masked_fill_(positions.unsqueeze(0) >= limits.unsqueeze(1), 0)
+
+
+def _native_fp8_paged_mqa_logits_available() -> bool:
+    """Whether this build registered the native fp8_paged_mqa_logits kernel.
+
+    The native kernel is Xe2-only (guarded by SYCL_INTEL_TARGET == 20 in
+    torch_extension_sycl.cc); Xe3P (cri) builds never register it, so
+    DeepKloX is the only backend there.
+    """
+    return hasattr(torch.ops.sgl_kernel, "fp8_paged_mqa_logits")
+
+
 def fp8_paged_mqa_logits(
     q_fp8: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -164,10 +197,43 @@ def fp8_paged_mqa_logits(
         max_seq_len: maximum sequence length
         clean_logits: unused on XPU (output is always zero-initialized), kept for API compatibility
 
+    Dispatch: DeepKloX when USE_DEEPKLOX is enabled, and always on builds
+    without the native kernel (Xe3P/cri), where the flag is ignored.
+
     Returns:
         logits: (B, max_seq_len) float32
     """
     _check_fp8_dtype(q_fp8, "q_fp8")
+    if use_deepklox_api() or not _native_fp8_paged_mqa_logits_available():
+        if q_fp8.ndim == 3:
+            q_fp8 = q_fp8.unsqueeze(1)
+        elif q_fp8.ndim != 4:
+            raise ValueError(
+                "q_fp8 must have shape [batch, heads, dim] or [batch, 1, heads, dim]"
+            )
+        if seq_lens.ndim == 2 and seq_lens.shape[1] == 1:
+            seq_lens = seq_lens.squeeze(-1)
+        if seq_lens.ndim != 1:
+            raise ValueError("seq_lens must have shape [batch] or [batch, 1]")
+        seq_lens = seq_lens.to(dtype=torch.int32)
+        if q_fp8.dtype != torch.float8_e4m3fn:
+            # fp8 e4m3 payload stored as uint8; DeepKloX requires the real
+            # dtype. A dtype view is a bit-exact, zero-copy reinterpretation.
+            q_fp8 = q_fp8.view(torch.float8_e4m3fn)
+        # The unified entry point; deepklox.fp8_paged_mqa_logits is a legacy
+        # wrapper that forces clean_logits=True (-inf fill).
+        logits = import_deepklox().fp8_fp4_paged_mqa_logits(
+            (q_fp8, None),
+            kv_cache,
+            weights.to(dtype=torch.float32),
+            seq_lens,
+            block_tables.to(dtype=torch.int32),
+            None,
+            max_seq_len,
+            clean_logits=False,
+            logits_dtype=torch.float32,
+        )
+        return _zero_invalid_logits(logits, seq_lens, q_fp8.shape[1])
     # The SYCL kernel expects q_fp8 to be 4D (B, 1, H, D). Add the next_n=1 dimension
     # if a 3D tensor (B, H, D) is passed (e.g. from _get_topk_paged in decode mode).
     if q_fp8.dim() == 3:
@@ -195,8 +261,50 @@ def fp4_paged_mqa_logits(
     max_seq_len: int,
     clean_logits: bool = False,
 ) -> torch.Tensor:
-    """FP4 E2M1/UE8M0 paged MQA logits on XPU."""
+    """FP4 E2M1/UE8M0 paged MQA logits on XPU.
 
+    Uses DeepKloX when USE_DEEPKLOX is enabled, otherwise the native kernel.
+    Both paths match the native kernel's semantics: positions >= seq_len are
+    zero and `q_fp4` may be 3D (next_n=1) or 4D, with uint8 or int8 payload.
+    """
+
+    if use_deepklox_api():
+        if seq_lens.ndim == 2 and seq_lens.shape[1] == 1:
+            seq_lens = seq_lens.squeeze(-1)
+        if seq_lens.ndim != 1:
+            raise ValueError("seq_lens must have shape [batch] or [batch, 1]")
+        seq_lens = seq_lens.to(dtype=torch.int32)
+        deepklox = import_deepklox()
+        q_packed, q_scale = q_fp4
+        if q_packed.dtype == torch.int8:
+            # Packed MXFP4 payload bytes; DeepKloX requires uint8. A dtype
+            # view is a bit-exact, zero-copy reinterpretation.
+            q_packed = q_packed.view(torch.uint8)
+        if q_packed.ndim == 3:
+            # DeepKloX requires an explicit next_n dim:
+            # [batch, next_n, heads, dim/2] (+ matching scales).
+            q_packed = q_packed.unsqueeze(1)
+            q_scale = q_scale.unsqueeze(1)
+        elif q_packed.ndim != 4:
+            raise ValueError(
+                "q_fp4 payload must have shape [batch, heads, dim/2] or "
+                "[batch, next_n, heads, dim/2]"
+            )
+        logits = deepklox.fp8_fp4_paged_mqa_logits(
+            (q_packed, q_scale),
+            kv_cache,
+            weights.to(dtype=torch.float32),
+            seq_lens,
+            block_tables.to(dtype=torch.int32),
+            None,
+            max_seq_len,
+            clean_logits=False,
+            logits_dtype=torch.float32,
+        )
+        # The native kernel zero-initializes its output, so positions >=
+        # seq_len are 0. DeepKloX leaves them unspecified (clean_logits=True
+        # would write -inf, not 0), so zero them here.
+        return _zero_invalid_logits(logits, seq_lens, q_packed.shape[1])
     q_fp4, q_scale = q_fp4
     return torch.ops.sgl_kernel.fp4_paged_mqa_logits.default(
         q_fp4,

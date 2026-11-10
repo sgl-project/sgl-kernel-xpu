@@ -39,8 +39,8 @@ ONEAPI_SETVARS=${ONEAPI_SETVARS:-/opt/intel/oneapi/setvars.sh}
 CLEAN=${CLEAN:-1}
 PIP_TOOL=${PIP_TOOL:-auto}
 # The groups behind sgl-kernel-xpu's deepklox paths: FA (mha_*), sparse MLA,
-# mHC, GDN (gdn + causal_conv1d), QSA, HC and the MoE grouped GEMM.
-DEEPKLOX_KERNELS=${DEEPKLOX_KERNELS:-"mha_prefill,mha_decode,sparse_mla_prefill,sparse_mla_decode,mhc,gdn,causal_conv1d,qsa,hc,moe_gemm"}
+# mHC, GDN (gdn + causal_conv1d), QSA, HC, MQA logits and the MoE grouped GEMM.
+DEEPKLOX_KERNELS=${DEEPKLOX_KERNELS:-"mha_prefill,mha_decode,sparse_mla_prefill,sparse_mla_decode,mhc,gdn,causal_conv1d,qsa,hc,moe_gemm,mqa_logits"}
 
 log() { echo "[install_deepklox] $*"; }
 die() {
@@ -183,6 +183,7 @@ ops = {
     "qsa": "qsa_sparse_paged_attention",
     "hc": "hc_silu",
     "moe_gemm": "moe_gemm",
+    "mqa_logits": "fp8_fp4_paged_mqa_logits",
 }
 missing = [f"{group} ({op})" for group, op in ops.items() if not hasattr(_C, op)]
 assert not missing, f"kernel groups not built: {', '.join(missing)}"

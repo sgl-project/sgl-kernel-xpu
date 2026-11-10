@@ -7,7 +7,15 @@ import os
 # no real use case for enabling deepklox for one kernel family but not
 # another, and three near-identical flags was just noise.
 DEEPKLOX_API_ENV_VAR = "USE_DEEPKLOX"
+DEEPKLOX_FA_DISABLE_ENV_VAR = "DEEPKLOX_FA_DISABLE"
 _use_deepklox_api = os.environ.get(DEEPKLOX_API_ENV_VAR, "0") not in (
+    "0",
+    "",
+    "false",
+    "False",
+)
+
+_disable_deepklox_fa = os.environ.get(DEEPKLOX_FA_DISABLE_ENV_VAR, "0") not in (
     "0",
     "",
     "false",
@@ -32,3 +40,7 @@ def set_deepklox_api(enabled: bool) -> None:
     """
     global _use_deepklox_api
     _use_deepklox_api = enabled
+
+
+def disable_deepklox_fa() -> bool:
+    return _disable_deepklox_fa

@@ -2,7 +2,11 @@ from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
-from sgl_kernel.deepklox_flag import DEEPKLOX_API_ENV_VAR, use_deepklox_api
+from sgl_kernel.deepklox_flag import (
+    DEEPKLOX_API_ENV_VAR,
+    disable_deepklox_fa,
+    use_deepklox_api,
+)
 from sgl_kernel.utils import is_xe3_arch, quantize_per_tensor_fp8
 
 
@@ -981,7 +985,7 @@ def flash_attn_varlen_func(*args, **kwargs):
     `(out, softmax_lse)` with `return_softmax_lse=True`."""
     impl = (
         _flash_attn_varlen_func_deepklox
-        if use_deepklox_api()
+        if use_deepklox_api() and not disable_deepklox_fa()
         else _flash_attn_varlen_func_legacy
     )
     return impl(*args, **kwargs)
@@ -993,7 +997,7 @@ def flash_attn_with_kvcache(*args, **kwargs):
     both paths; see `flash_attn_varlen_func`."""
     impl = (
         _flash_attn_with_kvcache_deepklox
-        if use_deepklox_api()
+        if use_deepklox_api() and not disable_deepklox_fa()
         else _flash_attn_with_kvcache_legacy
     )
     return impl(*args, **kwargs)

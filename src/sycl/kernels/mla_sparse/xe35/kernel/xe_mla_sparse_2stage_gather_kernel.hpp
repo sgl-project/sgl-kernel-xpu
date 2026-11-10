@@ -320,8 +320,14 @@ struct DecodeFp8PagedSource {
       int token_idx,
       cutlass::FastDivmod const& active_page_block_divmod,
       int active_stride_kv_block) {
-    int block_idx, rel_idx;
-    active_page_block_divmod(block_idx, rel_idx, token_idx);
+    // FastDivmod's 64-bit multiply folds to llvm.umulh, which llvm-spirv rejects; mul_hi maps to OpUMulHi.
+    const int divisor = active_page_block_divmod.divisor;
+    const int block_idx =
+        divisor != 1 ? static_cast<int>(
+                           sycl::mul_hi(static_cast<uint32_t>(token_idx), active_page_block_divmod.multiplier) >>
+                           active_page_block_divmod.shift_right)
+                     : token_idx;
+    const int rel_idx = token_idx - block_idx * divisor;
     const uint8_t* block = active_kv + block_idx * active_stride_kv_block;
     const uint8_t* record = block + rel_idx * Layout::TOKEN_STRIDE_BYTES;
 

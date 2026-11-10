@@ -93,11 +93,35 @@ class FMHAFwdEpilogue {
       decltype(make_subgroup_tensor<ElementA>(make_layout(select<1, 0>(SGTileShapeO{}), Stride<E<1>, E<0>>{})));
   using ReduceFragARow = decltype(reduce<1>(ReduceFragA{}, sycl::plus<void>{}));
 
-  static auto default_tiled_copy_O_helper() {
+  static auto make_default_tiled_copy_O_base() {
     if constexpr (ReduceK{} == _1{})
-      return make_block_2d_copy_D(TiledMMAPV{}, TensorO2D{});
+      return make_block_2d_copy_D<XeStoreCachePolicy::kWT_WB_WB>(TiledMMAPV{}, TensorO2D{});
     else
-      return make_block_2d_copy_D_subtiled(TiledMMAPV{}, ReduceFragA{}.tv_layout(), ReduceSGLayout{}, TensorO2D{});
+      return make_block_2d_copy_D_subtiled<XeStoreCachePolicy::kWT_WB_WB>(
+          TiledMMAPV{}, ReduceFragA{}.tv_layout(), ReduceSGLayout{}, TensorO2D{});
+  }
+
+  static auto default_tiled_copy_O_helper() {
+    auto default_copy = make_default_tiled_copy_O_base();
+    using DefaultStoreOp = typename decltype(default_copy)::CopyOp;
+    if constexpr (sizeof_bits_v<ElementO> == 16 && DefaultStoreOp::AtomWidth <= 16) {
+      static_assert(DefaultStoreOp::CopyBits == 16 && DefaultStoreOp::AtomWidth % 2 == 0);
+      using D32StoreOp =
+          XE_STORE_2D<32, DefaultStoreOp::AtomHeight, DefaultStoreOp::AtomWidth, DefaultStoreOp::StoreCachePolicy>;
+      if constexpr (ReduceK{} == _1{}) {
+        return make_block_2d_copy_CD(D32StoreOp{}, TiledMMAPV{}, TensorO2D{});
+      } else {
+        return make_block_2d_copy_CD_subtiled<ElementO>(
+                   D32StoreOp{},
+                   TiledMMAPV{},
+                   atuple_coshape(ReduceFragA{}.tv_layout()),
+                   ReduceSGLayout{},
+                   TensorO2D{}.stride())
+            .with(TensorO2D{});
+      }
+    } else {
+      return default_copy;
+    }
   }
 
   using DefaultTiledCopyO = decltype(default_tiled_copy_O_helper());
@@ -194,6 +218,9 @@ class FMHAFwdEpilogue {
     /* Complete softmax, dividing out sums. */
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA_sum.size(); i++) {
+      if (rA_sum(i) == ElementA(0)) {
+        continue;
+      }
       if constexpr (CollectiveMainloop::PerTensorScale)
         rA_sum(i) = ElementA(v_scale) / rA_sum(i);
       else
@@ -211,15 +238,14 @@ class FMHAFwdEpilogue {
     auto tOrO = thr_copy_o.partition_sg_fragment_S(gO);
     auto tOgO = thr_copy_o.partition_D(gO);
 
-    /* Fused rescale + reorder*/
+    /* Rescale + reorder*/
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA.size(); i++) {
-      ElementA scaled = rA(i) * broadcast<0>(rA_sum, rA, i);
-      // Fully-masked rows (no valid key, e.g. sliding-window or q>kv causal)
-      // yield 0/0 = NaN; emit 0 for them to match flash-attention semantics.
-      tOrO(i) = static_cast<ElementO>(scaled == scaled ? scaled : ElementA(0));
+      rA(i) *= broadcast<0>(rA_sum, rA, i);
     }
-    copy(copy_o, tOrO, tOgO);
+    cute::reorder(rA, tOrO);
+    auto prepared_o = prepare_payloads(copy_o, tOgO);
+    copy(copy_o, prepared_o, tOrO);
   }
 
   template <typename QVCoord, typename FragSPRow, typename TensorLSE2D>
@@ -294,9 +320,11 @@ class FMHAFwdEpilogue {
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA.size(); ++i) {
       ElementA value = rA(i);
-      tOrO(i) = static_cast<ElementO>(value == value ? value : ElementA(0));
+      rA(i) = value == value ? value : ElementA(0);
     }
-    copy(copy_o, tOrO, tOgO);
+    cute::reorder(rA, tOrO);
+    auto prepared_o = prepare_payloads(copy_o, tOgO);
+    copy(copy_o, prepared_o, tOrO);
   }
 
   // Reduce k-blocks of A and A_sum across WG, if needed.

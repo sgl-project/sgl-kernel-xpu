@@ -60,32 +60,6 @@ namespace cutlass::fmha::collective {
 using namespace cute;
 #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
 CUTE_DEVICE
-void cvt_f32x2_to_bf16x2_bias(float const& src0, float const& src1, cute::intel::uint2& tmp) {
-  asm("{\n"
-      ".decl IN_UD0 v_type=G type=UD num_elts=16 alias=<%1,0>\n"
-      ".decl IN_UD1 v_type=G type=UD num_elts=16 alias=<%2,0>\n"
-      ".decl TMP_UD v_type=G type=UD num_elts=32 alias=<%0,0>\n"
-      "add (M1_NM, 16) TMP_UD(0,0)<1> IN_UD0(0,0)<1;1,0> 0x8000:uw\n"
-      "add (M1_NM, 16) TMP_UD(1,0)<1> IN_UD1(0,0)<1;1,0> 0x8000:uw\n"
-      "}\n"
-      : "=rw"(tmp)
-      : "rw"(src0), "rw"(src1));
-}
-
-CUTE_DEVICE
-void cvt_f32x2_to_bf16x2_pack(cute::intel::uint2 const& tmp, cute::intel::ushort2& dst) {
-  asm("{\n"
-      ".decl TMP_UD v_type=G type=UD num_elts=32 alias=<%1,0>\n"
-      ".decl TMP_UW v_type=G type=UW num_elts=64 alias=<TMP_UD,0>\n"
-      ".decl OUT_UW v_type=G type=UW num_elts=32 alias=<%0,0>\n"
-      "mov (M1_NM, 32) OUT_UW(0,0)<1> TMP_UW(0,1)<2;1,0>\n"
-      "}\n"
-      : "=rw"(dst)
-      : "rw"(tmp));
-}
-
-#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
-CUTE_DEVICE
 uint32_t subgroup_any_less(float const& lhs, float const& rhs) {
   uint32_t result;
   asm("{\n"
@@ -100,72 +74,11 @@ uint32_t subgroup_any_less(float const& lhs, float const& rhs) {
       : "rw"(lhs), "rw"(rhs));
   return result;
 }
-#endif
-
-template <class ElementP>
-struct PackedFP8PReorder;
-
-template <>
-struct PackedFP8PReorder<cutlass::float_e5m2_t> {
-  CUTE_DEVICE static void
-  pack(float const& src0, float const& src1, float const& src2, float const& src3, cute::intel::uchar4& dst) {
-    asm("{\n"
-        ".decl IN_F0 v_type=G type=F  num_elts=16 alias=<%1,0>\n"
-        ".decl IN_F1 v_type=G type=F  num_elts=16 alias=<%2,0>\n"
-        ".decl IN_F2 v_type=G type=F  num_elts=16 alias=<%3,0>\n"
-        ".decl IN_F3 v_type=G type=F  num_elts=16 alias=<%4,0>\n"
-        ".decl OUT_UB v_type=G type=UB num_elts=64 alias=<%0,0>\n"
-        ".decl TMP_HF v_type=G type=HF num_elts=64 align=64\n"
-        "mov  (M1, 16) TMP_HF(0,0)<1>  IN_F0(0,0)<1;1,0>\n"
-        "mov  (M1, 16) TMP_HF(0,16)<1> IN_F1(0,0)<1;1,0>\n"
-        "mov  (M1, 16) TMP_HF(1,0)<1>  IN_F2(0,0)<1;1,0>\n"
-        "mov  (M1, 16) TMP_HF(1,16)<1> IN_F3(0,0)<1;1,0>\n"
-        "fcvt (M1_NM, 32) OUT_UB(0,0)<1>  TMP_HF(0,0)<1;1,0>\n"
-        "fcvt (M1_NM, 32) OUT_UB(0,32)<1> TMP_HF(1,0)<1;1,0>\n"
-        "}\n"
-        : "=rw"(dst)
-        : "rw"(src0), "rw"(src1), "rw"(src2), "rw"(src3));
-  }
-};
-
-template <>
-struct PackedFP8PReorder<cutlass::float_e4m3_t> {
-  CUTE_DEVICE static void
-  pack(float const& src0, float const& src1, float const& src2, float const& src3, cute::intel::uchar4& dst) {
-    asm("{\n"
-        ".decl IN_F0 v_type=G type=F num_elts=16 alias=<%1,0>\n"
-        ".decl IN_F1 v_type=G type=F num_elts=16 alias=<%2,0>\n"
-        ".decl IN_F2 v_type=G type=F num_elts=16 alias=<%3,0>\n"
-        ".decl IN_F3 v_type=G type=F num_elts=16 alias=<%4,0>\n"
-        ".decl OUT_B v_type=G type=B num_elts=64 alias=<%0,0>\n"
-        ".decl TMP_HF v_type=G type=HF num_elts=64 align=64\n"
-        "mov  (M1, 16) TMP_HF(0,0)<1>  IN_F0(0,0)<1;1,0>\n"
-        "mov  (M1, 16) TMP_HF(0,16)<1> IN_F1(0,0)<1;1,0>\n"
-        "mov  (M1, 16) TMP_HF(1,0)<1>  IN_F2(0,0)<1;1,0>\n"
-        "mov  (M1, 16) TMP_HF(1,16)<1> IN_F3(0,0)<1;1,0>\n"
-        "fcvt (M1_NM, 32) OUT_B(0,0)<1>  TMP_HF(0,0)<1;1,0>\n"
-        "fcvt (M1_NM, 32) OUT_B(0,32)<1> TMP_HF(1,0)<1;1,0>\n"
-        "}\n"
-        : "=rw"(dst)
-        : "rw"(src0), "rw"(src1), "rw"(src2), "rw"(src3));
-  }
-};
 #else
 CUTE_DEVICE
-void cvt_f32x2_to_bf16x2_bias(float const& /*src0*/, float const& /*src1*/, cute::intel::uint2& /*tmp*/) {
-  CUTE_INVALID_CONTROL_PATH("cvt_f32x2_to_bf16x2_bias requires Intel Xe SYCL device target");
+uint32_t subgroup_any_less(float const& /*lhs*/, float const& /*rhs*/) {
+  CUTE_INVALID_CONTROL_PATH("subgroup_any_less requires Intel Xe SYCL device target");
 }
-CUTE_DEVICE
-void cvt_f32x2_to_bf16x2_pack(cute::intel::uint2 const& /*tmp*/, cute::intel::ushort2& /*dst*/) {
-  CUTE_INVALID_CONTROL_PATH("cvt_f32x2_to_bf16x2_pack requires Intel Xe SYCL device target");
-}
-
-template <class ElementP>
-struct PackedFP8PReorder {
-  CUTE_DEVICE static void pack(float const&, float const&, float const&, float const&, cute::intel::uchar4&) {
-    CUTE_INVALID_CONTROL_PATH("PackedFP8PReorder requires Intel Xe SYCL device target");
-  }
-};
 #endif
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -424,14 +337,7 @@ struct FMHAFwdMainloop<
     return true;
   }
 
-  CUTLASS_DEVICE
-  int get_physical_k_tile(int K, int batch_offset, int tiles_per_page) {
-    int page_idx = K / tiles_per_page;
-    int tile_in_page = K % tiles_per_page;
-    return params.ptr_page_table[batch_offset + page_idx] * tiles_per_page + tile_in_page;
-  }
-
-  template <bool NoAcc, int KAtom, class ATensor, class BTensor, class CTensor>
+  template <bool WithoutAcc, int KAtom, class ATensor, class BTensor, class CTensor>
   CUTE_DEVICE static constexpr void gemm_qk_wide_b(ATensor const& A, BTensor const& B, CTensor& C) {
     using MMAOp = typename TiledMMAQK::MMA_Op;
     using DVector = typename remove_extent<typename MMAOp::DRegisters>::type;
@@ -453,7 +359,11 @@ struct FMHAFwdMainloop<
         auto rD = recast<DVector>(C(_, m, n));
         auto rA = recast<AVector>(A(_, m));
         auto rC = recast<CVector>(C(_, m, n));
-        MMAOp::template fma<NoAcc, BByteOffset>(rD[0], rA[0], rB[Owner + decltype(n)::value], rC[0]);
+        if constexpr (WithoutAcc) {
+          MMAOp::template fma<BByteOffset>(rD[0], rA[0], rB[Owner + decltype(n)::value]);
+        } else {
+          MMAOp::template fma<BByteOffset>(rD[0], rA[0], rB[Owner + decltype(n)::value], rC[0]);
+        }
       });
     });
   }
@@ -535,6 +445,7 @@ struct FMHAFwdMainloop<
   static constexpr bool use_wide_b_scaled = BlockScale_ && !F8kvF16mma_ && is_void_v<TiledCopyK_> &&
                                             sizeof_bits_v<typename TiledMMAQK::ValTypeB> == 8 &&
                                             (kAtomsPerD == 2 || kAtomsPerD == 4);
+  static constexpr bool preload_k = use_wide_b && DTiles == 1;
 
   template <bool GqaFusion = false, typename QVCoord>
   CUTLASS_DEVICE void operator()(
@@ -564,7 +475,8 @@ struct FMHAFwdMainloop<
       float scale_v = 1.0f,
       TensorScaleQ2D const& scaleQ = TensorScaleQ2D{},
       TensorScaleK2D const& scaleK = TensorScaleK2D{},
-      TensorScaleV2D const& scaleV = TensorScaleV2D{}) {
+      TensorScaleV2D const& scaleV = TensorScaleV2D{},
+      int prefetch_k1 = 0) {
     using namespace sycl::ext::oneapi::this_work_item;
 
     // Short dimension names:
@@ -608,6 +520,7 @@ struct FMHAFwdMainloop<
     /* Create MMAs */
     TiledMMAQK mma_qk{};
     TiledMMAPV mma_pv{};
+    auto mma_qk_without_acc = mma_qk.without_acc();
 
     /* Slice TiledCopy/TiledMMA operations down to to work-item level */
     auto thr_copy_q = copy_q.get_slice(thr_id);
@@ -640,16 +553,23 @@ struct FMHAFwdMainloop<
     auto tArV = thr_mma_pv.partition_sg_fragment_B(gV_split(_, _, 0, 0));
 
     /* Create TiledCopy objects for prefetches */
-    auto prefetch_k = make_block_2d_prefetch<SGPerWG{}>(tile_shape_k, K_2D);
-    auto prefetch_v = make_block_2d_prefetch<SGPerWG{}>(tile_shape_v, V_2D);
-    auto prefetch_k_cache = make_block_2d_prefetch(copy_k_cache);
-    auto prefetch_v_cache = make_block_2d_prefetch(copy_v_cache);
+    constexpr int RegularKVPrefetchSGs = cute::bit_floor(static_cast<unsigned>(SGPerWG::value));
+    constexpr int RegularKVPrefetchThreads = RegularKVPrefetchSGs * intel::sg_size;
+    constexpr bool kUseDuplicatePrefetch = RegularKVPrefetchSGs != static_cast<int>(SGPerWG::value);
+    int prefetch_thr_id = thr_id;
+    if constexpr (kUseDuplicatePrefetch) {
+      prefetch_thr_id %= RegularKVPrefetchThreads;
+    }
+    auto prefetch_k = make_block_2d_prefetch<RegularKVPrefetchSGs>(tile_shape_k, K_2D);
+    auto prefetch_v = make_block_2d_prefetch<RegularKVPrefetchSGs>(tile_shape_v, V_2D);
+    auto prefetch_k_cache = make_block_2d_prefetch<RegularKVPrefetchSGs>(tile_shape_k, K_cache_2D);
+    auto prefetch_v_cache = make_block_2d_prefetch<RegularKVPrefetchSGs>(tile_shape_v, V_cache_2D);
 
     /* Partition global tensors for prefetch */
-    auto pKgK = prefetch_k.get_slice(thr_id).partition_S(gK_prefetch);
-    auto pVgV = prefetch_v.get_slice(thr_id).partition_S(gV);
-    auto pKgK_cache = prefetch_k_cache.get_slice(thr_id).partition_S(gK_cache);
-    auto pVgV_cache = prefetch_v_cache.get_slice(thr_id).partition_S(gV_cache_split);
+    auto pKgK = prefetch_k.get_slice(prefetch_thr_id).partition_S(gK_prefetch);
+    auto pVgV = prefetch_v.get_slice(prefetch_thr_id).partition_S(gV);
+    auto pKgK_cache = prefetch_k_cache.get_slice(prefetch_thr_id).partition_S(gK_prefetch);
+    auto pVgV_cache = prefetch_v_cache.get_slice(prefetch_thr_id).partition_S(gV);
     const auto subgroup_id = thr_id / intel::sg_size;
 
     using ScaleCopyQK = void;
@@ -709,12 +629,38 @@ struct FMHAFwdMainloop<
 
     /* Initialization steps for first block: Q/K prefetch, O init */
     /* TODO: limit D prefetch for large head size, and reorder K prefetches */
-    using PreparedK_t = decltype(prepare_payloads(copy_k, tKgK(_, _, _, 0, 0)));
-    using PreparedV_t = decltype(prepare_payloads(copy_v, tVgV(_, _, _, 0, 0)));
-    std::array<PreparedK_t, DTiles> prepared_k;
-    std::array<PreparedV_t, VTiles> prepared_v;
+    constexpr int kv_stride = get<1>(TileShapeQK{});
+    auto k_seq_delta = [](auto n) { return make_coord(n, _0{}); };
+    auto v_seq_delta = [](auto n) { return make_coord(_0{}, n); };
 
     int kblocks_cache = ceil_div(seq_len_kv_cache, get<1>(TileShapeQK{}));
+    int const eff_prefetch_k1 = prefetch_k1 > blk_k1 ? prefetch_k1 : blk_k1;
+    int const prefetch_cache_end = CachedKV ? cute::min(eff_prefetch_k1, kblocks_cache) : 0;
+    [[maybe_unused]] int const tiles_per_page = PagedKV ? int(uint32_t(params.page_size) / BLK_K) : 1;
+    [[maybe_unused]] int const page_shift = sycl::ctz(tiles_per_page);
+    [[maybe_unused]] int const tile_in_page_mask = tiles_per_page - 1;
+    [[maybe_unused]] int const batch_offset = l_coord * params.num_pages_per_seq;
+    [[maybe_unused]] int const* seq_pages = PagedKV ? (params.ptr_page_table + batch_offset) : nullptr;
+    [[maybe_unused]] int const last_cache_tile = cute::max(prefetch_cache_end - 1, 0);
+
+    auto const tile_sg = get_sub_group();
+    int const tile_lane = tile_sg.get_local_linear_id();
+    auto chunk_page_ids = [&](int k) { return seq_pages[cute::min(k + tile_lane, last_cache_tile) >> page_shift]; };
+    auto chunk_tiles = [&](int k, int page_ids) {
+      return (page_ids << page_shift) | (cute::min(k + tile_lane, last_cache_tile) & tile_in_page_mask);
+    };
+
+    static_assert(Stages >= 1 && Stages + 2 <= intel::sg_size);
+    int chunk_k = blk_k0;
+    int kv_chunk = 0;
+    int first_chunk_page_ids = 0;
+    int next_chunk_page_ids = 0;
+    if constexpr (CachedKV && PagedKV) {
+      if (prefetch_cache_end > 0) {
+        first_chunk_page_ids = chunk_page_ids(chunk_k);
+        next_chunk_page_ids = chunk_page_ids(chunk_k + intel::sg_size);
+      }
+    }
 
     /* Preload + reorder Q once; reused across all K iterations. */
     CUTLASS_PRAGMA_UNROLL
@@ -723,81 +669,139 @@ struct FMHAFwdMainloop<
       reorder(tQrQ, tSrQ_arr[d]);
     }
 
-    CUTLASS_PRAGMA_UNROLL
-    for (int d = 0; d < DTiles; d++) {
-      prepared_k[d] = prepare_payloads(copy_k, tKgK(_, _, _, 0, d));
-    }
-    CUTLASS_PRAGMA_UNROLL
-    for (int VV = 0; VV < VTiles; VV++) {
-      prepared_v[VV] = prepare_payloads(copy_v, tVgV(_, _, _, VV, 0));
-    }
-
-    [[maybe_unused]] auto prepared_pk = prepare_payloads(prefetch_k, pKgK(_, _, _, 0));
-    [[maybe_unused]] auto prepared_pv = prepare_payloads(prefetch_v, pVgV(_, _, _, 0));
-    constexpr int kv_stride = get<1>(TileShapeQK{});
-    [[maybe_unused]] int const tiles_per_page = params.page_size / kv_stride;
-    [[maybe_unused]] int const batch_offset = l_coord * params.num_pages_per_seq;
-
-    // K layout: (k, d, h, b) with stride (1, head_size, ...) → seq is X mode
-    // V layout: (v, k, h, b) with stride (1, head_size, ...) → seq is Y mode
-    auto k_seq_delta = [](auto n) { return make_coord(n, _0{}); };
-    auto v_seq_delta = [](auto n) { return make_coord(_0{}, n); };
-
-    // Non-paged cached KV reads each tile by its logical block index at the copy
-    // sites below (mirroring the paged path); only paged needs per-stage physical
-    // tile tracking.
-    std::array<int, Stages> physical_k_tiles_cache{};
-
+    std::array<int, Stages + 2> kv_tile_window{};
     if constexpr (CachedKV && PagedKV) {
-      CUTLASS_PRAGMA_UNROLL
-      for (int s = 0; s < Stages; s++) {
-        int logical_k = blk_k0 + s;
-        if (logical_k < blk_k1 && logical_k < kblocks_cache) {
-          physical_k_tiles_cache[s] = get_physical_k_tile(logical_k, batch_offset, tiles_per_page);
+      if (prefetch_cache_end > 0) {
+        kv_chunk = chunk_tiles(chunk_k, first_chunk_page_ids);
+        CUTLASS_PRAGMA_UNROLL
+        for (int stage = 0; stage <= Stages + 1; stage++) {
+          kv_tile_window[stage] = group_broadcast(tile_sg, kv_chunk, stage);
+        }
+      }
+    } else if constexpr (CachedKV) {
+      if (prefetch_cache_end > 0) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int stage = 0; stage <= Stages + 1; stage++) {
+          kv_tile_window[stage] = blk_k0 + stage;
         }
       }
     }
 
-    const int k_start = (blk_k0 > kblocks_cache ? blk_k0 : kblocks_cache) - kblocks_cache;
-    if (k_start > 0) {
-      const int k_start_delta = k_start * kv_stride;
-      CUTLASS_PRAGMA_UNROLL
-      for (int d = 0; d < DTiles; d++) {
-        prepared_k[d] += k_seq_delta(k_start_delta);
+    auto window_tile_delta = [&](int stage) {
+      if constexpr (PagedKV) {
+        return (kv_tile_window[stage + 1] - kv_tile_window[stage]) * kv_stride;
+      } else {
+        return kv_stride;
       }
-      CUTLASS_PRAGMA_UNROLL
-      for (int VV = 0; VV < VTiles; VV++) {
-        prepared_v[VV] += v_seq_delta(k_start_delta);
+    };
+    auto advance_tile_window = [&](int K) {
+      if constexpr (CachedKV && PagedKV) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int stage = 0; stage <= Stages; stage++) {
+          kv_tile_window[stage] = kv_tile_window[stage + 1];
+        }
+        int const k = K + Stages + 2;
+        if (k == chunk_k + intel::sg_size) {
+          chunk_k = k;
+          kv_chunk = chunk_tiles(k, next_chunk_page_ids);
+          next_chunk_page_ids = chunk_page_ids(k + intel::sg_size);
+        }
+        kv_tile_window[Stages + 1] = group_broadcast(tile_sg, kv_chunk, k - chunk_k);
+      } else if constexpr (CachedKV) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int stage = 0; stage <= Stages + 1; stage++) {
+          kv_tile_window[stage] += 1;
+        }
       }
-      prepared_pk += k_seq_delta(k_start_delta);
-      prepared_pv += v_seq_delta(k_start_delta);
+    };
+
+    int const initial_cache_k = CachedKV ? kv_tile_window[0] : 0;
+
+    using PreparedK_t = decltype(prepare_payloads(copy_k, tKgK(_, _, _, 0, 0)));
+    using PreparedV_t = decltype(prepare_payloads(copy_v, tVgV(_, _, _, 0, 0)));
+    using PreparedKCache_t = decltype(prepare_payloads(copy_k_cache, tKgK_cache(_, _, _, 0, 0)));
+    using PreparedVCache_t = decltype(prepare_payloads(copy_v_cache, tVgV_cache(_, _, _, 0, 0)));
+    std::array<PreparedK_t, DTiles> prepared_k;
+    std::array<PreparedV_t, VTiles> prepared_v;
+    std::array<PreparedKCache_t, DTiles> prepared_k_cache;
+    std::array<PreparedVCache_t, VTiles> prepared_v_cache;
+
+    CUTLASS_PRAGMA_UNROLL
+    for (int d = 0; d < DTiles; d++) {
+      if constexpr (CachedKV) {
+        prepared_k_cache[d] = prepare_payloads(copy_k_cache, tKgK_cache(_, _, _, initial_cache_k, d));
+      } else {
+        prepared_k[d] = prepare_payloads(copy_k, tKgK(_, _, _, 0, d));
+      }
     }
-    if constexpr (!GqaFusion) {
-      CUTLASS_PRAGMA_UNROLL
-      for (int K = 0; K < Stages; K++) {
-        prefetch(prefetch_k, prepared_pk);
-        prepared_pk += k_seq_delta(kv_stride);
-      }
-      CUTLASS_PRAGMA_UNROLL
-      for (int K = 0; K < Stages; K++) {
-        prefetch(prefetch_v, prepared_pv);
-        prepared_pv += v_seq_delta(kv_stride);
+    CUTLASS_PRAGMA_UNROLL
+    for (int VV = 0; VV < VTiles; VV++) {
+      if constexpr (CachedKV) {
+        prepared_v_cache[VV] = prepare_payloads(copy_v_cache, tVgV_cache(_, _, _, VV, initial_cache_k));
+      } else {
+        prepared_v[VV] = prepare_payloads(copy_v, tVgV(_, _, _, VV, 0));
       }
     }
-    // Cache K prefetch init, still uses legacy API.
-    if constexpr (CachedKV) {
-      for (int D = 0; D < size<4>(pKgK_cache); D++) {
+
+    using PreparedPK_t = decltype(prepare_payloads(prefetch_k, pKgK(_, _, _, 0)));
+    using PreparedPV_t = decltype(prepare_payloads(prefetch_v, pVgV(_, _, _, 0)));
+    using PreparedPKCache_t = decltype(prepare_payloads(prefetch_k_cache, pKgK_cache(_, _, _, 0)));
+    using PreparedPVCache_t = decltype(prepare_payloads(prefetch_v_cache, pVgV_cache(_, _, _, 0)));
+    [[maybe_unused]] PreparedPK_t prepared_pk;
+    [[maybe_unused]] PreparedPV_t prepared_pv;
+    [[maybe_unused]] PreparedPKCache_t prepared_pk_cache;
+    [[maybe_unused]] PreparedPVCache_t prepared_pv_cache;
+
+    if constexpr (!CachedKV) {
+      prepared_pk = prepare_payloads(prefetch_k, pKgK(_, _, _, 0));
+      prepared_pv = prepare_payloads(prefetch_v, pVgV(_, _, _, 0));
+      const int k_start = (blk_k0 > kblocks_cache ? blk_k0 : kblocks_cache) - kblocks_cache;
+      if (k_start > 0) {
+        const int k_start_delta = k_start * kv_stride;
+        CUTLASS_PRAGMA_UNROLL
+        for (int d = 0; d < DTiles; d++) {
+          prepared_k[d] += k_seq_delta(k_start_delta);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int VV = 0; VV < VTiles; VV++) {
+          prepared_v[VV] += v_seq_delta(k_start_delta);
+        }
+        prepared_pk += k_seq_delta(k_start_delta);
+        prepared_pv += v_seq_delta(k_start_delta);
+      }
+      if constexpr (!GqaFusion) {
         CUTLASS_PRAGMA_UNROLL
         for (int K = 0; K < Stages; K++) {
-          int logical_k = blk_k0 + K;
-          if (logical_k < blk_k1 && logical_k < kblocks_cache) {
-            if constexpr (PagedKV) {
-              int physical_K_tile = physical_k_tiles_cache[K];
-              prefetch(prefetch_k_cache, pKgK_cache(_, _, _, physical_K_tile, D));
-            } else {
-              prefetch(prefetch_k_cache, pKgK_cache(_, _, _, logical_k, D));
-            }
-          }
+          prefetch(prefetch_k, prepared_pk);
+          prepared_pk += k_seq_delta(kv_stride);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int K = 0; K < Stages; K++) {
+          prefetch(prefetch_v, prepared_pv);
+          prepared_pv += v_seq_delta(kv_stride);
+        }
+      }
+    }
+    if constexpr (CachedKV) {
+      prepared_pk_cache = prepare_payloads(prefetch_k_cache, pKgK_cache(_, _, _, 0));
+      prepared_pv_cache = prepare_payloads(prefetch_v_cache, pVgV_cache(_, _, _, 0));
+      if (blk_k0 < prefetch_cache_end) {
+        int const initial_row = initial_cache_k * kv_stride;
+        prepared_pk_cache += k_seq_delta(initial_row);
+        prepared_pv_cache += v_seq_delta(initial_row);
+        CUTLASS_PRAGMA_UNROLL
+        for (int stage = 0; stage < Stages; stage++) {
+          if (blk_k0 + stage >= prefetch_cache_end) break;
+          int const row_delta = window_tile_delta(stage);
+          prefetch(prefetch_k_cache, prepared_pk_cache);
+          prepared_pk_cache += k_seq_delta(row_delta);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int stage = 0; stage < Stages; stage++) {
+          if (blk_k0 + stage >= prefetch_cache_end) break;
+          int const row_delta = window_tile_delta(stage);
+          prefetch(prefetch_v_cache, prepared_pv_cache);
+          prepared_pv_cache += v_seq_delta(row_delta);
         }
       }
     }
@@ -845,36 +849,54 @@ struct FMHAFwdMainloop<
     fill(tA_max, cutlass::platform::numeric_limits<ElementA>::lowest());
     clear(tA_sum);
 
+    int const cache_end = CachedKV ? cute::min(blk_k1, kblocks_cache) : 0;
+    int const new_start = blk_k0 > kblocks_cache ? blk_k0 : kblocks_cache;
+    if constexpr (preload_k) {
+      if constexpr (CachedKV) {
+        if (blk_k0 < cache_end) {
+          copy(copy_k_cache, prepared_k_cache[0], tKrK);
+          prepared_k_cache[0] += k_seq_delta(window_tile_delta(0));
+        }
+      } else {
+        if (new_start < blk_k1) {
+          copy(copy_k, prepared_k[0], tKrK);
+          prepared_k[0] += k_seq_delta(kv_stride);
+        }
+      }
+    }
+
+    int const seq_len_new = seq_len - seq_len_kv_cache;
+    bool const check_remainder_k = (seq_len_new % get<1>(TileShapeQK{}) != 0);
+    bool const check_remainder_k_cache = CachedKV && (seq_len_kv_cache % get<1>(TileShapeQK{}) != 0);
+
     constexpr int kAtomsPerD =
         decltype(get<2>(TileShapeQK{}))::value / decltype(get<2>(typename TiledMMAQK::AtomShape_MNK{}))::value;
     /* Main loop body */
-    auto mainloop_body = [&](auto cached_k,
-                             int K,
-                             auto& copy_k_cur,
-                             auto& copy_v_cur,
-                             auto& prefetch_v_cur,
-                             auto& tKgK_cur,
-                             auto& tVgV_cur,
-                             auto& pVgV_cur) {
+    auto mainloop_body = [&](auto cached_k, auto is_masked_block, int K, auto& copy_k_cur, auto& copy_v_cur) {
 #if not defined(CUTLASS_TEST_FOR_CRI)
       /* Split barrier to keep threads together */
       constexpr auto barrier_scope = CausalMask ? ScopeSubgroup : ScopeWorkgroup;
       barrier_arrive(barrier_scope);
 #endif
       constexpr bool is_cache = decltype(cached_k)::value;
+      constexpr bool IsMaskedBlock = decltype(is_masked_block)::value;
+      constexpr bool preload_k_cur = preload_k;
+
+      [[maybe_unused]] int const row_delta = is_cache ? window_tile_delta(0) : kv_stride;
+      [[maybe_unused]] int const next_row_delta = is_cache ? window_tile_delta(1) : kv_stride;
+      [[maybe_unused]] int const prefetch_row_delta = is_cache ? window_tile_delta(Stages) : kv_stride;
 
       int k_idx;
       if constexpr (is_cache) {
-        k_idx = K;
-        if constexpr (PagedKV) {
-          k_idx = physical_k_tiles_cache[(K - blk_k0) % Stages];
-        }
+        k_idx = PagedKV ? kv_tile_window[0] : K;
       } else {
         k_idx = K - kblocks_cache;
       }
 
-      // V prefetch for next iteration (non-cache only; cache prefetch lives below).
-      if constexpr (!is_cache && !GqaFusion) {
+      if constexpr (is_cache) {
+        prefetch(prefetch_v_cache, prepared_pv_cache);
+        prepared_pv_cache += v_seq_delta(prefetch_row_delta);
+      } else if constexpr (!GqaFusion) {
         prefetch(prefetch_v, prepared_pv);
         prepared_pv += v_seq_delta(kv_stride);
       }
@@ -882,16 +904,18 @@ struct FMHAFwdMainloop<
       CUTLASS_PRAGMA_UNROLL
 
       for (int D = 0; D < DTiles; D++) {
-        if constexpr (is_cache) {
-          copy(copy_k_cur, tKgK_cur(_, _, _, k_idx, D), tKrK);
-        } else {
-          // Indexed read (mirrors the cache path); the payload-advance variant
-          // is broken in this fork and yields wrong/non-deterministic results.
-          copy(copy_k_cur, tKgK_cur(_, _, _, k_idx, D), tKrK);
-        }
+        if constexpr (!preload_k_cur) {
+          if constexpr (is_cache) {
+            copy(copy_k_cache, prepared_k_cache[D], tKrK);
+            prepared_k_cache[D] += k_seq_delta(row_delta);
+          } else {
+            copy(copy_k_cur, prepared_k[D], tKrK);
+            prepared_k[D] += k_seq_delta(kv_stride);
+          }
 
-        if constexpr (!use_wide_b && !use_wide_b_scaled) {
-          reorder(tKrK, tSrK);
+          if constexpr (!use_wide_b && !use_wide_b_scaled) {
+            reorder(tKrK, tSrK);
+          }
         }
 
         if constexpr (BlockScale) {
@@ -962,7 +986,7 @@ struct FMHAFwdMainloop<
             auto zipped_k = make_zip_tensor(tSrK, scaleK_view, gemm_kn_offsets, gemm_kk_offsets);
 
             if (D == 0) {
-              cute::gemm<true>(mma_qk, zipped_q, zipped_k, tSrS);
+              cute::gemm(mma_qk_without_acc, zipped_q, zipped_k, tSrS);
             } else {
               cute::gemm(mma_qk, zipped_q, zipped_k, tSrS);
             }
@@ -987,7 +1011,7 @@ struct FMHAFwdMainloop<
             }
             auto const& tSrQ_d = tSrQ_arr[D];
             if (D == 0) {
-              cute::gemm<true>(mma_qk, tSrQ_d(_, _, 0), tSrK(_, _, 0), tSrS);
+              cute::gemm(mma_qk_without_acc, tSrQ_d(_, _, 0), tSrK(_, _, 0), tSrS);
               CUTLASS_PRAGMA_UNROLL
               for (int k = 1; k < kAtomsPerD; k++) {
                 cute::gemm(mma_qk, tSrQ_d(_, _, k), tSrK(_, _, k), tSrS);
@@ -1001,10 +1025,9 @@ struct FMHAFwdMainloop<
 
       /* K prefetch for next iteration */
       if constexpr (is_cache) {
-        CUTLASS_PRAGMA_UNROLL
-        for (int VV = 0; VV < VTiles; VV++) {
-          prefetch(prefetch_v_cache, pVgV_cache(_, _, _, VV, k_idx));
-        }
+        advance_tile_window(K);
+        prefetch(prefetch_k_cache, prepared_pk_cache);
+        prepared_pk_cache += k_seq_delta(prefetch_row_delta);
       } else if constexpr (!GqaFusion) {
         prefetch(prefetch_k, prepared_pk);
         prepared_pk += k_seq_delta(kv_stride);
@@ -1021,7 +1044,7 @@ struct FMHAFwdMainloop<
         }
       }
       /* Causal masking */
-      if constexpr (CausalMask) {
+      if constexpr (CausalMask && IsMaskedBlock) {
         if constexpr (is_cache) {
           if (K >= causal_k_block_start) {
             Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
@@ -1033,17 +1056,10 @@ struct FMHAFwdMainloop<
               int col_idx = get<1>(cS_thread(i));
               int row_q_idx =
                   (GqaFusion && gqa_fusion_q_per_head > 0) ? ((q_pos_base + row_idx) % gqa_fusion_q_per_head) : row_idx;
-              if (col_idx > full_tile_offset + row_q_idx) {
-                tSrS(i) = ElementS(-INFINITY);
-              }
+              tSrS(i) = (col_idx > full_tile_offset + row_q_idx) ? ElementS(-INFINITY) : tSrS(i);
             }
           }
-        } else if (K == total_blk - 1) {
-          // Need to get global col and row indices to mask the elements.
-          // Use the logical new-KV tile index (K - kblocks_cache) so that
-          // col_idx correctly reflects the position within the new-KV segment
-          // even when seq_len_kv_cache is not a multiple of BLK_K (i.e.
-          // kblocks_cache * BLK_K > seq_len_kv_cache).
+        } else if (K >= causal_k_block_start) {
           int new_k_tile = K - kblocks_cache;
           Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
           Tensor gP = local_tile(cPgP, take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), new_k_tile));
@@ -1051,20 +1067,15 @@ struct FMHAFwdMainloop<
           CUTLASS_PRAGMA_UNROLL
           for (int i = 0; i < tSrS.size(); ++i) {
             int row_idx = get<0>(cS_thread(i));
-            // get<1>(cS_thread(i)) is the new-KV-local column; add seq_len_kv_cache
-            // to get the logical full-sequence column coordinate.
             int col_idx = get<1>(cS_thread(i)) + seq_len_kv_cache;
             int seq_coord = (gqa_fusion_q_per_head > 0) ? ((q_pos_base + row_idx) % gqa_fusion_q_per_head) : row_idx;
-            if (col_idx - seq_len_kv_cache - full_tile_offset > seq_coord - discard_seq_coord) {
-              tSrS(i) = ElementS(-INFINITY);
-            }
+            tSrS(i) = (col_idx - seq_len_kv_cache - full_tile_offset > seq_coord - discard_seq_coord)
+                          ? ElementS(-INFINITY)
+                          : tSrS(i);
           }
         }
       }
-      if constexpr (LocalMask) {
-        // A full-coverage local window is equivalent to plain attention.
-        // Window size of -1 indicates infinite window (no masking).
-        // Skip local masking in this case to avoid perturbing score fragments.
+      if constexpr (LocalMask && IsMaskedBlock) {
         const bool full_window = (params.window_size_left < 0) && (params.window_size_right < 0);
         if (!full_window) {
           Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
@@ -1077,40 +1088,26 @@ struct FMHAFwdMainloop<
             const int row_q_idx =
                 (GqaFusion && gqa_fusion_q_per_head > 0) ? ((q_pos_base + row_idx) % gqa_fusion_q_per_head) : row_idx;
             const int row_kv_idx = row_q_idx + full_tile_offset;
-            // A negative window size means "unbounded" on that side (no mask).
             const bool left_mask = (params.window_size_left >= 0) && (col_idx < row_kv_idx - params.window_size_left);
             const bool right_mask =
                 (params.window_size_right >= 0) && (col_idx > row_kv_idx + params.window_size_right);
-            if (left_mask || right_mask) {
-              tSrS(i) = ElementS(-INFINITY);
-            }
+            tSrS(i) = (left_mask || right_mask) ? ElementS(-INFINITY) : tSrS(i);
           }
         }
       }
       /* k masking for remainder tiles (cache and new) */
-      {
-        int seq_len_new = seq_len - seq_len_kv_cache;
-        bool check_remainder_k = (seq_len_new % get<1>(TileShapeQK{}) != 0);
-        bool check_remainder_k_cache = CachedKV && (seq_len_kv_cache % get<1>(TileShapeQK{}) != 0);
+      if constexpr (IsMaskedBlock) {
         bool has_remainder =
             is_cache ? (check_remainder_k_cache && K == kblocks_cache - 1) : (check_remainder_k && K == total_blk - 1);
         if (has_remainder) {
           int seq_bound = is_cache ? seq_len_kv_cache : seq_len_new;
-          // Derive each key column from the MMA C partition so the mask matches
-          // the actual tSrS fragment layout. The copy-partition + lane arithmetic
-          // used by the reference xe_3 maps columns differently under this kernel's
-          // MMA/tile config and masks the wrong columns on the partial tail tile.
-          // logical_k_tile is the tile index within its own segment (cache or new),
-          // correct even under PagedKV where k_idx is a physical tile.
           int logical_k_tile = is_cache ? K : (K - kblocks_cache);
           Tensor cKrem = make_identity_tensor(make_shape(seq_len, seq_len));
           Tensor gKrem = local_tile(cKrem, take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), logical_k_tile));
           auto cS_thread = thr_mma_qk.partition_C(gKrem);
           CUTLASS_PRAGMA_UNROLL
           for (int i = 0; i < tSrS.size(); i++) {
-            if (get<1>(cS_thread(i)) >= seq_bound) {
-              tSrS(i) = ElementS(-INFINITY);
-            }
+            tSrS(i) = (get<1>(cS_thread(i)) >= seq_bound) ? ElementS(-INFINITY) : tSrS(i);
           }
         }
       }
@@ -1121,65 +1118,46 @@ struct FMHAFwdMainloop<
         qk_scale = params.scale * ElementS(scale_q) * ElementS(scale_k);
       }
 
-      constexpr bool preload_v = cute::is_any_of_v<ElementQ, cutlass::float_e4m3_t, cutlass::float_e5m2_t>;
+      // BF16: enable preload_v only for decode (BLK_K>=128 compact tile) to avoid
+      // register pressure in prefill (BLK_K=64) where it caused 17% TFLOPS loss.
+      constexpr bool preload_v = (cute::is_any_of_v<ElementQ, cutlass::float_e4m3_t, cutlass::float_e5m2_t> ||
+                                  (cute::is_same_v<ElementQ, cutlass::bfloat16_t> && BLK_K >= 128)) &&
+                                 BLK_V <= 64;
       if constexpr (preload_v) {
         if constexpr (is_cache) {
-          copy(copy_v_cur, tVgV_cur(_, _, _, 0, k_idx), tVrV);
+          copy(copy_v_cache, prepared_v_cache[0], tVrV);
+          prepared_v_cache[0] += v_seq_delta(row_delta);
         } else {
-          copy(copy_v_cur, tVgV_cur(_, _, _, 0, k_idx), tVrV);
+          copy(copy_v_cur, prepared_v[0], tVrV);
+          prepared_v[0] += v_seq_delta(kv_stride);
         }
-        reorder(tVrV, tArV);
       }
 
       auto [rescale, tS_partial_sum, subgroup_needs_rescale] = softmax(tSrS, tA_max, tA_sum, qk_scale);
-      asm volatile("fence_sw");
       auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
       constexpr int kSumSize = decltype(tA_sum.size())::value;
       constexpr bool kSumDivVT = (kSumSize % VTiles == 0);
       constexpr int kSumPerVT = kSumDivVT ? (kSumSize / VTiles) : 0;
       /* Apply softmax and scaling (tA rescaling fused into GEMM2 VTile loop) */
-      using ElementP = typename TiledMMAPV::ValTypeA;
-      auto p_sl0 = cute::detail::subbyte_sg_tv_swizzle<ElementS>(project_strides(tSrS.tv_layout()));
-      auto p_dl0 = cute::detail::subbyte_sg_tv_swizzle<ElementP>(project_strides(tArP.tv_layout()));
-      using PReorderLayout = decltype(coalesce(composition(right_inverse(p_dl0), p_sl0)));
-      constexpr bool kCanUsePackedFP8Reorder =
-          std::is_same_v<ElementS, float> &&
-          (std::is_same_v<ElementP, cutlass::float_e5m2_t> || std::is_same_v<ElementP, cutlass::float_e4m3_t>) &&
-          std::is_same_v<PReorderLayout, Layout<Shape<_16, _16, _2, _2>, Stride<_1, _32, _16, _512>>>;
-      if constexpr (std::is_same_v<ElementP, bfloat16_t>) {
-        static_assert(
-            decltype(tArP.size())::value % 2 == 0, "tArP per-WI element count must be even for f32x2->bf16x2 packing");
-        constexpr int kCvtPairs = decltype(tSrS.size())::value / 2;
-        cute::intel::uint2 cvt_tmp[kCvtPairs];
-        CUTLASS_PRAGMA_UNROLL
-        for (int p = 0; p < kCvtPairs; p++) {
-          cvt_f32x2_to_bf16x2_bias(tSrS(2 * p), tSrS(2 * p + 1), cvt_tmp[p]);
-        }
-        CUTLASS_PRAGMA_UNROLL
-        for (int p = 0; p < kCvtPairs; p++) {
-          cvt_f32x2_to_bf16x2_pack(cvt_tmp[p], reinterpret_cast<cute::intel::ushort2&>(tArP(2 * p)));
-        }
-      } else if constexpr (kCanUsePackedFP8Reorder) {
-        static_assert(decltype(tArP.size())::value == 64, "Packed FP8 reorder expects 64 per-WI P elements");
-        CUTLASS_PRAGMA_UNROLL
-        for (int g = 0; g < 2; g++) {
-          CUTLASS_PRAGMA_UNROLL
-          for (int p = 0; p < 16; p += 2) {
-            int const src0 = g * 32 + p;
-            int const src1 = src0 + 16;
-            int const dst = g * 32 + 2 * p;
-            PackedFP8PReorder<ElementP>::pack(
-                tSrS(src0),
-                tSrS(src1),
-                tSrS(src0 + 1),
-                tSrS(src1 + 1),
-                reinterpret_cast<cute::intel::uchar4&>(tArP(dst)));
+      reorder(tSrS, tArP);
+
+      if constexpr (preload_v) {
+        reorder(tVrV, tArV);
+      }
+
+      if constexpr (preload_k_cur) {
+        if constexpr (is_cache) {
+          if (!IsMaskedBlock || K + 1 < cache_end) {
+            copy(copy_k_cache, prepared_k_cache[0], tKrK);
+            prepared_k_cache[0] += k_seq_delta(next_row_delta);
+          }
+        } else {
+          if (!IsMaskedBlock || K + 1 < blk_k1) {
+            copy(copy_k_cur, prepared_k[0], tKrK);
+            prepared_k[0] += k_seq_delta(kv_stride);
           }
         }
-      } else {
-        reorder(tSrS, tArP);
       }
-      // fence_sw removed: P conversion is synchronous register-to-register
 
       /* GEMM 2: A += P * V, split in v dimension.
         tArA rescaling is fused to per-VTile */
@@ -1187,10 +1165,11 @@ struct FMHAFwdMainloop<
       for (int VV = 0; VV < VTiles; VV++) {
         if constexpr (!preload_v) {
           if constexpr (is_cache) {
-            copy(copy_v_cur, tVgV_cur(_, _, _, VV, k_idx), tVrV);
+            copy(copy_v_cache, prepared_v_cache[VV], tVrV);
+            prepared_v_cache[VV] += v_seq_delta(row_delta);
           } else {
-            // Indexed read (mirrors the cache path); payload-advance is broken here.
-            copy(copy_v_cur, tVgV_cur(_, _, _, VV, k_idx), tVrV);
+            copy(copy_v_cur, prepared_v[VV], tVrV);
+            prepared_v[VV] += v_seq_delta(kv_stride);
           }
           reorder(tVrV, tArV);
         }
@@ -1205,11 +1184,8 @@ struct FMHAFwdMainloop<
           CUTLASS_PRAGMA_UNROLL
           for (int j = 0; j < kSumPerVT; j++) {
             int const i = VV * kSumPerVT + j;
-            if (subgroup_needs_rescale) {
-              tA_sum(i) = tA_sum(i) * group_broadcast(sg, rescale(0), i) + tS_partial_sum(i);
-            } else {
-              tA_sum(i) = tA_sum(i) + tS_partial_sum(i);
-            }
+            tA_sum(i) =
+                tA_sum(i) * group_broadcast(sg, rescale(i / intel::sg_size), i % intel::sg_size) + tS_partial_sum(i);
           }
         }
         if constexpr (BlockScale && !FP4Input) {
@@ -1252,31 +1228,19 @@ struct FMHAFwdMainloop<
           if (VV + 1 < VTiles) {
             int next_vv = VV + 1;
             if constexpr (is_cache) {
-              copy(copy_v_cur, tVgV_cur(_, _, _, next_vv, k_idx), tVrV);
+              copy(copy_v_cache, prepared_v_cache[next_vv], tVrV);
+              prepared_v_cache[next_vv] += v_seq_delta(row_delta);
             } else {
-              copy(copy_v_cur, tVgV_cur(_, _, _, next_vv, k_idx), tVrV);
+              copy(copy_v_cur, prepared_v[next_vv], tVrV);
+              prepared_v[next_vv] += v_seq_delta(kv_stride);
             }
             reorder(tVrV, tArV);
           }
         }
       }
 
-      /* K prefetch */
+      /* K scale prefetch */
       int K_next = K + Stages;
-      if constexpr (is_cache) {
-        if (K_next < blk_k1 && K_next < kblocks_cache) {
-          int physical_K_next = K_next;
-          if constexpr (PagedKV) {
-            int slot_next = (K_next - blk_k0) % Stages;
-            physical_k_tiles_cache[slot_next] = get_physical_k_tile(K_next, batch_offset, tiles_per_page);
-            physical_K_next = physical_k_tiles_cache[slot_next];
-          }
-          for (int D = 0; D < size<4>(pKgK_cache); D++) {
-            prefetch(prefetch_k_cache, pKgK_cache(_, _, _, physical_K_next, D));
-          }
-        }
-      }
-      // Prefetch K scale
       if constexpr (BlockScale) {
         auto& tiled_prefetch_scaleK = get<0>(get<3>(scale_context_qk));
         auto prefetch_iter_scaleK = get<1>(get<3>(scale_context_qk));
@@ -1293,34 +1257,84 @@ struct FMHAFwdMainloop<
 
     /* Main loop, blocked in k. */
     if constexpr (CachedKV) {
-      // Keep cache iteration in [blk_k0, blk_k1) to match xe2 local pruning.
-      for (int K = blk_k0; K < blk_k1 && K < kblocks_cache; K++) {
-        mainloop_body(
-            std::bool_constant<true>{},
-            K,
-            copy_k_cache,
-            copy_v_cache,
-            prefetch_v_cache,
-            tKgK_cache,
-            tVgV_cache,
-            pVgV_cache);
+      int masked_cache_k0 = kblocks_cache - 1;
+      if constexpr (CausalMask) {
+        masked_cache_k0 = cute::min(masked_cache_k0, causal_k_block_start);
       }
-    }
-
-    for (int K = (blk_k0 > kblocks_cache ? blk_k0 : kblocks_cache); K < blk_k1; K++) {
-      mainloop_body(std::bool_constant<false>{}, K, copy_k, copy_v, prefetch_v, tKgK, tVgV, pVgV);
+      if constexpr (LocalMask) {
+        if (params.window_size_left >= 0 || params.window_size_right >= 0) {
+          masked_cache_k0 = blk_k0;
+        }
+      }
+      int K = blk_k0;
+      int const unmasked_cache_end = cute::min(cache_end, masked_cache_k0);
+      for (; K < unmasked_cache_end; K++) {
+        mainloop_body(std::bool_constant<true>{}, std::false_type{}, K, copy_k_cache, copy_v_cache);
+      }
+      for (; K < cache_end; K++) {
+        mainloop_body(std::bool_constant<true>{}, std::true_type{}, K, copy_k_cache, copy_v_cache);
+      }
+      for (; K < prefetch_cache_end; K++) {
+#if not defined(CUTLASS_TEST_FOR_CRI)
+        constexpr auto barrier_scope = CausalMask ? ScopeSubgroup : ScopeWorkgroup;
+        barrier_arrive(barrier_scope);
+#endif
+        int const prefetch_row_delta = window_tile_delta(Stages);
+        prefetch(prefetch_v_cache, prepared_pv_cache);
+        prepared_pv_cache += v_seq_delta(prefetch_row_delta);
+        advance_tile_window(K);
+        prefetch(prefetch_k_cache, prepared_pk_cache);
+        prepared_pk_cache += k_seq_delta(prefetch_row_delta);
+#if not defined(CUTLASS_TEST_FOR_CRI)
+        barrier_wait(barrier_scope);
+#endif
+      }
+    } else {
+      int const new_start = blk_k0 > kblocks_cache ? blk_k0 : kblocks_cache;
+      int masked_new_k0 = total_blk - 1;
+      if constexpr (CausalMask) {
+        masked_new_k0 = cute::min(masked_new_k0, causal_k_block_start);
+      }
+      if constexpr (LocalMask) {
+        if (params.window_size_left >= 0 || params.window_size_right >= 0) {
+          masked_new_k0 = new_start;
+        }
+      }
+      int K = new_start;
+      int const unmasked_new_end = cute::min(blk_k1, masked_new_k0);
+      for (; K < unmasked_new_end; K++) {
+        mainloop_body(std::bool_constant<false>{}, std::false_type{}, K, copy_k, copy_v);
+      }
+      for (; K < blk_k1; K++) {
+        mainloop_body(std::bool_constant<false>{}, std::true_type{}, K, copy_k, copy_v);
+      }
+      if constexpr (!GqaFusion) {
+        for (; K < eff_prefetch_k1; K++) {
+#if not defined(CUTLASS_TEST_FOR_CRI)
+          constexpr auto barrier_scope = CausalMask ? ScopeSubgroup : ScopeWorkgroup;
+          barrier_arrive(barrier_scope);
+#endif
+          prefetch(prefetch_v, prepared_pv);
+          prepared_pv += v_seq_delta(kv_stride);
+          prefetch(prefetch_k, prepared_pk);
+          prepared_pk += k_seq_delta(kv_stride);
+#if not defined(CUTLASS_TEST_FOR_CRI)
+          barrier_wait(barrier_scope);
+#endif
+        }
+      }
     }
   }
 
   // Single step of blocked softmax.
-  CUTLASS_DEVICE
-  auto softmax(
+  template <bool EnableFast64Rows = !CausalMask>
+  CUTLASS_DEVICE auto softmax(
       FragS& tS,                // Softmax src/dst block
       FragARow& tA_max,         // Softmax row-wise max accumulator
       FragSPartialRow& tA_sum,  // Softmax row-wise partial sum (per-lane)
       ElementS qk_scale) {      //  Q*K scale fold with original scale
     /* Compute row-wise maxima for this block */
-    auto tS_bmax = reduce<1, ReduceMode::Full, /*EnableFast64Rows=*/!CausalMask>(tS, sycl::maximum<void>{});
+    auto tS_bmax = reduce<1, ReduceMode::Full, EnableFast64Rows>(tS, sycl::maximum<void>{});
 
     FragARow rescale;
     uint32_t subgroup_needs_rescale = 0;
@@ -1341,7 +1355,6 @@ struct FMHAFwdMainloop<
     for (int i = 0; i < tS.size(); i++)
       tS(i) = qk_scale * tS(i) - broadcast<0>(tA_max, tS, i);
 
-    asm volatile("fence_sw");
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < tS.size(); i++)
       tS(i) = sycl::native::exp2(tS(i));
@@ -1358,7 +1371,8 @@ struct FMHAFwdMainloop<
       auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < kSumSize; i++) {
-        tA_sum(i) = tA_sum(i) * group_broadcast(sg, rescale(0), i) + tS_partial_sum(i);
+        tA_sum(i) =
+            tA_sum(i) * group_broadcast(sg, rescale(i / intel::sg_size), i % intel::sg_size) + tS_partial_sum(i);
       }
     }
 

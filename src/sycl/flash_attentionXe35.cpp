@@ -229,9 +229,12 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   }
 
   // num_kv_splits semantics (host-side scalar, no D2H sync):
-  //   -1 or 1 -> split-KV disabled, use the non-split FMHAKernel
+  //   -1 or 1 -> split-KV disabled, use the non-split FMHAKernel / single-split decode
   //         0 -> auto: pick a split count from the device-occupancy heuristic
   //        >1 -> use the caller-provided split count with SplitKernel + ReduceKernel
+  if (num_kv_splits == -1) {
+    num_kv_splits = 1;
+  }
   if (num_kv_splits == 0 && max_seqlen_q == 1 && !sinks_.has_value()) {
     auto get_num_splits = [](int batch_size, int num_heads_kv, int max_seqlen_k) {
       const int cur_parallel_d = batch_size * num_heads_kv;

@@ -154,8 +154,7 @@ endif()
 
 # xe20 kernels (BMG only).
 if(DPCPP_SYCL_TARGET MATCHES "bmg")
-set(XE20_OFFLINE_COMPILER_AOT_OPTIONS "-device bmg")
-set(XE20_OFFLINE_COMPILER_FLAGS "${XE20_OFFLINE_COMPILER_AOT_OPTIONS}${SYCL_OFFLINE_COMPILER_CG_OPTIONS}")
+set(XE20_OFFLINE_COMPILER_FLAGS "${SYCL_OFFLINE_COMPILER_FLAGS}")
 
 # Instance families that are bundled into a single shared library each.
 #
@@ -321,8 +320,7 @@ endif()
 
 # xe35 kernels (CRI only)
 if(DPCPP_SYCL_TARGET MATCHES "cri")
-  set(XE35_OFFLINE_COMPILER_AOT_OPTIONS "-device cri")
-  set(XE35_OFFLINE_COMPILER_FLAGS "${XE35_OFFLINE_COMPILER_AOT_OPTIONS}${SYCL_OFFLINE_COMPILER_CG_OPTIONS}")
+  set(XE35_OFFLINE_COMPILER_FLAGS "${SYCL_OFFLINE_COMPILER_FLAGS}")
   foreach(sycl_src ${ATen_XPU_SYCL_XE35})
     get_filename_component(name ${sycl_src} NAME_WLE REALPATH)
     set(sycl_lib sgl-ops-sycl-${name})

@@ -35,6 +35,7 @@ pytestmark = pytest.mark.skipif(
     reason="needs an Xe3P device and the deepklox package",
 )
 
+
 @pytest.fixture(autouse=True)
 def _use_deepklox():
     orig = use_deepklox_api()

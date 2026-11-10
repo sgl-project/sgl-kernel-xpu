@@ -5,6 +5,8 @@
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
+#define SYCL_INTEL_TARGET 35
+
 #include <cstdio>
 #include <cute/atom/mma_atom.hpp>
 #include <cute/tensor.hpp>
@@ -23,8 +25,6 @@
 #include "kernels/flash_attention_v2/xe3/kernel/xe_fmha_fwd_kernel.hpp"
 #include "kernels/flash_attention_v2/xe3/kernel/xe_reduce_split_k.hpp"
 #include "kernels/flash_attention_v2/xe3/kernel/xe_tile_scheduler.hpp"
-
-#define SYCL_INTEL_TARGET 35
 
 using namespace cute;
 
@@ -93,7 +93,8 @@ struct Xe3FmhaConfig {
       class TileShapeQK,
       class TileShapePV,
       class TileShapeOut,
-      class SubgroupLayoutQK>
+      class SubgroupLayoutQK,
+      bool UseDecode = false>
   static void
   run(const at::Tensor& q_dense,
       const at::Tensor& k_pool,
@@ -278,8 +279,8 @@ struct Xe3FmhaConfig {
     arguments.kernel.scale_k_ptr = descale_ptrs.k;
     arguments.kernel.scale_v_ptr = descale_ptrs.v;
 
-    if constexpr (!Sink) {
-      if (num_kv_splits == 1 && max_seqlen_q == 1) {
+    if constexpr (UseDecode && !Sink) {
+      if (num_kv_splits <= 1) {
         const auto shape = arguments.kernel.shape;
         auto split_stride_o = cutlass::make_cute_packed_stride(
             typename SplitKernel::StrideO{}, cute::make_shape(max_seqlen_q, head_dim, num_heads_q, batch));
@@ -445,39 +446,41 @@ struct Xe3FmhaConfig {
       }
     }
 
-    TORCH_CHECK(FMHAKernel::can_implement(arguments), "flash_attentionXe35: invalid cutlass FMHA arguments");
+    if constexpr (!UseDecode || Sink) {
+      TORCH_CHECK(FMHAKernel::can_implement(arguments), "flash_attentionXe35: invalid cutlass FMHA arguments");
 
-    size_t workspace_size = FMHAKernel::get_workspace_size(arguments);
-    // Zero-init: the split-reduction workspace is otherwise read while partially
-    // uninitialized, giving non-deterministic results across launches.
-    at::Tensor workspace;
-    void* workspace_ptr = nullptr;
-    if (workspace_size > 0) {
-      workspace = at::zeros({static_cast<long>(workspace_size)}, q_dense.options().dtype(at::kByte));
-      workspace_ptr = workspace.data_ptr();
-    }
-    auto status = FMHAKernel::initialize_workspace(arguments, workspace_ptr);
-    TORCH_CHECK(status == cutlass::Status::kSuccess, "flash_attentionXe35: FMHA workspace initialization failed");
+      size_t workspace_size = FMHAKernel::get_workspace_size(arguments);
+      // Zero-init: the split-reduction workspace is otherwise read while partially
+      // uninitialized, giving non-deterministic results across launches.
+      at::Tensor workspace;
+      void* workspace_ptr = nullptr;
+      if (workspace_size > 0) {
+        workspace = at::zeros({static_cast<long>(workspace_size)}, q_dense.options().dtype(at::kByte));
+        workspace_ptr = workspace.data_ptr();
+      }
+      auto status = FMHAKernel::initialize_workspace(arguments, workspace_ptr);
+      TORCH_CHECK(status == cutlass::Status::kSuccess, "flash_attentionXe35: FMHA workspace initialization failed");
 
-    auto params = FMHAKernel::to_underlying_arguments(arguments, workspace_ptr);
+      auto params = FMHAKernel::to_underlying_arguments(arguments, workspace_ptr);
 
-    namespace syclex = sycl::ext::oneapi::experimental;
-    namespace intelex = sycl::ext::intel::experimental;
-    compat::dim3 const block = FMHAKernel::get_block_shape();
-    compat::dim3 const grid = FMHAKernel::get_grid_shape(params);
-    const int smem_size = FMHAKernel::SharedStorageSize;
-    compat::experimental::launch_properties launch_props{syclex::work_group_scratch_size(smem_size)};
-    compat::experimental::kernel_properties kernel_props{
-        syclex::sub_group_size<cute::intel::sg_size>, intelex::grf_size<512>};
-    compat::experimental::launch_policy policy{
-        compat::dim3(grid.x, grid.y, grid.z), compat::dim3(block.x, block.y, block.z), launch_props, kernel_props};
-    sycl::queue& queue = at::xpu::getCurrentXPUStream().queue();
+      namespace syclex = sycl::ext::oneapi::experimental;
+      namespace intelex = sycl::ext::intel::experimental;
+      compat::dim3 const block = FMHAKernel::get_block_shape();
+      compat::dim3 const grid = FMHAKernel::get_grid_shape(params);
+      const int smem_size = FMHAKernel::SharedStorageSize;
+      compat::experimental::launch_properties launch_props{syclex::work_group_scratch_size(smem_size)};
+      compat::experimental::kernel_properties kernel_props{
+          syclex::sub_group_size<cute::intel::sg_size>, intelex::grf_size<512>};
+      compat::experimental::launch_policy policy{
+          compat::dim3(grid.x, grid.y, grid.z), compat::dim3(block.x, block.y, block.z), launch_props, kernel_props};
+      sycl::queue& queue = at::xpu::getCurrentXPUStream().queue();
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-    auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, queue, params);
-    EventManager::getInstance().addEvent(event);
+      auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, queue, params);
+      EventManager::getInstance().addEvent(event);
 #else
-    compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel, false>(policy, queue, params);
+      compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel, false>(policy, queue, params);
 #endif
+    }
   }
 };
 
@@ -515,33 +518,34 @@ void dispatch_xe3_kernel(
 
   // Paged is a compile-time parameter so each translation unit only instantiates
   // one KV-layout variant; paged and non-paged are generated as separate .cpp.
-#define XE35_INVOKE(CAUSAL, LOCAL, SINKV, STAGES, GQA, QK, PV, OUT, SGL, SINKPTR)                                  \
-  Xe3FmhaConfig<Element, OutputElement>::template run<CAUSAL, LOCAL, SINKV, STAGES, GQA, Paged, QK, PV, OUT, SGL>( \
-      q_dense,                                                                                                     \
-      k_pool,                                                                                                      \
-      v_pool,                                                                                                      \
-      page_table,                                                                                                  \
-      num_pages_per_seq,                                                                                           \
-      cu_seqlens_q,                                                                                                \
-      cu_seqlens_k_cache,                                                                                          \
-      out_dense,                                                                                                   \
-      batch,                                                                                                       \
-      num_heads_q,                                                                                                 \
-      num_heads_kv,                                                                                                \
-      max_seqlen_q,                                                                                                \
-      max_seqlen_kv_cache,                                                                                         \
-      HeadDim,                                                                                                     \
-      page_size,                                                                                                   \
-      q_descale,                                                                                                   \
-      k_descale,                                                                                                   \
-      v_descale,                                                                                                   \
-      softmax_scale,                                                                                               \
-      window_size_left,                                                                                            \
-      window_size_right,                                                                                           \
-      SINKPTR,                                                                                                     \
-      num_kv_splits,                                                                                               \
-      lse,                                                                                                         \
-      descale_ptrs)
+#define XE35_INVOKE(CAUSAL, LOCAL, SINKV, STAGES, GQA, QK, PV, OUT, SGL, SINKPTR)          \
+  Xe3FmhaConfig<Element, OutputElement>::                                                  \
+      template run<CAUSAL, LOCAL, SINKV, STAGES, GQA, Paged, QK, PV, OUT, SGL, UseDecode>( \
+          q_dense,                                                                         \
+          k_pool,                                                                          \
+          v_pool,                                                                          \
+          page_table,                                                                      \
+          num_pages_per_seq,                                                               \
+          cu_seqlens_q,                                                                    \
+          cu_seqlens_k_cache,                                                              \
+          out_dense,                                                                       \
+          batch,                                                                           \
+          num_heads_q,                                                                     \
+          num_heads_kv,                                                                    \
+          max_seqlen_q,                                                                    \
+          max_seqlen_kv_cache,                                                             \
+          HeadDim,                                                                         \
+          page_size,                                                                       \
+          q_descale,                                                                       \
+          k_descale,                                                                       \
+          v_descale,                                                                       \
+          softmax_scale,                                                                   \
+          window_size_left,                                                                \
+          window_size_right,                                                               \
+          SINKPTR,                                                                         \
+          num_kv_splits,                                                                   \
+          lse,                                                                             \
+          descale_ptrs)
 
 #define XE35_RUN(CAUSAL, LOCAL, STAGES, GQA, QK, PV, OUT, SGL)                     \
   do {                                                                             \
@@ -612,24 +616,34 @@ void dispatch_xe3_kernel(
         XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
         return;
       }
-      using ShapeQK = Shape<_128, _64, _64>;
-      using ShapePV = Shape<_128, _32, _64>;
-      using ShapeOut = Shape<_128, _256>;
-      using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
+      // CUTLASS reference (mha_fwd_prefill_base.hpp, Xe35, HeadDim=256, BF16):
+      //   causal:    128-row tile, 8 SGs, QK K-tile=16, PV K-tile=16
+      //   non-causal: 512-row tile, 32 SGs, QK K-tile=16, PV K-tile=16
+      if (is_causal) {
+        using ShapeQK = Shape<_128, _16, _64>;
+        using ShapePV = Shape<_128, _64, _16>;
+        using ShapeOut = Shape<_128, _256>;
+        using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+        if (is_local)
+          XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        else
+          XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        return;
+      }
+      using ShapeQK = Shape<_512, _16, _64>;
+      using ShapePV = Shape<_512, _64, _16>;
+      using ShapeOut = Shape<_512, _256>;
+      using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
       if (is_local)
         XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
-      else if (is_causal)
-        XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       else
         XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       return;
     } else {
-      // FP8 HeadDim=256: 8-subgroup architecture (128x64x64 QK and 128x64x64 PV)
-      // Maintains 100% occupancy without register spilling, delivering 380+ TFLOPS on CRI
-      using ShapeQK = Shape<_128, _64, _64>;
-      using ShapePV = Shape<_128, _64, _64>;
-      using ShapeOut = Shape<_128, _256>;
-      using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+      using ShapeQK = Shape<_256, _32, _128>;
+      using ShapePV = Shape<_256, _128, _32>;
+      using ShapeOut = Shape<_256, _256>;
+      using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
 
       // Adaptive low-wave tile for short Q (<=1024) to ensure sufficient workgroups
       using ShapeQK_Small = Shape<_64, _64, _64>;
@@ -663,11 +677,37 @@ void dispatch_xe3_kernel(
   }
 
   if constexpr (HeadDim == 128 || ((HeadDim == 72 || HeadDim == 96) && !Paged)) {
-    // Short causal prefill with <= 128 workgroups at 128-row tiles: a 64-row tile halves the heaviest
-    // causal tile (q1024 16Q: bf16 32.3 -> 29.4us, fp8 28.4 -> 24.8us); more workgroups make it slower.
-    [[maybe_unused]] const bool short_causal_prefill = Paged && is_causal && !is_local && max_seqlen_q <= 1024 &&
-                                                       ((max_seqlen_q + 127) / 128) * num_heads_q * batch <= 128;
+    // Short causal prefill: 64-row Q tile for q <= 256 (CUTLASS reference: mha_fwd_prefill_base.hpp).
+    // The 64-row tile halves the heaviest causal tile and doubles workgroup count for better occupancy.
+    [[maybe_unused]] const bool short_causal_prefill = Paged && is_causal && !is_local && max_seqlen_q <= 256;
     if constexpr (UseDecode) {
+      if (page_size >= 128 && total_rows <= 64) {
+        if constexpr (std::is_same_v<Element, cutlass::bfloat16_t>) {
+          using ShapeQK = Shape<_64, _128, _64>;
+          using ShapePV = Shape<_64, _64, _128>;
+          using ShapeOut = Shape<_64, _128>;
+          using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+          if (is_local)
+            XE35_RUN_DECODE(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          else if (is_causal)
+            XE35_RUN_DECODE(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          else
+            XE35_RUN_DECODE(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          return;
+        } else {
+          using ShapeQK = Shape<_128, _64, _64>;
+          using ShapePV = Shape<_128, _64, _64>;
+          using ShapeOut = Shape<_128, _128>;
+          using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+          if (is_local)
+            XE35_RUN_DECODE(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          else if (is_causal)
+            XE35_RUN_DECODE(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          else
+            XE35_RUN_DECODE(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          return;
+        }
+      }
       using ShapeQK = Shape<_128, _64, _64>;
       using ShapePV = Shape<_128, _64, _64>;
       using ShapeOut = Shape<_128, _128>;
@@ -682,83 +722,45 @@ void dispatch_xe3_kernel(
     }
 
     if constexpr (std::is_same_v<Element, cutlass::bfloat16_t>) {
+      // Xe3 512 GRF mode: 128-row Q tile with 8 SGs (16 rows/SG) is the sweet spot.
+      // 256-row with 16 SGs causes register spills (128 B/thread vs 256 B/thread).
+      using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+      if (short_causal_prefill) {
+        using ShapeQK_Short = Shape<_64, _64, _64>;
+        using ShapePV_Short = Shape<_64, _64, _64>;
+        using ShapeOut_Short = Shape<_64, _128>;
+        XE35_RUN(true, false, 2, false, ShapeQK_Short, ShapePV_Short, ShapeOut_Short, SubgroupLayoutQK);
+        return;
+      }
       using ShapeQK = Shape<_128, _64, _64>;
       using ShapePV = Shape<_128, _64, _64>;
       using ShapeOut = Shape<_128, _128>;
-      using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
-
-      using ShapeQK_Large = Shape<_256, _64, _64>;
-      using ShapePV_Large = Shape<_256, _64, _64>;
-      using ShapeOut_Large = Shape<_256, _128>;
-      using SubgroupLayoutQK_Large = Layout<Shape<_16, _1, _1>>;
-
-      if (short_causal_prefill) {
-        using ShapeQK_Short = Shape<_64, _64, _64>;
-        using ShapeOut_Short = Shape<_64, _128>;
-        XE35_RUN(true, false, 2, false, ShapeQK_Short, ShapeQK_Short, ShapeOut_Short, SubgroupLayoutQK);
-        return;
-      }
-      const bool use_large = (max_seqlen_q >= 2048);
-
-      if (is_local) {
-        if (use_large)
-          XE35_RUN(false, true, 2, false, ShapeQK_Large, ShapePV_Large, ShapeOut_Large, SubgroupLayoutQK_Large);
-        else
-          XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
-      } else if (is_causal) {
-        if (use_large)
-          XE35_RUN(true, false, 2, false, ShapeQK_Large, ShapePV_Large, ShapeOut_Large, SubgroupLayoutQK_Large);
-        else
-          XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
-      } else {
-        if (use_large)
-          XE35_RUN(false, false, 2, false, ShapeQK_Large, ShapePV_Large, ShapeOut_Large, SubgroupLayoutQK_Large);
-        else
-          XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
-      }
+      if (is_local)
+        XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+      else if (is_causal)
+        XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+      else
+        XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       return;
     } else {
-      // FP8 HeadDim=128: reference CRI configuration from cutlass (06_xe_fmha_fwd_prefill_hdim128.cpp)
-      // 32-wide V tiles halve per-subgroup V fragments, reducing register pressure on CRI
-      using ShapeQK = Shape<_256, _64, _128>;
-      using ShapePV = Shape<_256, _32, _64>;
-      using ShapeOut = Shape<_256, _128>;
-      using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
-
-      // Adaptive low-wave tile for short Q or few heads (ensures >=2 waves for good saturation)
-      using ShapeQK_Small = Shape<_128, _64, _128>;
-      using ShapePV_Small = Shape<_128, _32, _64>;
-      using ShapeOut_Small = Shape<_128, _128>;
-      using SubgroupLayoutQK_Small = Layout<Shape<_8, _1, _1>>;
-
+      // FP8 HeadDim=128: 128-row Q tile with 8 SGs, QK K-tile=128 for FP8.
+      using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
       if (short_causal_prefill) {
         using ShapeQK_Short = Shape<_64, _64, _128>;
-        using ShapePV_Short = Shape<_64, _32, _64>;
+        using ShapePV_Short = Shape<_64, _64, _64>;
         using ShapeOut_Short = Shape<_64, _128>;
-        XE35_RUN(true, false, 2, false, ShapeQK_Short, ShapePV_Short, ShapeOut_Short, SubgroupLayoutQK_Small);
+        XE35_RUN(true, false, 2, false, ShapeQK_Short, ShapePV_Short, ShapeOut_Short, SubgroupLayoutQK);
         return;
       }
-      const int num_xe_cores = 32;
-      const int num_q_tiles_256 = (max_seqlen_q + 255) / 256;
-      const int total_wgs_256 = num_q_tiles_256 * num_heads_q * batch;
-      const bool use_small = (total_wgs_256 <= 4 * num_xe_cores) || (max_seqlen_q <= 1024);
-
-      if (is_local) {
-        if (use_small)
-          XE35_RUN(false, true, 2, false, ShapeQK_Small, ShapePV_Small, ShapeOut_Small, SubgroupLayoutQK_Small);
-        else
-          XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
-      } else if (is_causal) {
-        if (use_small)
-          XE35_RUN(true, false, 2, false, ShapeQK_Small, ShapePV_Small, ShapeOut_Small, SubgroupLayoutQK_Small);
-        else
-          XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
-      } else {
-        if (use_small)
-          XE35_RUN(false, false, 2, false, ShapeQK_Small, ShapePV_Small, ShapeOut_Small, SubgroupLayoutQK_Small);
-        else
-          XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
-      }
+      using ShapeQK = Shape<_128, _64, _128>;
+      using ShapePV = Shape<_128, _64, _64>;
+      using ShapeOut = Shape<_128, _128>;
+      if (is_local)
+        XE35_RUN(false, true, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+      else if (is_causal)
+        XE35_RUN(true, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+      else
+        XE35_RUN(false, false, 2, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
       return;
     }
   }

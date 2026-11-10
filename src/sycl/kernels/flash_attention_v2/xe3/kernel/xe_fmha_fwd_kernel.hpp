@@ -434,7 +434,6 @@ class XeFMHAFwdKernel {
 
     auto& p = params.kernel;
     ProblemShape const& s = p.shape;
-    int head_group_q = s.num_heads_q / s.num_heads_kv;
     const float rt_scale_q = p.scale_q_ptr ? *p.scale_q_ptr : p.scale_q;
     const float rt_scale_k = p.scale_k_ptr ? *p.scale_k_ptr : p.scale_k;
     const float rt_scale_v = p.scale_v_ptr ? *p.scale_v_ptr : p.scale_v;
@@ -504,12 +503,13 @@ class XeFMHAFwdKernel {
         k_blocks = cute::ceil_div(seq_len, get<1>(TileShapeQK{}));
       }
       int causal_k_block_start = 0;
-      if constexpr (CollectiveMainloop::CausalMask && CollectiveMainloop::CachedKV) {
-        causal_k_block_start = (seq_coord + full_tile_offset) / get<1>(TileShapeQK{});
+      if constexpr (CollectiveMainloop::CausalMask) {
+        causal_k_block_start = cute::max(0, seq_coord + full_tile_offset - discard_seq_coord) / get<1>(TileShapeQK{});
       }
 
       int blk_k0 = 0;
       int blk_k1 = k_blocks;
+      int prefetch_k1 = k_blocks;
       if constexpr (CollectiveMainloop::LocalMask) {
         const int tile_q = get<0>(TileShapeQK{});
         const int tile_k = get<1>(TileShapeQK{});
@@ -524,14 +524,18 @@ class XeFMHAFwdKernel {
         const int lo_kv = (wsl < 0) ? 0 : cute::max(0, q_tile_min_row_kv - wsl);
         blk_k0 = lo_kv / tile_k;
         blk_k1 = (wsr < 0) ? k_blocks : cute::min(k_blocks, cute::ceil_div(q_tile_max_row_kv + wsr + 1, tile_k));
+        prefetch_k1 = blk_k1;
         if (blk_k0 >= blk_k1) continue;
       }
       if constexpr (CollectiveMainloop::CausalMask) {
         const int tile_q = get<0>(TileShapeQK{});
         const int tile_k = get<1>(TileShapeQK{});
+        const int q_sg_tile = get<0>(shape_div(TileShapeQK{}, shape(SubgroupLayoutQK{})));
         const int q_tile_max_row_kv = blk_q * tile_q + full_tile_offset + tile_q - 1 - discard_seq_coord;
-        const int hi_kv_plus_one = cute::max(0, q_tile_max_row_kv + 1);
-        blk_k1 = cute::min(blk_k1, cute::ceil_div(hi_kv_plus_one, tile_k));
+        const int wg_hi_kv_plus_one = cute::max(0, q_tile_max_row_kv + 1);
+        prefetch_k1 = cute::min(blk_k1, cute::ceil_div(wg_hi_kv_plus_one, tile_k));
+        const int sg_hi_kv_plus_one = cute::max(0, seq_coord + full_tile_offset + q_sg_tile - discard_seq_coord);
+        blk_k1 = cute::min(blk_k1, cute::ceil_div(sg_hi_kv_plus_one, tile_k));
         if (blk_k0 >= blk_k1) continue;
       }
 
@@ -784,7 +788,8 @@ class XeFMHAFwdKernel {
             rt_scale_v,
             ScaleQ_head,
             ScaleK_head,
-            ScaleV_head);
+            ScaleV_head,
+            prefetch_k1);
       } else {
         mainloop(
             Q(_, _, head_q, l_coord),
@@ -810,7 +815,11 @@ class XeFMHAFwdKernel {
             slice_2d_wide(V_cache, head, l_coord),
             rt_scale_q,
             rt_scale_k,
-            rt_scale_v);
+            rt_scale_v,
+            typename CollectiveMainloop::TensorScaleQ2D{},
+            typename CollectiveMainloop::TensorScaleK2D{},
+            typename CollectiveMainloop::TensorScaleV2D{},
+            prefetch_k1);
       }
       if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
         sycl::group_barrier(get_work_group<3>());

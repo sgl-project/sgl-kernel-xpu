@@ -223,20 +223,20 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   # Map DPCPP_SYCL_TARGET to AOT_TARGETS and compile definitions
   if(DPCPP_SYCL_TARGET MATCHES "bmg")
     list(APPEND AOT_TARGETS "bmg")
-    set(SYCL_TARGETS_OPTION -fsycl-targets=spir64_gen)
+    set(SYCL_TARGETS_OPTION -fsycl-targets=intel_gpu_bmg_g21)
   elseif(DPCPP_SYCL_TARGET MATCHES "cri")
     list(APPEND AOT_TARGETS "cri")
-    set(SYCL_TARGETS_OPTION -fsycl-targets=spir64_gen)
+    set(SYCL_TARGETS_OPTION -fsycl-targets=intel_gpu_cri)
     add_compile_definitions(SGL_PRE_SILICON)
   else()
     message(WARNING "Unknown DPCPP_SYCL_TARGET: ${DPCPP_SYCL_TARGET}. No AOT target set.")
   endif()
 
   list(REMOVE_DUPLICATES AOT_TARGETS)
-  string(JOIN "," AOT_TARGETS_STR ${AOT_TARGETS})
   set(SYCL_KERNEL_OPTIONS ${SYCL_KERNEL_OPTIONS} ${SYCL_TARGETS_OPTION})
   set(SYCL_DEVICE_LINK_FLAGS ${SYCL_DEVICE_LINK_FLAGS} ${SYCL_TARGETS_OPTION})
-  set(SYCL_OFFLINE_COMPILER_AOT_OPTIONS "-device ${AOT_TARGETS_STR}")
+  # intel_gpu_<arch> already selects the device; the driver rejects an explicit -device.
+  set(SYCL_OFFLINE_COMPILER_AOT_OPTIONS "")
   message(STATUS "Compile Intel GPU AOT Targets for ${AOT_TARGETS}")
   # SYCL compiler in basekit after 2025.2 needs more spirv arguments. Single
   # source of truth for the spirv-translator extensions; reused by the AOT
@@ -251,7 +251,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 
   set(SYCL_COMPILE_FLAGS ${SYCL_COMPILE_FLAGS} ${SYCL_KERNEL_OPTIONS})
 
-  set(SYCL_OFFLINE_COMPILER_FLAGS "${SYCL_OFFLINE_COMPILER_AOT_OPTIONS}${SYCL_OFFLINE_COMPILER_CG_OPTIONS}")
+  string(STRIP "${SYCL_OFFLINE_COMPILER_AOT_OPTIONS}${SYCL_OFFLINE_COMPILER_CG_OPTIONS}" SYCL_OFFLINE_COMPILER_FLAGS)
 else()
   message("Not compiling with XPU. Currently only support GCC compiler on Linux as CXX compiler.")
   return()

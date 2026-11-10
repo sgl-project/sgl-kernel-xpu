@@ -15,7 +15,9 @@ def _hc_silu_legacy(input: torch.Tensor, hc_count: int) -> torch.Tensor:
     return out
 
 
-def _hc_gate_mix_legacy(input: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
+def _hc_gate_mix_legacy(
+    input: torch.Tensor, gate: torch.Tensor, hc_count: int
+) -> torch.Tensor:
     r"""HyperConnection input mix: ``mean_s(sigmoid(gate_s) * input_s)``.
 
     ``input`` and ``gate`` are contiguous BF16 ``(tokens, hc_count * hidden)``;
@@ -123,7 +125,5 @@ def hc_combine(*args, **kwargs):
 
 def hc_combine_norm(*args, **kwargs):
     """Native kernel by default, deepklox's with `use_deepklox_api()`."""
-    impl = (
-        _hc_combine_norm_deepklox if use_deepklox_api() else _hc_combine_norm_legacy
-    )
+    impl = _hc_combine_norm_deepklox if use_deepklox_api() else _hc_combine_norm_legacy
     return impl(*args, **kwargs)

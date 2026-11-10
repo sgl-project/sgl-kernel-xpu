@@ -1,22 +1,19 @@
-"""Benchmark flash_attn_with_kvcache for Qwen3.5-397B production shapes.
+"""Benchmark flash_attn_with_kvcache for Qwen production shapes (unified).
 
-Shapes extracted from Qwen3.5-397B inference traces (head_dim=256, 8 Q heads, 1 KV head):
-  - 4 bf16 shapes (2 prefill + 2 decode)
-  - 4 fp8_e4m3 shapes (2 prefill + 2 decode)
+Covers three model families in a single file:
+  - Qwen3-32B    (head_dim=128, 16/32 Q heads, 2/4 KV heads)
+  - Qwen3-235B   (head_dim=128, 16 Q heads, 1 KV head)
+  - Qwen3.5-397B (head_dim=256, 8 Q heads, 1 KV head)
 
-Shapes:
-  1. q[1024,8,256]:bf16; k_cache[*,128,1,256]:bf16;     cache_seqlens:1024; max_seqlen_q=1024
-  2. q[8192,8,256]:bf16; k_cache[*,128,1,256]:bf16;     cache_seqlens:8192; max_seqlen_q=8192
-  3. q[16,8,256]:bf16;   k_cache[*,128,1,256]:bf16;     cache_seqlens:5120; max_seqlen_q=1
-  4. q[16,8,256]:bf16;   k_cache[*,128,1,256]:bf16;     cache_seqlens:8704; max_seqlen_q=1
-  5. q[1024,8,256]:bf16; k_cache[*,128,1,256]:fp8_e4m3; cache_seqlens:1024; max_seqlen_q=1024
-  6. q[8192,8,256]:bf16; k_cache[*,128,1,256]:fp8_e4m3; cache_seqlens:8192; max_seqlen_q=8192
-  7. q[16,8,256]:bf16;   k_cache[*,128,1,256]:fp8_e4m3; cache_seqlens:5120; max_seqlen_q=1
-  8. q[16,8,256]:bf16;   k_cache[*,128,1,256]:fp8_e4m3; cache_seqlens:8704; max_seqlen_q=1
+Each model has 4 bf16 shapes (2 prefill + 2 decode) and 4 fp8_e4m3 shapes.
 
 Usage:
     source /PATH/TO/ONEAPI/setvars.sh
-    python benchmark/bench_flash_attn_qwen3_5_397b.py
+    python benchmark/bench_flash_attn_qwen.py --model 32b
+    python benchmark/bench_flash_attn_qwen.py --model 235b
+    python benchmark/bench_flash_attn_qwen.py --model 397b
+    python benchmark/bench_flash_attn_qwen.py --model all
+    python benchmark/bench_flash_attn_qwen.py --model 32b --device 1
 """
 
 import argparse
@@ -27,11 +24,35 @@ from sgl_kernel.flash_attn import flash_attn_with_kvcache
 from sgl_kernel.utils import quantize_per_tensor_fp8
 
 # ---------------------------------------------------------------------------
-# Shape definitions: (name, batch, total_q, nheads_q, nheads_kv, head_dim,
-#                    page_size, kv_seq_length, max_seqlen_q, precision)
+# Shape definitions:
+#   (name, batch, total_q, nheads_q, nheads_kv, head_dim,
+#    page_size, kv_seq_length, max_seqlen_q, precision)
 # ---------------------------------------------------------------------------
-SHAPES = [
+
+SHAPES_32B = [
     # (name, batch, total_q, nheads_q, nheads_kv, head_dim, page_size, kv_seq_len, max_seqlen_q, precision)
+    ("prefill_bf16_b1_q1024", 1, 1024, 16, 2, 128, 128, 1024, 1024, "bf16"),
+    ("decode_bf16_b64_kv5120", 64, 64, 16, 2, 128, 128, 5120, 1, "bf16"),
+    ("prefill_bf16_b1_q8192", 1, 8192, 32, 4, 128, 128, 8192, 8192, "bf16"),
+    ("decode_bf16_b32_kv8704", 32, 32, 32, 4, 128, 128, 8704, 1, "bf16"),
+    ("prefill_fp8_b1_q1024", 1, 1024, 16, 2, 128, 128, 1024, 1024, "fp8_e4m3"),
+    ("decode_fp8_b128_kv5120", 128, 128, 16, 2, 128, 128, 5120, 1, "fp8_e4m3"),
+    ("prefill_fp8_b1_q8192", 1, 8192, 32, 4, 128, 128, 8192, 8192, "fp8_e4m3"),
+    ("decode_fp8_b32_kv8704", 32, 32, 32, 4, 128, 128, 8704, 1, "fp8_e4m3"),
+]
+
+SHAPES_235B = [
+    ("prefill_bf16_b1_q1024", 1, 1024, 16, 1, 128, 128, 1024, 1024, "bf16"),
+    ("prefill_bf16_b1_q8192", 1, 8192, 16, 1, 128, 128, 8192, 8192, "bf16"),
+    ("decode_bf16_b16_kv8704", 16, 16, 16, 1, 128, 128, 8704, 1, "bf16"),
+    ("decode_bf16_b32_kv5120", 32, 32, 16, 1, 128, 128, 5120, 1, "bf16"),
+    ("prefill_fp8_b1_q1024", 1, 1024, 16, 1, 128, 128, 1024, 1024, "fp8_e4m3"),
+    ("prefill_fp8_b1_q8192", 1, 8192, 16, 1, 128, 128, 8192, 8192, "fp8_e4m3"),
+    ("decode_fp8_b16_kv8704", 16, 16, 16, 1, 128, 128, 8704, 1, "fp8_e4m3"),
+    ("decode_fp8_b64_kv5120", 64, 64, 16, 1, 128, 128, 5120, 1, "fp8_e4m3"),
+]
+
+SHAPES_397B = [
     ("prefill_bf16_b1_q1024", 1, 1024, 8, 1, 256, 128, 1024, 1024, "bf16"),
     ("prefill_bf16_b1_q8192", 1, 8192, 8, 1, 256, 128, 8192, 8192, "bf16"),
     ("decode_bf16_b16_kv5120", 16, 16, 8, 1, 256, 128, 5120, 1, "bf16"),
@@ -42,8 +63,14 @@ SHAPES = [
     ("decode_fp8_b16_kv8704", 16, 16, 8, 1, 256, 128, 8704, 1, "fp8_e4m3"),
 ]
 
-# softmax_scale for head_dim=256: 1.0 / sqrt(256) = 1.0 / 16.0 = 0.0625
-SOFTMAX_SCALE = 1.0 / (256**0.5)  # 0.0625
+MODEL_SHAPES = {
+    "32b": ("Qwen3-32B", SHAPES_32B),
+    "235b": ("Qwen3-235B", SHAPES_235B),
+    "397b": ("Qwen3.5-397B", SHAPES_397B),
+}
+
+# Decode split candidates (broader list covers all three models)
+DECODE_SPLITS = [0, 1, 2, 4, 6, 8, 12, 16, 24, 32]
 
 
 def do_bench_xpu(fn, warmup=20, rep=50, trials=10):
@@ -87,7 +114,7 @@ def build_inputs(
     input_dtype = torch.bfloat16
     kernel_dtype = torch.float8_e4m3fn if is_fp8 else input_dtype
 
-    # --- Q: bfloat16 input ---
+    # --- Q: always bfloat16 input ---
     q = torch.randn(total_q, nheads_q, head_dim, device=device, dtype=input_dtype)
 
     # --- KV Cache (paged) ---
@@ -129,7 +156,7 @@ def build_inputs(
         )
         actual_max_seqlen_q = q_len_per_seq
 
-    # --- FP8: quantize Q/K/V all to FP8 for FP8 DPAS GEMM ---
+    # --- FP8 quantization ---
     q_descale = None
     k_descale = None
     v_descale = None
@@ -149,7 +176,7 @@ def build_inputs(
         "cache_seqlens": cache_seqlens,
         "cu_seqlens_q": cu_seqlens_q,
         "max_seqlen_q": actual_max_seqlen_q,
-        "max_seqlen_k": 0,
+        "max_seqlen_k": 0,  # 0 indicates kernel automatically computes or uses cache_seqlens
         "q_descale": q_descale,
         "k_descale": k_descale,
         "v_descale": v_descale,
@@ -159,15 +186,15 @@ def build_inputs(
     }
 
 
-def run_benchmark(device_id=0):
+def run_benchmark(model_key, device_id=0):
+    model_name, shapes = MODEL_SHAPES[model_key]
     torch.xpu.set_device(device_id)
     device = torch.device(f"xpu:{device_id}")
     results = []
 
     print(f"{'='*120}")
-    print(f"Qwen3.5-397B Flash Attention Benchmark (flash_attn_with_kvcache)")
+    print(f"{model_name} Flash Attention Benchmark (flash_attn_with_kvcache)")
     print(f"Device: {torch.xpu.get_device_name(device_id)} (Device ID: {device_id})")
-    print(f"head_dim = 256, softmax_scale = {SOFTMAX_SCALE}")
     print(f"{'='*120}\n")
 
     for (
@@ -181,8 +208,9 @@ def run_benchmark(device_id=0):
         kv_seq_length,
         max_seqlen_q,
         precision,
-    ) in SHAPES:
+    ) in shapes:
 
+        softmax_scale = 1.0 / (head_dim**0.5)
         max_blocks = math.ceil(kv_seq_length / page_size)
         print(f"--- {name} ---")
         print(
@@ -208,7 +236,7 @@ def run_benchmark(device_id=0):
         )
 
         is_decode = total_q == batch
-        splits_to_test = [0, 1, 2, 4, 6, 8, 12, 16, 24, 32] if is_decode else [0]
+        splits_to_test = DECODE_SPLITS if is_decode else [0]
         best_median_us = float("inf")
         best_min_us = float("inf")
         best_max_us = float("inf")
@@ -229,7 +257,7 @@ def run_benchmark(device_id=0):
                     q_descale=inputs["q_descale"],
                     k_descale=inputs["k_descale"],
                     v_descale=inputs["v_descale"],
-                    softmax_scale=SOFTMAX_SCALE,
+                    softmax_scale=softmax_scale,
                     causal=inputs["causal"],
                     window_size=(-1, -1),
                     num_splits=s,
@@ -242,7 +270,7 @@ def run_benchmark(device_id=0):
                     best_min_us = cur_min
                     best_max_us = cur_max
                     best_split = splits
-            except Exception as e:
+            except Exception:
                 pass
 
         if best_median_us == float("inf"):
@@ -355,10 +383,8 @@ def run_benchmark(device_id=0):
             )
     print(f"{'='*120}\n")
 
-    # Roofline analysis
-    print(
-        "Roofline Analysis for Prefill Shapes (Theoretical Peak = 280 TFLOPS, 1200 GB/s):"
-    )
+    # Roofline analysis for prefill shapes
+    print("Roofline Analysis for Prefill Shapes:")
     for r in results:
         if r["causal"]:
             tflops_str = f"{r['tflops']} TFLOPS" if r["median_ms"] > 0 else "ERROR"
@@ -371,10 +397,22 @@ def run_benchmark(device_id=0):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Qwen3.5-397B Flash Attention Benchmark"
+        description="Qwen Flash Attention Benchmark (unified: 32B / 235B / 397B)"
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="all",
+        choices=["32b", "235b", "397b", "all"],
+        help="Model to benchmark (default: all)",
     )
     parser.add_argument(
         "--device", type=int, default=0, help="XPU device index (default: 0)"
     )
     args = parser.parse_args()
-    run_benchmark(device_id=args.device)
+
+    if args.model == "all":
+        for key in MODEL_SHAPES:
+            run_benchmark(key, device_id=args.device)
+    else:
+        run_benchmark(args.model, device_id=args.device)

@@ -207,6 +207,17 @@ void topk_sigmoid(
     const c10::optional<at::Tensor>& correction_bias,
     double routed_scaling_factor = 1.0,
     int64_t num_fused_shared_experts = 0);
+void topk_sigmoid_muse_routing(
+    at::Tensor& topk_weights,
+    at::Tensor& topk_indices,
+    at::Tensor& gating_output,
+    bool renormalize,
+    const c10::optional<at::Tensor>& correction_bias,
+    double routed_scaling_factor,
+    double router_output_multiplier,
+    double division_eps,
+    const c10::optional<at::Tensor>& local_expert_mapping,
+    const c10::optional<at::Tensor>& num_valid_tokens);
 void hash_topk(
     const at::Tensor& router_logits,
     const at::Tensor& input_ids,
@@ -775,6 +786,17 @@ void topk_sigmoid(
     const std::optional<torch::Tensor>& correction_bias,
     double routed_scaling_factor = 1.0,
     int64_t num_fused_shared_experts = 0);
+void topk_sigmoid_muse_routing(
+    torch::Tensor& topk_weights,
+    torch::Tensor& topk_indices,
+    torch::Tensor& gating_output,
+    bool renormalize,
+    const std::optional<torch::Tensor>& correction_bias,
+    double routed_scaling_factor,
+    double router_output_multiplier,
+    double division_eps,
+    const std::optional<torch::Tensor>& local_expert_mapping,
+    const std::optional<torch::Tensor>& num_valid_tokens);
 torch::Tensor swiglu_gpt_oss_sigmoid_alpha(torch::Tensor x, double alpha, double limit);
 
 std::vector<at::Tensor> moe_fused_gate(

@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -101,6 +102,23 @@ def topk_softmax(
     )
 
 
+@dataclass(frozen=True)
+class MuseRoutingOptions:
+    """Options of the Muse-Spark sigmoid top-k routing (see ``topk_sigmoid``).
+
+    ``router_output_multiplier`` scales the logits before the sigmoid.
+    ``division_eps`` is added to the renormalization denominator.
+    ``local_expert_mapping`` is an int32 ``[num_experts]`` global->local expert id
+    table. ``num_valid_tokens`` is a device int32 scalar: rows at or after it get
+    id -1 and weight 0.
+    """
+
+    router_output_multiplier: float = 1.0
+    division_eps: float = 1e-20
+    local_expert_mapping: Optional[torch.Tensor] = None
+    num_valid_tokens: Optional[torch.Tensor] = None
+
+
 def topk_sigmoid(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -109,15 +127,41 @@ def topk_sigmoid(
     correction_bias: Optional[torch.Tensor] = None,
     routed_scaling_factor: float = 1.0,
     num_fused_shared_experts: int = 0,
+    muse_routing: Optional[MuseRoutingOptions] = None,
 ) -> None:
-    torch.ops.sgl_kernel.topk_sigmoid.default(
+    """Sigmoid top-k routing.
+
+    ``muse_routing=None`` runs the plain sigmoid top-k op.
+
+    A ``MuseRoutingOptions`` runs the Muse-Spark routing op
+    (``topk_sigmoid.muse_routing``): XPU tensors, <= 256 experts, top-k <= 8 and
+    ``num_fused_shared_experts == 0`` (otherwise ``ValueError``).
+    ``routed_scaling_factor`` is Muse's ``route_scale``.
+    """
+    if muse_routing is None:
+        torch.ops.sgl_kernel.topk_sigmoid.default(
+            topk_weights,
+            topk_ids,
+            gating_output,
+            renormalize,
+            correction_bias,
+            routed_scaling_factor,
+            num_fused_shared_experts,
+        )
+        return
+    if num_fused_shared_experts != 0:
+        raise ValueError("muse_routing does not support fused shared experts")
+    torch.ops.sgl_kernel.topk_sigmoid.muse_routing(
         topk_weights,
         topk_ids,
         gating_output,
         renormalize,
         correction_bias,
         routed_scaling_factor,
-        num_fused_shared_experts,
+        muse_routing.router_output_multiplier,
+        muse_routing.division_eps,
+        muse_routing.local_expert_mapping,
+        muse_routing.num_valid_tokens,
     )
 
 

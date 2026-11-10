@@ -2,7 +2,10 @@
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <sycl/ext/oneapi/sub_group_mask.hpp>
 #include <sycl/sycl.hpp>
 
 #include "SGLKernelPerf.h"
@@ -437,6 +440,327 @@ void launch_topk_gating_sigmoid(
   sycl_kernel_submit(grid * block, block, queue, task);
 }
 
+// One subgroup per token, one vector load per lane.
+//
+// Lane `l` owns the V contiguous experts [l*V, l*V+V).  Each of the k rounds finds the
+// subgroup-wide maximum key with a `reduce_over_group`, takes the lowest lane holding it
+// (a ballot), and asks that lane for the slot, so ties resolve to the lowest expert id.
+// Rank k's lane keeps the winner, and the weights, their rank-ordered sum and the
+// stores then run in parallel on the first k lanes instead of serially on lane 0.
+//
+// The mode picks the numerics:
+//  - kBiasedKey:  TopkGatingSigmoid's. Key = sigmoid + bias, weight = key - bias,
+//                 cleared experts drop to -10000.
+//  - kRecompute:  FusedTopkSigmoid's. Same key, weight = sigmoid of the selected logit.
+//  - kMuseFast:   Muse routing at 128/256 experts, top-8. The multiplier is folded into
+//                 an exp2/fast-reciprocal ranking key; the weight is the exact fp32
+//                 sigmoid of the selected logit.
+//  - kMuseExact:  Muse routing at any other shape; exact key and weight.
+enum class SubgroupMode { kBiasedKey, kRecompute, kMuseFast, kMuseExact };
+
+// The logits arrive as a plain vector load of `Raw`, the integer or float unit that has
+// T's layout: `sycl::vec` has no bf16 element type.
+template <typename T>
+struct LogitBits {
+  using Raw = uint16_t;
+  static float to_float(Raw bits) {
+    return static_cast<float>(sycl::bit_cast<T>(bits));
+  }
+};
+template <>
+struct LogitBits<float> {
+  using Raw = float;
+  static float to_float(Raw value) {
+    return value;
+  }
+};
+
+// 1 / y for y >= 1, bit-identical to the correctly rounded `1.0f / y` the kernels are built
+// with (-cl-fp32-correctly-rounded-divide-sqrt), without its multi-instruction division
+// sequence: the hardware reciprocal plus one fma Newton step.  The step is correctly rounded
+// for every float in [1, 2^120); checked exhaustively on CRI against `1.0f / y` over all
+// 2^30 floats in [1, inf].  Above that the quotient nears the subnormal range, and large
+// y (including inf) takes the division itself.
+inline float reciprocal_ge_one(float y) {
+  if (y >= 0x1p120f) {
+    return 1.0f / y;
+  }
+  const float r = sycl::native::recip(y);
+  return sycl::fma(sycl::fma(-y, r, 1.0f), r, r);
+}
+
+struct SubgroupArguments {
+  float* weights;
+  int* ids;
+  const float* correction_bias;     // null for no bias
+  const int* local_expert_mapping;  // Muse only; null when a rank owns every expert
+  const int* num_valid_tokens;      // Muse only; device scalar, null when every row is real
+  int tokens;
+  int experts;
+  int routed_topk;
+  int num_fused_shared_experts;
+  float router_multiplier;  // Muse only
+  float route_scale;        // routed_scaling_factor
+  float division_eps;
+  bool renormalize;
+};
+
+// Output weights of the Muse modes: the exact fp32 sigmoid of the scaled logit.
+inline float muse_routing_score(float logit, float multiplier) {
+  return 1.0f / (1.0f + sycl::exp(-(logit * multiplier)));
+}
+
+template <typename T, int V, SubgroupMode kMode, bool kVector, int kFixedTopK>
+struct SubgroupTopkSigmoid {
+  static constexpr int kSubgroup = 32;
+  static constexpr int kSubgroupsPerGroup = 8;
+  static constexpr bool kMuse = kMode == SubgroupMode::kMuseFast || kMode == SubgroupMode::kMuseExact;
+  static_assert(!kVector || V >= 2, "vector loads need at least two values per lane");
+
+  using Raw = typename LogitBits<T>::Raw;
+  static_assert(sizeof(T) == sizeof(Raw), "raw unit must have T's layout");
+  using LogitVec = sycl::vec<Raw, V>;
+  using BiasVec = sycl::vec<float, V>;
+
+  // The vector loads need the logits and the bias aligned to one lane's slice.
+  static bool aligned(const T* input, const float* bias) {
+    auto aligned_to = [](const void* pointer, size_t bytes) {
+      return reinterpret_cast<uintptr_t>(pointer) % bytes == 0;
+    };
+    return aligned_to(input, sizeof(LogitVec)) && (bias == nullptr || aligned_to(bias, sizeof(BiasVec)));
+  }
+
+  const T* input;
+  SubgroupArguments args;
+
+  [[sycl::reqd_sub_group_size(kSubgroup)]]
+  void operator()(sycl::nd_item<1> item) const {
+    constexpr float kInfinity = std::numeric_limits<float>::infinity();
+    // main's TopkGatingSigmoid clears a taken expert to -10000; the others to -inf.
+    constexpr float kTaken = kMode == SubgroupMode::kBiasedKey ? -10000.0f : -kInfinity;
+    sycl::sub_group subgroup = item.get_sub_group();
+    const int lane = static_cast<int>(subgroup.get_local_linear_id());
+    const int row =
+        static_cast<int>(item.get_group(0)) * kSubgroupsPerGroup + static_cast<int>(subgroup.get_group_linear_id());
+    if (row >= args.tokens) {
+      return;
+    }
+    const int routed = kFixedTopK > 0 ? kFixedTopK : args.routed_topk;
+    const int stride = routed + args.num_fused_shared_experts;
+    const int out = row * stride + lane;
+    if constexpr (kMuse) {
+      if (args.num_valid_tokens != nullptr && row >= *args.num_valid_tokens) {
+        // A row past the real token count is padding: id -1 matches no expert.
+        if (lane < stride) {
+          args.ids[out] = -1;
+          args.weights[out] = 0.0f;
+        }
+        return;
+      }
+    }
+
+    const T* row_ptr = input + static_cast<size_t>(row) * args.experts;
+    float logits[V];
+    if constexpr (kVector) {
+      LogitVec raw = *reinterpret_cast<const LogitVec*>(row_ptr + lane * V);
+#pragma unroll
+      for (int i = 0; i < V; ++i) {
+        logits[i] = LogitBits<T>::to_float(raw[i]);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < V; ++i) {
+        const int expert = lane * V + i;
+        logits[i] = expert < args.experts ? static_cast<float>(row_ptr[expert]) : 0.0f;
+      }
+    }
+
+    float values[V];
+    // Ranking key.  kMuseFast folds the multiplier into the exponent:
+    // exp(-x * m) == exp2(x * -m * log2e).  Its weights are recomputed exactly below.
+    const float exp2_scale = args.router_multiplier * -1.4426950408889634f;
+    float bias[V];
+    if (args.correction_bias != nullptr) {
+      if constexpr (kVector) {
+        BiasVec bias_vec = *reinterpret_cast<const BiasVec*>(args.correction_bias + lane * V);
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+          bias[i] = bias_vec[i];
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+          const int expert = lane * V + i;
+          bias[i] = expert < args.experts ? args.correction_bias[expert] : 0.0f;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < V; ++i) {
+        bias[i] = 0.0f;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+      float score;
+      if constexpr (kMode == SubgroupMode::kMuseFast) {
+        score = sycl::native::recip(1.0f + sycl::exp2(logits[i] * exp2_scale));
+      } else if constexpr (kMode == SubgroupMode::kMuseExact) {
+        score = muse_routing_score(logits[i], args.router_multiplier);
+      } else {
+        score = reciprocal_ge_one(1.0f + sycl::native::exp(-logits[i]));
+      }
+      values[i] = (kVector || lane * V + i < args.experts) ? score + bias[i] : -kInfinity;
+    }
+
+    int selected_id = -1;
+    float selected_key = 0.0f;
+#pragma unroll
+    for (int k = 0; k < routed; ++k) {
+      float lane_value = -kInfinity;
+      int lane_slot = 0;
+#pragma unroll
+      for (int i = 0; i < V; ++i) {
+        const bool greater = values[i] > lane_value;
+        lane_value = greater ? values[i] : lane_value;
+        lane_slot = greater ? i : lane_slot;
+      }
+      const float group_value = sycl::reduce_over_group(subgroup, lane_value, sycl::maximum<float>());
+      uint32_t holders = 0;
+      sycl::ext::oneapi::group_ballot(subgroup, lane_value == group_value).extract_bits(holders);
+      const int winner_lane = __builtin_ctz(holders);
+      const int winner_slot = sycl::select_from_group(subgroup, lane_slot, winner_lane);
+      if (lane == k) {
+        selected_id = winner_lane * V + winner_slot;
+        selected_key = group_value;
+      }
+      if (lane == winner_lane) {
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+          if (i == winner_slot) {
+            values[i] = kTaken;
+          }
+        }
+      }
+    }
+
+    // Rank k's lane produces rank k's weight.
+    float weight = 0.0f;
+    if (lane < routed) {
+      if constexpr (kMode == SubgroupMode::kBiasedKey) {
+        weight = args.correction_bias != nullptr ? selected_key - args.correction_bias[selected_id] : selected_key;
+      } else if constexpr (kMuse) {
+        weight = muse_routing_score(static_cast<float>(row_ptr[selected_id]), args.router_multiplier);
+      } else {
+        weight = reciprocal_ge_one(1.0f + sycl::native::exp(-static_cast<float>(row_ptr[selected_id])));
+      }
+    }
+    // Sum in rank order rather than in tree order.
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < routed; ++k) {
+      sum += sycl::select_from_group(subgroup, weight, k);
+    }
+    if (lane < routed) {
+      args.ids[out] =
+          (kMuse && args.local_expert_mapping != nullptr) ? args.local_expert_mapping[selected_id] : selected_id;
+      args.weights[out] = args.renormalize ? weight * (args.route_scale / (sum + args.division_eps)) : weight;
+    } else if (lane < stride) {
+      // The fused shared expert.
+      args.ids[out] = args.experts;
+      args.weights[out] = args.renormalize ? 1.0f : sum / args.route_scale;
+    }
+  }
+};
+
+template <typename T, int V, SubgroupMode kMode, bool kVector, int kFixedTopK = 0>
+void launch_subgroup_topk_sigmoid(sycl::queue& queue, const T* input, const SubgroupArguments& args) {
+  using Kernel = SubgroupTopkSigmoid<T, V, kMode, kVector, kFixedTopK>;
+  const int groups = div_up(args.tokens, Kernel::kSubgroupsPerGroup);
+  sycl::range<1> local(Kernel::kSubgroupsPerGroup * Kernel::kSubgroup);
+  sycl::range<1> global(static_cast<size_t>(groups) * local[0]);
+  sycl_kernel_submit(global, local, queue, Kernel{input, args});
+}
+
+// Vector-load launch for 32*V experts; false when the alignment does not allow it.
+template <typename T, int V, SubgroupMode kMode, int kFixedTopK = 0>
+bool try_launch_vector(sycl::queue& queue, const T* input, const SubgroupArguments& args) {
+  if (!SubgroupTopkSigmoid<T, V, kMode, true, kFixedTopK>::aligned(input, args.correction_bias)) {
+    return false;
+  }
+  launch_subgroup_topk_sigmoid<T, V, kMode, true, kFixedTopK>(queue, input, args);
+  return true;
+}
+
+// Any expert count up to 256, with scalar loads.
+template <typename T, SubgroupMode kMode>
+void launch_scalar(sycl::queue& queue, const T* input, const SubgroupArguments& args) {
+  switch (div_up(args.experts, 32)) {
+    case 1:
+      return launch_subgroup_topk_sigmoid<T, 1, kMode, false>(queue, input, args);
+    case 2:
+      return launch_subgroup_topk_sigmoid<T, 2, kMode, false>(queue, input, args);
+    case 3:
+      return launch_subgroup_topk_sigmoid<T, 3, kMode, false>(queue, input, args);
+    case 4:
+      return launch_subgroup_topk_sigmoid<T, 4, kMode, false>(queue, input, args);
+    case 5:
+      return launch_subgroup_topk_sigmoid<T, 5, kMode, false>(queue, input, args);
+    case 6:
+      return launch_subgroup_topk_sigmoid<T, 6, kMode, false>(queue, input, args);
+    case 7:
+      return launch_subgroup_topk_sigmoid<T, 7, kMode, false>(queue, input, args);
+    case 8:
+      return launch_subgroup_topk_sigmoid<T, 8, kMode, false>(queue, input, args);
+    default:
+      TORCH_CHECK(false, "the scalar subgroup kernel supports up to 256 experts, got ", args.experts);
+  }
+}
+
+// The default path.  Takes the subgroup kernel where it applies and returns false to
+// leave the launch to the row-per-thread-group kernels: pow2 expert counts up to 32 (and 64
+// in 16-bit types), non-pow2 counts above 256, and misaligned views.
+template <typename T>
+bool try_launch_default_subgroup(sycl::queue& queue, const T* input, const SubgroupArguments& args) {
+  if (args.tokens == 0 || args.routed_topk + args.num_fused_shared_experts > sub_group_size) {
+    return false;
+  }
+  const int e = args.experts;
+  const bool top8 = args.routed_topk == 8;
+  if (e == 64) {
+    // A lane's two logits are a 4-byte load in 16-bit types, and one token per subgroup
+    // then loses to the original kernel's two tokens per subgroup at large token counts.
+    return sizeof(T) == 4 && try_launch_vector<T, 2, SubgroupMode::kBiasedKey>(queue, input, args);
+  } else if (e == 128) {
+    return top8 ? try_launch_vector<T, 4, SubgroupMode::kBiasedKey, 8>(queue, input, args)
+                : try_launch_vector<T, 4, SubgroupMode::kBiasedKey>(queue, input, args);
+  } else if (e == 256) {
+    return top8 ? try_launch_vector<T, 8, SubgroupMode::kBiasedKey, 8>(queue, input, args)
+                : try_launch_vector<T, 8, SubgroupMode::kBiasedKey>(queue, input, args);
+  } else if (e == 512) {
+    return try_launch_vector<T, 16, SubgroupMode::kBiasedKey>(queue, input, args);
+  } else if (e < 256 && (e & (e - 1)) != 0) {
+    launch_scalar<T, SubgroupMode::kRecompute>(queue, input, args);
+    return true;
+  }
+  return false;
+}
+
+// Muse routing: 128 and 256 experts at top-8 take the fast ranking key with vector
+// loads; every other shape takes the exact key.
+template <typename T>
+void launch_muse_routing(sycl::queue& queue, const T* input, const SubgroupArguments& args) {
+  if (args.routed_topk == 8) {
+    if (args.experts == 256 && try_launch_vector<T, 8, SubgroupMode::kMuseFast, 8>(queue, input, args)) {
+      return;
+    }
+    if (args.experts == 128 && try_launch_vector<T, 4, SubgroupMode::kMuseFast, 8>(queue, input, args)) {
+      return;
+    }
+  }
+  launch_scalar<T, SubgroupMode::kMuseExact>(queue, input, args);
+}
+
 template <typename T>
 void launch_fused_topk_sigmoid(
     sycl::queue& queue,
@@ -480,6 +804,24 @@ void fused_topk_sigmoid(
     const int topk) {
   auto queue = at::xpu::getCurrentXPUStream().queue();
   constexpr int WARPS_PER_TB = 4;
+
+  const SubgroupArguments args{
+      topk_weights,
+      topk_indices,
+      correction_bias,
+      nullptr,
+      nullptr,
+      num_tokens,
+      num_experts,
+      topk - num_fused_shared_experts,
+      num_fused_shared_experts,
+      1.0f,
+      routed_scaling_factor,
+      1e-20f,
+      renormalize};
+  if (try_launch_default_subgroup<T>(queue, gating_output, args)) {
+    return;
+  }
 
 #define LAUNCH_GATING_SIGMOID(TYPE, NUM_EXPERTS, WARPS_PER_TB) \
   launch_topk_gating_sigmoid<TYPE, NUM_EXPERTS, WARPS_PER_TB>( \
@@ -546,25 +888,18 @@ void fused_topk_sigmoid(
 }
 };  // namespace TopKSigmoidImpl
 
-/**
- * @brief Perform topk after sigmoid on gating_output.
- * @param topk_weights The topk_weights tensor of shape [n_tokens, n_topk].
- * @param topk_indices The topk_indices tensor of shape [n_tokens, n_topk].
- * @param gating_output The gating output tensor of shape [n_tokens, n_experts].
- * @param renormalize The renormalize bool whether the topk_weights needs to be renormalized.
- * @param correction_bias The correction_bias tensor of shape [num_experts].
- * @return void.
- */
-SGL_KERNEL_EXPORT void topk_sigmoid(
-    at::Tensor& topk_weights,
-    at::Tensor& topk_indices,
-    at::Tensor& gating_output,
+namespace {
+// Validation shared by topk_sigmoid and topk_sigmoid.muse_routing. Returns the bias pointer (or null).
+const float* check_topk_sigmoid_inputs(
+    const at::Tensor& topk_weights,
+    const at::Tensor& topk_indices,
+    const at::Tensor& gating_output,
     bool renormalize,
     const c10::optional<at::Tensor>& correction_bias,
     double routed_scaling_factor,
     int64_t num_fused_shared_experts) {
   CHECK_DIM(2, gating_output);
-  int64_t n_tokens = gating_output.size(0);
+  CHECK_DIM(2, topk_weights);
   int64_t n_experts = gating_output.size(1);
   TORCH_CHECK(n_experts <= 512, "n_experts only support up to 512, got ", n_experts);
   CHECK_DTYPE(at::kFloat, topk_weights);
@@ -590,13 +925,46 @@ SGL_KERNEL_EXPORT void topk_sigmoid(
       !(num_fused_shared_experts > 0 && !renormalize && routed_scaling_factor == 0.0),
       "routed_scaling_factor must be non-zero when num_fused_shared_experts > 0 and renormalize is false");
 
-  const float* bias_ptr = nullptr;
-  if (correction_bias.has_value()) {
-    const auto& bias = correction_bias.value();
-    CHECK_SHAPE(bias, n_experts);
-    CHECK_DTYPE(at::kFloat, bias);
-    bias_ptr = bias.data_ptr<float>();
+  if (!correction_bias.has_value()) {
+    return nullptr;
   }
+  const auto& bias = correction_bias.value();
+  CHECK_SHAPE(bias, n_experts);
+  CHECK_DTYPE(at::kFloat, bias);
+  return bias.data_ptr<float>();
+}
+}  // namespace
+
+/**
+ * @brief Perform topk after sigmoid on gating_output.
+ * @param topk_weights The topk_weights tensor of shape [n_tokens, n_topk].
+ * @param topk_indices The topk_indices tensor of shape [n_tokens, n_topk].
+ * @param gating_output The gating output tensor of shape [n_tokens, n_experts].
+ * @param renormalize The renormalize bool whether the topk_weights needs to be renormalized.
+ * @param correction_bias The correction_bias tensor of shape [num_experts].
+ * @param routed_scaling_factor Scale of the renormalized weights.
+ * @param num_fused_shared_experts Number of fused shared experts (0 or 1).
+ * @return void.
+ */
+SGL_KERNEL_EXPORT void topk_sigmoid(
+    at::Tensor& topk_weights,
+    at::Tensor& topk_indices,
+    at::Tensor& gating_output,
+    bool renormalize,
+    const c10::optional<at::Tensor>& correction_bias,
+    double routed_scaling_factor,
+    int64_t num_fused_shared_experts) {
+  const int64_t n_tokens = gating_output.size(0);
+  const int64_t n_experts = gating_output.size(1);
+  const int64_t n_topk = topk_weights.size(1);
+  const float* bias_ptr = check_topk_sigmoid_inputs(
+      topk_weights,
+      topk_indices,
+      gating_output,
+      renormalize,
+      correction_bias,
+      routed_scaling_factor,
+      num_fused_shared_experts);
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   const double flops = 0.0;
@@ -623,6 +991,86 @@ SGL_KERNEL_EXPORT void topk_sigmoid(
         n_tokens,
         n_experts,
         n_topk);
+  });
+}
+
+/**
+ * @brief Muse-Spark sigmoid top-k routing (op topk_sigmoid.muse_routing): <= 256 experts, top-k <= 8, no fused
+ *        shared experts, XPU tensors. Runs the same subgroup kernel as topk_sigmoid.
+ * @param routed_scaling_factor Scale of the renormalized weights (Muse "route_scale").
+ * @param router_output_multiplier Scales logits before the sigmoid.
+ * @param division_eps Added to the renormalization denominator.
+ * @param local_expert_mapping Optional int32 [num_experts] global->local expert id table.
+ * @param num_valid_tokens Optional int32 device scalar; rows at or after it get id -1, weight 0.
+ */
+SGL_KERNEL_EXPORT void topk_sigmoid_muse_routing(
+    at::Tensor& topk_weights,
+    at::Tensor& topk_indices,
+    at::Tensor& gating_output,
+    bool renormalize,
+    const c10::optional<at::Tensor>& correction_bias,
+    double routed_scaling_factor,
+    double router_output_multiplier,
+    double division_eps,
+    const c10::optional<at::Tensor>& local_expert_mapping,
+    const c10::optional<at::Tensor>& num_valid_tokens) {
+  const float* bias_ptr = check_topk_sigmoid_inputs(
+      topk_weights, topk_indices, gating_output, renormalize, correction_bias, routed_scaling_factor, 0);
+  const int64_t n_tokens = gating_output.size(0);
+  const int64_t n_experts = gating_output.size(1);
+  const int64_t n_topk = topk_weights.size(1);
+  TORCH_CHECK(gating_output.is_xpu() && topk_weights.is_xpu() && topk_indices.is_xpu(), "tensors must be on XPU");
+  TORCH_CHECK(
+      !local_expert_mapping.has_value() || local_expert_mapping->is_xpu(), "local_expert_mapping must be on XPU");
+  TORCH_CHECK(!num_valid_tokens.has_value() || num_valid_tokens->is_xpu(), "num_valid_tokens must be on XPU");
+  TORCH_CHECK(gating_output.is_contiguous(), "gating_output must be contiguous");
+  TORCH_CHECK(n_experts <= 256, "Muse routing supports up to 256 experts, got ", n_experts);
+  TORCH_CHECK(topk_weights.size(0) == n_tokens, "topk_weights must be [n_tokens, topk]");
+  TORCH_CHECK(topk_indices.sizes() == topk_weights.sizes(), "topk_indices and topk_weights must have the same shape");
+  TORCH_CHECK(topk_weights.is_contiguous() && topk_indices.is_contiguous(), "outputs must be contiguous");
+  TORCH_CHECK(
+      0 < n_topk && n_topk <= std::min<int64_t>(n_experts, 8), "Muse routing needs 0 < topk <= min(num_experts, 8)");
+  if (bias_ptr != nullptr) {
+    TORCH_CHECK(correction_bias.value().is_xpu(), "correction_bias must be on XPU");
+    TORCH_CHECK(correction_bias.value().is_contiguous(), "correction_bias must be contiguous");
+  }
+  const int* mapping_ptr = nullptr;
+  if (local_expert_mapping.has_value()) {
+    const auto& mapping = local_expert_mapping.value();
+    TORCH_CHECK(mapping.dim() == 1 && mapping.size(0) == n_experts, "local_expert_mapping must be 1D [num_experts]");
+    TORCH_CHECK(mapping.scalar_type() == at::kInt, "local_expert_mapping must be int32");
+    TORCH_CHECK(mapping.is_contiguous(), "local_expert_mapping must be contiguous");
+    mapping_ptr = mapping.data_ptr<int>();
+  }
+  const int* valid_ptr = nullptr;
+  if (num_valid_tokens.has_value()) {
+    const auto& valid = num_valid_tokens.value();
+    TORCH_CHECK(valid.numel() == 1, "num_valid_tokens must be a single element tensor");
+    TORCH_CHECK(valid.scalar_type() == at::kInt, "num_valid_tokens must be int32");
+    valid_ptr = valid.data_ptr<int>();
+  }
+  if (n_tokens == 0) {
+    return;
+  }
+  auto muse_queue = at::xpu::getCurrentXPUStream().queue();
+  AT_DISPATCH_FLOATING_TYPES_V2(gating_output.scalar_type(), "topk_sigmoid_muse_routing", [&] {
+    TopKSigmoidImpl::launch_muse_routing<scalar_t>(
+        muse_queue,
+        gating_output.data_ptr<scalar_t>(),
+        TopKSigmoidImpl::SubgroupArguments{
+            topk_weights.data_ptr<float>(),
+            topk_indices.data_ptr<int>(),
+            bias_ptr,
+            mapping_ptr,
+            valid_ptr,
+            static_cast<int>(n_tokens),
+            static_cast<int>(n_experts),
+            static_cast<int>(n_topk),
+            0,
+            static_cast<float>(router_output_multiplier),
+            static_cast<float>(routed_scaling_factor),
+            static_cast<float>(division_eps),
+            renormalize});
   });
 }
 }  // namespace at::native::xpu

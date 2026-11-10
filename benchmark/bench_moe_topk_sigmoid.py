@@ -1,4 +1,7 @@
+import argparse
+import inspect
 import itertools
+import sys
 from typing import Optional
 
 import torch
@@ -38,11 +41,20 @@ def native_topk_sigmoid(
     return topk_weights, topk_ids
 
 
+# Muse-Spark router constants (256 experts, top-8, multiplier 32**-0.5, eps 1e-15).
+MUSE_MULTIPLIER = 0.17677669529663687
+MUSE_EPS = 1e-15
+HAS_MUSE_ROUTING = "muse_routing" in inspect.signature(topk_sigmoid).parameters
+if HAS_MUSE_ROUTING:
+    from sgl_kernel import MuseRoutingOptions
+
+
 def sglang_topk_sigmoid(
     gating_output: torch.Tensor,
     topk: int,
     renormalize: bool,
     correction_bias: Optional[torch.Tensor],
+    muse_routing: bool = False,
 ):
     num_tokens, _ = gating_output.shape
 
@@ -53,18 +65,30 @@ def sglang_topk_sigmoid(
         (num_tokens, topk), dtype=torch.int32, device=gating_output.device
     )
 
+    # Only pass the options when asked, so the default call also runs against a
+    # build that predates them.
+    muse_kwargs = (
+        dict(
+            muse_routing=MuseRoutingOptions(
+                router_output_multiplier=MUSE_MULTIPLIER, division_eps=MUSE_EPS
+            )
+        )
+        if muse_routing
+        else {}
+    )
     topk_sigmoid(
         topk_weights,
         topk_indices,
         gating_output,
         renormalize,
         correction_bias,
+        **muse_kwargs,
     )
 
     return topk_weights, topk_indices
 
 
-def get_benchmark(device="xpu"):
+def get_benchmark(configs, providers, device="xpu"):
     @triton.testing.perf_report(
         triton.testing.Benchmark(
             x_names=[
@@ -77,9 +101,9 @@ def get_benchmark(device="xpu"):
             ],
             x_vals=configs,
             line_arg="provider",
-            line_vals=["sglang", "native"],
-            line_names=["SGLang", "native"],
-            styles=[("blue", "-"), ("green", "-")],
+            line_vals=providers,
+            line_names=providers,
+            styles=[("blue", "-"), ("green", "-"), ("red", "-")][: len(providers)],
             ylabel="Latency (us)",
             plot_name="topk-sigmoid-performance",
             args={},
@@ -88,14 +112,22 @@ def get_benchmark(device="xpu"):
     def benchmark(
         num_tokens, num_experts, topk, dtype, renormalize, correction_bias, provider
     ):
+        if correction_bias:
+            correction_bias = torch.randn(num_experts, device=device)
+        else:
+            correction_bias = None
 
         gating_output = torch.randn(
             (num_tokens, num_experts), device=device, dtype=dtype
         )
 
-        if provider == "sglang" or provider == "sglang1":
+        if provider == "sglang":
             fn = lambda: sglang_topk_sigmoid(
                 gating_output, topk, renormalize, correction_bias
+            )
+        elif provider == "sglang_muse":
+            fn = lambda: sglang_topk_sigmoid(
+                gating_output, topk, renormalize, correction_bias, muse_routing=True
             )
         elif provider == "native":
             fn = lambda: native_topk_sigmoid(
@@ -111,20 +143,38 @@ def get_benchmark(device="xpu"):
 
 
 if __name__ == "__main__":
-    # Run correctness test on small configs if not using a real model
+    muse_parser = argparse.ArgumentParser(add_help=False)
+    muse_parser.add_argument(
+        "--muse-spark",
+        action="store_true",
+        help="Benchmark the Muse-Spark router (256 experts, top-8, bias, renormalize, "
+        "fp32 and bf16) with the default and MuseRoutingOptions paths",
+    )
+    muse_args, sys.argv[1:] = muse_parser.parse_known_args()
     args = parse_args()
     params = get_model_config(args)
 
-    sweep_params = {
-        "num_tokens": args.num_tokens,
-        "num_experts": params["num_experts"] or [64],
-        "top_k": params["top_k"] or [2, 4],
-        "dtype": [torch.bfloat16],
-        "renormalize": [False],
-        "correction_bias": [None],
-    }
+    if muse_args.muse_spark:
+        sweep_params = {
+            "num_tokens": [8, 32768],
+            "num_experts": [256],
+            "top_k": [8],
+            "dtype": [torch.float32, torch.bfloat16],
+            "renormalize": [True],
+            "correction_bias": [True],
+        }
+        providers = ["sglang"] + (["sglang_muse"] if HAS_MUSE_ROUTING else [])
+    else:
+        sweep_params = {
+            "num_tokens": args.num_tokens,
+            "num_experts": params["num_experts"] or [64],
+            "top_k": params["top_k"] or [2, 4],
+            "dtype": [torch.bfloat16],
+            "renormalize": [False],
+            "correction_bias": [False],
+        }
+        providers = ["sglang", "native"]
 
-    keys = sweep_params.keys()
     configs = list(itertools.product(*sweep_params.values()))
     print(f"Testing {len(configs)} configurations...")
     for config in configs:
@@ -133,10 +183,7 @@ if __name__ == "__main__":
             f"Config: num_tokens={num_tokens}, num_experts={num_experts}, topk={topk}, dtype={dtype}, renormalize={renormalize}, correction_bias={correction_bias}"
         )
 
-    global benchmark_configs
-    benchmark_configs = configs
-
     # Run benchmark
     print("Starting performance benchmark...")
-    benchmark = get_benchmark()
+    benchmark = get_benchmark(configs, providers)
     benchmark.run(print_data=True, show_plots=False, save_path=".")

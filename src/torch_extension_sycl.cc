@@ -111,6 +111,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("topk_sigmoid", torch::kXPU, &at::native::xpu::topk_sigmoid);
 
   m.def(
+      "topk_sigmoid.muse_routing(Tensor! topk_weights, Tensor! topk_indices, Tensor gating_output, bool renormalize, "
+      "Tensor? correction_bias, float routed_scaling_factor, float router_output_multiplier, float division_eps, "
+      "Tensor? local_expert_mapping, Tensor? num_valid_tokens) -> ()");
+  m.impl("topk_sigmoid.muse_routing", torch::kXPU, &at::native::xpu::topk_sigmoid_muse_routing);
+
+  m.def(
       "hash_topk(Tensor router_logits, Tensor input_ids, Tensor tid2eid, Tensor! topk_weights, Tensor! topk_ids, "
       "float routed_scaling_factor=1.0) -> ()");
   m.impl("hash_topk", torch::kXPU, &at::native::xpu::hash_topk);

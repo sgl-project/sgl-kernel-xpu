@@ -96,6 +96,39 @@ def gdn_attention(
     Writes results in place into ``core_attn_out`` (and ``z``), and updates
     ``conv_state`` / ``ssm_state`` in place.
     """
+    # todo: use split version in the sglang front end rather than 'gdn_attention'.
+    # Currently we can use this part of code for testing.
+    if (
+        use_deepklox_api()
+        and num_spec_decodes == 0
+        and projected_states_qkvz.dtype == torch.bfloat16
+    ):
+        return _gdn_attention_deepklox(
+            core_attn_out,
+            z,
+            projected_states_qkvz,
+            projected_states_ba,
+            num_k_heads,
+            num_v_heads,
+            head_k_dim,
+            head_v_dim,
+            conv_state,
+            ssm_state,
+            conv_weights,
+            conv_bias,
+            activation,
+            A_log,
+            dt_bias,
+            num_prefills,
+            num_decodes,
+            has_initial_state,
+            non_spec_query_start_loc,
+            non_spec_token_indx,
+            non_spec_state_indices_tensor,
+            num_actual_tokens,
+            tp_size,
+            reorder_input,
+        )
     non_spec_token = (
         non_spec_token_indx.numel()
         if non_spec_token_indx is not None
@@ -153,6 +186,144 @@ def gdn_attention(
         reorder_input,
         workspace,
     )
+
+
+def _gdn_attention_deepklox(
+    core_attn_out: torch.Tensor,
+    z: torch.Tensor,
+    projected_states_qkvz: torch.Tensor,
+    projected_states_ba: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    conv_weights: torch.Tensor,
+    conv_bias: Optional[torch.Tensor],
+    activation: str,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    num_prefills: int,
+    num_decodes: int,
+    has_initial_state: Optional[torch.Tensor],
+    query_start_loc: Optional[torch.Tensor],
+    token_indx: Optional[torch.Tensor],
+    cache_indices: Optional[torch.Tensor],
+    num_actual_tokens: int,
+    tp_size: int,
+    reorder_input: bool,
+) -> None:
+    """Compose DeepKLOX convolution and delta-rule ops for non-spec batches."""
+    if num_prefills + num_decodes == 0:
+        return
+    if query_start_loc is None or cache_indices is None:
+        raise ValueError("GDN requires query_start_loc and cache_indices")
+    if activation not in ("silu", "swish"):
+        raise ValueError("GDN activation must be 'silu' or 'swish'")
+    deepklox = import_deepklox()
+    # tp_size is always 1 in the DeepKLOX GDN path.
+    key_heads = num_k_heads
+    value_heads = num_v_heads
+    value_width = head_v_dim * value_heads // key_heads
+    mixed = projected_states_qkvz[:num_actual_tokens]
+    gates = projected_states_ba[:num_actual_tokens]
+    if token_indx is not None:
+        mixed = mixed.index_select(0, token_indx.long())
+        gates = gates.index_select(0, token_indx.long())
+    num_tokens = mixed.shape[0]
+    if reorder_input:
+        # Flat layout: qkvz is [q | k | v | z] and ba is [b | a], each over all heads.
+        qkv_dim = 2 * key_heads * head_k_dim + value_heads * head_v_dim
+        # causal_conv1d_update needs a contiguous x.
+        mixed_qkv = mixed[:, :qkv_dim].contiguous()
+        output_gate = mixed[:, qkv_dim:].reshape(num_tokens, value_heads, head_v_dim)
+        beta, alpha = gates.split((value_heads, value_heads), dim=-1)
+    else:
+        # Head-interleaved layout: per k-head [q, k, v, z] and [b, a].
+        query, key, value, output_gate = mixed.reshape(num_tokens, key_heads, -1).split(
+            (head_k_dim, head_k_dim, value_width, value_width), dim=-1
+        )
+        mixed_qkv = torch.cat(
+            [part.reshape(num_tokens, -1) for part in (query, key, value)], dim=-1
+        )
+        output_gate = output_gate.reshape(num_tokens, value_heads, head_v_dim)
+        beta, alpha = gates.reshape(num_tokens, key_heads, 2, -1).unbind(2)
+        beta = beta.reshape(num_tokens, value_heads)
+        alpha = alpha.reshape(num_tokens, value_heads)
+    history = has_initial_state
+    if history is None:
+        history = torch.ones_like(cache_indices, dtype=torch.bool)
+    conv_args = dict(
+        weight=conv_weights,
+        bias=conv_bias,
+        activation=activation,
+        apply_qkv_split=True,
+        num_q_heads=key_heads,
+        num_k_heads=key_heads,
+        num_v_heads=value_heads,
+        head_q_dim=head_k_dim,
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
+        apply_l2norm=False,
+    )
+    slots = cache_indices.long()
+    # Xe3p needs channel-contiguous conv states; stage the used slots of a
+    # dim-major pool (e.g. SGLang's [cache, dim, taps]) and scatter them back.
+    staged = conv_state.stride(2) != 1
+    if staged:
+        conv_local = conv_state.index_select(0, slots).contiguous()
+        conv_slots = torch.arange(slots.numel(), dtype=torch.int32, device=slots.device)
+    else:
+        conv_local = conv_state
+        conv_slots = cache_indices
+    if num_prefills:
+        query, key, value = deepklox.causal_conv1d_fn(
+            x=mixed_qkv.transpose(0, 1),
+            conv_states=conv_local.transpose(1, 2),
+            cache_indices=conv_slots,
+            has_initial_state=history,
+            query_start_loc=query_start_loc,
+            **conv_args,
+        )
+    else:
+        if staged:
+            conv_local.masked_fill_(~history.view(-1, 1, 1), 0)
+        else:
+            initial = conv_state.index_select(0, slots)
+            initial.masked_fill_(~history.view(-1, 1, 1), 0)
+            conv_state.index_copy_(0, slots, initial)
+        query, key, value = deepklox.causal_conv1d_update(
+            x=mixed_qkv,
+            conv_state=conv_local.transpose(1, 2),
+            conv_state_indices=conv_slots,
+            **conv_args,
+        )
+        # 2D x gives [batch, 1, heads, dim]; the delta rule takes token-major.
+        query, key, value = (t.flatten(0, 1) for t in (query, key, value))
+    if staged:
+        conv_state.index_copy_(0, slots, conv_local)
+    _gated_delta_rule_deepklox(
+        core_attn_out[:num_actual_tokens],
+        query,
+        key,
+        value,
+        beta,
+        alpha,
+        A_log,
+        dt_bias,
+        ssm_state,
+        query_start_loc,
+        cache_indices,
+        num_prefills,
+        num_decodes,
+        token_indx=token_indx,
+        has_initial_state=history,
+    )
+    if token_indx is None:
+        z[:num_tokens].copy_(output_gate)
+    else:
+        z.index_copy_(0, token_indx.long(), output_gate)
 
 
 def _gated_delta_rule_legacy(

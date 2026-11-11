@@ -235,6 +235,7 @@ from sgl_kernel.moe import (
     prepack_moe_weight_scales_xe3,
     prepack_moe_weights_xe3,
     prepare_moe_input,
+    remap_hidden_states,
     scatter_tokens_to_experts,
     swiglu_gpt_oss_sigmoid_alpha,
     topk_sigmoid,

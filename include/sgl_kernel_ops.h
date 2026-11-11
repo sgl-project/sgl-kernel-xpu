@@ -941,6 +941,22 @@ void prepare_moe_input_small(
     torch::Tensor& output_permutation,
     torch::Tensor& output);
 
+void remap_hidden_states(
+    torch::Tensor& hidden_states,
+    const std::optional<torch::Tensor>& hidden_states_scales,
+    torch::Tensor& remapped_hidden_states,
+    const std::optional<torch::Tensor>& remapped_hidden_states_scales,
+    const std::optional<torch::Tensor>& expert_map,
+    torch::Tensor& rows_per_expert,
+    torch::Tensor& unpermuted_row_to_permuted_row,
+    torch::Tensor& topk_ids,
+    int64_t total_experts_num,
+    int64_t local_experts_num,
+    const std::optional<torch::Tensor>& expert_scale_desc,
+    const std::optional<torch::Tensor>& expert_plan,
+    int64_t local_expert_start,
+    const std::optional<torch::Tensor>& permuted_row_to_route);
+
 void ep_moe_pre_reorder(
     torch::Tensor input,
     torch::Tensor gateup_input,

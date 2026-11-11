@@ -403,6 +403,75 @@ def prepare_moe_input(
     )
 
 
+def remap_hidden_states(
+    hidden_states,
+    hidden_states_scales,
+    remapped_hidden_states,
+    remapped_hidden_states_scales,
+    expert_map,
+    rows_per_expert,
+    unpermuted_row_to_permuted_row,
+    topk_ids,
+    total_experts_num,
+    local_experts_num,
+    expert_scale_desc=None,
+    expert_plan=None,
+    local_expert_start=0,
+    permuted_row_to_route=None,
+):
+    """Group routed token rows (and their block scales) by local expert in one step.
+
+    Fuses ``prepare_moe_input`` (per-expert counts and route -> row index) and
+    ``scatter_tokens_to_experts`` (row gather), and adds expert parallelism, the
+    inverse map and a scale gather. Counts the routes of each of the
+    ``local_experts_num`` local experts into ``rows_per_expert``, writes each
+    route's destination row to ``unpermuted_row_to_permuted_row`` (-1 for routes
+    that belong to no local expert), copies ``hidden_states[r // topk]`` to
+    ``remapped_hidden_states[unpermuted_row_to_permuted_row[r]]``, and
+    optionally records the inverse in ``permuted_row_to_route`` (int32
+    ``[num_rows * topk]``, sorted row -> route index, for
+    ``moe_grouped_mm_nt_restore``). Supports bf16, fp16, fp32, float8_e4m3fn
+    and packed float4_e2m1fn_x2 ``hidden_states`` and top-k of 1, 2, 3, 4, 6, 7,
+    8 or 10. Within an expert segment, the row order is stable for at most 512
+    routes and unspecified above that. Rows of ``remapped_hidden_states`` and
+    entries of ``permuted_row_to_route`` past the number of local routes are
+    left untouched.
+
+    Local experts are the contiguous shard
+    ``[local_expert_start, local_expert_start + local_experts_num)`` or, with
+    ``expert_map`` (int32 ``[total_experts_num]``, global id -> local id in
+    ``[0, local_experts_num)`` or -1; other values are not checked), an
+    arbitrary placement; the two cannot be combined.
+
+    ``hidden_states_scales`` ``[rows, hidden // block_k]`` (required for fp4)
+    are copied to ``remapped_hidden_states_scales`` with the rows of
+    ``remapped_hidden_states``. With ``expert_scale_desc`` (int32
+    ``[2, local_experts_num + 1]``, written: exclusive prefix sums of the expert
+    row counts and of those counts rounded up to 4) the e8m0 scales are written
+    to the padded MN-major layout, ``remapped_hidden_states_scales`` being
+    ``[rows * topk + 3 * local_experts_num, hidden // block_k]`` column-major per
+    expert. ``expert_plan`` (int32, 16-byte aligned, at least
+    ``4 * (local_experts_num + 1)`` elements, needs ``expert_scale_desc``)
+    receives the decode plan of the grouped GEMMs.
+    """
+    torch.ops.sgl_kernel.remap_hidden_states.default(
+        hidden_states,
+        hidden_states_scales,
+        remapped_hidden_states,
+        remapped_hidden_states_scales,
+        expert_map,
+        rows_per_expert,
+        unpermuted_row_to_permuted_row,
+        topk_ids,
+        total_experts_num,
+        local_experts_num,
+        expert_scale_desc,
+        expert_plan,
+        local_expert_start,
+        permuted_row_to_route,
+    )
+
+
 def apply_shuffle_mul_sum(
     input,
     output,

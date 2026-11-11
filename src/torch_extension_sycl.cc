@@ -437,6 +437,14 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("scatter_tokens_to_experts(Tensor input, Tensor src2dst_map, Tensor! output) -> ()");
   m.impl("scatter_tokens_to_experts", torch::kXPU, &scatter_tokens_to_experts);
   m.def(
+      "remap_hidden_states(Tensor hidden_states, Tensor? hidden_states_scales, "
+      "Tensor! remapped_hidden_states, Tensor(a!)? remapped_hidden_states_scales, "
+      "Tensor? expert_map, Tensor! rows_per_expert, Tensor! unpermuted_row_to_permuted_row, "
+      "Tensor topk_ids, int total_experts_num, int local_experts_num, "
+      "Tensor(b!)? expert_scale_desc=None, Tensor(c!)? expert_plan=None, int local_expert_start=0, "
+      "Tensor(d!)? permuted_row_to_route=None) -> ()");
+  m.impl("remap_hidden_states", torch::kXPU, &remap_hidden_states);
+  m.def(
       "apply_shuffle_mul_sum(Tensor input, Tensor! output, Tensor permutation, float routed_scaling_factor, Tensor? "
       "factors) -> ()");
   m.impl("apply_shuffle_mul_sum", torch::kXPU, &apply_shuffle_mul_sum);

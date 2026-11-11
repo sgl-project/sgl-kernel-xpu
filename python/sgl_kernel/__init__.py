@@ -230,6 +230,7 @@ from sgl_kernel.moe import (
     moe_sum_reduce,
     mxfp4_blockwise_scaled_grouped_mm,
     prepare_moe_input,
+    remap_hidden_states,
     scatter_tokens_to_experts,
     swiglu_gpt_oss_sigmoid_alpha,
     topk_sigmoid,

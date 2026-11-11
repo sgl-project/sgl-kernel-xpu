@@ -56,6 +56,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("fused_add_rmsnorm(Tensor! input, Tensor! residual, Tensor weight, float eps) -> ()");
   m.impl("fused_add_rmsnorm", torch::kXPU, &at::native::xpu::fused_add_rmsnorm);
 
+  m.def(
+      "fused_norm_residual(Tensor branch, Tensor stream, Tensor pre_weight, Tensor alpha, Tensor beta, "
+      "Tensor(a!) output, Tensor(b!) new_stream_out, float post_eps, float pre_eps, Tensor? post_weight=None, "
+      "bool post_norm_is_input_scale=False, bool pre_norm_bf16=False, Tensor(c!)? router_out=None) -> ()");
+  m.impl("fused_norm_residual", torch::kXPU, &at::native::xpu::fused_norm_residual);
+
   m.def("gemma_rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps) -> ()");
   m.impl("gemma_rmsnorm", torch::kXPU, &at::native::xpu::gemma_rmsnorm);
 

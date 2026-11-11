@@ -101,6 +101,7 @@ from sgl_kernel.flash_compress_128 import (
     flash_compress128_decode,
     flash_compress128_prefill,
 )
+from sgl_kernel.fused_norm_residual import fused_norm_residual
 from sgl_kernel.hc import hc_combine, hc_combine_norm, hc_gate_mix, hc_silu
 
 try:

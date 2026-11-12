@@ -325,7 +325,10 @@ void sgl_per_token_group_quant_fp4(
     at::Tensor output_s,
     int64_t group_size,
     double eps,
-    std::optional<at::Tensor> input_secondary = std::nullopt);
+    std::optional<at::Tensor> input_secondary = std::nullopt,
+    const std::optional<at::Tensor>& scale_map = std::nullopt,
+    const std::optional<at::Tensor>& row_map = std::nullopt,
+    bool fuse_silu_and_mul = false);
 void store_cache(at::Tensor& k, at::Tensor& v, at::Tensor& k_cache, at::Tensor& v_cache, at::Tensor& indices);
 void biased_topk(
     const at::Tensor& input,

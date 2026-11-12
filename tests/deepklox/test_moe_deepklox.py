@@ -118,6 +118,46 @@ def test_quant_selection_fp8_and_mxfp4(deepklox_on):
     assert moe_mod._deepklox_moe_quant(w, w, s, s, False, True, False) == "mxfp4"
     e8m0 = s.view(torch.float8_e8m0fnu)
     assert moe_mod._deepklox_moe_quant(w, w, e8m0, e8m0, False, True, False) == "mxfp4"
+    # fp8 weights with 1x32 e8m0-style uint8 scales are MXFP8.
+    w8, _ = _fp8_weights()
+    mxfp8_scale = moe_mod.prepack_moe_weight_scales_xe3(
+        torch.full((2, 256, 512 // 32), 127, dtype=torch.uint8)
+    )
+    assert (
+        moe_mod._deepklox_moe_quant(
+            w8, w8, mxfp8_scale, mxfp8_scale, True, False, False
+        )
+        == "mxfp8"
+    )
+
+
+@pytest.mark.parametrize("k", [32, 64, 96, 128, 160, 320])
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e8m0fnu])
+def test_mxfp8_quant_selection_accepts_k_multiple_of_32(deepklox_on, k, dtype):
+    w = torch.zeros(2, 64, k, dtype=torch.float8_e4m3fn)
+    scales = moe_mod.prepack_moe_weight_scales_xe3(
+        torch.full((2, 64, k // 32), 127, dtype=torch.uint8).view(dtype)
+    )
+    assert (
+        moe_mod._deepklox_moe_quant(w, w, scales, scales, True, False, False) == "mxfp8"
+    )
+
+
+@pytest.mark.parametrize("k1,k2", [(48, 128), (128, 48)])
+def test_mxfp8_quant_selection_rejects_unaligned_k(deepklox_on, k1, k2):
+    weights = [torch.zeros(2, 64, k, dtype=torch.float8_e4m3fn) for k in (k1, k2)]
+    scales = [
+        moe_mod.prepack_moe_weight_scales_xe3(
+            torch.full((2, 64, k // 32), 127, dtype=torch.uint8)
+        )
+        for k in (k1, k2)
+    ]
+    assert (
+        moe_mod._deepklox_moe_quant(
+            weights[0], weights[1], scales[0], scales[1], True, False, False
+        )
+        is None
+    )
 
 
 def test_quant_selection_falls_back(deepklox_on, monkeypatch):
@@ -132,16 +172,7 @@ def test_quant_selection_falls_back(deepklox_on, monkeypatch):
     )
     w8, s8 = _fp8_weights()
     assert moe_mod._deepklox_moe_quant(w8, w8, s8[:-1], s8, True, False, False) is None
-    # MXFP8 scales and float32 MXFP4 scales are not deepklox's formats.
-    mxfp8_scale = moe_mod.prepack_moe_weight_scales_xe3(
-        torch.full((2, 256, 512 // 32), 127, dtype=torch.uint8)
-    )
-    assert (
-        moe_mod._deepklox_moe_quant(
-            w8, w8, mxfp8_scale, mxfp8_scale, True, False, False
-        )
-        is None
-    )
+    # Float32 MXFP4 scales are not deepklox's format.
     s_f32 = moe_mod.prepack_moe_weight_scales_xe3(torch.ones(2, 256, 512 // 32))
     assert moe_mod._deepklox_moe_quant(w, w, s_f32, s_f32, False, True, False) is None
     monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: False)
@@ -176,6 +207,29 @@ def test_unpacked_scales_rejected(deepklox_on):
     grid = torch.ones(2, 2, 4)
     with pytest.raises(ValueError, match="prepack_moe_weight_scales_xe3"):
         moe_mod._deepklox_moe_quant(w, w, grid, grid, True, False, False)
+
+
+@pytest.mark.parametrize("block_shape", [[128, 128]])
+def test_mxfp8_rejects_foreign_block_shape(monkeypatch, block_shape):
+    monkeypatch.setattr(moe_mod, "is_xe3_arch", lambda: False)
+    monkeypatch.setattr(moe_mod, "is_xe2_arch", lambda: True)
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: False)
+    h = torch.zeros(1, 256, dtype=torch.bfloat16)
+    w = torch.zeros(2, 512, 256, dtype=torch.float8_e4m3fn)
+    w2 = torch.zeros(2, 256, 256, dtype=torch.float8_e4m3fn)
+    scale = torch.zeros(2, 512, 8, dtype=torch.uint8)
+    with pytest.raises(AssertionError, match="MXFP8 scales require"):
+        moe_mod.fused_experts(
+            h,
+            w,
+            w2,
+            torch.ones(1, 1),
+            torch.zeros(1, 1, dtype=torch.int32),
+            use_fp8_w8a8=True,
+            w1_scale=scale,
+            w2_scale=scale,
+            block_shape=block_shape,
+        )
 
 
 @pytest.mark.parametrize(
@@ -236,6 +290,29 @@ def _fp8_block_quant(w: torch.Tensor, block: int = 128):
     return q.reshape(E, N, K), scale.reshape(E, N // block, K // block), dq
 
 
+def _mxfp8_quant_dequant(x: torch.Tensor) -> torch.Tensor:
+    groups = x.float().reshape(*x.shape[:-1], -1, 32)
+    amax = groups.abs().amax(dim=-1, keepdim=True)
+    scale_exp = torch.ceil(torch.log2((amax / 448.0).clamp_min(1e-10)))
+    scale_exp = scale_exp.clamp(-127, 127)
+    scale = torch.exp2(scale_exp)
+    q = (groups / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return (q.float() * scale).reshape(x.shape)
+
+
+def _mxfp8_weight_quant(w: torch.Tensor):
+    E, N, K = w.shape
+    groups = w.float().reshape(E, N, K // 32, 32)
+    amax = groups.abs().amax(dim=-1)
+    scale_exp = torch.ceil(torch.log2((amax / 448.0).clamp_min(1e-10)))
+    scale_exp = scale_exp.clamp(-127, 127)
+    scale = torch.exp2(scale_exp).unsqueeze(-1)
+    q = (groups / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    dq = (q.float() * scale).reshape(E, N, K)
+    scale_u8 = (scale_exp + 127).to(torch.uint8).reshape(E, N, K // 32)
+    return q.reshape(E, N, K), scale_u8, dq
+
+
 def _mxfp4_qdq(x: torch.Tensor) -> torch.Tensor:
     from mxfp4_utils import dequantize_mxfp4_2d, quantize_mxfp4_2d
 
@@ -287,6 +364,60 @@ def test_fused_experts_fp8_block(monkeypatch, num_tokens, topk, E):
         w2_scale=moe_mod.prepack_moe_weight_scales_xe3(w2_s.xpu()),
     )
     ref = _reference_moe(x, w1_dq, w2_dq, topk_ids, topk_w, _fp8_group_qdq)
+    assert _cosine(out.cpu(), ref) > 0.99
+
+
+@requires_deepklox
+@pytest.mark.parametrize("num_tokens", [1, 37, 300])
+def test_fused_experts_fp8_block_drops_negative_ids(monkeypatch, num_tokens):
+    # Expert parallelism marks experts owned by other ranks with -1.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    torch.manual_seed(0)
+    E, topk, H, I = 8, 4, 512, 256
+    x = torch.randn(num_tokens, H, dtype=torch.bfloat16) * 0.5
+    w1_q, w1_s, w1_dq = _fp8_block_quant(torch.randn(E, 2 * I, H) * 0.05)
+    w2_q, w2_s, w2_dq = _fp8_block_quant(torch.randn(E, H, I) * 0.05)
+    topk_w, topk_ids = torch.topk(torch.softmax(torch.randn(num_tokens, E), -1), topk)
+    local = topk_ids < E // 2
+    local[0] = False  # a token that has no local expert at all
+
+    out = moe_mod.fused_experts(
+        x.xpu(),
+        *_prepacked(w1_q, w2_q),
+        topk_w.xpu(),
+        torch.where(local, topk_ids, -1).int().xpu(),
+        use_fp8_w8a8=True,
+        w1_scale=moe_mod.prepack_moe_weight_scales_xe3(w1_s.xpu()),
+        w2_scale=moe_mod.prepack_moe_weight_scales_xe3(w2_s.xpu()),
+    )
+    ref = _reference_moe(x, w1_dq, w2_dq, topk_ids, topk_w * local, _fp8_group_qdq)
+    assert torch.count_nonzero(out[0]) == 0
+    if num_tokens > 1:
+        assert _cosine(out.cpu(), ref) > 0.99
+
+
+@requires_deepklox
+def test_fused_experts_mxfp8(monkeypatch):
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    torch.manual_seed(0)
+    num_tokens, topk, E = 37, 2, 8
+    H, I = 512, 256
+    x = torch.randn(num_tokens, H, dtype=torch.bfloat16) * 0.5
+    w1_q, w1_s, w1_dq = _mxfp8_weight_quant(torch.randn(E, 2 * I, H) * 0.05)
+    w2_q, w2_s, w2_dq = _mxfp8_weight_quant(torch.randn(E, H, I) * 0.05)
+    topk_w, topk_ids = torch.topk(torch.softmax(torch.randn(num_tokens, E), -1), topk)
+
+    out = moe_mod.fused_experts(
+        x.xpu(),
+        *_prepacked(w1_q, w2_q),
+        topk_w.xpu(),
+        topk_ids.xpu(),
+        use_fp8_w8a8=True,
+        w1_scale=moe_mod.prepack_moe_weight_scales_xe3(w1_s.xpu()),
+        w2_scale=moe_mod.prepack_moe_weight_scales_xe3(w2_s.xpu()),
+        block_shape=[1, 32],
+    )
+    ref = _reference_moe(x, w1_dq, w2_dq, topk_ids, topk_w, _mxfp8_quant_dequant)
     assert _cosine(out.cpu(), ref) > 0.99
 
 

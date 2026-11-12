@@ -38,6 +38,7 @@ _MXFP4_GROUP = 32  # deepklox mxfp4_moe: 1x32 groups on A and B.
 _DEEPKLOX_SCALE_ALIGN = 64  # cutlass::moe::kScaleAlign
 _DEEPKLOX_DIM_ALIGN = 32  # moe_gemm requires N % 32 == 0 and K % 32 == 0.
 _DEEPKLOX_MXFP4_K_ALIGN = 128  # moe_gemm requires K % 128 == 0 for mxfp4.
+_E8M0_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 
 
 def _round_up(value: int, alignment: int) -> int:
@@ -53,30 +54,36 @@ def _deepklox_moe_quant(
     use_mxfp4_w4a16: bool,
     has_bias: bool,
 ) -> Optional[str]:
-    """The deepklox moe_gemm dtype path ("fp8_block" or "mxfp4") this call can
-    run on, or None to keep sgl-kernel-xpu's own grouped GEMM.
+    """The deepklox moe_gemm dtype path ("fp8_block", "mxfp8" or "mxfp4") this
+    call can run on, or None to keep sgl-kernel-xpu's own grouped GEMM.
 
     fp8_block takes float8_e4m3fn weights with float32 128x128 block scales
-    (grid [E, ceil(N/128), K/128]); mxfp4 takes packed weights with E8M0
-    group-32 scales (grid [E, N, K/32], uint8 or float8_e8m0fnu). Weights and
-    scales must already be packed by prepack_moe_weights_xe3 and
+    (grid [E, ceil(N/128), K/128]); mxfp8 takes float8_e4m3fn weights with E8M0
+    group-32 scales (grid [E, N, K/32]); mxfp4 takes packed weights with E8M0
+    group-32 scales (same grid, uint8 or float8_e8m0fnu). Weights and scales
+    must already be packed by prepack_moe_weights_xe3 and
     prepack_moe_weight_scales_xe3.
     """
     if not (use_deepklox_api() and is_xe3_arch()) or has_bias:
         return None
     if use_fp8_weight:
-        quant, k_align, scale_dtypes = "fp8_block", _FP8_BLOCK, (torch.float32,)
+        if w1_scale is not None and w1_scale.dtype in _E8M0_DTYPES:
+            quant, k_align = "mxfp8", _DEEPKLOX_DIM_ALIGN
+            scale_dtypes = _E8M0_DTYPES
+        else:
+            quant, k_align, scale_dtypes = "fp8_block", _FP8_BLOCK, (torch.float32,)
     elif use_mxfp4_w4a16:
         quant, k_align = "mxfp4", _DEEPKLOX_MXFP4_K_ALIGN
-        scale_dtypes = (torch.uint8, torch.float8_e8m0fnu)
+        scale_dtypes = _E8M0_DTYPES
     else:
         return None
     for w, w_scale in ((w1, w1_scale), (w2, w2_scale)):
-        if quant == "fp8_block" and w.dtype != torch.float8_e4m3fn:
+        if quant != "mxfp4" and w.dtype != torch.float8_e4m3fn:
             return None
         E, N, K = w.shape
-        if quant == "mxfp4":
-            K *= 2
+        if quant in ("mxfp4", "mxfp8"):
+            if quant == "mxfp4":
+                K *= 2
             scale_grid = (E, N, K // _MXFP4_GROUP)
         else:
             scale_grid = (E, -(-N // _FP8_BLOCK), K // _FP8_BLOCK)
@@ -107,8 +114,9 @@ def prepack_moe_weights_xe3(w: torch.Tensor) -> torch.Tensor:
     """Pack fused_experts' w1 or w2 for the deepklox grouped GEMM.
 
     Call once at weight-load time, when fused_experts will run on deepklox
-    (USE_DEEPKLOX=1 on Xe3, FP8 block or MXFP4 weights). Takes [E, N, K]
-    float8_e4m3fn or [E, N, K/2] MXFP4 (int8 or uint8) weights and returns a
+    (USE_DEEPKLOX=1 on Xe3, FP8 block, MXFP8 or MXFP4 weights). Takes [E, N, K]
+    float8_e4m3fn weights (FP8 block or MXFP8) or [E, N, K/2] MXFP4
+    (int8 or uint8) weights and returns a
     tensor of the same shape and dtype holding deepklox's register image
     (deepklox.prepack_moe_weights_xe3). Packing twice gives wrong results.
     """
@@ -121,9 +129,10 @@ def prepack_moe_weight_scales_xe3(scale_grid: torch.Tensor) -> torch.Tensor:
 
     Call once at weight-load time, next to prepack_moe_weights_xe3. Takes the
     scale grid fused_experts documents ([E, ceil(N/128), K/128] float32 for
-    FP8 block, [E, N, K/32] E8M0 for MXFP4) and returns the flat per-expert
+    FP8 block, [E, N, K/32] E8M0 for MXFP8 or MXFP4) and returns the flat per-expert
     [scale_k, padded_n] stripes of deepklox.moe_scales.pack_moe_scales_xe3
-    (B surface, block path), in the same dtype.
+    (B surface, block path), in the same dtype. E8M0 scales may be uint8
+    exponent bytes or torch.float8_e8m0fnu.
     """
     E, scale_n, scale_k = scale_grid.shape
     packed = torch.zeros(
@@ -153,8 +162,10 @@ def _deepklox_pack_a_scales(a_scale: torch.Tensor, m_counts: torch.Tensor):
         * _DEEPKLOX_SCALE_ALIGN
     )
     store = a_scale.view(torch.uint8) if a_scale.element_size() == 1 else a_scale
+    # One scratch slot at the end absorbs rows past sum(m_counts): the rows of
+    # dropped (-1) expert ids under expert parallelism.
     surface = torch.zeros(
-        scale_k * surface_rows, dtype=store.dtype, device=a_scale.device
+        scale_k * surface_rows + 1, dtype=store.dtype, device=a_scale.device
     )
     if rows:
         counts = m_counts.to(torch.int64)
@@ -163,14 +174,17 @@ def _deepklox_pack_a_scales(a_scale: torch.Tensor, m_counts: torch.Tensor):
         row_end = torch.cumsum(counts, 0)
         row = torch.arange(rows, device=a_scale.device)
         expert = torch.searchsorted(row_end, row, right=True)
+        used = expert < num_experts
+        expert = expert.clamp_max(num_experts - 1)
         row_in_expert = row - (row_end - counts)[expert]
         block_start = scale_k * (torch.cumsum(padded, 0) - padded)
         k = torch.arange(scale_k, device=a_scale.device)
         index = (block_start[expert] + row_in_expert).unsqueeze(1) + padded[
             expert
         ].unsqueeze(1) * k.unsqueeze(0)
+        index = torch.where(used.unsqueeze(1), index, scale_k * surface_rows)
         surface[index.reshape(-1)] = store.reshape(-1)
-    return surface.view(a_scale.dtype).unsqueeze(0)
+    return surface[:-1].view(a_scale.dtype).unsqueeze(0)
 
 
 def _deepklox_grouped_gemm(
@@ -188,6 +202,10 @@ def _deepklox_grouped_gemm(
         w = w.view(torch.uint8)
         w_scale = w_scale.view(torch.float8_e8m0fnu)
         a_q, a_scale = sgl_per_token_group_quant_fp4(a, group_size=_MXFP4_GROUP)
+        a_scale = a_scale.view(torch.float8_e8m0fnu)
+    elif quant == "mxfp8":
+        w_scale = w_scale.view(torch.float8_e8m0fnu)
+        a_q, a_scale = _per_token_group_quant_mxfp8(a)
         a_scale = a_scale.view(torch.float8_e8m0fnu)
     else:
         a_q = torch.empty(a.shape, device=a.device, dtype=torch.float8_e4m3fn)
@@ -932,9 +950,12 @@ def fused_experts(
         checkpoint. Xe2 currently has no native FP8-A MoE kernel, so this
         path falls back to BF16 activations and the W8A16 operator. Xe3 (CRI)
         has no native FP8 MoE: there it runs on the deepklox grouped GEMM
-        (USE_DEEPKLOX=1, no bias, float32 128x128 block scales
-        [E, ceil(N/128), K/128], prepacked), which quantizes activations per 1x128 group
-        (W8A8). Defaults to False.
+        (USE_DEEPKLOX=1, no bias, prepacked weights and scales). FP8 block uses
+        float32 128x128 weight scales [E, ceil(N/128), K/128] and quantizes
+        activations per 1x128 group. MXFP8 uses E8M0 group-32 weight scales
+        [E, N, K/32] (uint8 exponent bytes or torch.float8_e8m0fnu) and quantizes
+        activations per group of 32. MXFP8 requires K % 32 == 0 for both GEMMs.
+        Both paths run W8A8. Defaults to False.
     - use_mxfp4_w4a16 (bool): If True, w1 and w2 are in MXFP4 packed format
         (int8 or uint8, two E2M1 nibbles per byte) with corresponding E8M0 block
         scales supplied via w1_scale and w2_scale. Scales may be represented
@@ -1023,7 +1044,8 @@ def fused_experts(
     assert not (use_fp8_weight and is_xe3_arch()) or deepklox_quant is not None, (
         "the W8A16 grouped GEMM (moe_grouped_mm_nt_xe20_w8a16) is not yet ported "
         "to CRI (Xe3); FP8 MoE on Xe3 runs on deepklox (USE_DEEPKLOX=1, no bias, "
-        "float32 128x128 block scales, weights and scales prepacked with "
+        "float32 128x128 block scales or E8M0 group-32 MXFP8 scales "
+        "(uint8 or float8_e8m0fnu), weights and scales prepacked with "
         "prepack_moe_weights_xe3 and prepack_moe_weight_scales_xe3)"
     )
     assert a1_scale is None, (
@@ -1039,6 +1061,11 @@ def fused_experts(
             [1, 32],
             [32],
         ), "FP8 MoE currently supports block_shape=[128, 128], [1, 32], or [32] (MXFP8)"
+        if w1_scale is not None and w1_scale.dtype in _E8M0_DTYPES:
+            assert list(block_shape) in (
+                [1, 32],
+                [32],
+            ), f"MXFP8 scales require block_shape=[1, 32] or [32], got {block_shape}"
     if use_fp8_weight:
         assert activation in ("silu", "gelu", "relu2"), (
             "FP8 MoE supports silu, gelu, relu2, GPT-OSS SwiGLU, and "

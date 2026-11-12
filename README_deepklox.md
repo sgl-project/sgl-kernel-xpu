@@ -59,13 +59,14 @@ export USE_DEEPKLOX=1
 | GDN | `gated_delta_rule`, `gated_delta_rule_verify` (linear draft chains), `causal_conv1d_fn_xpu`, `causal_conv1d_update_xpu` |
 | QSA | `qsa_sparse_attention`, `qsa_mqa_prefill`, `qsa_mqa_decode` |
 | Indexer | `fp4_paged_mqa_logits`, `fp8_paged_mqa_logits` |
-| MoE GEMM | `fused_experts` (FP8 block and MXFP4 on Xe3, no bias) |
+| MoE GEMM | `fused_experts` (FP8 block, MXFP8 and MXFP4 on Xe3, no bias) |
 
 ### Weight prepack
 
 With the flag on, MoE and conv1d read their weights in deepklox's layout. The caller packs them once, at weight-load time, with the prepack APIs; the compute ops never pack anything.
 
 - MoE: pack `w1` and `w2` with `prepack_moe_weights_xe3` and their scales with `prepack_moe_weight_scales_xe3`, then pass the packed tensors to `fused_experts`. The packed weights keep their shape and dtype; the packed scales are 1D. `fused_experts` raises if it gets unpacked scale grids.
+- FP8 block and MXFP8 both use `float8_e4m3fn` weights. FP8 block uses float32 scale grids `[E, ceil(N/128), K/128]`; MXFP8 uses E8M0 group-32 scale grids `[E, N, K/32]`, represented as uint8 exponent bytes or `torch.float8_e8m0fnu`. Set `use_fp8_w8a8=True` for either path. MXFP8 quantizes activations per group of 32 and requires `K % 32 == 0` for both GEMMs.
 - conv1d: pack the `[dim, W]` conv weight with `prepack_causal_conv1d_weight` and pass the result as `weight_tap_major` to `causal_conv1d_fn_xpu` and `causal_conv1d_update_xpu`, next to the original `weight`. The native kernels ignore it. Without it, deepklox transposes the weight on every call. Pack it again whenever the weight changes.
 
 Packing a weight twice gives wrong results.

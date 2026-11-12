@@ -28,7 +28,7 @@ To see whether MoE calls reach deepklox, add `PYTEST_EXTRA="-o log_cli=true --lo
 | `deepklox_api` | set by the tests | FA flag routing and argument guards, native/deepklox signature parity, how GDN/conv/QSA calls map onto deepklox, `mhc_post` results |
 | `contract` | - | signatures of the deepklox-only ops (delayed mHC, HC) and the SageAttention V3 API (NHD default, argument forwarding, deepklox signature parity) |
 | `numerics` | 1 (set by the tests) | GDN, conv1d, QSA, mHC, HC and SageAttention V3 results against torch references |
-| `moe_deepklox` | 1 | `fused_experts` on deepklox: FP8 block and MXFP4 end to end, scale packing |
+| `moe_deepklox` | 1 | `fused_experts` on deepklox: FP8 block, MXFP8 and MXFP4 end to end, scale packing |
 | `native` | 0 | the existing UTs of every op the integration touches |
 | `existing_on_deepklox` | 1 | the existing UTs of the ops with a deepklox backend |
 
@@ -36,7 +36,7 @@ Expected failures in `existing_on_deepklox`:
 
 - FA prefill: deepklox's prefill returns wrong results.
 - FA decode with attention sinks and a sliding window that masks some keys returns NaN rows (seen at `head_dim` 64; every cache length tried except those with `length % 64` of 1 or 2). In `test_flash_attn_decode_kvcache` only the few cases whose random window and lengths land there fail. Repro: `repro_deepklox_decode_sink_nan.py` in the deepklox workspace.
-- `test_moe_gemm.py` and `test_fused_experts_mxfp4_dsv4_shapes.py` cases that reach deepklox (FP8 block, and MXFP4 without bias with `K % 128 == 0`): they pass unpacked weights and scale grids, but with the flag on `fused_experts` takes them prepacked at load time (see [Weight prepack](../../README_deepklox.md#weight-prepack)), so it raises. FP8 with bias has no Xe3 path at all.
+- Cases in the existing MoE tests that reach deepklox (FP8 block, MXFP8 with `K % 32 == 0`, and MXFP4 with `K % 128 == 0`, all without bias) fail if they pass unpacked weights and scale grids. With the flag on, `fused_experts` requires them prepacked at load time (see [Weight prepack](../../README_deepklox.md#weight-prepack)). FP8 with bias has no Xe3 path at all.
 - `test_fused_experts_mxfp4_dsv4_shapes.py` also fails if sglang is not installed, since its reference comes from sglang.
 - `test_causal_conv1d.py`: with the flag on, conv1d always runs on deepklox, and its Xe3P kernels serve only bf16 `x`, vLLM's conv-state layout (channel stride 1), `dim` a multiple of 32 above 64, single-token or varlen updates, and the packed varlen layout for prefill (`query_start_loc`, pad slot -1). The native tests use other dtypes and layouts, so they fail with the flag on. The SGLang integration is expected to call conv1d in the layout deepklox serves.
 

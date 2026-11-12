@@ -224,6 +224,9 @@ def sgl_per_token_group_quant_fp4(
     eps: float = 1e-10,
     x_secondary: Optional[torch.Tensor] = None,
     column_major_scales: bool = False,
+    fuse_silu_and_mul: bool = False,
+    scale_map: Optional[torch.Tensor] = None,
+    row_map: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Quantize input tensor to MXFP4 (E2M1) format with per-token group scaling.
@@ -237,6 +240,7 @@ def sgl_per_token_group_quant_fp4(
         x: Input tensor with shape (..., K) where K is divisible by group_size.
            Must be contiguous and dtype float16, bfloat16, or float32.
            When x_secondary is provided, this is interpreted as the gate projection.
+           With ``fuse_silu_and_mul``, K is ``2 * hidden`` (gate first, up second).
         group_size: Number of elements per quantization group. Must be 32 for MXFP4.
         eps: Small epsilon to avoid division by zero. Default is 1e-10.
         x_secondary: Optional secondary input tensor for SiLU+Mul fusion.
@@ -244,6 +248,30 @@ def sgl_per_token_group_quant_fp4(
                      Must have same shape, dtype, and device as x.
         column_major_scales: If True, store scales in column-major interleaved layout
                              for better cache locality in MoE workloads. Default is False.
+        fuse_silu_and_mul: If True, ``x`` is a merged gate/up tensor ``[..., 2 * hidden]``
+            (gate in the first half, up in the second, the layout of a fused
+            gate_up GEMM output) and the result quantizes
+            ``silu(gate) * up`` over ``hidden`` columns. The product is rounded
+            once to ``x.dtype``, the value a separate ``silu_and_mul`` hands to
+            the quantizer. Cannot be combined with ``x_secondary`` or ``row_map``.
+        scale_map: Optional contiguous int32 ``[M, 2]`` XPU table giving, per
+            output row ``r``, the ``(start, rows)`` of the row block it belongs
+            to. Its scale for group ``g`` is then stored at flat byte
+            ``start * G + g * abs(rows) + (r - start)`` of ``output_s`` instead of
+            ``r * G + g``, emitting the per-expert MN-major scale surface
+            directly; ``abs(rows)`` is the block's padded row count, so the
+            table carries any row alignment. ``rows < 0`` marks a padding row:
+            it stores a zero scale only and leaves its ``output_q`` bytes
+            unwritten. ``rows == 0`` marks slack: nothing is written. Not combinable with
+            ``column_major_scales``.
+        row_map: Optional contiguous 1D int32/int64 XPU tensor. Output row ``d``
+            quantizes source row ``x[row_map[d]]`` (repeats allowed), so
+            ``x.index_select(0, row_map)`` is never materialized. A negative
+            entry marks a padding row: it stores a zero scale only, leaves its
+            ``output_q`` bytes unwritten, and never reads ``x``. ``x`` must be a 2D float16/bfloat16
+            tensor; outputs are 2D with ``row_map.numel()`` rows and every
+            non-negative entry must lie in ``[0, M)``. Not combinable with
+            ``x_secondary``, ``fuse_silu_and_mul`` or ``column_major_scales``.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]:
@@ -252,12 +280,60 @@ def sgl_per_token_group_quant_fp4(
             - output_s: Scale tensor with shape (..., K // group_size) and dtype uint8.
                         Scales are stored in UE8M0 format (exponent + 127 bias).
                         If column_major_scales=True, scales are interleaved in memory.
+                        With ``fuse_silu_and_mul`` K is replaced by ``K // 2`` and
+                        with ``row_map`` the leading shape is ``row_map.numel()``.
     """
     assert (
         x.shape[-1] % group_size == 0
     ), f"the last dimension of `x` ({x.shape[-1]}) must be divisible by `group_size` ({group_size})"
     assert x.is_contiguous(), "`x` is not contiguous"
     assert group_size == 32, f"group_size must be 32 for MXFP4, got {group_size}"
+    assert scale_map is None or not (
+        column_major_scales
+    ), "`scale_map` cannot be combined with `column_major_scales`"
+    assert not (
+        fuse_silu_and_mul and (x_secondary is not None or row_map is not None)
+    ), "`fuse_silu_and_mul` cannot be combined with `x_secondary` or `row_map`"
+    if fuse_silu_and_mul:
+        assert x.shape[-1] % (2 * group_size) == 0, (
+            f"with `fuse_silu_and_mul`, the last dimension of `x` ({x.shape[-1]}) "
+            f"must be divisible by 2 * `group_size` ({2 * group_size})"
+        )
+    if row_map is not None:
+        assert not (
+            column_major_scales or x_secondary is not None
+        ), "`row_map` cannot be combined with `column_major_scales` or `x_secondary`"
+        assert x.dim() == 2, f"with `row_map`, `x` must be 2D, got {x.dim()} dimensions"
+        assert x.dtype in (
+            torch.float16,
+            torch.bfloat16,
+        ), f"with `row_map`, `x` must be float16 or bfloat16, got {x.dtype}"
+        assert (
+            row_map.dim() == 1
+        ), f"`row_map` must be 1D, got {row_map.dim()} dimensions"
+        assert row_map.dtype in (
+            torch.int32,
+            torch.int64,
+        ), f"`row_map` must be int32 or int64, got {row_map.dtype}"
+        assert row_map.is_contiguous(), "`row_map` is not contiguous"
+        rows, k = row_map.numel(), x.shape[1]
+        output_q = torch.empty((rows, k // 2), device=x.device, dtype=torch.uint8)
+        output_s = torch.empty(
+            (rows, k // group_size), device=x.device, dtype=torch.uint8
+        )
+        if rows > 0:
+            torch.ops.sgl_kernel.sgl_per_token_group_quant_fp4.default(
+                x,
+                output_q,
+                output_s,
+                group_size,
+                eps,
+                None,
+                scale_map,
+                row_map,
+                False,
+            )
+        return output_q, output_s
 
     # Validate x_secondary if provided
     if x_secondary is not None:
@@ -284,6 +360,9 @@ def sgl_per_token_group_quant_fp4(
             x_secondary = x_secondary.view(-1, x_secondary.shape[-1])
 
     m, k = x.shape
+    if fuse_silu_and_mul:
+        k //= 2
+        original_shape = original_shape[:-1] + (k,)
     num_groups_per_row = k // group_size
 
     # Output is packed FP4 (2 values per byte)
@@ -304,7 +383,15 @@ def sgl_per_token_group_quant_fp4(
 
     if x.shape[0] > 0:
         torch.ops.sgl_kernel.sgl_per_token_group_quant_fp4.default(
-            x, output_q, output_s, group_size, eps, x_secondary
+            x,
+            output_q,
+            output_s,
+            group_size,
+            eps,
+            x_secondary,
+            scale_map,
+            None,
+            fuse_silu_and_mul,
         )
 
     # Reshape output to match input shape

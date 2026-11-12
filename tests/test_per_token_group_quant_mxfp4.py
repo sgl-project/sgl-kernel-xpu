@@ -616,6 +616,310 @@ class TestPerTokenGroupQuantFP4XPU:
                 )
 
 
+# ---------------------------------------------------------------------------
+# Exact-reference, row_map and scale_map tests
+# ---------------------------------------------------------------------------
+
+SENTINEL = 0xA5
+XPU_REQUIRED = pytest.mark.skipif(
+    not (hasattr(torch, "xpu") and torch.xpu.is_available()),
+    reason="XPU not available",
+)
+
+
+def exact_mxfp4_reference(x: torch.Tensor, eps: float = 1e-10):
+    """Reference with an exact shared exponent.
+
+    The exponent is floor(log2(absmax)) taken from the fp32 exponent field
+    (``frexp``), not from ``floor(log2(.))``: fp32 ``log2`` rounds up to an integer
+    for the absmax just below 2^k (k >= 3 or k <= -2), which picks a scale twice
+    too large. Elements are then quantized with the reference E2M1 rounding.
+    """
+    x32 = x.float().cpu()
+    m, k = x32.shape
+    blocks = x32.reshape(m, k // MXFP4_BLOCK_SIZE, MXFP4_BLOCK_SIZE)
+    absmax = blocks.abs().amax(-1).clamp(min=torch.tensor(eps).float().item())
+    _, e = torch.frexp(absmax)
+    exponent = (e - 1 - E2M1_EMAX).clamp(-127, 127)
+    inv_scale = torch.ldexp(torch.ones_like(absmax), -exponent).unsqueeze(-1)
+    q = quantize_to_e2m1(blocks * inv_scale).reshape(m, k)
+    return pack_fp4(q), (exponent + 127).to(torch.uint8)
+
+
+def assert_q_s_equal(q, s, q_ref, s_ref, what=""):
+    q, s = q.cpu(), s.cpu()
+    assert torch.equal(s, s_ref), f"{what}: scales differ"
+    assert torch.equal(
+        _normalize_packed_fp4_signed_zero(q), _normalize_packed_fp4_signed_zero(q_ref)
+    ), f"{what}: packed values differ"
+
+
+def below_power_of_two_rows(dtype, rows_per_exp=1, k=64):
+    """Rows whose group absmax is the largest value below 2^e."""
+    rows = []
+    for e in range(-12, 15):  # inside the fp16 range
+        top = torch.nextafter(
+            torch.tensor(2.0**e, dtype=torch.float32), torch.tensor(0.0)
+        ).to(dtype)
+        if top.float().item() >= 2.0**e:  # rounded up to the power of two
+            top = torch.nextafter(top, torch.zeros_like(top))
+        row = torch.randn(k, dtype=torch.float32) * 2.0**e * 0.1
+        row[::MXFP4_BLOCK_SIZE] = top.float()
+        rows.append(row.to(dtype))
+    return torch.stack(rows)
+
+
+def make_routed_blocks(counts, align, slack=0):
+    """Per-expert row blocks padded to ``align`` and the matching tables.
+
+    Returns (padded_counts, scale_map [P + slack, 2] int32, real_mask [P]) where
+    block e starts at the cumulative padded count, real rows carry
+    (start, padded), pad rows (start, -padded) and slack rows (0, 0).
+    """
+    padded = [((c + align - 1) // align) * align for c in counts]
+    table, real = [], []
+    start = 0
+    for c, p in zip(counts, padded):
+        for r in range(p):
+            table.append((start, p if r < c else -p))
+            real.append(r < c)
+        start += p
+    table += [(0, 0)] * slack
+    return (
+        padded,
+        torch.tensor(table, dtype=torch.int32).reshape(-1, 2),
+        torch.tensor(real + [False] * slack),
+    )
+
+
+def expected_scale_surface(s_rowmajor, table, fill=SENTINEL):
+    """Flat per-expert MN-major surface a ``scale_map`` launch must produce."""
+    rows, g = s_rowmajor.shape
+    out = torch.full((rows * g,), fill, dtype=torch.uint8)
+    for r in range(rows):
+        start, n = table[r].tolist()
+        if n == 0:
+            continue
+        for j in range(g):
+            out[start * g + j * abs(n) + (r - start)] = s_rowmajor[r, j] if n > 0 else 0
+    return out
+
+
+def column_major_storage(s_rowmajor):
+    """Storage order of column-major scales: the (token, group) table is
+    transposed, flattened and reshaped back, so flat index ``token + group * M``
+    lands at row ``flat // G``, column ``flat % G``, which is then stored with
+    stride 1 along tokens."""
+    m, g = s_rowmajor.shape
+    flat = torch.arange(m)[:, None] + torch.arange(g)[None, :] * m
+    pos = flat // g + (flat % g) * m
+    out = torch.empty(m * g, dtype=s_rowmajor.dtype)
+    out[pos.flatten()] = s_rowmajor.flatten()
+    return out
+
+
+def raw_launch(x, out_rows, **kw):
+    """Launch the op on sentinel-filled outputs and return them."""
+    k = x.shape[-1] // (2 if kw.get("fuse_silu_and_mul") else 1)
+    q = torch.full((out_rows, k // 2), SENTINEL, dtype=torch.uint8, device=x.device)
+    s = torch.full(
+        (out_rows, k // MXFP4_BLOCK_SIZE), SENTINEL, dtype=torch.uint8, device=x.device
+    )
+    torch.ops.sgl_kernel.sgl_per_token_group_quant_fp4.default(
+        x,
+        q,
+        s,
+        MXFP4_BLOCK_SIZE,
+        1e-10,
+        kw.get("x_secondary"),
+        kw.get("scale_map"),
+        kw.get("row_map"),
+        kw.get("fuse_silu_and_mul", False),
+    )
+    return q, s
+
+
+@XPU_REQUIRED
+class TestPerTokenGroupQuantFP4ExactAndMaps:
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        import utils
+
+        self.device = utils.get_device()
+        torch.manual_seed(7)
+
+    def quant(self, x, **kw):
+        from sgl_kernel import sgl_per_token_group_quant_fp4
+
+        return sgl_per_token_group_quant_fp4(x, **kw)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("shape", [(1, 32), (3, 96), (8, 1024), (257, 2048)])
+    def test_matches_exact_reference(self, shape, dtype):
+        x = torch.randn(*shape, dtype=dtype) * 3
+        q, s = self.quant(x.to(self.device))
+        assert_q_s_equal(q, s, *exact_mxfp4_reference(x), what="random")
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    def test_absmax_just_below_power_of_two(self, dtype):
+        """fp32 inputs just below 2^k pin the exponent regression; the other
+        dtypes cover the same rows after rounding."""
+        x = below_power_of_two_rows(dtype)
+        q, s = self.quant(x.to(self.device))
+        assert_q_s_equal(q, s, *exact_mxfp4_reference(x), what="below 2^k")
+
+    def test_special_absmax_groups(self):
+        tiny = torch.finfo(torch.float32).tiny
+        x = torch.zeros(6, 32, dtype=torch.float32)
+        x[1, 0] = 1e-30  # below the eps floor
+        x[2, 0] = tiny / 8  # subnormal absmax
+        x[3, 0] = 3.0e38  # near fp32 max
+        x[4, 0], x[4, 1] = -6.0, 0.25  # exact tie at 0.25 / 6.0 saturation
+        x[5] = torch.linspace(-7, 7, 32)
+        q, s = self.quant(x.to(self.device))
+        assert_q_s_equal(q, s, *exact_mxfp4_reference(x), what="special")
+
+    @pytest.mark.parametrize("rows", [1, 2, 3, 255, 256, 257, 4096])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_lane_split_row_counts(self, rows, dtype):
+        x = torch.randn(rows, 256, dtype=dtype)
+        q, s = self.quant(x.to(self.device))
+        assert_q_s_equal(q, s, *exact_mxfp4_reference(x), what=f"rows={rows}")
+
+    def test_column_major_scales_interleave_row_major_scales(self):
+        x = torch.randn(40, 128, dtype=torch.bfloat16, device=self.device)
+        q_rm, s_rm = self.quant(x)
+        q_cm, s_cm = self.quant(x, column_major_scales=True)
+        assert torch.equal(q_rm.cpu(), q_cm.cpu())
+        assert s_cm.stride(0) < s_cm.stride(1)
+        assert torch.equal(
+            s_cm.permute(1, 0).contiguous().flatten().cpu(),
+            column_major_storage(s_rm.cpu()),
+        )
+
+    # ---- row_map ----------------------------------------------------------
+
+    @pytest.mark.parametrize("map_dtype", [torch.int32, torch.int64])
+    @pytest.mark.parametrize("rows_out", [1, 2, 3, 63, 255, 256, 257, 1000])
+    def test_row_map_matches_gather_then_quant(self, rows_out, map_dtype):
+        src = torch.randn(64, 4096, dtype=torch.bfloat16)
+        rm = torch.randint(0, 64, (rows_out,))
+        q, s = self.quant(src.to(self.device), row_map=rm.to(self.device, map_dtype))
+        assert q.shape == (rows_out, 2048) and s.shape == (rows_out, 128)
+        assert_q_s_equal(q, s, *exact_mxfp4_reference(src[rm]), what="row_map")
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_row_map_repeats_and_identity(self, dtype):
+        src = torch.randn(16, 512, dtype=dtype, device=self.device)
+        q0, s0 = self.quant(src)
+        ident = torch.arange(16, device=self.device)
+        q1, s1 = self.quant(src, row_map=ident)
+        assert torch.equal(q0, q1) and torch.equal(s0, s1)
+        q2, s2 = self.quant(src, row_map=torch.full((9,), 5, device=self.device))
+        assert torch.equal(q2.cpu(), q0[5:6].cpu().expand(9, -1))
+        assert torch.equal(s2.cpu(), s0[5:6].cpu().expand(9, -1))
+
+    def test_row_map_negative_entries_are_pad_rows(self):
+        """A pad row stores a zero scale, leaves its packed bytes unwritten and
+        never reads its (here NaN) source."""
+        src = torch.randn(8, 1024, dtype=torch.bfloat16)
+        src[3] = float("nan")
+        rm = torch.tensor([0, -1, 5, 7, -1, 2], device=self.device)
+        q, s = raw_launch(src.to(self.device), 6, row_map=rm)
+        q, s = q.cpu(), s.cpu()
+        ref_q, ref_s = exact_mxfp4_reference(src[[0, 5, 7, 2]])
+        keep = torch.tensor([0, 2, 3, 5])
+        assert_q_s_equal(q[keep], s[keep], ref_q, ref_s, what="real rows")
+        for r in (1, 4):
+            assert (q[r] == SENTINEL).all() and not s[r].any()
+
+    def test_row_map_unreferenced_nonfinite_rows_do_not_leak(self):
+        src = torch.randn(8, 512, dtype=torch.bfloat16)
+        src[4:] = float("inf")
+        rm = torch.tensor([3, 0, 1, 3], device=self.device)
+        q, s = self.quant(src.to(self.device), row_map=rm)
+        assert_q_s_equal(q, s, *exact_mxfp4_reference(src[[3, 0, 1, 3]]), what="leak")
+
+    def test_row_map_invalid_combinations_rejected(self):
+        x = torch.randn(4, 64, dtype=torch.bfloat16, device=self.device)
+        rm = torch.arange(4, device=self.device)
+        with pytest.raises(AssertionError):
+            self.quant(x, row_map=rm, x_secondary=x)
+        with pytest.raises(AssertionError):
+            self.quant(x, row_map=rm, column_major_scales=True)
+        with pytest.raises(AssertionError):
+            self.quant(x, row_map=rm.to(torch.int16))
+        with pytest.raises(AssertionError):
+            self.quant(x.float(), row_map=rm)
+        with pytest.raises(AssertionError):
+            self.quant(x, row_map=rm, fuse_silu_and_mul=True)
+
+    def test_row_map_empty(self):
+        x = torch.randn(4, 64, dtype=torch.bfloat16, device=self.device)
+        q, s = self.quant(x, row_map=torch.empty(0, dtype=torch.int32, device=x.device))
+        assert q.shape == (0, 32) and s.shape == (0, 2)
+
+    # ---- scale_map --------------------------------------------------------
+
+    @pytest.mark.parametrize("align", [4, 64])
+    @pytest.mark.parametrize(
+        "counts", [[5, 0, 1, 8, 3], [64, 64], [0, 0, 7], [1, 1, 1, 1, 1, 1, 1, 1]]
+    )
+    @pytest.mark.parametrize("slack", [0, 5])
+    def test_scale_map_surface_and_pad_rows(self, counts, align, slack):
+        padded, table, real = make_routed_blocks(counts, align, slack)
+        rows = table.shape[0]
+        x = torch.randn(rows, 1024, dtype=torch.bfloat16)
+        x[~real] = 123.0  # pad and slack rows must not influence the output
+        q, s = raw_launch(x.to(self.device), rows, scale_map=table.to(self.device))
+        q, s = q.cpu(), s.cpu()
+        q_ref, s_ref = exact_mxfp4_reference(x)
+        s_flat = expected_scale_surface(s_ref, table)
+        assert torch.equal(s.flatten(), s_flat)
+        pad_rows = (table[:, 1] < 0).nonzero().flatten()
+        slack_rows = (table[:, 1] == 0).nonzero().flatten()
+        assert torch.equal(
+            _normalize_packed_fp4_signed_zero(q[real]),
+            _normalize_packed_fp4_signed_zero(q_ref[real]),
+        )
+        assert (q[pad_rows] == SENTINEL).all()  # pad rows write no packed bytes
+        assert (q[slack_rows] == SENTINEL).all()
+
+    @pytest.mark.parametrize("align", [4, 64])
+    def test_scale_map_with_row_map(self, align):
+        counts = [6, 0, 9, 2]
+        padded, table, real = make_routed_blocks(counts, align)
+        rows = table.shape[0]
+        src = torch.randn(32, 2048, dtype=torch.bfloat16)
+        rm = torch.full((rows,), -1)
+        rm[real] = torch.randint(0, 32, (int(real.sum()),))
+        q, s = raw_launch(
+            src.to(self.device),
+            rows,
+            scale_map=table.to(self.device),
+            row_map=rm.to(self.device, torch.int32),
+        )
+        gathered = src[rm.clamp(min=0)]
+        q_ref, s_ref = exact_mxfp4_reference(gathered)
+        assert torch.equal(s.cpu().flatten(), expected_scale_surface(s_ref, table))
+        q = q.cpu()
+        assert torch.equal(
+            _normalize_packed_fp4_signed_zero(q[real]),
+            _normalize_packed_fp4_signed_zero(q_ref[real]),
+        )
+        assert (q[~real] == SENTINEL).all()
+
+    def test_scale_map_invalid_arguments_rejected(self):
+        x = torch.randn(4, 64, dtype=torch.bfloat16, device=self.device)
+        bad = torch.zeros(4, 2, dtype=torch.int32, device=self.device)
+        with pytest.raises(AssertionError):
+            self.quant(x, scale_map=bad, column_major_scales=True)
+        with pytest.raises(RuntimeError):
+            self.quant(x, scale_map=bad[:3])
+        with pytest.raises(RuntimeError):
+            self.quant(x, scale_map=bad.to(torch.int64))
+
+
 if __name__ == "__main__":
     import sys
 

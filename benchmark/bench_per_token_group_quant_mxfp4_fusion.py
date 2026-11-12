@@ -65,6 +65,17 @@ def fused_silu_mul_quantize(
     return output_q, output_s
 
 
+def fused_merged_quantize(
+    gate_up: torch.Tensor, group_size: int, eps: float = 1e-10
+) -> tuple:
+    """Fused kernel on the merged [M, 2N] gate/up GEMM output (fuse_silu_and_mul)."""
+    from sgl_kernel import sgl_per_token_group_quant_fp4
+
+    return sgl_per_token_group_quant_fp4(
+        gate_up, group_size=group_size, eps=eps, fuse_silu_and_mul=True
+    )
+
+
 def unfused_baseline_quantize(
     x: torch.Tensor, group_size: int, eps: float = 1e-10
 ) -> tuple:
@@ -206,13 +217,14 @@ all_results = []
         x_names=["batch_size", "seq_len", "hidden_dim", "group_size", "src_dtype"],
         x_vals=configs,
         line_arg="provider",
-        line_vals=["two_pass", "fused", "unfused"],
+        line_vals=["two_pass", "fused", "fused_merged", "unfused"],
         line_names=[
             "Two-Pass (SiLU+Mul → Quant)",
             "Fused (SiLU+Mul+Quant)",
+            "Fused, merged [M, 2N] input (fuse_silu_and_mul)",
             "Unfused (Quant only)",
         ],
-        styles=[("red", "--"), ("green", "-"), ("blue", ":")],
+        styles=[("red", "--"), ("green", "-"), ("orange", "-."), ("blue", ":")],
         ylabel="us",
         plot_name="mxfp4-silu-mul-fusion-performance",
         args={},
@@ -230,6 +242,12 @@ def benchmark(batch_size, seq_len, hidden_dim, group_size, src_dtype, provider):
             up = torch.randn(
                 batch_size * seq_len, hidden_dim, device=device, dtype=src_dtype
             )
+            x = None
+        elif provider == "fused_merged":
+            gate = torch.randn(
+                batch_size * seq_len, 2 * hidden_dim, device=device, dtype=src_dtype
+            )
+            up = None
             x = None
         else:  # unfused
             gate = None
@@ -249,6 +267,12 @@ def benchmark(batch_size, seq_len, hidden_dim, group_size, src_dtype, provider):
         elif provider == "fused":
             ms, min_ms, max_ms = triton.testing.do_bench(
                 lambda: fused_silu_mul_quantize(gate, up, group_size),
+                quantiles=quantiles,
+            )
+            mode = "fused"
+        elif provider == "fused_merged":
+            ms, min_ms, max_ms = triton.testing.do_bench(
+                lambda: fused_merged_quantize(gate, group_size),
                 quantiles=quantiles,
             )
             mode = "fused"

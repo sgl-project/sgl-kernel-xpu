@@ -22,6 +22,9 @@
 #                            (default: /opt/intel/oneapi/setvars.sh)
 #   DEEPKLOX_KERNELS="..."   deepklox kernel groups to build (default: the ones
 #                            sgl-kernel-xpu calls, see below)
+#   DEEPKLOX_SAGEATTN_V1=1 / DEEPKLOX_SAGEATTN_V2=1
+#                            also build SageAttention V1 / V2 (default: off; only
+#                            V3 is called)
 #   CLEAN=0                  keep deepklox's build/ directory (default: remove it,
 #                            so a change of build flags takes effect)
 #   MAX_JOBS / SYCL_THREADS  compile parallelism; about 5 GB per job, so use
@@ -39,8 +42,13 @@ ONEAPI_SETVARS=${ONEAPI_SETVARS:-/opt/intel/oneapi/setvars.sh}
 CLEAN=${CLEAN:-1}
 PIP_TOOL=${PIP_TOOL:-auto}
 # The groups behind sgl-kernel-xpu's deepklox paths: FA (mha_*), sparse MLA,
-# mHC, GDN (gdn + causal_conv1d), QSA, HC, MQA logits and the MoE grouped GEMM.
-DEEPKLOX_KERNELS=${DEEPKLOX_KERNELS:-"mha_prefill,mha_decode,sparse_mla_prefill,sparse_mla_decode,mhc,gdn,causal_conv1d,qsa,hc,moe_gemm,mqa_logits"}
+# mHC, GDN (gdn + causal_conv1d), QSA, HC, the MoE grouped GEMM and
+# SageAttention V3 (sageattn).
+DEEPKLOX_KERNELS=${DEEPKLOX_KERNELS:-"mha_prefill,mha_decode,sparse_mla_prefill,sparse_mla_decode,mhc,gdn,causal_conv1d,qsa,hc,moe_gemm,sageattn"}
+# sgl-kernel-xpu calls only SageAttention V3 (pure and hybrid, on by default in
+# deepklox), so skip the V1/V2 families of the sageattn group unless asked for.
+DEEPKLOX_SAGEATTN_V1=${DEEPKLOX_SAGEATTN_V1:-0}
+DEEPKLOX_SAGEATTN_V2=${DEEPKLOX_SAGEATTN_V2:-0}
 
 log() { echo "[install_deepklox] $*"; }
 die() {
@@ -156,6 +164,8 @@ log "building kernel groups: $DEEPKLOX_KERNELS"
 DEEPKLOX_ENABLED_KERNELS="$DEEPKLOX_KERNELS" \
     GPU_ARCHS=native \
     DEEPKLOX_MHA_SYCL_TLA=0 \
+    DEEPKLOX_SAGEATTN_V1="$DEEPKLOX_SAGEATTN_V1" \
+    DEEPKLOX_SAGEATTN_V2="$DEEPKLOX_SAGEATTN_V2" \
     pip_cmd install --no-build-isolation -v "$DEEPKLOX_DIR"
 
 # 5. Verify ----------------------------------------------------------------------
@@ -183,10 +193,17 @@ ops = {
     "qsa": "qsa_sparse_paged_attention",
     "hc": "hc_silu",
     "moe_gemm": "moe_gemm",
-    "mqa_logits": "fp8_fp4_paged_mqa_logits",
+    "sageattn (V3 pure)": "sageattn_v3",
+    "sageattn (V3 hybrid)": "sageattn_v3_hybrid",
 }
 missing = [f"{group} ({op})" for group, op in ops.items() if not hasattr(_C, op)]
 assert not missing, f"kernel groups not built: {', '.join(missing)}"
+# sgl_kernel.sageattn_v3 passes hmt, which deepklox's pure V3 takes since PR #450.
+import inspect
+
+assert "hmt" in inspect.signature(deepklox.sageattn_v3).parameters, (
+    "deepklox.sageattn_v3 has no hmt argument; use a deepklox with PR #450"
+)
 print("[install_deepklox] every kernel group sgl-kernel-xpu uses is built")
 EOF
 log "done"

@@ -26,8 +26,8 @@ To see whether MoE calls reach deepklox, add `PYTEST_EXTRA="-o log_cli=true --lo
 | Run | `USE_DEEPKLOX` | What it checks |
 | --- | --- | --- |
 | `deepklox_api` | set by the tests | FA flag routing and argument guards, native/deepklox signature parity, how GDN/conv/QSA calls map onto deepklox, `mhc_post` results |
-| `contract` | - | signatures of the deepklox-only ops (delayed mHC, HC) |
-| `numerics` | 1 (set by the tests) | GDN, conv1d, QSA, mHC and HC results against torch references |
+| `contract` | - | signatures of the deepklox-only ops (delayed mHC, HC) and the SageAttention V3 API (NHD default, argument forwarding, deepklox signature parity) |
+| `numerics` | 1 (set by the tests) | GDN, conv1d, QSA, mHC, HC and SageAttention V3 results against torch references |
 | `moe_deepklox` | 1 | `fused_experts` on deepklox: FP8 block and MXFP4 end to end, scale packing |
 | `native` | 0 | the existing UTs of every op the integration touches |
 | `existing_on_deepklox` | 1 | the existing UTs of the ops with a deepklox backend |
@@ -53,4 +53,6 @@ Expected failures in `existing_on_deepklox`:
 | `test_deepklox_hc_ops.py` | delayed mHC and HC contracts |
 | `test_deepklox_mhc_numerics.py` | delayed mHC, `fused_hc_head`, `mhc_fused_post_pre` |
 | `test_deepklox_hc_numerics.py` | HC results |
+| `test_sage_attn_api.py` | `sageattn_v3`, `sageattn_v3_hybrid`: argument forwarding (incl. `hmt`), NHD default, device check left to deepklox, deepklox signature parity |
+| `test_deepklox_sage_attn_numerics.py` | `sageattn_v3`, `sageattn_v3_hybrid` results and LSE against fp32 SDPA |
 | `test_moe_deepklox.py` | `prepack_moe_weights_xe3`, `prepack_moe_weight_scales_xe3`, `fused_experts` on deepklox |

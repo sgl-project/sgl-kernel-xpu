@@ -103,6 +103,7 @@ from sgl_kernel.flash_compress_128 import (
 )
 from sgl_kernel.fused_norm_residual import fused_norm_residual
 from sgl_kernel.hc import hc_combine, hc_combine_norm, hc_gate_mix, hc_silu
+from sgl_kernel.sage_attn import sageattn_v3, sageattn_v3_hybrid
 
 try:
     from sgl_kernel.fp8_paged_mqa_logits import fp8_paged_mqa_logits_triton

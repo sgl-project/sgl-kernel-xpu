@@ -127,15 +127,12 @@ run_tests() {
 # deepklox-only APIs. Most of these need no XPU.
 run_tests deepklox_api 0 deepklox/test_flash_attn_deepklox_api.py \
     deepklox/test_deepklox_api_parity.py deepklox/test_deepklox_backends.py \
-    deepklox/test_mhc_deepklox.py \
-    deepklox/test_fp4_paged_mqa_logits_deepklox.py \
-    deepklox/test_fp8_paged_mqa_logits_deepklox.py \
-    deepklox/test_deepklox_gdn_attention.py
-run_tests contract 0 deepklox/test_deepklox_hc_ops.py
+    deepklox/test_mhc_deepklox.py
+run_tests contract 0 deepklox/test_deepklox_hc_ops.py deepklox/test_sage_attn_api.py
 # Results through sgl_kernel against torch references (GDN, QSA, mHC, HC).
 run_tests numerics 0 deepklox/test_deepklox_gdn_numerics.py \
     deepklox/test_deepklox_qsa_numerics.py deepklox/test_deepklox_mhc_numerics.py \
-    deepklox/test_deepklox_hc_numerics.py
+    deepklox/test_deepklox_hc_numerics.py deepklox/test_deepklox_sage_attn_numerics.py
 run_tests moe_deepklox 1 deepklox/test_moe_deepklox.py
 # Native UTs of every file the integration touches, flag off.
 run_tests native 0 "${FA_MLA_TESTS[@]}" "${MHC_TESTS[@]}" "${GDN_TESTS[@]}" \

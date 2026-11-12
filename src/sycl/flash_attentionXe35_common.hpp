@@ -484,6 +484,15 @@ struct Xe3FmhaConfig {
   }
 };
 
+// Whether decode runs the small-Q, KV-split tile. Shared by the kernel dispatch and the host
+// auto num_splits heuristic so both always agree. Row-split tiles win for large batches
+// (measured: bf16 b96/b128 with 1 KV head, fp8 b128 with 2 KV heads).
+inline bool
+use_kv_split_decode_tile(int head_dim, int page_size, int total_rows, bool is_local, int batch, int num_heads_kv) {
+  return (head_dim == 128 || head_dim == 256) && page_size >= 128 && total_rows <= 16 && !is_local && batch <= 64 &&
+         batch * num_heads_kv <= 128;
+}
+
 template <int HeadDim, bool UseDecode, bool Paged, class Element = cutlass::bfloat16_t, class OutputElement = Element>
 void dispatch_xe3_kernel(
     const at::Tensor& q_dense,
@@ -515,6 +524,8 @@ void dispatch_xe3_kernel(
     Xe35DescalePtrs descale_ptrs = {}) {
   const int gqa_group = num_heads_kv > 0 ? num_heads_q / num_heads_kv : 1;
   const int total_rows = gqa_group * max_seqlen_q;
+  [[maybe_unused]] const bool use_kv_split_decode =
+      use_kv_split_decode_tile(HeadDim, page_size, total_rows, is_local, batch, num_heads_kv);
 
   // Paged is a compile-time parameter so each translation unit only instantiates
   // one KV-layout variant; paged and non-paged are generated as separate .cpp.
@@ -578,6 +589,29 @@ void dispatch_xe3_kernel(
 
   if constexpr (HeadDim == 256) {
     if constexpr (UseDecode) {
+      // Few packed GQA rows: small Q tile with KV split across subgroups (see head_dim 128 decode).
+      if (use_kv_split_decode) {
+        constexpr bool kBf16 = std::is_same_v<Element, cutlass::bfloat16_t>;
+        using SubgroupLayoutQK = Layout<Shape<_1, std::conditional_t<kBf16, _8, _4>, _1>>;
+        if (total_rows <= 8) {
+          using ShapeQK = Shape<_8, _128, _128>;
+          using ShapePV = Shape<_8, _64, _128>;
+          using ShapeOut = Shape<_8, _256>;
+          if (is_causal)
+            XE35_RUN(true, false, 1, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          else
+            XE35_RUN(false, false, 1, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        } else {
+          using ShapeQK = Shape<_16, _128, _128>;
+          using ShapePV = Shape<_16, _64, _128>;
+          using ShapeOut = Shape<_16, _256>;
+          if (is_causal)
+            XE35_RUN(true, false, 1, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          else
+            XE35_RUN(false, false, 1, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        }
+        return;
+      }
       // 64-row Q tile (8 rows per SG) avoids the 128-row tile's register spill (BF16 ~9KB, FP8 ~1.5-3KB/thread).
       // Split-KV decode only processes Q tile 0, so packed rows must fit in the tile.
       if (total_rows <= 64) {
@@ -681,6 +715,33 @@ void dispatch_xe3_kernel(
     // The 64-row tile halves the heaviest causal tile and doubles workgroup count for better occupancy.
     [[maybe_unused]] const bool short_causal_prefill = Paged && is_causal && !is_local && max_seqlen_q <= 256;
     if constexpr (UseDecode) {
+      // Few packed GQA rows: small Q tile, KV split across 8 subgroups (reduced in the epilogue)
+      // instead of a 64/128-row tile where most subgroups compute padding rows.
+      if (use_kv_split_decode) {
+        // FP8 DPAS needs >= 32 KV columns per subgroup in P*V, so FP8 splits KV over 4 subgroups.
+        constexpr bool kBf16 = std::is_same_v<Element, cutlass::bfloat16_t>;
+        using KVTile = _128;
+        using PVTileN = _64;
+        using SubgroupLayoutQK = Layout<Shape<_1, std::conditional_t<kBf16, _8, _4>, _1>>;
+        if (total_rows <= 8) {
+          using ShapeQK = Shape<_8, KVTile, _128>;
+          using ShapePV = Shape<_8, PVTileN, KVTile>;
+          using ShapeOut = Shape<_8, _128>;
+          if (is_causal)
+            XE35_RUN(true, false, 1, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          else
+            XE35_RUN(false, false, 1, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        } else {
+          using ShapeQK = Shape<_16, KVTile, _128>;
+          using ShapePV = Shape<_16, PVTileN, KVTile>;
+          using ShapeOut = Shape<_16, _128>;
+          if (is_causal)
+            XE35_RUN(true, false, 1, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+          else
+            XE35_RUN(false, false, 1, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK);
+        }
+        return;
+      }
       if (page_size >= 128 && total_rows <= 64) {
         if constexpr (std::is_same_v<Element, cutlass::bfloat16_t>) {
           using ShapeQK = Shape<_64, _128, _64>;

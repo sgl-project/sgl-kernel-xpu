@@ -301,9 +301,11 @@ class FMHAFwdEpilogue {
     }
     if (!active) return;
     if (is_single_split || num_kv_splits <= 1) {
+      // The split-K reduce kernel applies v_scale itself whenever it runs (num_kv_splits > 1).
+      const ElementA o_scale = is_single_split ? ElementA(1) : ElementA(v_scale);
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < rA_sum.size(); ++i) {
-        rA_sum(i) = ElementA(v_scale) / rA_sum(i);
+        rA_sum(i) = o_scale / rA_sum(i);
       }
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < rA.size(); ++i) {

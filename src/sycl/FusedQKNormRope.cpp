@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "FusedQKNormRopeXe35.h"
 #include "MemoryAccess.h"
 #include "Norm.h"
 #include "QuantUtils.h"
@@ -550,6 +551,13 @@ SGL_KERNEL_EXPORT void fused_qk_norm_rope(
   TORCH_CHECK(k_weight.dim() == 1, "Key weights must be 1D: [head_dim]");
   TORCH_CHECK(q_weight.size(0) == head_dim, "Query weights size must match head dimension");
   TORCH_CHECK(k_weight.size(0) == head_dim, "Key weights size must match head dimension");
+  TORCH_CHECK(
+      head_dim >= NUM_REDUCE_STAGES && head_dim % NUM_REDUCE_STAGES == 0,
+      "head_dim must be a positive multiple of ",
+      NUM_REDUCE_STAGES,
+      ", got ",
+      head_dim);
+  TORCH_CHECK(rotary_dim >= 0 && rotary_dim <= head_dim, "rotary_dim must be in [0, head_dim], got ", rotary_dim);
   TORCH_CHECK(rotary_dim % (head_dim / NUM_REDUCE_STAGES) == 0, "rotary_dim must be divisible by numElemsPerThread");
 
   if (is_neox) {
@@ -587,10 +595,54 @@ SGL_KERNEL_EXPORT void fused_qk_norm_rope(
   SGL_KERNEL_PERF_BEGIN(perf, "fused_qk_norm_rope", queue);
 #endif
 
+  // The wide-access kernel (exact host-side frequency tables, 32-byte vector
+  // accesses) handles every 16-bit layout with the same or lower error than the
+  // kernels below, but it only wins on speed once the Q/K work is large enough
+  // to fill the device: it is ~2% slower in the launch-bound regime. Measured
+  // crossovers (Q/K elements = tokens * (heads_q + heads_k) * head_dim) are
+  // ~0.6M for NeoX and ~1.2-2M for interleaved rotation, so the thresholds
+  // below sit at 1M and 2M elements. Smaller layouts keep the kernels below. The
+  // 32-byte vector accesses need 32-byte aligned base pointers.
+  const auto wide_aligned = [](const at::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()) % 32 == 0; };
+  const int64_t qk_elements = num_tokens * (num_heads_q + num_heads_k) * head_dim;
+  const bool wide_size = qk_elements >= (interleave ? (int64_t{1} << 21) : (int64_t{1} << 20));
+  // Plain interleaved head_dim-256 rotation only ties with the kernels below.
+  const bool wide_tie = interleave && head_dim == 256 && factor == 1.0;
+  const bool use_wide = qkv.element_size() == 2 && (wide_size && !wide_tie) && wide_aligned(qkv) &&
+                        wide_aligned(q_weight) && wide_aligned(k_weight);
+
   dispatchFusedQKNormRopeScalarType<true>(qkv.scalar_type(), "fused_qk_norm_rope", [&](auto scalar_tag) {
     using scalar_t = typename decltype(scalar_tag)::type;
     dispatchFusedQKNormRopeHeadDim(head_dim, "fusedQKNormRope", [&](auto head_dim_tag) {
       constexpr int64_t kHeadDimConst = decltype(head_dim_tag)::value;
+      if constexpr (sizeof(scalar_t) == 2) {
+        if (use_wide) {
+          auto launch_wide = [&]<bool kInterleave>() {
+            fused_qk_norm_rope_xe35::launch<scalar_t, kHeadDimConst, kInterleave>(
+                static_cast<scalar_t*>(qkv.data_ptr()),
+                static_cast<int>(num_tokens),
+                static_cast<int>(num_heads_q),
+                static_cast<int>(num_heads_k),
+                static_cast<int>(num_heads_v),
+                static_cast<float>(eps),
+                static_cast<const scalar_t*>(q_weight.data_ptr()),
+                static_cast<const scalar_t*>(k_weight.data_ptr()),
+                static_cast<float>(base),
+                position_ids.data_ptr<int>(),
+                static_cast<float>(factor),
+                static_cast<float>(low),
+                static_cast<float>(high),
+                static_cast<float>(attention_factor),
+                static_cast<int>(rotary_dim),
+                queue);
+          };
+          if (interleave)
+            launch_wide.template operator()<true>();
+          else
+            launch_wide.template operator()<false>();
+          return;
+        }
+      }
       if (interleave) {
         launchFusedQKNormRopeImpl<kHeadDimConst, true, scalar_t>(
             qkv.data_ptr(),

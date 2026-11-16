@@ -301,22 +301,23 @@ class XeFMHAFwdKernel {
                                    ? windowed_k_blocks
                                    : cute::min(windowed_k_blocks - idx_kv_split * blocks_per_split, blocks_per_split);
 
-      int q_offset = 0;
+      int64_t q_offset = 0;
       int output_offset = 0;
       int lse_offset = 0;
-      int k_offset = 0;
-      int v_offset = 0;
+      int64_t k_offset = 0;
+      int64_t v_offset = 0;
       if constexpr (is_var_len) {
         auto q_offsets = p.shape.seq_len_qo.cumulative_length;
-        q_offset =
-            p.shape.num_heads_q * p.shape.head_size_qk * q_offsets[idx_b] + head * head_group_q * p.shape.head_size_qk;
+        // q/k/v row starts use their own row strides (see the prefill path), in 64-bit: a fused-qkv
+        // row stride overflows int32 at far fewer rows than the packed one. Oaccum stays packed.
+        q_offset = static_cast<int64_t>(q_offsets[idx_b]) * get<0>(p.dQ) + head * head_group_q * p.shape.head_size_qk;
         output_offset = p.shape.num_heads_q * p.shape.head_size_vo * num_kv_splits * q_offsets[idx_b];
         lse_offset = p.shape.num_heads_q * num_kv_splits * q_offsets[idx_b];
         if constexpr (!CollectiveMainloop::PagedKV) {
           auto kv_offsets = p.shape.seq_len_kv.cumulative_length;
           if (kv_offsets != nullptr) {
-            k_offset = p.shape.num_heads_kv * p.shape.head_size_qk * kv_offsets[idx_b];
-            v_offset = p.shape.num_heads_kv * p.shape.head_size_vo * kv_offsets[idx_b];
+            k_offset = static_cast<int64_t>(kv_offsets[idx_b]) * get<0>(p.dK);
+            v_offset = static_cast<int64_t>(kv_offsets[idx_b]) * get<1>(p.dV);
           }
         }
       }
@@ -539,8 +540,8 @@ class XeFMHAFwdKernel {
         if (blk_k0 >= blk_k1) continue;
       }
 
-      int offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
-      int offset_k_cache = 0, offset_v_cache = 0;
+      int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
+      int64_t offset_k_cache = 0, offset_v_cache = 0;
       int batch_dim = s.batch;
       int l_coord = idx_b;
       if constexpr (is_var_len) {
@@ -548,7 +549,10 @@ class XeFMHAFwdKernel {
         l_coord = 0;
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
         auto kv_cumulative = s.seq_len_kv.cumulative_length;
-        offset_q = s.num_heads_q * s.head_size_qk * qo_cumulative[idx_b];
+        // Row starts use each tensor's own row stride: a q/k/v view of a fused qkv
+        // output has row stride > heads * head_size, so the packed product is wrong for batch > 0.
+        // 64-bit: that larger stride overflows int32 at far fewer rows than the packed product.
+        offset_q = static_cast<int64_t>(qo_cumulative[idx_b]) * get<0>(p.dQ);
         if constexpr (CollectiveMainloop::PagedKV) {
           // In paged-KV mode, all K/V pointers are indexed via page_table.
           // Keep base pointers at pool start for both new and cache tensors.
@@ -560,16 +564,16 @@ class XeFMHAFwdKernel {
           // "New" K/V may be absent (cache-only non-paged, e.g. varlen prefill):
           // its cumulative pointer is then null, so keep the base offset at 0.
           if (kv_cumulative) {
-            offset_k = s.num_heads_kv * s.head_size_qk * kv_cumulative[idx_b];
-            offset_v = s.num_heads_kv * s.head_size_vo * kv_cumulative[idx_b];
+            offset_k = static_cast<int64_t>(kv_cumulative[idx_b]) * get<0>(p.dK);
+            offset_v = static_cast<int64_t>(kv_cumulative[idx_b]) * get<1>(p.dV);
           }
           if (s.seq_len_kv_cache.cumulative_length) {
             auto kv_cumulative_cache = s.seq_len_kv_cache.cumulative_length;
-            offset_k_cache = s.num_heads_kv * s.head_size_qk * kv_cumulative_cache[idx_b];
-            offset_v_cache = s.num_heads_kv * s.head_size_vo * kv_cumulative_cache[idx_b];
+            offset_k_cache = static_cast<int64_t>(kv_cumulative_cache[idx_b]) * get<0>(p.dK_cache);
+            offset_v_cache = static_cast<int64_t>(kv_cumulative_cache[idx_b]) * get<1>(p.dV_cache);
           }
         }
-        offset_o = s.num_heads_q * s.head_size_vo * qo_cumulative[idx_b];
+        offset_o = static_cast<int64_t>(qo_cumulative[idx_b]) * get<0>(p.dO);
       }
 
       auto shape_Q = make_shape(seq_len_qo, s.head_size_qk, s.num_heads_q, batch_dim);
@@ -602,8 +606,8 @@ class XeFMHAFwdKernel {
       // whereas the host passes standard [total_seq, num_heads, dim] tensors and
       // supplies matching strides in p.dQ/dK/dV/dO. The two only coincide when
       // num_heads == 1; overriding them corrupts multi-head results. The var-len
-      // per-batch base offsets (offset_q = num_heads * head_size * cumulative)
-      // are already computed for the [total_seq, num_heads, dim] layout, so the
+      // per-batch base offsets (offset_q = cumulative * row stride) are already
+      // computed for the [total_seq, num_heads, dim] layout, so the
       // host strides are the correct choice for both the new and cache tensors.
 
       Tensor Q = make_tensor(make_gmem_ptr(dcQ), make_layout(shape_Q, stride_q));

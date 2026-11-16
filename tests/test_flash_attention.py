@@ -9,6 +9,7 @@ import sgl_kernel  # noqa: F401 - required to register torch.ops.sgl_kernel.* cu
 import torch
 import torch.nn.functional as F
 import utils
+from _xpu import current_arch
 from einops import rearrange, repeat
 
 device = utils.get_device()
@@ -2362,6 +2363,137 @@ def test_flash_attention_xe3_decode_hd256_gqa_groups(
 
     torch.testing.assert_close(out.float(), out_ref, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(lse, lse_ref, atol=2e-2, rtol=1e-3)
+
+
+def _varlen_ref(q, k, v, cu_q, cu_k, causal, softmax_scale):
+    """fp32 per-sequence reference; causal is bottom-right aligned (flash-attention convention)."""
+    out = torch.empty(q.shape, dtype=torch.float32)
+    g = q.shape[1] // k.shape[1]
+    for b in range(len(cu_q) - 1):
+        qb = q[cu_q[b] : cu_q[b + 1]].float()
+        kb = k[cu_k[b] : cu_k[b + 1]].float().repeat_interleave(g, dim=1)
+        vb = v[cu_k[b] : cu_k[b + 1]].float().repeat_interleave(g, dim=1)
+        s = torch.einsum("qhd,khd->hqk", qb, kb) * softmax_scale
+        if causal:
+            sq, sk = qb.shape[0], kb.shape[0]
+            q_pos = torch.arange(sq).view(-1, 1) + (sk - sq)
+            s.masked_fill_(torch.arange(sk).view(1, -1) > q_pos, float("-inf"))
+        out[cu_q[b] : cu_q[b + 1]] = torch.einsum("hqk,khd->qhd", s.softmax(-1), vb)
+    return out
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize("nheads_q,nheads_kv", [(8, 8), (32, 8)])
+@pytest.mark.parametrize(
+    "strided,seqlens_q,seqlens_k,num_splits,causal,head_dim",
+    [
+        ("qkv", [17, 23, 12, 131], [17, 23, 12, 131], 1, False, 128),  # prefill
+        ("qkv", [1, 1, 1], [40, 97, 300], 1, False, 128),  # decode, split-KV kernel
+        ("qkv", [1, 1, 1], [700, 2048, 1500], 4, False, 128),  # split-KV + reduce
+        ("out", [17, 23, 12, 131], [17, 23, 12, 131], 1, False, 128),  # into out=
+        # q 96 / k 128 per sequence, as upstream test_flash_attn_varlen_output_noncontiguous
+        ("qkv", [96] * 4, [128] * 4, 1, False, 72),
+        ("qkv", [96] * 4, [128] * 4, 1, True, 72),
+        ("qkv", [96] * 4, [128] * 4, 1, False, 128),
+        ("qkv", [96] * 4, [128] * 4, 1, True, 128),
+    ],
+)
+def test_flash_attention_varlen_strided(
+    request,
+    nheads_q,
+    nheads_kv,
+    strided,
+    seqlens_q,
+    seqlens_k,
+    num_splits,
+    causal,
+    head_dim,
+):
+    """Varlen, batch > 1, with row-strided tensors as sglang passes them: q / k / v as
+    views of a fused qkv projection ("qkv"), or out= as a column slice of a wider
+    buffer ("out"). Each sequence must start at cu_seqlens[b] * that tensor's row
+    stride, not at the packed offset."""
+    if strided == "qkv" and max(seqlens_q) == 1 and current_arch() == "xe20":
+        # Xe20 non-paged decode output is wrong vs the fp32 reference with row-strided
+        # K / V (contiguous K / V pass). Only the asserts below may raise AssertionError.
+        request.applymarker(
+            pytest.mark.xfail(
+                reason="Xe20 non-paged decode: wrong output with row-strided K/V",
+                raises=AssertionError,
+                strict=True,
+            )
+        )
+    from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+    sentinel = 7.0
+    torch.manual_seed(0)
+    cu_q = [0] + list(itertools.accumulate(seqlens_q))
+    cu_k = [0] + list(itertools.accumulate(seqlens_k))
+    width = (nheads_q + 2 * nheads_kv) * head_dim
+    # q rows and k/v rows come from fused buffers of their own lengths (equal for prefill)
+    fused_q = torch.randn(cu_q[-1], width, dtype=torch.bfloat16)
+    fused_kv = (
+        fused_q
+        if seqlens_q == seqlens_k
+        else torch.randn(cu_k[-1], width, dtype=torch.bfloat16)
+    )
+    fused_q, fused_kv = fused_q.to(device), fused_kv.to(device)
+    q = fused_q[:, : nheads_q * head_dim].view(-1, nheads_q, head_dim)
+    k = fused_kv[:, nheads_q * head_dim : (nheads_q + nheads_kv) * head_dim].view(
+        -1, nheads_kv, head_dim
+    )
+    v = fused_kv[:, (nheads_q + nheads_kv) * head_dim :].view(-1, nheads_kv, head_dim)
+    out_buf = out_view = None
+    if strided == "qkv":
+        if q.stride(0) != width or v.stride(0) != width:
+            pytest.fail("setup: q / v must be row-strided views, not packed")
+    elif strided == "out":
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        # one head_dim of sentinel padding on each side of the out columns
+        out_width = (nheads_q + 2) * head_dim
+        out_buf = torch.full(
+            (cu_q[-1], out_width), sentinel, dtype=torch.bfloat16, device=device
+        )
+        out_view = out_buf[:, head_dim : (nheads_q + 1) * head_dim].view(
+            -1, nheads_q, head_dim
+        )
+        if out_view.stride(0) != out_width:
+            pytest.fail("setup: out must be a row-strided view, not packed")
+    else:  # setup error, not a kernel assert
+        pytest.fail(f"setup: unknown strided={strided!r}")
+    kwargs = dict(
+        cu_seqlens_q=torch.tensor(cu_q, dtype=torch.int32, device=device),
+        cu_seqlens_k=torch.tensor(cu_k, dtype=torch.int32, device=device),
+        max_seqlen_q=max(seqlens_q),
+        max_seqlen_k=max(seqlens_k),
+        softmax_scale=head_dim**-0.5,
+        causal=causal,
+        num_splits=num_splits,
+    )
+    out = flash_attn_varlen_func(q, k, v, out=out_view, **kwargs)
+    out_packed = flash_attn_varlen_func(
+        q.contiguous(), k.contiguous(), v.contiguous(), **kwargs
+    )
+    torch.xpu.synchronize()
+
+    if out_view is not None:
+        assert out.data_ptr() == out_view.data_ptr(), "result must alias the out= view"
+    ref = _varlen_ref(q.cpu(), k.cpu(), v.cpu(), cu_q, cu_k, causal, head_dim**-0.5)
+    got = out.float().cpu()
+    # per sequence, so a wrong later-batch offset is named
+    for b in range(len(seqlens_q)):
+        rows = slice(cu_q[b], cu_q[b + 1])
+        torch.testing.assert_close(
+            got[rows], ref[rows], atol=2e-2, rtol=2e-2, msg=f"sequence {b}"
+        )
+    # same inputs, packed layout: exact for out=, within bf16 noise for strided q / k / v
+    tol = 0 if strided == "out" else 2e-2
+    torch.testing.assert_close(got, out_packed.float().cpu(), atol=tol, rtol=tol)
+    if out_buf is not None:
+        pad = torch.cat(
+            [out_buf[:, :head_dim], out_buf[:, (nheads_q + 1) * head_dim :]], 1
+        )
+        assert bool((pad == sentinel).all()), "out= padding columns were overwritten"
 
 
 if __name__ == "__main__":

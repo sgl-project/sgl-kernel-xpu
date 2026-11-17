@@ -731,6 +731,44 @@ def apply_shuffle_mul_sum(
     )
 
 
+def moe_finalize_with_rmsnorm(
+    *,
+    gemm2_output: torch.Tensor,
+    expert_weights: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    rms_norm_weight: torch.Tensor,
+    output: torch.Tensor,
+    topk: int,
+    hidden_dim: int,
+    eps: float,
+    weight_first: bool,
+) -> None:
+    """Fused Muse-Spark-Open MoE finalize; ``output`` is fully overwritten.
+
+    Gathers each token's top-k rows of ``gemm2_output`` through
+    ``expanded_idx_to_permuted_idx`` (``-1`` skips a slot), RMSNorms them
+    (``rms_norm(weight * x)``) and sums them by ``expert_weights`` in FP32.
+    Only BF16 rows, ``hidden_dim == 4096``, FP32 ``expert_weights`` and
+    ``weight_first=True`` are supported; other inputs raise.
+    """
+    torch.ops.sgl_kernel.moe_finalize_with_rmsnorm.default(
+        gemm2_output,
+        expert_weights,
+        expanded_idx_to_permuted_idx,
+        rms_norm_weight,
+        output,
+        topk,
+        hidden_dim,
+        eps,
+        weight_first,
+    )
+
+
+def zero_unrouted_moe_rows(row_map, output):
+    """Zero the rows of ``output`` whose route maps to no local expert (``row_map < 0``)."""
+    torch.ops.sgl_kernel.zero_unrouted_moe_rows.default(row_map, output)
+
+
 def scatter_tokens_to_experts(input, src2dst_map, output):
     torch.ops.sgl_kernel.scatter_tokens_to_experts.default(input, src2dst_map, output)
 

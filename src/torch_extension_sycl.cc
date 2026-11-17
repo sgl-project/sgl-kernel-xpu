@@ -454,6 +454,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "apply_shuffle_mul_sum(Tensor input, Tensor! output, Tensor permutation, float routed_scaling_factor, Tensor? "
       "factors) -> ()");
   m.impl("apply_shuffle_mul_sum", torch::kXPU, &apply_shuffle_mul_sum);
+  m.def("zero_unrouted_moe_rows(Tensor row_map, Tensor! output) -> ()");
+  m.impl("zero_unrouted_moe_rows", torch::kXPU, &zero_unrouted_moe_rows);
+  m.def(
+      "moe_finalize_with_rmsnorm(Tensor gemm2_output, Tensor expert_weights, Tensor expanded_idx_to_permuted_idx, "
+      "Tensor rms_norm_weight, Tensor! output, int topk, int hidden_dim, float eps, bool weight_first) -> ()");
+  m.impl("moe_finalize_with_rmsnorm", torch::kXPU, &at::native::xpu::moe_finalize_with_rmsnorm);
 #endif  // USE_MOE
 
 #if SYCL_INTEL_TARGET == 20

@@ -128,7 +128,7 @@ if(DPCPP_SYCL_TARGET MATCHES "bmg")
   set(CUTLASS_SYCL_TAG  "7b56b936b87f799f80dde60c2fd8d11c1128cebb")
 elseif(DPCPP_SYCL_TARGET MATCHES "cri")
   set(CUTLASS_SYCL_REPO "git@github.com:intel-innersource/libraries.ai.cutlass.internal.git")
-  set(CUTLASS_SYCL_TAG  "ff3671b1814e5a37868e977ead0bf38ea7f6e620")
+  set(CUTLASS_SYCL_TAG  "9c6dbfa0b4844ea077361eeca73f67e542fba952")
 else()
   message(FATAL_ERROR
       "Unsupported DPCPP_SYCL_TARGET: ${DPCPP_SYCL_TARGET}. "

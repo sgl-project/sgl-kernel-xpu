@@ -121,6 +121,7 @@ from sgl_kernel.elementwise import fused_q_indexer_rope_hadamard_fp4_quant
 from sgl_kernel.gdn_attn import gdn_attention
 from sgl_kernel.gemm import (
     awq_dequantize,
+    bf16_gemm_nt,
     bmm_fp8,
     cutlass_scaled_fp4_mm,
     dsv3_fused_a_gemm,
@@ -130,6 +131,7 @@ from sgl_kernel.gemm import (
     fp8_linear_supported,
     fp8_scaled_mm,
     int8_scaled_mm,
+    pack_bf16_gemm_weight,
     qserve_w4a8_per_chn_gemm,
     qserve_w4a8_per_group_gemm,
     scaled_fp4_experts_quant,

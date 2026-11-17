@@ -4,6 +4,18 @@ import torch
 from sgl_kernel.utils import _get_cache_buf, get_xpu_stream, is_xe2_arch
 
 
+def pack_bf16_gemm_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Pack a contiguous ``[N, K]`` BF16 weight as padded ``[K, N]``."""
+    assert weight.ndim == 2
+    assert weight.dtype == torch.bfloat16
+    assert weight.is_contiguous()
+    n, k = weight.shape
+    padded_n = (n + 255) // 256 * 256
+    packed = torch.zeros((k, padded_n), dtype=weight.dtype, device=weight.device)
+    packed[:, :n].copy_(weight.T)
+    return packed
+
+
 def awq_dequantize(
     qweight: torch.Tensor, scales: torch.Tensor, qzeros: torch.Tensor
 ) -> torch.ByteTensor:
@@ -120,6 +132,37 @@ def fp8_linear(
     torch.ops.sgl_kernel.fp8_w8a16_mm_xe20(dst, input, weight, weight_scale, bias)
     if dst is not out:
         out.copy_(dst)
+    return out
+
+
+def bf16_gemm_nt(
+    mat_a: torch.Tensor,
+    packed_weight: torch.Tensor,
+    *,
+    output_n: Optional[int] = None,
+) -> torch.Tensor:
+    """Run the XPU BF16 CuTe GEMM ``mat_a @ W.T`` on a prepacked weight.
+
+    ``packed_weight`` is the contiguous ``[K, padded_N]`` tensor from
+    :func:`pack_bf16_gemm_weight`. ``output_n`` selects the unpadded number of
+    output columns (default: the packed width). The kernel is chosen by the
+    row count: small-M tiles up to 32 rows, the 256x256 tile above.
+    Unsupported inputs raise; there is no fallback.
+    """
+    if mat_a.ndim != 2 or packed_weight.ndim != 2:
+        raise ValueError("bf16_gemm_nt expects 2D mat_a and packed_weight")
+    rows, k = mat_a.shape
+    if packed_weight.shape[0] != k:
+        raise ValueError("mat_a K does not match the packed weight")
+    n = packed_weight.shape[1] if output_n is None else output_n
+    if not 0 < n <= packed_weight.shape[1] or n % 16 != 0 or k % 16 != 0:
+        raise ValueError("output_n must be a multiple of 16 within the packed width")
+    if mat_a.dtype != torch.bfloat16 or packed_weight.dtype != torch.bfloat16:
+        raise ValueError("bf16_gemm_nt requires BF16 inputs")
+    if not mat_a.is_contiguous() or not packed_weight.is_contiguous():
+        raise ValueError("bf16_gemm_nt requires contiguous inputs")
+    out = torch.empty((rows, n), dtype=torch.bfloat16, device=mat_a.device)
+    torch.ops.sgl_kernel.bf16_gemm_nt.default(out, mat_a, packed_weight)
     return out
 
 

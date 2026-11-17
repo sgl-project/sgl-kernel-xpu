@@ -1771,6 +1771,7 @@ void qwen4_verify_conv(
 #if SYCL_INTEL_TARGET == 35
 void dsv3_router_gemm_xpu(torch::Tensor& output, const torch::Tensor& mat_a, const torch::Tensor& mat_b);
 void dsv3_fused_a_gemm_xpu(torch::Tensor& output, const torch::Tensor& mat_a, const torch::Tensor& mat_b);
+void bf16_gemm_nt_xpu(torch::Tensor& output, const torch::Tensor& mat_a, const torch::Tensor& mat_b);
 torch::Tensor fp8_scaled_mm_xpu(
     const torch::Tensor& mat_a,
     const torch::Tensor& mat_b,

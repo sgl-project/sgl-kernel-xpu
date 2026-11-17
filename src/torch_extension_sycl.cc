@@ -467,6 +467,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("fp8_w8a16_mm_xe20", torch::kXPU, &fp8_w8a16_mm_xe20);
 #endif  // SYCL_INTEL_TARGET == 20
 
+#if SYCL_INTEL_TARGET == 35
+  m.def("bf16_gemm_nt(Tensor! output, Tensor mat_a, Tensor mat_b) -> ()");
+  m.impl("bf16_gemm_nt", torch::kXPU, &bf16_gemm_nt_xpu);
+#endif  // Xe35 only dense kernels
+
   m.def("merge_state_v2(Tensor v_a, Tensor s_a, Tensor v_b, Tensor s_b, Tensor! v_merged, Tensor! s_merged) -> ()");
   m.impl("merge_state_v2", torch::kXPU, &merge_state_v2);
   m.def("merge_state(Tensor v_a, Tensor s_a, Tensor v_b, Tensor s_b, Tensor! v_merged, Tensor! s_merged) -> ()");

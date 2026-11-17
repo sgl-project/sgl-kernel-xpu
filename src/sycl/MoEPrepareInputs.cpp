@@ -962,7 +962,8 @@ struct ApplyShuffleMulSum {
       }
     }
 
-    T* dst_base = output_ + out_tkn_id * hidden_dim_ + local_id * ElemsPerItem;
+    // Row offsets in int64: rows * hidden_dim exceeds int32 for large prefill chunks.
+    T* dst_base = output_ + static_cast<int64_t>(out_tkn_id) * hidden_dim_ + local_id * ElemsPerItem;
     const int loop_count = (hidden_dim_ + Stride - 1) / Stride;
 
     for (int loop = 0; loop < loop_count; ++loop) {
@@ -977,7 +978,8 @@ struct ApplyShuffleMulSum {
           if constexpr (!CompactRoutes) {
             if (src_indices[k] < 0) continue;
           }
-          const T* src = input_ + src_indices[k] * hidden_dim_ + local_id * ElemsPerItem + loop * Stride;
+          const T* src =
+              input_ + static_cast<int64_t>(src_indices[k]) * hidden_dim_ + local_id * ElemsPerItem + loop * Stride;
           using vec_t = sycl::vec<T, ElemsPerItem>;
           vec_t reg = *(reinterpret_cast<const vec_t*>(src));
           for (int j = 0; j < ElemsPerItem; ++j) {
@@ -1044,7 +1046,10 @@ SGL_KERNEL_EXPORT void apply_shuffle_mul_sum(
     double routed_scaling_factor,
     const std::optional<torch::Tensor>& factors) {
   int m = output.size(0);
+  if (m == 0) return;
+  TORCH_CHECK(permutation.size(0) % m == 0, "apply_shuffle_mul_sum: permutation must have output rows * topk entries");
   int topk = int(permutation.size(0) / m);
+  TORCH_CHECK(topk >= 1 && topk <= 16, "apply_shuffle_mul_sum supports topk in [1, 16], got ", topk);
   bool use_routed_scaling = routed_scaling_factor != 1.0f;
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)

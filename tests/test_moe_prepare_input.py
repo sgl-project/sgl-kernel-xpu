@@ -399,5 +399,85 @@ def test_prepare_moe_input_drops_negative_ids(num_tokens, routing, hidden_dim):
     torch.testing.assert_close(combined.cpu(), expected)
 
 
+def _expert_parallel_row_map(tokens, ep_rank, topk=8, local=64, experts=256):
+    # One EP4 rank of 256 experts: ~75% of the routes are -1; tokens 0 and 1
+    # have no local route.
+    gen = torch.Generator().manual_seed(ep_rank)
+    owner = torch.rand(tokens, experts, generator=gen).topk(topk).indices // local
+    is_local = owner == ep_rank
+    is_local[:2] = False
+    row_map = torch.full((tokens * topk,), -1, dtype=torch.int32)
+    count = int(is_local.sum())
+    row_map[is_local.flatten()] = torch.randperm(count, generator=gen).to(torch.int32)
+    return row_map
+
+
+@pytest.mark.parametrize(
+    "dtype,routes,hidden_dim,routing",
+    [
+        (torch.bfloat16, 1, 8, "all"),
+        (torch.bfloat16, 7, 64, "every_third_dropped"),
+        (torch.float16, 513, 1024, "every_third_dropped"),
+        (torch.float32, 513, 1024, "all"),
+        (torch.bfloat16, 64, 4096, "ep_rank0"),
+        (torch.bfloat16, 64, 4096, "ep_rank3"),
+        (torch.bfloat16, 32768, 4096, "all"),
+        (torch.bfloat16, 32768, 4096, "ep_rank0"),
+        (torch.float16, 32768, 8192, "ep_rank3"),
+    ],
+)
+def test_apply_shuffle_mul_sum_restores_rows(dtype, routes, hidden_dim, routing):
+    # top_k == 1 without factors is the unweighted restore of expert-sorted
+    # GEMM rows: output[i] = input[permutation[i]], zero where permutation < 0.
+    gen = torch.Generator().manual_seed(0)
+    if routing.startswith("ep_rank"):
+        row_map = _expert_parallel_row_map(routes // 8, int(routing[-1]))
+    else:
+        row_map = torch.randperm(routes, generator=gen).to(torch.int32)
+        if routing == "every_third_dropped":
+            row_map[::3] = -1
+    sorted_rows = torch.randn(routes, hidden_dim, generator=gen).to(dtype)
+    expected = torch.zeros_like(sorted_rows)
+    valid = row_map >= 0
+    expected[valid] = sorted_rows[row_map[valid].long()]
+    output = torch.full((routes, hidden_dim), 7, dtype=dtype, device="xpu")
+    apply_shuffle_mul_sum(sorted_rows.to("xpu"), output, row_map.to("xpu"), None)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+def test_apply_shuffle_mul_sum_row_offsets_beyond_int32():
+    hidden_dim = 4096
+    first = 2**31 // hidden_dim + 5
+    sorted_rows = torch.empty(
+        (first + 4, hidden_dim), dtype=torch.bfloat16, device="xpu"
+    )
+    tail = torch.randn(4, hidden_dim).to(torch.bfloat16)
+    sorted_rows[first:] = tail.to("xpu")
+    row_map = torch.tensor([first + 2, -1, first, first + 3], dtype=torch.int32)
+    output = torch.empty((4, hidden_dim), dtype=torch.bfloat16, device="xpu")
+    apply_shuffle_mul_sum(sorted_rows, output, row_map.to("xpu"), None)
+    expected = torch.stack([tail[2], torch.zeros(hidden_dim), tail[0], tail[3]])
+    torch.testing.assert_close(
+        output.cpu(), expected.to(torch.bfloat16), rtol=0, atol=0
+    )
+
+
+def test_apply_shuffle_mul_sum_validation():
+    rows = torch.randn(17 * 4, 64, device="xpu").to(torch.bfloat16)
+    output = torch.empty(4, 64, dtype=torch.bfloat16, device="xpu")
+    with pytest.raises(RuntimeError, match="topk in"):
+        apply_shuffle_mul_sum(
+            rows, output, torch.zeros(17 * 4, dtype=torch.int32, device="xpu"), None
+        )
+    with pytest.raises(RuntimeError, match="rows \\* topk"):
+        apply_shuffle_mul_sum(
+            rows, output, torch.zeros(9, dtype=torch.int32, device="xpu"), None
+        )
+    empty = torch.empty(0, 64, dtype=torch.bfloat16, device="xpu")
+    apply_shuffle_mul_sum(
+        empty, empty, torch.empty(0, dtype=torch.int32, device="xpu"), None
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

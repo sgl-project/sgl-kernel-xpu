@@ -226,6 +226,7 @@ from sgl_kernel.moe import (
     fused_experts,
     hash_topk,
     moe_align_block_size,
+    moe_finalize_with_rmsnorm,
     moe_fused_gate,
     moe_sum,
     moe_sum_reduce,
@@ -236,6 +237,7 @@ from sgl_kernel.moe import (
     swiglu_gpt_oss_sigmoid_alpha,
     topk_sigmoid,
     topk_softmax,
+    zero_unrouted_moe_rows,
 )
 from sgl_kernel.nsa import fp4_paged_mqa_logits, fp8_mqa_logits, fp8_paged_mqa_logits
 from sgl_kernel.qsa_prepare import (

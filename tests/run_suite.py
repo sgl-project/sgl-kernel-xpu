@@ -31,6 +31,8 @@ suites = {
         TestFile("test_moe_sum_reduce.py"),
         TestFile("test_moe_prepare_input.py"),
         TestFile("test_remap_hidden_states.py"),
+        TestFile("test_moe_finalize_with_rmsnorm.py"),
+        TestFile("test_moe_zero_unrouted_rows.py"),
         TestFile("test_swiglu_with_alpha_limit.py"),
         TestFile("test_per_token_group_quant_8bit.py"),
         TestFile("test_per_token_group_quant_mxfp4.py"),

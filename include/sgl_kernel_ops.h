@@ -341,6 +341,18 @@ void biased_topk(
     bool renormalize,
     double routed_scaling_factor,
     bool apply_routed_scaling_factor_on_output);
+// Muse Spark MoE finalize: gather the top-k rows of the permuted GEMM2 output,
+// RMSNorm each (weight-first) and sum them by route weight into `output`.
+void moe_finalize_with_rmsnorm(
+    const torch::Tensor& gemm2_output,
+    const torch::Tensor& expert_weights,
+    const torch::Tensor& expanded_idx_to_permuted_idx,
+    const torch::Tensor& rms_norm_weight,
+    torch::Tensor& output,
+    int64_t topk,
+    int64_t hidden_dim,
+    double eps,
+    bool weight_first);
 }  // namespace at::native::xpu
 
 /*
@@ -787,6 +799,9 @@ void moe_align_block_size(
     bool pad_sorted_token_ids);
 
 void moe_sum(torch::Tensor& input, torch::Tensor& output);
+// Zero the rows of `output` whose route has no local expert (row_map < 0);
+// a fused GEMM2 + restore epilogue leaves those rows untouched.
+void zero_unrouted_moe_rows(const torch::Tensor& row_map, torch::Tensor& output);
 
 void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling_factor);
 

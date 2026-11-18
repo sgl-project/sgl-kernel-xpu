@@ -3,7 +3,6 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
-from .elementwise import silu_and_mul
 from .gemm import sgl_per_token_group_quant_8bit, sgl_per_token_group_quant_fp4
 from .utils import is_xe2_arch, is_xe3_arch
 
@@ -16,6 +15,60 @@ _MOE_BIASED_TOPK_SCORING_MAP = {
     "sigmoid": 0,
     "sqrtsoftplus": 1,
 }
+
+
+_E8M0_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
+
+
+def _validate_moe_activation(
+    activation: str,
+    gemm1_alpha: Optional[float],
+    gemm1_limit: Optional[float],
+    swiglu_limit: Optional[float],
+) -> None:
+    assert activation in (
+        "silu",
+        "gelu",
+        "relu2",
+    ), f"Only silu, gelu and relu2 are supported but got {activation}"
+    if activation in ("gelu", "relu2"):
+        assert (
+            gemm1_alpha is None and gemm1_limit is None and swiglu_limit is None
+        ), f"{activation} cannot be combined with a SwiGLU alpha or clamp"
+    elif gemm1_alpha is not None:
+        assert gemm1_limit is not None and swiglu_limit is None, (
+            "GPT-OSS SwiGLU requires gemm1_alpha and gemm1_limit, "
+            "and cannot use swiglu_limit"
+        )
+    else:
+        assert (
+            gemm1_limit is None
+        ), "gemm1_limit requires gemm1_alpha for GPT-OSS SwiGLU"
+
+
+def _moe_unfused_activation(
+    gemm1_out: torch.Tensor,
+    activation: str,
+    gemm1_alpha: Optional[float],
+    gemm1_limit: Optional[float],
+    swiglu_limit: Optional[float],
+) -> torch.Tensor:
+    """The activation between two grouped GEMMs that fuse none (the cutlass
+    wrappers'), with the same kernels as fused_experts' unfused path."""
+    if activation == "relu2":
+        return torch.square(torch.relu(gemm1_out))
+    if activation == "silu" and gemm1_alpha is not None:
+        return torch.ops.sgl_kernel.swiglu_gpt_oss_sigmoid_alpha(
+            gemm1_out, gemm1_alpha, gemm1_limit
+        )
+    out = gemm1_out.new_empty(gemm1_out.shape[0], gemm1_out.shape[1] // 2)
+    if activation == "gelu":
+        torch.ops.sgl_kernel.gelu_tanh_and_mul(out, gemm1_out)
+    elif swiglu_limit is not None:
+        torch.ops.sgl_kernel.silu_and_mul_clamp(out, gemm1_out, swiglu_limit)
+    else:
+        torch.ops.sgl_kernel.silu_and_mul(out, gemm1_out)
+    return out
 
 
 def _mxfp4_e8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
@@ -1546,6 +1599,12 @@ def cutlass_fused_experts_fp8(
     use_mxfp8: bool = False,
     output: Optional[torch.Tensor] = None,
     enable_es: Tuple[bool, bool] = (False, False),
+    *,
+    activation: str = "silu",
+    gemm1_alpha: Optional[float] = None,
+    gemm1_limit: Optional[float] = None,
+    swiglu_limit: Optional[float] = None,
+    routed_scaling_factor: Optional[float] = None,
 ) -> torch.Tensor:
     """Fused MoE on Intel XPU.
 
@@ -1556,6 +1615,10 @@ def cutlass_fused_experts_fp8(
     MXFP8 scales are (E, n*2, k/32) and (E, k, n/32) un-transposed row-major;
     the kernel transposes B-scales on device. Sglang's dispatcher applies
     .transpose(1, 2) before calling; auto-detected and undone below.
+
+    activation, gemm1_alpha, gemm1_limit and swiglu_limit select the
+    activation between the GEMMs as in fused_experts (relu2 takes an n-wide
+    w1); routed_scaling_factor scales the combine.
     """
     assert use_fp8_blockscale, "Only support fp8 blockscale on XPU"
     assert enable_es == (False, False), "enable_es is CUDA-only"
@@ -1567,12 +1630,14 @@ def cutlass_fused_experts_fp8(
     assert a.dtype in (torch.half, torch.bfloat16), "Invalid input dtype"
     if use_mxfp8:
         assert (
-            w1_scale.dtype == torch.uint8 and w2_scale.dtype == torch.uint8
+            w1_scale.dtype in _E8M0_DTYPES and w2_scale.dtype in _E8M0_DTYPES
         ), "use_mxfp8=True requires uint8 UE8M0 weight scales"
     else:
         assert (
             w1_scale.dtype == torch.float32 and w2_scale.dtype == torch.float32
         ), "use_mxfp8=False requires fp32 weight scales"
+    _validate_moe_activation(activation, gemm1_alpha, gemm1_limit, swiglu_limit)
+    gate = 1 if activation == "relu2" else 2
 
     # Detect on w1 only — w2 is ambiguous when intermediate == k_hidden.
     # Sglang transposes both weights+scales together or not at all.
@@ -1593,10 +1658,13 @@ def cutlass_fused_experts_fp8(
         w2_q = w2_q.transpose(1, 2).contiguous()
         w1_scale = w1_scale.transpose(1, 2).contiguous()
         w2_scale = w2_scale.transpose(1, 2).contiguous()
+    if use_mxfp8:
+        w1_scale = w1_scale.view(torch.uint8)
+        w2_scale = w2_scale.view(torch.uint8)
 
     assert w1_q.shape[2] == hidden_size
     assert w2_q.shape[1] == hidden_size
-    assert w1_q.shape[1] == 2 * w2_q.shape[2]
+    assert w1_q.shape[1] == gate * w2_q.shape[2]
 
     del a1_strides, c1_strides, a2_strides, c2_strides
     del a_ptrs, b_ptrs, out_ptrs, a_scales_ptrs, b_scales_ptrs
@@ -1661,6 +1729,9 @@ def cutlass_fused_experts_fp8(
         n,
         k,
     )
+    if gate == 1:
+        # prepare_moe_input assumes a gated GEMM1 (N = 2n); relu2's w1 is n wide.
+        problem_sizes1[:, 1] = n
 
     # Flat-2D kernel wants cumulative start offsets; exclusive-scan eo.
     expert_starts = torch.zeros(num_experts, dtype=torch.int32, device=device)
@@ -1686,7 +1757,7 @@ def cutlass_fused_experts_fp8(
 
     # empty is safe: ElementC=void, so C is never read, and every row is fully written.
     # Storing bf16 loses nothing here — the result is quantized to fp8 next anyway.
-    c1 = torch.empty((m * topk, n * 2), dtype=gemm_dtype, device=device)
+    c1 = torch.empty((m * topk, w1_q.shape[1]), dtype=gemm_dtype, device=device)
 
     # Empty int64 sentinels select on-device pointer-table + scale-transpose.
     empty_ptrs = torch.empty((0,), dtype=torch.int64, device=device)
@@ -1714,8 +1785,9 @@ def cutlass_fused_experts_fp8(
         workspace,
     )
 
-    intermediate = torch.empty((m * topk, n), dtype=out_dtype, device=device)
-    silu_and_mul(c1.to(out_dtype), intermediate)
+    intermediate = _moe_unfused_activation(
+        c1.to(out_dtype), activation, gemm1_alpha, gemm1_limit, swiglu_limit
+    )
 
     if use_mxfp8:
         intermediate_q, a2_scale = _per_token_group_quant_mxfp8(
@@ -1750,7 +1822,13 @@ def cutlass_fused_experts_fp8(
 
     if output is None:
         output = torch.empty((m, k), dtype=out_dtype, device=device)
-    apply_shuffle_mul_sum(c2.to(out_dtype), output, c_map, topk_weights.to(out_dtype))
+    apply_shuffle_mul_sum(
+        c2.to(out_dtype),
+        output,
+        c_map,
+        topk_weights.to(out_dtype),
+        routed_scaling_factor,
+    )
     return output
 
 
@@ -1766,21 +1844,34 @@ def cutlass_fused_experts_mxfp4(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     output: Optional[torch.Tensor] = None,
+    *,
+    activation: str = "silu",
+    gemm1_alpha: Optional[float] = None,
+    gemm1_limit: Optional[float] = None,
+    swiglu_limit: Optional[float] = None,
+    routed_scaling_factor: Optional[float] = None,
 ) -> torch.Tensor:
     """Fused MoE on XPU using mxfp4_blockwise_scaled_grouped_mm. Slim signature
     mirrors sglang's NVFP4 cutlass_moe_fp4 (no CUDA-only placeholders).
-    Weights in (E, N, K/2) uint8 packed E2M1 with UE8M0 block-32 scales:
+    Weights in (E, N, K/2) uint8 (or int8) packed E2M1 with UE8M0 block-32
+    scales:
       w1_q (E, n*2, k/2), w2_q (E, k, n/2),
       w1_scale (E, n*2, k/32), w2_scale (E, k, n/32) (un-transposed).
+
+    activation, gemm1_alpha, gemm1_limit and swiglu_limit select the
+    activation between the GEMMs as in fused_experts (relu2 takes an n-wide
+    w1); routed_scaling_factor scales the combine.
     """
     assert topk_weights.shape == topk_ids.shape, "topk shape mismatch"
-    assert w1_q.dtype == torch.uint8, "w1_q must be uint8 (packed MXFP4)"
-    assert w2_q.dtype == torch.uint8, "w2_q must be uint8 (packed MXFP4)"
-    assert w1_scale.dtype == torch.uint8, "w1_scale must be uint8 (UE8M0)"
-    assert w2_scale.dtype == torch.uint8, "w2_scale must be uint8 (UE8M0)"
+    assert w1_q.dtype in (torch.uint8, torch.int8), "w1_q must be uint8 (packed MXFP4)"
+    assert w2_q.dtype in (torch.uint8, torch.int8), "w2_q must be uint8 (packed MXFP4)"
+    assert w1_scale.dtype in _E8M0_DTYPES, "w1_scale must be uint8 (UE8M0)"
+    assert w2_scale.dtype in _E8M0_DTYPES, "w2_scale must be uint8 (UE8M0)"
     assert w1_q.dim() == 3 and w2_q.dim() == 3, "Weights must be 3D (E, N, K/2)"
     assert w1_q.shape[0] == w2_q.shape[0], "Expert count mismatch w1/w2"
     assert a.dtype in (torch.half, torch.bfloat16), "Invalid input dtype"
+    _validate_moe_activation(activation, gemm1_alpha, gemm1_limit, swiglu_limit)
+    gate = 1 if activation == "relu2" else 2
 
     out_dtype = a.dtype
     gemm_dtype = _gemm_out_dtype(out_dtype)
@@ -1793,7 +1884,9 @@ def cutlass_fused_experts_mxfp4(
 
     assert w1_q.size(2) * 2 == k
     assert w2_q.size(1) == k
-    assert w1_q.size(1) == 2 * n
+    assert w1_q.size(1) == gate * n
+    w1_q, w2_q = w1_q.view(torch.uint8), w2_q.view(torch.uint8)
+    w1_scale, w2_scale = w1_scale.view(torch.uint8), w2_scale.view(torch.uint8)
 
     a_map = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=device)
     c_map = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=device)
@@ -1814,6 +1907,9 @@ def cutlass_fused_experts_mxfp4(
         n,
         k,
     )
+    if gate == 1:
+        # prepare_moe_input assumes a gated GEMM1 (N = 2n); relu2's w1 is n wide.
+        problem_sizes1[:, 1] = n
 
     # Flat-2D kernel needs cumulative start offsets.
     expert_starts = torch.zeros(num_experts, dtype=torch.int32, device=device)
@@ -1828,7 +1924,7 @@ def cutlass_fused_experts_mxfp4(
     )
 
     # empty is safe: ElementC=void, so C is never read, and every row is fully written.
-    c1 = torch.empty((m * topk, n * 2), dtype=gemm_dtype, device=device)
+    c1 = torch.empty((m * topk, w1_q.shape[1]), dtype=gemm_dtype, device=device)
     # Empty sentinels -> on-device ptr-table + scale-transpose.
     empty_ptrs = torch.empty((0,), dtype=torch.int64, device=device)
     workspace = torch.zeros((64 * 1024 * 1024,), dtype=torch.uint8, device=device)
@@ -1849,8 +1945,9 @@ def cutlass_fused_experts_mxfp4(
         workspace,
     )
 
-    intermediate = torch.empty((m * topk, n), dtype=out_dtype, device=device)
-    silu_and_mul(c1.to(out_dtype), intermediate)
+    intermediate = _moe_unfused_activation(
+        c1.to(out_dtype), activation, gemm1_alpha, gemm1_limit, swiglu_limit
+    )
 
     intermediate_q, a2_scale = sgl_per_token_group_quant_fp4(
         intermediate, group_size=_MXFP4_BLOCK_SIZE
@@ -1875,5 +1972,11 @@ def cutlass_fused_experts_mxfp4(
 
     if output is None:
         output = torch.empty((m, k), dtype=out_dtype, device=device)
-    apply_shuffle_mul_sum(c2.to(out_dtype), output, c_map, topk_weights.to(out_dtype))
+    apply_shuffle_mul_sum(
+        c2.to(out_dtype),
+        output,
+        c_map,
+        topk_weights.to(out_dtype),
+        routed_scaling_factor,
+    )
     return output

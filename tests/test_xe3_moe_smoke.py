@@ -129,3 +129,18 @@ def test_xe35_mxfp4_w4a16_grouped_gemm_smoke():
     torch.testing.assert_close(
         torch_output, kernel_output.to("cpu"), rtol=1e-1, atol=1e-2
     )
+
+
+def test_uint8_mxfp4_weights_keep_bits_when_viewed_as_int8():
+    """fused_experts hands uint8 MXFP4 weights to the native Xe3 op, which
+    takes int8, as a zero-copy int8 view of the same bytes."""
+    from sgl_kernel.moe import _as_int8_mxfp4_weight
+
+    unsigned = torch.tensor([0, 127, 128, 255], dtype=torch.uint8)
+    signed = _as_int8_mxfp4_weight(unsigned)
+
+    assert signed.dtype is torch.int8
+    assert signed.data_ptr() == unsigned.data_ptr()
+    assert torch.equal(signed.view(torch.uint8), unsigned)
+    already_signed = torch.tensor([-128, -1, 0, 127], dtype=torch.int8)
+    assert _as_int8_mxfp4_weight(already_signed) is already_signed

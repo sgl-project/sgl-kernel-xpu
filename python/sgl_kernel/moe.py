@@ -71,6 +71,10 @@ def _moe_unfused_activation(
     return out
 
 
+def _as_int8_mxfp4_weight(weight: torch.Tensor) -> torch.Tensor:
+    return weight.view(torch.int8) if weight.dtype == torch.uint8 else weight
+
+
 def _mxfp4_e8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
     """Decode E8M0 exponent-byte MXFP4 block scales into fp32 direct
     multipliers: value = 2^(byte - 127) (OCP MX spec bias 127; byte 0xFF is
@@ -1172,6 +1176,11 @@ def fused_experts(
         hidden_states.dtype,
         hidden_states.device,
     )
+
+    if use_mxfp4_xe3:
+        # The native Xe3 op consumes packed nibble bytes as signed int8.
+        w1 = _as_int8_mxfp4_weight(w1)
+        w2 = _as_int8_mxfp4_weight(w2)
 
     if use_fp8_weight:
         if activation == "gelu":

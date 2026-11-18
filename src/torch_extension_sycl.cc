@@ -372,6 +372,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("moe_sum(Tensor input, Tensor! output) -> ()");
   m.impl("moe_sum", torch::kXPU, &moe_sum);
 
+  m.def("deepklox_pack_a_scales(Tensor a_scale, Tensor m_counts, int scale_k, Tensor! surface) -> ()");
+  m.impl("deepklox_pack_a_scales", torch::kXPU, &deepklox_pack_a_scales);
+  m.def("deepklox_quant_fp8_per_token(Tensor input, Tensor! output_q, Tensor! output_scale) -> ()");
+  m.impl("deepklox_quant_fp8_per_token", torch::kXPU, &deepklox_quant_fp8_per_token);
+
 // Xe20 only kernels
 #if SYCL_INTEL_TARGET == 20
   m.def(

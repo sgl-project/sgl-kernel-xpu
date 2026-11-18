@@ -136,7 +136,8 @@ run_tests numerics 0 deepklox/test_deepklox_gdn_numerics.py \
 run_tests moe_deepklox 1 deepklox/test_moe_deepklox.py
 # Native UTs of every file the integration touches, flag off.
 run_tests native 0 "${FA_MLA_TESTS[@]}" "${MHC_TESTS[@]}" "${GDN_TESTS[@]}" \
-    "${MOE_GEMM_SAMPLE[@]}" test_fused_experts_mxfp4_dsv4_shapes.py
+    "${MOE_GEMM_SAMPLE[@]}" test_fused_experts_mxfp4_dsv4_shapes.py \
+    test_cutlass_moe.py test_mxfp8_blockwise_moe.py::TestCutlassFusedExpertsMXFP8
 # Native UTs of the ops with a deepklox backend, flag on. (The native GDN
 # and QSA MQA tests call torch.ops directly, so they never reach deepklox;
 # test_deepklox_gdn_numerics.py and test_deepklox_qsa_numerics.py cover it.)

@@ -803,6 +803,11 @@ void moe_sum(torch::Tensor& input, torch::Tensor& output);
 // a fused GEMM2 + restore epilogue leaves those rows untouched.
 void zero_unrouted_moe_rows(const torch::Tensor& row_map, torch::Tensor& output);
 
+void deepklox_pack_a_scales(
+    const torch::Tensor& a_scale, const torch::Tensor& m_counts, int64_t scale_k, torch::Tensor& surface);
+
+void deepklox_quant_fp8_per_token(const torch::Tensor& input, torch::Tensor& output_q, torch::Tensor& output_scale);
+
 void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling_factor);
 
 void topk_softmax(

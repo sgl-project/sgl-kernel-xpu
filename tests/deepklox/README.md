@@ -28,7 +28,7 @@ To see whether MoE calls reach deepklox, add `PYTEST_EXTRA="-o log_cli=true --lo
 | `deepklox_api` | set by the tests | FA flag routing and argument guards, native/deepklox signature parity, how GDN/conv/QSA calls map onto deepklox, `mhc_post` results |
 | `contract` | - | signatures of the deepklox-only ops (delayed mHC, HC) and the SageAttention V3 API (NHD default, argument forwarding, deepklox signature parity) |
 | `numerics` | 1 (set by the tests) | GDN, conv1d, QSA, mHC, HC and SageAttention V3 results against torch references |
-| `moe_deepklox` | 1 | `fused_experts` on deepklox: FP8 block, MXFP8 and MXFP4 end to end, scale packing |
+| `moe_deepklox` | 1 | MoE on deepklox: `fused_experts` (bf16, per-tensor FP8, and the forwarding) and `cutlass_fused_experts_*` (MXFP8, FP8 block, MXFP4) end to end, scale packing; the cutlass wrappers' activations on both backends |
 | `native` | 0 | the existing UTs of every op the integration touches |
 | `existing_on_deepklox` | 1 | the existing UTs of the ops with a deepklox backend |
 

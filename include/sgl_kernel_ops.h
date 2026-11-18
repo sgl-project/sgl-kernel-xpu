@@ -330,6 +330,9 @@ void sgl_per_token_group_quant_fp4(
     const std::optional<at::Tensor>& row_map = std::nullopt,
     bool fuse_silu_and_mul = false);
 void store_cache(at::Tensor& k, at::Tensor& v, at::Tensor& k_cache, at::Tensor& v_cache, at::Tensor& indices);
+// DeepSeek-V4 FlashMLA paged K cache store; layout is "v4" (584 B/token) or "v41" (528 B/token).
+void fused_store_cache_flashmla(
+    const at::Tensor& input, at::Tensor& cache, const at::Tensor& indices, int64_t page_size, c10::string_view layout);
 void biased_topk(
     const at::Tensor& input,
     const std::optional<at::Tensor>& bias,

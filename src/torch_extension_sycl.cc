@@ -270,6 +270,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor indices) -> ()");
   m.impl("store_cache", torch::kXPU, &at::native::xpu::store_cache);
 
+  m.def(
+      "fused_store_cache_flashmla(Tensor input, Tensor(a!) cache, Tensor indices, int page_size, "
+      "str layout) -> ()");
+  m.impl("fused_store_cache_flashmla", torch::kXPU, &at::native::xpu::fused_store_cache_flashmla);
+
   // KV cache transfer ops
   m.def(
       "transfer_kv_per_layer(Tensor src_k, Tensor(a!) dst_k, Tensor src_v, Tensor(b!) dst_v, "

@@ -201,9 +201,13 @@ from sgl_kernel.lora import (
     sgemm_lora_b_fwd,
 )
 from sgl_kernel.mamba import (
+    CausalConv1dKernelPlan,
+    ConvStateLayout,
     causal_conv1d_fn_xpu,
     causal_conv1d_update_verify_xpu,
     causal_conv1d_update_xpu,
+    get_causal_conv1d_kernel_plan,
+    maybe_prepack_causal_conv1d_weight,
     prepack_causal_conv1d_weight,
     qwen4_short_conv_state,
     qwen4_verify_conv,

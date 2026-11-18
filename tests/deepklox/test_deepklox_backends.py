@@ -14,6 +14,7 @@ import importlib
 import math
 import sys
 import types
+from types import SimpleNamespace
 
 import pytest
 import sgl_kernel.gdn_attn as gdn_mod
@@ -250,6 +251,60 @@ def test_prepack_causal_conv1d_weight_is_deepklox(monkeypatch):
     weight = torch.randn(DIM, 4)
     assert torch.equal(mamba_mod.prepack_causal_conv1d_weight(weight), weight.t())
     assert len(calls["prepack_causal_conv1d_weight"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("architecture", "enabled", "prepack", "layout"),
+    [
+        (20 << 30, True, False, mamba_mod.ConvStateLayout.STANDARD),
+        (30 << 30, False, False, mamba_mod.ConvStateLayout.STANDARD),
+        (30 << 30, True, True, mamba_mod.ConvStateLayout.CHANNEL_CONTIGUOUS),
+    ],
+)
+def test_causal_conv1d_kernel_plan(monkeypatch, architecture, enabled, prepack, layout):
+    monkeypatch.setattr(mamba_mod, "use_deepklox_api", lambda: enabled)
+    monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.xpu,
+        "get_device_properties",
+        lambda device: SimpleNamespace(architecture=architecture),
+    )
+
+    plan = mamba_mod.get_causal_conv1d_kernel_plan(torch.device("xpu:0"))
+
+    assert plan.prepack_weights is prepack
+    assert plan.state_layout is layout
+
+
+def test_maybe_prepack_causal_conv1d_weight_is_noop_without_plan(monkeypatch):
+    weight = torch.randn(4, 3)
+
+    def prepack(_):
+        pytest.fail("disabled plan must not prepack")
+
+    monkeypatch.setattr(mamba_mod, "prepack_causal_conv1d_weight", prepack)
+    plan = mamba_mod.CausalConv1dKernelPlan(
+        prepack_weights=False,
+        state_layout=mamba_mod.ConvStateLayout.STANDARD,
+    )
+
+    assert mamba_mod.maybe_prepack_causal_conv1d_weight(weight, plan=plan) is None
+
+
+def test_maybe_prepack_causal_conv1d_weight_uses_plan(monkeypatch):
+    weight = torch.randn(4, 3)
+    packed = torch.randn(3, 4)
+
+    def prepack(actual):
+        return packed if actual is weight else None
+
+    monkeypatch.setattr(mamba_mod, "prepack_causal_conv1d_weight", prepack)
+    plan = mamba_mod.CausalConv1dKernelPlan(
+        prepack_weights=True,
+        state_layout=mamba_mod.ConvStateLayout.CHANNEL_CONTIGUOUS,
+    )
+
+    assert mamba_mod.maybe_prepack_causal_conv1d_weight(weight, plan=plan) is packed
 
 
 @pytest.mark.parametrize("weight_tap_major", [None, torch.randn(4, DIM)])

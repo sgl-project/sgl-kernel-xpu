@@ -1,8 +1,54 @@
-from typing import Optional
+from enum import Enum
+from typing import NamedTuple, Optional, Union
 
 import torch
 from sgl_kernel.deepklox_flag import use_deepklox_api
 from sgl_kernel.deepklox_utils import import_deepklox
+
+
+class ConvStateLayout(str, Enum):
+    """Supported logical layouts for causal-convolution state."""
+
+    STANDARD = "standard"
+    CHANNEL_CONTIGUOUS = "channel_contiguous"
+
+
+class CausalConv1dKernelPlan(NamedTuple):
+    """Weight and state requirements selected for a causal-convolution device."""
+
+    prepack_weights: bool
+    state_layout: ConvStateLayout
+
+
+_DEFAULT_CAUSAL_CONV1D_KERNEL_PLAN = CausalConv1dKernelPlan(
+    prepack_weights=False,
+    state_layout=ConvStateLayout.STANDARD,
+)
+
+
+def get_causal_conv1d_kernel_plan(
+    device: Optional[Union[torch.device, str]] = None,
+) -> CausalConv1dKernelPlan:
+    """Return causal-convolution requirements for the requested device."""
+    if device is None:
+        if not torch.xpu.is_available():
+            return _DEFAULT_CAUSAL_CONV1D_KERNEL_PLAN
+        device_index = torch.xpu.current_device()
+    else:
+        device = torch.device(device)
+        if device.type != "xpu" or not torch.xpu.is_available():
+            return _DEFAULT_CAUSAL_CONV1D_KERNEL_PLAN
+        device_index = (
+            device.index if device.index is not None else torch.xpu.current_device()
+        )
+
+    architecture = torch.xpu.get_device_properties(device_index).architecture
+    if architecture >> 30 >= 30 and use_deepklox_api():
+        return CausalConv1dKernelPlan(
+            prepack_weights=True,
+            state_layout=ConvStateLayout.CHANNEL_CONTIGUOUS,
+        )
+    return _DEFAULT_CAUSAL_CONV1D_KERNEL_PLAN
 
 
 def _causal_conv1d_fn_xpu_legacy(
@@ -157,6 +203,17 @@ def prepack_causal_conv1d_weight(weight: torch.Tensor) -> torch.Tensor:
         [W, dim] (deepklox.prepack_causal_conv1d_weight).
     """
     return import_deepklox().prepack_causal_conv1d_weight(weight)
+
+
+def maybe_prepack_causal_conv1d_weight(
+    weight: torch.Tensor,
+    *,
+    plan: CausalConv1dKernelPlan,
+) -> Optional[torch.Tensor]:
+    """Return the packed weight selected by the plan, or None when unneeded."""
+    if not plan.prepack_weights:
+        return None
+    return prepack_causal_conv1d_weight(weight)
 
 
 def _check_deepklox_pad_slot(pad_slot_id: int) -> None:

@@ -30,6 +30,7 @@ suites = {
         TestFile("test_moe_gemm.py"),
         TestFile("test_moe_sum_reduce.py"),
         TestFile("test_moe_prepare_input.py"),
+        TestFile("test_moe_weight_plan.py"),
         TestFile("test_remap_hidden_states.py"),
         TestFile("test_moe_finalize_with_rmsnorm.py"),
         TestFile("test_moe_zero_unrouted_rows.py"),

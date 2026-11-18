@@ -227,6 +227,9 @@ from sgl_kernel.mhc import (
 )
 from sgl_kernel.minimax import minimax_decode_topk, minimax_decode_topk_page_table
 from sgl_kernel.moe import (
+    MoeWeightLayout,
+    MoeWeightPlan,
+    MoeWeightQuantization,
     MuseRoutingOptions,
     apply_shuffle_mul_sum,
     biased_topk,
@@ -235,6 +238,7 @@ from sgl_kernel.moe import (
     cutlass_fused_experts_mxfp4,
     fp8_blockwise_scaled_grouped_mm,
     fused_experts,
+    get_moe_weight_plan,
     hash_topk,
     moe_align_block_size,
     moe_finalize_with_rmsnorm,
@@ -245,6 +249,7 @@ from sgl_kernel.moe import (
     prepack_moe_weight_scales_xe3,
     prepack_moe_weights_xe3,
     prepare_moe_input,
+    prepare_moe_weights,
     remap_hidden_states,
     scatter_tokens_to_experts,
     swiglu_gpt_oss_sigmoid_alpha,

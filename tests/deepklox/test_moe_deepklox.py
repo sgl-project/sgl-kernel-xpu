@@ -230,12 +230,44 @@ def test_mxfp8_quant_selection_rejects_unaligned_k(deepklox_on, k1, k2):
     assert kind is None
 
 
+@pytest.mark.parametrize("k", [64, 192, 320, 640])
+def test_mxfp4_quant_selection_accepts_k_tails(deepklox_on, k):
+    w, scales = _mxfp4_weights(K=k)
+    assert _kind(w, scales, ("mxfp4",)) == "mxfp4"
+
+
+def test_mxfp4_k_tail_dispatch_uses_generic_moe_gemm(monkeypatch):
+    a = torch.zeros(3, 320, dtype=torch.bfloat16)
+    weights, scales = _mxfp4_weights(E=2, N=64, K=320)
+    counts = torch.tensor([1, 2], dtype=torch.int32)
+    a_scale = torch.full((3, 10), 127, dtype=torch.uint8)
+    a_quant = torch.zeros(3, 160, dtype=torch.uint8)
+    out = torch.empty(3, 64, dtype=torch.bfloat16)
+    captured = {}
+    fake = type(sys)("deepklox")
+    fake.moe_gemm = lambda *args, **kwargs: captured.update(args=args, **kwargs)
+    monkeypatch.setattr(moe_mod, "import_deepklox", lambda: fake)
+    monkeypatch.setattr(
+        moe_mod, "sgl_per_token_group_quant_fp4", lambda *a, **k: (a_quant, a_scale)
+    )
+
+    moe_mod._deepklox_grouped_gemm(out, a, weights, scales, counts, "mxfp4")
+
+    assert captured["out"] is out and captured["m_counts"] is counts
+    assert captured["args"][0] is a_quant
+    assert captured["args"][1].dtype == torch.uint8
+    assert captured["b_scale"].dtype == torch.float8_e8m0fnu
+    expected = _reference_pack_a(a_scale, counts.tolist())
+    actual = captured["a_scale"].view(torch.uint8).reshape(-1)
+    assert torch.equal(actual[: expected.numel()], expected)
+
+
 def test_quant_selection_falls_back(deepklox_on, monkeypatch):
     w, s = _mxfp4_weights()
     # Missing scales and shapes moe_gemm rejects stay on the native GEMM.
     assert _kind(w, None, ("mxfp4",)) is None
-    w_k64, s_k64 = _mxfp4_weights(K=64)
-    assert _kind(w_k64, s_k64, ("mxfp4",)) is None
+    w_k32, s_k32 = _mxfp4_weights(K=32)
+    assert _kind(w_k32, s_k32, ("mxfp4",)) is None
     w8, s8 = _fp8_weights()
     assert _kind(w8, s8[:-1], _FP8_KINDS, s8) is None
     # float32 MXFP4 scales are not deepklox's format.
@@ -631,13 +663,14 @@ def test_fused_experts_mxfp8(monkeypatch):
 
 
 @requires_deepklox
+@pytest.mark.parametrize("intermediate", [256, 320])
 @pytest.mark.parametrize("num_tokens,topk,E", [(1, 1, 4), (37, 2, 8)])
-def test_fused_experts_mxfp4(monkeypatch, num_tokens, topk, E):
+def test_fused_experts_mxfp4(monkeypatch, num_tokens, topk, E, intermediate):
     from mxfp4_utils import dequantize_mxfp4_2d, quantize_mxfp4_2d
 
     monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
     torch.manual_seed(0)
-    H, I = 512, 256
+    H, I = 512, intermediate
     x = torch.randn(num_tokens, H, dtype=torch.bfloat16) * 0.5
 
     def quant_weight(w):

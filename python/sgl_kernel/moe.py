@@ -1,5 +1,6 @@
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from enum import Enum
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -37,13 +38,12 @@ _MOE_BIASED_TOPK_SCORING_MAP = {
 
 _FP8_E4M3_MAX = 448.0
 _FP8_BLOCK = 128  # deepklox fp8_block_moe: 1x128 A groups, 128x128 B blocks.
-_MXFP4_GROUP = 32  # deepklox mxfp4_moe: 1x32 groups on A and B.
-_MXFP8_GROUP = 32  # deepklox mxfp8_e4m3_moe: 1x32 groups on A and B.
+_MXFP8_MXFP4_GROUP = 32  # MXFP8 and MXFP4 use 1x32 groups on A and B.
 _DEEPKLOX_SCALE_ALIGN = 64  # cutlass::moe::kScaleAlign
 _DEEPKLOX_TENSOR_SCALE_K = 2  # cutlass::moe::kTensorScaleK
 _DEEPKLOX_TENSOR_PADDED_N = 64  # cutlass::moe::kTensorPaddedScaleN
 _DEEPKLOX_DIM_ALIGN = 32  # moe_gemm requires N % 32 == 0 and K % 32 == 0.
-_DEEPKLOX_MXFP4_K_ALIGN = 128  # moe_gemm requires K % 128 == 0 for mxfp4.
+_DEEPKLOX_MXFP4_K_ALIGN = 64  # Prepacked MXFP4 weights use whole 64-element K atoms.
 _E8M0_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 # bf16 weights carry no scales to tell packed from natural layout, so
 # prepack_moe_weights_xe3 marks what it returns.
@@ -88,8 +88,8 @@ def _deepklox_scale_grid(w: torch.Tensor, kind: str) -> Tuple[int, ...]:
     if kind == "fp8_block":
         return (E, -(-N // _FP8_BLOCK), K // _FP8_BLOCK)
     if kind == "mxfp4":
-        return (E, N, 2 * K // _MXFP4_GROUP)
-    return (E, N, K // _MXFP8_GROUP)
+        return (E, N, 2 * K // _MXFP8_MXFP4_GROUP)
+    return (E, N, K // _MXFP8_MXFP4_GROUP)
 
 
 def _deepklox_b_scale_numel(scale_grid: Tuple[int, ...]) -> int:
@@ -105,6 +105,10 @@ def _deepklox_dims_ok(w: torch.Tensor, kind: str) -> bool:
         return N % _DEEPKLOX_DIM_ALIGN == 0 and (2 * K) % _DEEPKLOX_MXFP4_K_ALIGN == 0
     k_align = _FP8_BLOCK if kind == "fp8_block" else _DEEPKLOX_DIM_ALIGN
     return N % _DEEPKLOX_DIM_ALIGN == 0 and K % k_align == 0
+
+
+def _as_int8_mxfp4_weight(weight: torch.Tensor) -> torch.Tensor:
+    return weight.view(torch.int8) if weight.dtype == torch.uint8 else weight
 
 
 def _deepklox_packed_kind(
@@ -202,6 +206,154 @@ def prepack_moe_weight_scales_xe3(scale_grid: torch.Tensor) -> torch.Tensor:
     return packed.reshape(-1)
 
 
+class MoeWeightQuantization(str, Enum):
+    FP8_BLOCK = "fp8_block"
+    MXFP8 = "mxfp8"
+    MXFP4 = "mxfp4"
+
+
+class MoeWeightLayout(str, Enum):
+    STANDARD = "standard"
+    PREPACKED = "prepacked"
+
+
+class MoeWeightPlan(NamedTuple):
+    quantization: MoeWeightQuantization
+    weight_layout: MoeWeightLayout
+    scale_layout: MoeWeightLayout
+
+
+def _moe_weight_scale_spec(
+    quantization: MoeWeightQuantization, weight: torch.Tensor
+) -> Tuple[Tuple[int, int, int], Tuple[torch.dtype, ...], int]:
+    if weight.ndim != 3:
+        raise ValueError(f"MoE weights must be rank 3, got shape {tuple(weight.shape)}")
+
+    experts, n, k = weight.shape
+    if quantization == MoeWeightQuantization.FP8_BLOCK:
+        if weight.dtype != torch.float8_e4m3fn:
+            raise ValueError("FP8 block MoE weights must use float8_e4m3fn")
+        k_alignment = _FP8_BLOCK
+        scale_shape = (
+            experts,
+            _round_up(n, _FP8_BLOCK) // _FP8_BLOCK,
+            k // _FP8_BLOCK,
+        )
+        scale_dtypes = (torch.float32,)
+    elif quantization == MoeWeightQuantization.MXFP8:
+        if weight.dtype != torch.float8_e4m3fn:
+            raise ValueError("MXFP8 MoE weights must use float8_e4m3fn")
+        k_alignment = _MXFP8_MXFP4_GROUP
+        scale_shape = (experts, n, k // _MXFP8_MXFP4_GROUP)
+        scale_dtypes = _E8M0_DTYPES
+    elif quantization == MoeWeightQuantization.MXFP4:
+        if weight.dtype not in (torch.int8, torch.uint8):
+            raise ValueError("MXFP4 MoE weights must use int8 or uint8")
+        k *= 2
+        k_alignment = _DEEPKLOX_MXFP4_K_ALIGN
+        scale_shape = (experts, n, k // _MXFP8_MXFP4_GROUP)
+        scale_dtypes = _E8M0_DTYPES
+    else:
+        raise NotImplementedError("Unsupported MOE quantization", quantization)
+
+    group_size = (
+        _FP8_BLOCK
+        if quantization == MoeWeightQuantization.FP8_BLOCK
+        else _MXFP8_MXFP4_GROUP
+    )
+    if k % group_size:
+        raise ValueError(
+            f"{quantization.value} MoE K dimension {k} must be divisible by {group_size}"
+        )
+    return scale_shape, scale_dtypes, k_alignment
+
+
+def _validate_moe_weight_inputs(
+    quantization: MoeWeightQuantization,
+    weights: Tuple[torch.Tensor, torch.Tensor],
+    scales: Tuple[torch.Tensor, torch.Tensor],
+) -> bool:
+    if len(weights) != 2 or len(scales) != 2:
+        raise ValueError("MoE weight preparation requires two weights and two scales")
+
+    aligned = True
+    device = weights[0].device
+    for weight, scale in zip(weights, scales):
+        if weight.device != device or scale.device != device:
+            raise ValueError("MoE weights and scales must be on the same device")
+        scale_shape, scale_dtypes, k_alignment = _moe_weight_scale_spec(
+            quantization, weight
+        )
+        if scale.dtype not in scale_dtypes:
+            expected = ", ".join(str(dtype) for dtype in scale_dtypes)
+            raise ValueError(
+                f"{quantization.value} MoE scales must use {expected}, got {scale.dtype}"
+            )
+        if tuple(scale.shape) != scale_shape:
+            raise ValueError(
+                f"{quantization.value} MoE scales must have shape {scale_shape}, "
+                f"got {tuple(scale.shape)}"
+            )
+        logical_k = weight.shape[-1] * (
+            2 if quantization == MoeWeightQuantization.MXFP4 else 1
+        )
+        aligned = aligned and weight.shape[1] % _DEEPKLOX_DIM_ALIGN == 0
+        aligned = aligned and logical_k % k_alignment == 0
+    if weights[0].shape[0] != weights[1].shape[0]:
+        raise ValueError("MoE weight pairs must have the same number of experts")
+    return aligned
+
+
+def get_moe_weight_plan(
+    quantization: str,
+    weights: Tuple[torch.Tensor, torch.Tensor],
+    scales: Tuple[torch.Tensor, torch.Tensor],
+    has_bias: bool = False,
+) -> MoeWeightPlan:
+    """Plan layouts for two expert weights and their scales.
+
+    ``quantization`` is ``fp8_block``, ``mxfp8``, or ``mxfp4``. FP8 weights use
+    ``[E, N, K]`` E4M3 tensors; MXFP4 weights use packed int8/uint8 tensors.
+    Scales use the corresponding FP32 block grid or E8M0 group grid.
+    """
+    try:
+        quantization = MoeWeightQuantization(quantization)
+    except ValueError as exc:
+        supported = ", ".join(item.value for item in MoeWeightQuantization)
+        raise ValueError(
+            f"Unsupported MoE quantization {quantization!r}; expected one of {supported}"
+        ) from exc
+
+    aligned = _validate_moe_weight_inputs(quantization, weights, scales)
+    layout = (
+        MoeWeightLayout.PREPACKED
+        if use_deepklox_api() and is_xe3_arch() and not has_bias and aligned
+        else MoeWeightLayout.STANDARD
+    )
+    return MoeWeightPlan(quantization, layout, layout)
+
+
+def prepare_moe_weights(
+    plan: MoeWeightPlan,
+    weights: Tuple[torch.Tensor, torch.Tensor],
+    scales: Tuple[torch.Tensor, torch.Tensor],
+) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+    """Prepare a weight pair according to its plan, returning new tensors atomically."""
+    aligned = _validate_moe_weight_inputs(plan.quantization, weights, scales)
+    if plan.weight_layout != plan.scale_layout:
+        raise ValueError("MoE weight and scale layouts must match")
+    if plan.weight_layout == MoeWeightLayout.STANDARD:
+        return weights, scales
+    if plan.weight_layout != MoeWeightLayout.PREPACKED:
+        raise ValueError(f"Unsupported MoE weight layout: {plan.weight_layout}")
+    if not aligned:
+        raise ValueError("The supplied tensors do not satisfy the planned MoE layout")
+
+    prepared_weights = tuple(prepack_moe_weights_xe3(w) for w in weights)
+    prepared_scales = tuple(prepack_moe_weight_scales_xe3(s) for s in scales)
+    return prepared_weights, prepared_scales
+
+
 def _deepklox_pack_a_scales(a_scale: torch.Tensor, m_counts: torch.Tensor):
     """Pack the A scales into deepklox's A surface on the device.
 
@@ -293,10 +445,10 @@ def _per_token_quant_fp8_e8m0(x: torch.Tensor):
 def _deepklox_quantize_a(a: torch.Tensor, quant: str):
     """quant(a) and its logical scales, as the kind's kernel reads them."""
     if quant == "mxfp4":
-        a_q, a_scale = sgl_per_token_group_quant_fp4(a, group_size=_MXFP4_GROUP)
+        a_q, a_scale = sgl_per_token_group_quant_fp4(a, group_size=_MXFP8_MXFP4_GROUP)
         return a_q, a_scale.view(torch.float8_e8m0fnu)
     if quant == "mxfp8":
-        a_q, a_scale = _per_token_group_quant_mxfp8(a, group_size=_MXFP8_GROUP)
+        a_q, a_scale = _per_token_group_quant_mxfp8(a, group_size=_MXFP8_MXFP4_GROUP)
         return a_q, a_scale.view(torch.float8_e8m0fnu)
     if quant == "fp8_tensor":
         return _per_token_quant_fp8_e8m0(a)
@@ -1193,7 +1345,7 @@ def fused_experts(
         decoded to fp32 direct multipliers on the host before the call,
         since unlike the Xe2 kernel this one expects pre-decoded scales.
         use_int4_w4a16 is not supported on Xe3. With USE_DEEPKLOX=1 on Xe3 (no
-        bias, K % 128 == 0) it runs the deepklox MXFP4 grouped GEMM instead,
+        bias, K % 64 == 0) it runs the deepklox MXFP4 grouped GEMM instead,
         which also quantizes the activations to MXFP4 (W4A4). Defaults to False.
     - use_int4_w4a16 (bool): If True, w1 and w2 are in INT4 packed format
         (int8 or uint8, two 4-bit values per byte) with BF16 or FP16 block scales
@@ -1660,6 +1812,11 @@ def fused_experts(
             routed_scaling_factor,
             cache3=intermediate_cache3,
         )
+
+    if use_mxfp4_xe3:
+        # The native Xe3 op consumes packed nibble bytes as signed int8.
+        w1 = _as_int8_mxfp4_weight(w1)
+        w2 = _as_int8_mxfp4_weight(w2)
 
     if use_fp8_weight:
         if activation == "gelu":

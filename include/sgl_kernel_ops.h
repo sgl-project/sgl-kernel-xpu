@@ -191,7 +191,12 @@ std::tuple<torch::Tensor, torch::Tensor> fused_scale_residual_norm_scale_shift(
     double eps);
 at::Tensor hadamard_transform(const at::Tensor& input, double scale);
 void fused_q_norm_rope(
-    torch::Tensor& q_input, torch::Tensor& q_output, torch::Tensor& freqs_cis, torch::Tensor& positions, double eps);
+    torch::Tensor& q_input,
+    torch::Tensor& q_output,
+    torch::Tensor& freqs_cis,
+    torch::Tensor& positions,
+    double eps,
+    bool apply_norm);
 void fused_k_norm_rope_flashmla(
     torch::Tensor& kv,
     torch::Tensor& kv_weight,
@@ -200,7 +205,8 @@ void fused_k_norm_rope_flashmla(
     torch::Tensor& out_loc,
     torch::Tensor& kvcache,
     double eps,
-    int64_t page_size);
+    int64_t page_size,
+    c10::string_view layout);
 void fused_inplace_qknorm_rope(
     torch::Tensor& q,
     torch::Tensor& k,

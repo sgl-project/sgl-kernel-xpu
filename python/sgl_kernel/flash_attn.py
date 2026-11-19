@@ -769,6 +769,7 @@ def _flash_attn_with_kvcache_deepklox(
     rel_bias=None,
     rel_bias_is_sheared=False,
     bidirectional_block_ids=None,
+    alibi_slopes=None,
 ):
     """Same signature and return shape as `_flash_attn_with_kvcache_legacy`.
     Routes to applications.ai.gpu.deepklox's flash_attn_with_kvcache for
@@ -810,6 +811,10 @@ def _flash_attn_with_kvcache_deepklox(
         raise NotImplementedError(
             "flash_attn_with_kvcache: bidirectional_block_ids is not supported "
             "by deepklox"
+        )
+    if alibi_slopes is not None:
+        raise NotImplementedError(
+            "flash_attn_with_kvcache: alibi_slopes is not supported by deepklox"
         )
     if page_table is not None and k_cache.shape[1] == 1:
         # The native path gathers page_size == 1 caches into a dense buffer

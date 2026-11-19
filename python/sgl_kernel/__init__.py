@@ -48,6 +48,7 @@ except ImportError:
     from sgl_kernel._arch import load_backend
 
     common_ops = load_backend()
+from sgl_kernel import ccl
 from sgl_kernel.allreduce import *
 from sgl_kernel.attention import (
     flash_mla_decode,

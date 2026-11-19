@@ -407,13 +407,10 @@ class XeFMHAFwdKernel {
         const int hi_kv_plus_one = q_tile_max_row_kv + params.mainloop.window_size_right + 1;
         blk_k0 = lo_kv / tile_k;
         blk_k1 = cute::min(k_blocks, cute::ceil_div(hi_kv_plus_one, tile_k));
+        // An empty band still runs the epilogue, so the tile's rows get 0 (and the LSE) written.
         if (blk_k0 >= blk_k1) {
-          if constexpr (LSE) {
-            blk_k0 = 0;
-            blk_k1 = 0;
-          } else {
-            continue;
-          }
+          blk_k0 = 0;
+          blk_k1 = 0;
         }
       }
 

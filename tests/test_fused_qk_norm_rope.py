@@ -1263,6 +1263,208 @@ def test_fused_q_norm_rope_zero_batch():
         assert q_output.shape == q_input.shape
 
 
+def q_rope_reference(q_input, freqs_real, positions):
+    """apply_norm=False reference (sglang's `rope_tail`): copy the NoPE dims, rotate
+    the last rope_dim (interleaved re/im) in fp32 and round once."""
+    rope_dim = freqs_real.shape[-1]
+    head, tail = q_input[..., :-rope_dim], q_input[..., -rope_dim:]
+    tc = torch.view_as_complex(tail.float().unflatten(-1, (-1, 2)).contiguous())
+    f = torch.view_as_complex(
+        freqs_real[positions.long()].view(-1, 1, rope_dim // 2, 2)
+    )
+    rotated = torch.view_as_real(tc * f).flatten(-2).to(q_input.dtype)
+    return torch.cat([head, rotated], dim=-1)
+
+
+def _random_freqs_real(max_pos, rope_dim):
+    angles = torch.rand(max_pos, rope_dim // 2, device=device) * 6.28
+    return torch.view_as_real(torch.polar(torch.ones_like(angles), angles)).flatten(-2)
+
+
+def _assert_q_rope_close(out, ref, rope_dim):
+    # NoPE dims are a copy. fp32 RoPE dims differ from torch's complex multiply in
+    # the last ulp; 16-bit ones may differ by one rounding step where the compiler
+    # fuses the fp32 multiply-add.
+    assert torch.equal(out[..., :-rope_dim], ref[..., :-rope_dim])
+    if out.dtype == torch.float32:
+        torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+        return
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+    assert (out[..., -rope_dim:] != ref[..., -rope_dim:]).float().mean().item() < 1e-2
+
+
+@pytest.mark.parametrize("batch_size", [1, 7, 130, 1024])
+@pytest.mark.parametrize("num_heads", [1, 16, 64])
+@pytest.mark.parametrize("head_dim,rope_dim", [(512, 64), (128, 64), (192, 64)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+def test_fused_q_norm_rope_no_norm(
+    batch_size, num_heads, head_dim, rope_dim, dtype, position_dtype
+):
+    """apply_norm=False (DeepSeek-V4.1 query): RoPE only, out of place and in place."""
+    torch.random.manual_seed(batch_size * num_heads + head_dim)
+    freqs_real = _random_freqs_real(4096, rope_dim)
+    q = torch.randn(batch_size, num_heads, head_dim, dtype=dtype, device=device)
+    positions = torch.randint(
+        0, 4096, (batch_size,), dtype=position_dtype, device=device
+    )
+    ref = q_rope_reference(q, freqs_real, positions)
+    q_before = q.clone()
+
+    out = torch.empty_like(q)
+    sgl_kernel.fused_q_norm_rope(q, out, freqs_real, positions, 1e-6, apply_norm=False)
+    torch.xpu.synchronize()
+    assert torch.equal(q, q_before)
+    _assert_q_rope_close(out, ref, rope_dim)
+
+    sgl_kernel.fused_q_norm_rope(q, q, freqs_real, positions, 1e-6, apply_norm=False)
+    torch.xpu.synchronize()
+    _assert_q_rope_close(q, ref, rope_dim)
+
+
+def test_fused_q_norm_rope_no_norm_strided_and_unaligned():
+    """Head-padded output buffer, strided input, and a 2-element-aligned row."""
+    torch.random.manual_seed(0)
+    freqs_real = _random_freqs_real(64, 64)
+    positions = torch.randint(0, 64, (9,), device=device)
+    q = torch.randn(9, 2, 16, 512, device=device, dtype=torch.bfloat16)[:, 1]
+    padded = torch.zeros(9, 32, 512, device=device, dtype=torch.bfloat16)
+    sgl_kernel.fused_q_norm_rope(
+        q, padded[:, :16], freqs_real, positions, 1e-6, apply_norm=False
+    )
+    torch.xpu.synchronize()
+    _assert_q_rope_close(padded[:, :16], q_rope_reference(q, freqs_real, positions), 64)
+    assert not padded[:, 16:].any()
+
+    flat = torch.randn(9 * 4 * 512 + 2, device=device, dtype=torch.bfloat16)
+    q = flat[2:].view(9, 4, 512)  # 4-byte aligned only
+    out = torch.empty_like(q)
+    sgl_kernel.fused_q_norm_rope(q, out, freqs_real, positions, 1e-6, apply_norm=False)
+    torch.xpu.synchronize()
+    _assert_q_rope_close(out, q_rope_reference(q, freqs_real, positions), 64)
+
+
+def test_fused_q_norm_rope_no_norm_rejects_partial_overlap():
+    """q_output may be q_input itself, but not a shifted view of the same memory."""
+    freqs_real = _random_freqs_real(64, 64)
+    positions = torch.zeros(1, dtype=torch.int64, device=device)
+    buf = torch.randn(1024, device=device, dtype=torch.bfloat16)
+    q, shifted = buf[:512].view(1, 1, 512), buf[2:514].view(1, 1, 512)
+    with pytest.raises(RuntimeError, match="overlap"):
+        sgl_kernel.fused_q_norm_rope(
+            q, shifted, freqs_real, positions, 1e-6, apply_norm=False
+        )
+    before = buf.clone()
+    with pytest.raises(RuntimeError, match="overlap"):
+        sgl_kernel.fused_q_norm_rope(
+            shifted, q, freqs_real, positions, 1e-6, apply_norm=False
+        )
+    assert torch.equal(buf, before)
+
+    # Padded (non-dense) rows shifted by one pair: torch cannot classify the overlap,
+    # the kernel must still refuse it.
+    positions2 = torch.zeros(2, dtype=torch.int64, device=device)
+    padded = torch.randn(2 * 1024 + 2, device=device, dtype=torch.bfloat16)
+    rows = [padded.as_strided((2, 1, 512), (1024, 512, 1), off) for off in (0, 2)]
+    with pytest.raises(RuntimeError, match="overlap"):
+        sgl_kernel.fused_q_norm_rope(
+            rows[0], rows[1], freqs_real, positions2, 1e-6, apply_norm=False
+        )
+
+
+@pytest.mark.parametrize("apply_norm", [True, False])
+def test_fused_q_norm_rope_rejects_overlapping_output_rows(apply_norm):
+    """Output rows that share elements (expanded, or strided closer than a row) would
+    have several subgroups write the same values, in both modes; padded rows are fine.
+    """
+    freqs_real = _random_freqs_real(64, 64)
+    positions = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    q = torch.randn(2, 1, 512, device=device, dtype=torch.bfloat16)
+    buf = torch.randn(2048, device=device, dtype=torch.bfloat16)
+    overlapping = {
+        "expanded": buf[:512].view(1, 1, 512).expand(2, 1, 512),
+        "token stride 2": buf.as_strided((2, 1, 512), (2, 512, 1)),
+        "head stride 2": buf.as_strided((1, 2, 512), (1024, 2, 1)),
+    }
+    for name, out in overlapping.items():
+        before = buf.clone()
+        with pytest.raises(RuntimeError, match="overlapping rows"):
+            sgl_kernel.fused_q_norm_rope(
+                torch.randn(out.shape, device=device, dtype=out.dtype),
+                out,
+                freqs_real,
+                positions[: out.shape[0]],
+                1e-6,
+                apply_norm,
+            )
+        with pytest.raises(RuntimeError, match="overlapping rows"):
+            sgl_kernel.fused_q_norm_rope(
+                out, out, freqs_real, positions[: out.shape[0]], 1e-6, apply_norm
+            )
+        assert torch.equal(buf, before), name
+
+    padded = torch.zeros(2, 4, 512, device=device, dtype=torch.bfloat16)
+    sgl_kernel.fused_q_norm_rope(
+        q, padded[:, :1], freqs_real, positions, 1e-6, apply_norm
+    )
+    torch.xpu.synchronize()
+    assert padded[:, :1].any() and not padded[:, 1:].any()
+
+
+@pytest.mark.skipif(torch.xpu.device_count() < 2, reason="needs two XPUs")
+def test_fused_q_k_norm_rope_non_current_device():
+    """Tensors on xpu:1 while xpu:0 is current: both ops run on the tensors' device."""
+    dev = torch.device("xpu", 1)
+    assert torch.xpu.current_device() != 1
+    torch.random.manual_seed(0)
+    angles = torch.rand(64, 32, device=dev) * 6.28
+    freqs_real = torch.view_as_real(
+        torch.polar(torch.ones_like(angles), angles)
+    ).flatten(-2)
+    positions = torch.randint(0, 64, (9,), device=dev)
+    q = torch.randn(9, 4, 512, device=dev, dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    sgl_kernel.fused_q_norm_rope(q, out, freqs_real, positions, 1e-6, apply_norm=False)
+    torch.xpu.synchronize(dev)
+    _assert_q_rope_close(out, q_rope_reference(q, freqs_real, positions), 64)
+    with pytest.raises(RuntimeError, match="same device"):
+        sgl_kernel.fused_q_norm_rope(
+            q, out.to("xpu:0"), freqs_real, positions, 1e-6, apply_norm=False
+        )
+
+    page_size = 64
+    kv = torch.randn(9, 512, device=dev, dtype=torch.bfloat16)
+    weight = torch.ones(512, device=dev, dtype=torch.bfloat16)
+    out_loc = torch.arange(9, device=dev, dtype=torch.int32)
+    cache = torch.zeros(1, _v41_page_bytes(page_size), dtype=torch.uint8, device=dev)
+    ref = cache.clone()
+    sgl_kernel.fused_k_norm_rope_flashmla(
+        kv, weight, freqs_real, positions, out_loc, cache, 1e-6, page_size, "v41"
+    )
+    fused_k_norm_rope_flashmla_v41_reference(
+        kv, weight, freqs_real, positions, out_loc, ref, 1e-6, page_size
+    )
+    torch.xpu.synchronize(dev)
+    torch.testing.assert_close(
+        _dequant_v41(cache, out_loc, page_size),
+        _dequant_v41(ref, out_loc, page_size),
+        rtol=0.13,
+        atol=1e-6,
+    )
+    with pytest.raises(RuntimeError, match="same device"):
+        sgl_kernel.fused_k_norm_rope_flashmla(
+            kv,
+            weight,
+            freqs_real,
+            positions,
+            out_loc,
+            cache.to("xpu:0"),
+            1e-6,
+            page_size,
+            "v41",
+        )
+
+
 @pytest.mark.parametrize(
     "head_dim,rope_dim,last_dim_padding",
     [
@@ -1982,6 +2184,147 @@ def test_fused_qk_norm_rope_wide_path_layouts_bounds(case):
     copy = storage_initial[guard : guard + tokens].clone()
     _wide_path_call(copy, weights, positions, case)
     assert torch.equal(copy, view)
+
+
+def _v41_page_bytes(page_size: int) -> int:
+    return -(-(page_size * 528) // 512) * 512
+
+
+def fused_k_norm_rope_flashmla_v41_reference(
+    kv, kv_weight, freqs_real, positions, out_loc, kvcache, eps, page_size
+):
+    """Torch mirror of the V41 branch of sglang's CUDA `fused_k_norm_rope_flashmla`:
+    fp32 rmsnorm with weight, round to the input dtype, GPT-J RoPE on the last 64
+    dims and round again, then 512 e4m3 values + 16 ue8m0 scales (one per 32 values,
+    scale = 2^ceil(log2(max(amax / 448, 1e-4)))) into the paged cache."""
+    x = kv.float()
+    x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * kv_weight.float()
+    x = x.to(kv.dtype).float()
+    freq = freqs_real[positions.long()].view(-1, 32, 2)
+    tail = x[:, 448:].view(-1, 32, 2)
+    re = tail[..., 0] * freq[..., 0] - tail[..., 1] * freq[..., 1]
+    im = tail[..., 0] * freq[..., 1] + tail[..., 1] * freq[..., 0]
+    x[:, 448:] = torch.stack([re, im], dim=-1).flatten(1).to(kv.dtype).float()
+
+    tiles = x.view(-1, 16, 32)
+    scale = (tiles.abs().amax(-1) / 448.0).clamp_min(1e-4)
+    bits = scale.view(torch.int32)
+    exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    scale = (exponent << 23).view(torch.float32)
+    data = (tiles / scale.unsqueeze(-1)).to(torch.float8_e4m3fn).view(torch.uint8)
+    scale_u8 = scale.to(torch.float8_e8m0fnu).view(torch.uint8)
+
+    valid = out_loc >= 0
+    loc = out_loc[valid].long()
+    page, slot = loc // page_size, loc % page_size
+    cols = torch.arange(512, device=kv.device)
+    kvcache[page.unsqueeze(1), (slot * 512).unsqueeze(1) + cols] = data[valid].flatten(
+        1
+    )
+    scols = torch.arange(16, device=kv.device)
+    base = page_size * 512 + slot * 16
+    kvcache[page.unsqueeze(1), base.unsqueeze(1) + scols] = scale_u8[valid]
+
+
+def _dequant_v41(kvcache, out_loc, page_size):
+    loc = out_loc[out_loc >= 0].long()
+    page, slot = loc // page_size, loc % page_size
+    cols = torch.arange(512, device=kvcache.device)
+    data = kvcache[page.unsqueeze(1), (slot * 512).unsqueeze(1) + cols]
+    scols = torch.arange(16, device=kvcache.device)
+    scale = kvcache[
+        page.unsqueeze(1), (page_size * 512 + slot * 16).unsqueeze(1) + scols
+    ]
+    values = data.view(torch.float8_e4m3fn).float().view(-1, 16, 32)
+    return (values * scale.view(torch.float8_e8m0fnu).float().unsqueeze(-1)).flatten(1)
+
+
+def _v41_written_mask(kvcache, out_loc, page_size):
+    """The bytes of the data and scale rows of the tokens with a valid out_loc."""
+    mask = torch.zeros_like(kvcache, dtype=torch.bool)
+    loc = out_loc[out_loc >= 0].long()
+    page, slot = loc // page_size, loc % page_size
+    cols = torch.arange(512, device=kvcache.device)
+    mask[page.unsqueeze(1), (slot * 512).unsqueeze(1) + cols] = True
+    scols = torch.arange(16, device=kvcache.device)
+    mask[page.unsqueeze(1), (page_size * 512 + slot * 16).unsqueeze(1) + scols] = True
+    return mask
+
+
+@pytest.mark.parametrize("batch_size", [1, 7, 33, 512])
+@pytest.mark.parametrize("page_size", [1, 64, 256])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+def test_fused_k_norm_rope_flashmla_v41(batch_size, page_size, dtype, position_dtype):
+    """V41 (528 B/token) layout of fused_k_norm_rope_flashmla against the torch mirror."""
+    torch.random.manual_seed(batch_size + page_size)
+    max_pos, eps = 4096, 1e-6
+    # A strided kv row, as sglang passes `qkv_a[..., q_lora_rank:]`.
+    kv = torch.randn(batch_size, 1024 + 512, dtype=dtype, device=device)[:, 1024:]
+    kv_weight = (1.0 + 0.2 * torch.randn(512, device=device)).to(dtype)
+    angles = torch.rand(max_pos, 32, device=device) * 6.28
+    freqs_real = torch.view_as_real(
+        torch.polar(torch.ones_like(angles), angles)
+    ).flatten(-2)
+    positions = torch.randint(
+        0, max_pos, (batch_size,), dtype=position_dtype, device=device
+    )
+    npages = (batch_size + page_size - 1) // page_size + 2
+    out_loc = torch.randperm(npages * page_size, device=device)[:batch_size].int()
+    out_loc[1::3] = -1  # skipped slots; a single token still gets stored
+
+    kvcache_test = torch.full(
+        (npages, _v41_page_bytes(page_size)), 0xA5, dtype=torch.uint8, device=device
+    )
+    kvcache_ref = kvcache_test.clone()
+    sgl_kernel.fused_k_norm_rope_flashmla(
+        kv,
+        kv_weight,
+        freqs_real,
+        positions,
+        out_loc,
+        kvcache_test,
+        eps,
+        page_size,
+        "v41",
+    )
+    fused_k_norm_rope_flashmla_v41_reference(
+        kv, kv_weight, freqs_real, positions, out_loc, kvcache_ref, eps, page_size
+    )
+
+    # Bytes outside the written rows (skipped slots, page padding) keep their fill
+    # exactly. Inside them, rsqrt and the sum order differ from torch, so a value on a
+    # dtype / e4m3 rounding boundary may move by one code.
+    written = _v41_written_mask(kvcache_test, out_loc, page_size)
+    assert torch.equal(kvcache_test[~written], kvcache_ref[~written])
+    diff = (kvcache_test != kvcache_ref)[written]
+    assert diff.float().mean().item() < 2e-3, f"{int(diff.sum())} differing bytes"
+    test_vals = _dequant_v41(kvcache_test, out_loc, page_size)
+    ref_vals = _dequant_v41(kvcache_ref, out_loc, page_size)
+    torch.testing.assert_close(test_vals, ref_vals, rtol=0.13, atol=1e-6)
+
+
+def test_fused_k_norm_rope_flashmla_v41_errors():
+    kv = torch.randn(2, 512, dtype=torch.bfloat16, device=device)
+    weight = torch.ones(512, dtype=torch.bfloat16, device=device)
+    freqs = torch.zeros(16, 64, device=device)
+    pos = torch.zeros(2, dtype=torch.int32, device=device)
+    loc = torch.zeros(2, dtype=torch.int32, device=device)
+    v4_cache = torch.zeros((2, 584 * 64), dtype=torch.uint8, device=device)
+    with pytest.raises(RuntimeError, match="stride"):
+        sgl_kernel.fused_k_norm_rope_flashmla(
+            kv, weight, freqs, pos, loc, v4_cache, 1e-6, 64, "v41"
+        )
+    # The right page stride, but rows too short for a 1024-byte page.
+    short = torch.empty_strided((1, 512), (1024, 1), dtype=torch.uint8, device=device)
+    with pytest.raises(RuntimeError, match="rows must hold"):
+        sgl_kernel.fused_k_norm_rope_flashmla(
+            kv, weight, freqs, pos, loc, short, 1e-6, 1, "v41"
+        )
+    with pytest.raises(RuntimeError, match="layout"):
+        sgl_kernel.fused_k_norm_rope_flashmla(
+            kv, weight, freqs, pos, loc, v4_cache, 1e-6, 64, "v41_fp4"
+        )
 
 
 if __name__ == "__main__":

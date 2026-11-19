@@ -12,6 +12,7 @@ independently of the backends and exposes the query behind a C entry point.
 """
 
 import ctypes
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -30,9 +31,24 @@ _PROBE_LIB = "libsgl_arch_probe.so"
 _OVERRIDE_ENV = "SGL_KERNEL_ARCH"
 
 
+def _probe_lib_path():
+    """Return the path of the probe library.
+
+    Resolved through the import system rather than next to this file: in an
+    editable (scikit-build-core) install the Python sources stay in the
+    checkout while compiled artifacts are installed into site-packages, and
+    only the import system knows that redirect. This also keeps the probe
+    coming from the same build as the backend ``load_backend`` imports.
+    """
+    spec = importlib.util.find_spec(f"{__package__}.{Path(_PROBE_LIB).stem}")
+    if spec is not None and spec.origin:
+        return spec.origin
+    return str(_PKG_DIR / _PROBE_LIB)
+
+
 def probe_capability():
     """Return ``(major, minor)`` for the current XPU device via the probe library."""
-    lib = ctypes.CDLL(str(_PKG_DIR / _PROBE_LIB))
+    lib = ctypes.CDLL(_probe_lib_path())
     fn = lib.sgl_probe_device_capability
     fn.restype = ctypes.c_int
     fn.argtypes = [

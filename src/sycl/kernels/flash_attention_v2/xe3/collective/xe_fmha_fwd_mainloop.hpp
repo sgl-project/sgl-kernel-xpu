@@ -59,6 +59,14 @@ namespace cutlass::fmha::collective {
 
 using namespace cute;
 #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+using float2v = intel::vector_t<float, 2>;
+// Two exp2 per lane issued as one SIMD32 `exp`.
+CUTE_DEVICE float2v exp2_float2(float2v x) {
+  float2v y;
+  asm("exp (M1_NM,32) %0(0,0)<1> %1(0,0)<1;1,0>\n" : "=rw"(y) : "rw"(x));
+  return y;
+}
+
 CUTE_DEVICE
 uint32_t subgroup_any_less(float const& lhs, float const& rhs) {
   uint32_t result;
@@ -106,7 +114,8 @@ template <
     class TiledCopyK_ = void,  // Optional TiledCopy for loading K
     class TiledCopyV_ = void,  // Optional TiledCopy for loading V
     class TiledCopyK_cache_ = void,
-    class TiledCopyV_cache_ = void>  // Optional TiledCopy for loading V_cache
+    class TiledCopyV_cache_ = void,  // Optional TiledCopy for loading V_cache
+    int FixedPageSize_ = -1>
 struct FMHAFwdMainloop {
   static_assert(cutlass::detail::dependent_false<DispatchPolicy_>, "Could not find a mainloop specialization.");
 };
@@ -137,7 +146,8 @@ template <
     class TiledCopyK_,
     class TiledCopyV_,
     class TiledCopyK_cache_,
-    class TiledCopyV_cache_>
+    class TiledCopyV_cache_,
+    int FixedPageSize_>
 struct FMHAFwdMainloop<
     XeDefault<Stages>,
     CausalMask_,
@@ -162,7 +172,8 @@ struct FMHAFwdMainloop<
     TiledCopyK_,
     TiledCopyV_,
     TiledCopyK_cache_,
-    TiledCopyV_cache_> {
+    TiledCopyV_cache_,
+    FixedPageSize_> {
   //
   // Type Aliases
   //
@@ -254,6 +265,8 @@ struct FMHAFwdMainloop<
   static constexpr bool LocalMask = LocalMask_;
   static constexpr bool CachedKV = CachedKV_;
   static constexpr bool PagedKV = PagedKV_;
+  // Compile-time page-size specialization (-1: read from Params).
+  static constexpr int FixedPageSize = FixedPageSize_;
 
   static constexpr int BLK_Q = get<0>(TileShapeQK{});
   static constexpr int BLK_K = get<1>(TileShapeQK{});
@@ -333,7 +346,25 @@ struct FMHAFwdMainloop<
         args.window_size_right};
   }
 
-  CUTLASS_HOST_DEVICE static bool can_implement(Arguments const&) {
+  CUTLASS_HOST_DEVICE static int window_size_left(Params const& params) {
+    return params.window_size_left;
+  }
+
+  CUTLASS_HOST_DEVICE static int window_size_right(Params const& params) {
+    return params.window_size_right;
+  }
+
+  CUTLASS_HOST_DEVICE static int page_size(Params const& params) {
+    if constexpr (FixedPageSize > 0)
+      return FixedPageSize;
+    else
+      return params.page_size;
+  }
+
+  CUTLASS_HOST_DEVICE static bool can_implement(Arguments const& args) {
+    if constexpr (FixedPageSize > 0) {
+      if (args.page_size != FixedPageSize) return false;
+    }
     return true;
   }
 
@@ -636,7 +667,7 @@ struct FMHAFwdMainloop<
     int kblocks_cache = ceil_div(seq_len_kv_cache, get<1>(TileShapeQK{}));
     int const eff_prefetch_k1 = prefetch_k1 > blk_k1 ? prefetch_k1 : blk_k1;
     int const prefetch_cache_end = CachedKV ? cute::min(eff_prefetch_k1, kblocks_cache) : 0;
-    [[maybe_unused]] int const tiles_per_page = PagedKV ? int(uint32_t(params.page_size) / BLK_K) : 1;
+    [[maybe_unused]] int const tiles_per_page = PagedKV ? int(uint32_t(page_size(params)) / BLK_K) : 1;
     [[maybe_unused]] int const page_shift = sycl::ctz(tiles_per_page);
     [[maybe_unused]] int const tile_in_page_mask = tiles_per_page - 1;
     [[maybe_unused]] int const batch_offset = l_coord * params.num_pages_per_seq;
@@ -875,7 +906,7 @@ struct FMHAFwdMainloop<
     auto mainloop_body = [&](auto cached_k, auto is_masked_block, int K, auto& copy_k_cur, auto& copy_v_cur) {
 #if not defined(CUTLASS_TEST_FOR_CRI)
       /* Split barrier to keep threads together */
-      constexpr auto barrier_scope = CausalMask ? ScopeSubgroup : ScopeWorkgroup;
+      constexpr auto barrier_scope = (CausalMask || LocalMask) ? ScopeSubgroup : ScopeWorkgroup;
       barrier_arrive(barrier_scope);
 #endif
       constexpr bool is_cache = decltype(cached_k)::value;
@@ -891,6 +922,22 @@ struct FMHAFwdMainloop<
         k_idx = PagedKV ? kv_tile_window[0] : K;
       } else {
         k_idx = K - kblocks_cache;
+      }
+
+      // Paged tail tile: rows past seq_len_kv_cache are stale slots of the request's last
+      // page and may hold NaN/Inf, which P=0 would still turn into NaN. Re-point the V
+      // copy at a view whose row extent ends at the last valid key, so the block load
+      // zero-fills the stale rows.
+      if constexpr (is_cache && PagedKV) {
+        if (check_remainder_k_cache && K == kblocks_cache - 1) {
+          int const valid_rows = k_idx * kv_stride + (seq_len_kv_cache - K * kv_stride);
+          copy_v_cache = TiledCopyV_cache{make_tensor(
+              V_cache_2D.data(), make_layout(make_shape(get<0>(V_cache_2D.shape()), valid_rows), V_cache_2D.stride()))};
+          CUTLASS_PRAGMA_UNROLL
+          for (int VV = 0; VV < VTiles; VV++) {
+            prepared_v_cache[VV] = prepare_payloads(copy_v_cache, tVgV_cache(_, _, _, VV, k_idx));
+          }
+        }
       }
 
       if constexpr (is_cache) {
@@ -1050,13 +1097,20 @@ struct FMHAFwdMainloop<
             Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
             Tensor gP = local_tile(cPgP, take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), K));
             auto cS_thread = thr_mma_qk.partition_C(gP);
-            CUTLASS_PRAGMA_UNROLL
-            for (int i = 0; i < tSrS.size(); ++i) {
-              int row_idx = get<0>(cS_thread(i));
-              int col_idx = get<1>(cS_thread(i));
-              int row_q_idx =
-                  (GqaFusion && gqa_fusion_q_per_head > 0) ? ((q_pos_base + row_idx) % gqa_fusion_q_per_head) : row_idx;
-              tSrS(i) = (col_idx > full_tile_offset + row_q_idx) ? ElementS(-INFINITY) : tSrS(i);
+            // Skip the per-element mask when the whole tile is visible to every row.
+            const int row_off = get<0>(blk_qv) * BLK_Q;
+            const int col_off = K * BLK_K;
+            const int row_lo = (GqaFusion && gqa_fusion_q_per_head > 0) ? 0 : row_off;
+            if (col_off + BLK_K - 1 > row_lo + full_tile_offset) {
+              CUTLASS_PRAGMA_UNROLL
+              for (int i = 0; i < tSrS.size(); ++i) {
+                int row_idx = get<0>(cS_thread(i));
+                int col_idx = get<1>(cS_thread(i));
+                int row_q_idx = (GqaFusion && gqa_fusion_q_per_head > 0)
+                                    ? ((q_pos_base + row_idx) % gqa_fusion_q_per_head)
+                                    : row_idx;
+                tSrS(i) = (col_idx > full_tile_offset + row_q_idx) ? ElementS(-INFINITY) : tSrS(i);
+              }
             }
           }
         } else if (K >= causal_k_block_start) {
@@ -1076,22 +1130,51 @@ struct FMHAFwdMainloop<
         }
       }
       if constexpr (LocalMask && IsMaskedBlock) {
-        const bool full_window = (params.window_size_left < 0) && (params.window_size_right < 0);
+        // A full-coverage local window is equivalent to plain attention.
+        // Window size of -1 indicates infinite window (no masking).
+        const int win_left = window_size_left(params);
+        const int win_right = window_size_right(params);
+        const bool full_window = (win_left < 0) && (win_right < 0);
         if (!full_window) {
           Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
           Tensor gP = local_tile(cPgP, take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), K));
           auto cS_thread = thr_mma_qk.partition_C(gP);
-          CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < tSrS.size(); ++i) {
-            const int row_idx = get<0>(cS_thread(i));
-            const int col_idx = get<1>(cS_thread(i));
-            const int row_q_idx =
-                (GqaFusion && gqa_fusion_q_per_head > 0) ? ((q_pos_base + row_idx) % gqa_fusion_q_per_head) : row_idx;
-            const int row_kv_idx = row_q_idx + full_tile_offset;
-            const bool left_mask = (params.window_size_left >= 0) && (col_idx < row_kv_idx - params.window_size_left);
-            const bool right_mask =
-                (params.window_size_right >= 0) && (col_idx > row_kv_idx + params.window_size_right);
-            tSrS(i) = (left_mask || right_mask) ? ElementS(-INFINITY) : tSrS(i);
+          // Tile-level bounds: skip the per-element mask when no row of the tile
+          // can be outside the window.
+          const int row_off = get<0>(blk_qv) * BLK_Q;
+          const int col_off = K * BLK_K;
+          const bool fused = GqaFusion && gqa_fusion_q_per_head > 0;
+          const int row_lo = fused ? 0 : row_off;
+          const int row_hi = fused ? (gqa_fusion_q_per_head - 1) : (row_off + BLK_Q - 1);
+          const bool any_left_masked = win_left >= 0 && col_off < row_hi + full_tile_offset - win_left;
+          const bool any_right_masked = win_right >= 0 && col_off + BLK_K - 1 > row_lo + full_tile_offset + win_right;
+          if (any_left_masked || any_right_masked) {
+            if (win_left >= 0 && win_right == 0 && !fused) {
+              // Causal sliding window: the masked condition depends on (row - col) only.
+              const int row_col_delta0 = get<0>(cS_thread(0)) + full_tile_offset - get<1>(cS_thread(0));
+              CUTLASS_PRAGMA_UNROLL
+              for (int i = 0; i < tSrS.size(); ++i) {
+                const int coord_delta =
+                    (get<0>(cS_thread(i)) - get<0>(cS_thread(0))) - (get<1>(cS_thread(i)) - get<1>(cS_thread(0)));
+                if (static_cast<unsigned>(row_col_delta0 + coord_delta) > static_cast<unsigned>(win_left)) {
+                  tSrS(i) = ElementS(-INFINITY);
+                }
+              }
+            } else {
+              CUTLASS_PRAGMA_UNROLL
+              for (int i = 0; i < tSrS.size(); ++i) {
+                const int row_idx = get<0>(cS_thread(i));
+                const int col_idx = get<1>(cS_thread(i));
+                const int row_q_idx = fused ? ((q_pos_base + row_idx) % gqa_fusion_q_per_head) : row_idx;
+                const int row_kv_idx = row_q_idx + full_tile_offset;
+                // A negative window size means "unbounded" on that side (no mask).
+                const bool left_mask = win_left >= 0 && col_idx < row_kv_idx - win_left;
+                const bool right_mask = win_right >= 0 && col_idx > row_kv_idx + win_right;
+                if (left_mask || right_mask) {
+                  tSrS(i) = ElementS(-INFINITY);
+                }
+              }
+            }
           }
         }
       }
@@ -1184,8 +1267,12 @@ struct FMHAFwdMainloop<
           CUTLASS_PRAGMA_UNROLL
           for (int j = 0; j < kSumPerVT; j++) {
             int const i = VV * kSumPerVT + j;
-            tA_sum(i) =
-                tA_sum(i) * group_broadcast(sg, rescale(i / intel::sg_size), i % intel::sg_size) + tS_partial_sum(i);
+            if (subgroup_needs_rescale) {
+              tA_sum(i) =
+                  tA_sum(i) * group_broadcast(sg, rescale(i / intel::sg_size), i % intel::sg_size) + tS_partial_sum(i);
+            } else {
+              tA_sum(i) = tA_sum(i) + tS_partial_sum(i);
+            }
           }
         }
         if constexpr (BlockScale && !FP4Input) {
@@ -1262,7 +1349,7 @@ struct FMHAFwdMainloop<
         masked_cache_k0 = cute::min(masked_cache_k0, causal_k_block_start);
       }
       if constexpr (LocalMask) {
-        if (params.window_size_left >= 0 || params.window_size_right >= 0) {
+        if (window_size_left(params) >= 0 || window_size_right(params) >= 0) {
           masked_cache_k0 = blk_k0;
         }
       }
@@ -1276,7 +1363,7 @@ struct FMHAFwdMainloop<
       }
       for (; K < prefetch_cache_end; K++) {
 #if not defined(CUTLASS_TEST_FOR_CRI)
-        constexpr auto barrier_scope = CausalMask ? ScopeSubgroup : ScopeWorkgroup;
+        constexpr auto barrier_scope = (CausalMask || LocalMask) ? ScopeSubgroup : ScopeWorkgroup;
         barrier_arrive(barrier_scope);
 #endif
         int const prefetch_row_delta = window_tile_delta(Stages);
@@ -1296,7 +1383,7 @@ struct FMHAFwdMainloop<
         masked_new_k0 = cute::min(masked_new_k0, causal_k_block_start);
       }
       if constexpr (LocalMask) {
-        if (params.window_size_left >= 0 || params.window_size_right >= 0) {
+        if (window_size_left(params) >= 0 || window_size_right(params) >= 0) {
           masked_new_k0 = new_start;
         }
       }
@@ -1311,7 +1398,7 @@ struct FMHAFwdMainloop<
       if constexpr (!GqaFusion) {
         for (; K < eff_prefetch_k1; K++) {
 #if not defined(CUTLASS_TEST_FOR_CRI)
-          constexpr auto barrier_scope = CausalMask ? ScopeSubgroup : ScopeWorkgroup;
+          constexpr auto barrier_scope = (CausalMask || LocalMask) ? ScopeSubgroup : ScopeWorkgroup;
           barrier_arrive(barrier_scope);
 #endif
           prefetch(prefetch_v, prepared_pv);
@@ -1346,8 +1433,15 @@ struct FMHAFwdMainloop<
 #else
       subgroup_needs_rescale = 1;
 #endif
-      rescale(i) = sycl::native::exp2(tA_max(i) - new_max);
+      rescale(i) = tA_max(i) - new_max;
       tA_max(i) = new_max;
+    }
+    // The rescale factor is only consumed when some lane's max moved.
+    if (subgroup_needs_rescale) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < rescale.size(); ++i) {
+        rescale(i) = sycl::native::exp2(rescale(i));
+      }
     }
 
     /* Scale S and subtract maxima, then exponentiate */
@@ -1355,9 +1449,23 @@ struct FMHAFwdMainloop<
     for (int i = 0; i < tS.size(); i++)
       tS(i) = qk_scale * tS(i) - broadcast<0>(tA_max, tS, i);
 
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+    constexpr int kExpSize = decltype(tS.size())::value;
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < kExpSize - 1; i += 2) {
+      float2v x{tS(i), tS(i + 1)};
+      float2v y = exp2_float2(x);
+      tS(i) = y[0];
+      tS(i + 1) = y[1];
+    }
+    if constexpr (kExpSize % 2 != 0) {
+      tS(kExpSize - 1) = sycl::native::exp2(tS(kExpSize - 1));
+    }
+#else
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < tS.size(); i++)
       tS(i) = sycl::native::exp2(tS(i));
+#endif
 
     /* Per-lane vertical partial sum (deferred horizontal reduction) */
     auto tS_partial_sum = reduce<1, ReduceMode::Vertical>(tS, sycl::plus<void>{});
@@ -1368,11 +1476,18 @@ struct FMHAFwdMainloop<
     // When tA_sum.size() does not divide VTiles (e.g. decode with q=1),
     // rescale + accumulate sums once here instead of fusing per VTile.
     if constexpr (!kSumDivVT) {
-      auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
-      CUTLASS_PRAGMA_UNROLL
-      for (int i = 0; i < kSumSize; i++) {
-        tA_sum(i) =
-            tA_sum(i) * group_broadcast(sg, rescale(i / intel::sg_size), i % intel::sg_size) + tS_partial_sum(i);
+      if (subgroup_needs_rescale) {
+        auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < kSumSize; i++) {
+          tA_sum(i) =
+              tA_sum(i) * group_broadcast(sg, rescale(i / intel::sg_size), i % intel::sg_size) + tS_partial_sum(i);
+        }
+      } else {
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < kSumSize; i++) {
+          tA_sum(i) += tS_partial_sum(i);
+        }
       }
     }
 

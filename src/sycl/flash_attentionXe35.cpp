@@ -264,6 +264,30 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
                                  ? max_seqlen_k
                                  : (is_paged ? num_pages_per_seq * page_size : static_cast<int>(k.size(0) / batch));
     num_kv_splits = get_num_splits(batch, num_heads_kv, effective_seqlen_k);
+    // Bf16 paged decode on the GQA decode tile uses its own heuristic (choose_decode_kv_splits).
+    if (xe35_fmha::use_gqa_decode_tile(
+            q_dtype == at::ScalarType::BFloat16,
+            is_paged,
+            head_dim,
+            page_size,
+            batch,
+            total_q,
+            num_heads_q,
+            num_heads_kv,
+            max_seqlen_q,
+            is_local,
+            sinks_.has_value(),
+            return_softmax_lse,
+            num_kv_splits)) {
+      // Upper bound on the 64-token tiles a request can touch: the cache length, and the
+      // window for the local layers.
+      constexpr int kBlkK = 64;
+      int max_tiles = (effective_seqlen_k + kBlkK - 1) / kBlkK;
+      if (is_local && window_size_left >= 0) {
+        max_tiles = std::min(max_tiles, (window_size_left + 1 + kBlkK - 1) / kBlkK + 1);
+      }
+      num_kv_splits = xe35_fmha::choose_decode_kv_splits(batch * num_heads_kv, std::max(1, max_tiles));
+    }
   }
   at::Tensor lse;
   if (return_softmax_lse) {

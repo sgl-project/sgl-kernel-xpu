@@ -285,12 +285,14 @@ class XeFMHAFwdKernel {
       auto sequence_lengths = get_sequence_length_shape(p.shape, idx_b);
       const int seq_len_qo = get<0>(sequence_lengths);
       const int seq_len_kv = CollectiveMainloop::CachedKV ? get<2>(sequence_lengths) : get<1>(sequence_lengths);
-      if (seq_len_qo <= 0 || seq_len_kv <= 0) continue;
+      // An empty KV (seq_len_kv == 0) still reaches the epilogue below, which writes zeros.
+      if (seq_len_qo <= 0) continue;
 
       const int tile_k = get<1>(TileShapeQK{});
       const int k_blocks = cute::ceil_div(seq_len_kv, tile_k);
-      const int k_block0 =
-          CollectiveMainloop::LocalMask ? cute::max(seq_len_kv - 1 - params.mainloop.window_size_left, 0) / tile_k : 0;
+      const int k_block0 = (CollectiveMainloop::LocalMask && params.mainloop.window_size_left >= 0)
+                               ? cute::max(seq_len_kv - 1 - params.mainloop.window_size_left, 0) / tile_k
+                               : 0;
       const int windowed_k_blocks = k_blocks - k_block0;
       constexpr int kMinBlocksForSplit = 16;
       const bool is_single_split = num_kv_splits > 1 && windowed_k_blocks < kMinBlocksForSplit;
@@ -351,7 +353,9 @@ class XeFMHAFwdKernel {
       Tensor exp_sums = make_tensor(make_gmem_ptr(p.exp_sums + lse_offset), layout_lse);
       Tensor max_logits = make_tensor(make_gmem_ptr(p.max_logits + lse_offset), layout_lse);
 
-      if (split_blocks <= 0) {
+      // An empty split only reports a zero sum to the reduce kernel.  A lone split has no
+      // reduce kernel behind it, so it runs the empty range and the epilogue writes zeros.
+      if (split_blocks <= 0 && num_kv_splits > 1) {
         if (thr_id < head_group_q) {
           exp_sums(thr_id, idx_kv_split, head, l_coord) = 0.0f;
         }

@@ -942,6 +942,17 @@ void moe_grouped_mm_nt_xe20_w8a16(
     const int64_t n_experts);
 
 // Xe3 (CRI) plain bf16 grouped GEMM, tile heuristics tuned for Xe3.
+//   gate_up_interleaved: with fuse_act and activation_type 0 (silu), the weights
+//     carry gate/up rows interleaved in 32-row blocks and output is
+//     [rows, N / 2] = silu(gate) * up (no bias).
+//   row_dest: GEMM fused with restore_moe_rows (no bias, no fuse_act). `output`
+//     is [routes, N] and sorted row r is written to row row_dest[r] (negative:
+//     skipped; the caller zero-fills routes without a local expert). The
+//     weights' N rows must be permuted within 64-row blocks so that position
+//     16 i + l holds column 4 l + i (sgl_kernel.moe.restore_gemm_column_permutation).
+// Both modes and N-major weights (the transposed view of a packed [E, K, N]
+// bank) run the 256x256-tile prefill kernel at any row count; they need bf16,
+// no bias, and K and N multiples of 32 (N a multiple of 64 with a mode).
 void moe_grouped_mm_nt_xe35(
     torch::Tensor& output,
     const torch::Tensor& activations,
@@ -952,7 +963,9 @@ void moe_grouped_mm_nt_xe35(
     const int64_t activation_type = 0,  // 0=silu, 1=gelu, 2=swiglu
     bool fuse_act = false,
     double gemm1_alpha = 1.702,
-    double gemm1_limit = 7.0);
+    double gemm1_limit = 7.0,
+    bool gate_up_interleaved = false,
+    const std::optional<at::Tensor>& row_dest = std::nullopt);
 
 // Xe3 (CRI) tile-fused MXFP4-B x BF16-A W4A16 grouped GEMM.
 void moe_grouped_mm_nt_xe35_mxfp4_w4a16(

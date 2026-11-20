@@ -321,12 +321,21 @@ endif()
 # xe35 kernels (CRI only)
 if(DPCPP_SYCL_TARGET MATCHES "cri")
   set(XE35_OFFLINE_COMPILER_FLAGS "${SYCL_OFFLINE_COMPILER_FLAGS}")
+  # Same codegen options with the 512-GRF grid pinned in place of
+  # -cl-intel-enable-auto-large-GRF-mode: the 256x256-tile MoE prefill GEMM
+  # keeps 4x4 subgroups of 64x64 fp32 accumulators.
+  string(REPLACE "-options -cl-intel-enable-auto-large-GRF-mode" "-internal_options -cl-intel-512-GRF-per-thread"
+    XE35_GRF512_COMPILER_FLAGS "${XE35_OFFLINE_COMPILER_FLAGS}")
   foreach(sycl_src ${ATen_XPU_SYCL_XE35})
     get_filename_component(name ${sycl_src} NAME_WLE REALPATH)
     set(sycl_lib sgl-ops-sycl-${name})
+    set(sycl_src_flags "${XE35_OFFLINE_COMPILER_FLAGS}")
+    if(sycl_src MATCHES "/moe_grouped_mm_prefill\\.cpp$")
+      set(sycl_src_flags "${XE35_GRF512_COMPILER_FLAGS}")
+    endif()
     sycl_add_library(
       ${sycl_lib}
-      ${XE35_OFFLINE_COMPILER_FLAGS}
+      ${sycl_src_flags}
       ${COMMON_DEVICE_LINK_FLAGS}
       SHARED
       SYCL_SOURCES ${sycl_src})

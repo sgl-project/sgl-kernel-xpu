@@ -409,7 +409,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "moe_grouped_mm_nt_xe35(Tensor! output, Tensor activations, Tensor weights, Tensor? bias, Tensor "
       "total_rows_for_experts, int n_experts, int activation_type, bool fuse_act, "
-      "float gemm1_alpha=1.702, float gemm1_limit=7.0) -> ()");
+      "float gemm1_alpha=1.702, float gemm1_limit=7.0, bool gate_up_interleaved=False, Tensor? row_dest=None) "
+      "-> ()");
   m.impl("moe_grouped_mm_nt_xe35", torch::kXPU, &moe_grouped_mm_nt_xe35);
   m.def(
       "moe_grouped_mm_nt_xe35_mxfp4_w4a16(Tensor! output, Tensor activations, Tensor packed_weights, Tensor scales, "

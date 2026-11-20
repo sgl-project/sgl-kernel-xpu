@@ -252,6 +252,7 @@ from sgl_kernel.moe import (
     prepare_moe_input,
     prepare_moe_weights,
     remap_hidden_states,
+    restore_gemm_column_permutation,
     scatter_tokens_to_experts,
     swiglu_gpt_oss_sigmoid_alpha,
     topk_sigmoid,

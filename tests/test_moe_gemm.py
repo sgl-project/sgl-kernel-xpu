@@ -1,4 +1,5 @@
 import itertools
+import os
 import sys
 from functools import lru_cache
 from typing import Callable
@@ -12,7 +13,7 @@ import utils
 from mxfp4_utils import MXFP4_BLOCK_SIZE
 from mxfp4_utils import dequantize_mxfp4_2d as _dequantize_mxfp4_2d
 from mxfp4_utils import quantize_mxfp4_2d as _quantize_mxfp4_2d
-from sgl_kernel import fused_experts
+from sgl_kernel import fused_experts, restore_gemm_column_permutation
 
 device = utils.get_device()
 ref_device = utils.get_reference_device()
@@ -1074,6 +1075,271 @@ def test_moe_grouped_mm_nt_xe20_w4a16_mxfp4_input_dtypes(weight_dtype, scale_dty
         weight_dtype=weight_dtype,
         scale_dtype=scale_dtype,
     )
+
+
+# ---------------------------------------------------------------------------
+# moe_grouped_mm_nt_xe35 (BF16): 256x256-tile prefill kernel, fused modes,
+# N-major weights
+# ---------------------------------------------------------------------------
+#
+# Plain K-major GEMMs switch from the persistent kernels to the prefill kernel
+# at 384 average rows per expert; gate_up_interleaved (fused silu(gate) * up on
+# 32-row-interleaved gate/up weights), row_dest (fused restore_moe_rows on
+# column-permuted weights) and N-major weights (a packed [E, K, N] bank viewed
+# as [E, N, K]) always use it. The reference is a per-expert fp32 matmul of the
+# same sorted rows. SGL_MOE_PREFILL_TPW / SGL_MOE_PREFILL_TAIL pin
+# tiles-per-workgroup and chunked-tail scheduling (parametrized below).
+
+_XE35_DEVICE = "xpu"
+_XE35_DTYPE = torch.bfloat16
+
+
+def _xe35_bf16_only(fn):
+    fn = pytest.mark.skipif(
+        not utils.is_xe3_device()
+        or not hasattr(torch.ops.sgl_kernel, "moe_grouped_mm_nt_xe35"),
+        reason="CRI (Xe3P) moe_grouped_mm_nt_xe35 only",
+    )(fn)
+    return pytest.mark.arch("xe35")(fn)
+
+
+# Every residue class of rows % 256 (1- and 2-chunk tails, long remainders, exact
+# multiples), empty experts and experts below one tile; the average stays above
+# the plain-GEMM threshold; the op needs a multiple of 8 experts.
+_XE35_RESIDUES = [0, 1, 7, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 777]
+_XE35_RESIDUES += [3000, 2000, 3500, 1500, 2500, 3000, 1000, 4000]  # 24 experts
+# Muse-Spark TP4 prefill-like counts at a reduced expert count.
+_XE35_MUSE = [1000, 1050, 0, 942, 129, 1, 1128, 777]
+# Muse-Spark decode: 8 tokens x top-8 over 256 experts.
+_XE35_DECODE = [1] * 40 + [2] * 12 + [0] * 204
+_XE35_TILE_CONFIGS = [
+    (1, 1),
+    (2, 1),
+    (1, 0),
+    (2, 0),
+]  # (tiles per workgroup, chunked tails)
+
+
+@pytest.fixture
+def xe35_tile_env(request):
+    keys = ("SGL_MOE_PREFILL_TPW", "SGL_MOE_PREFILL_TAIL")
+    old = {key: os.environ.get(key) for key in keys}
+    os.environ[keys[0]], os.environ[keys[1]] = map(str, request.param)
+    yield request.param
+    for key, value in old.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+_xe35_tile_configs = pytest.mark.parametrize(
+    "xe35_tile_env",
+    _XE35_TILE_CONFIGS,
+    indirect=True,
+    ids=lambda c: f"tpw{c[0]}tail{c[1]}",
+)
+_xe35_layouts = pytest.mark.parametrize("layout", ["k_major", "n_major"])
+
+
+def _xe35_make_inputs(counts_spec, n, k, seed=0):
+    counts = torch.tensor(counts_spec, dtype=torch.int32, device=_XE35_DEVICE)
+    generator = torch.Generator(device=_XE35_DEVICE).manual_seed(seed)
+    x = torch.randn(
+        sum(counts_spec), k, device=_XE35_DEVICE, dtype=_XE35_DTYPE, generator=generator
+    )
+    w = (
+        torch.randn(
+            len(counts_spec),
+            n,
+            k,
+            device=_XE35_DEVICE,
+            dtype=_XE35_DTYPE,
+            generator=generator,
+        )
+        * 0.05
+    )
+    return counts, x, w
+
+
+def _xe35_reference(x, w, counts):
+    out = torch.empty((x.shape[0], w.shape[1]), dtype=torch.float32, device=x.device)
+    start = 0
+    for e, rows in enumerate(counts.tolist()):
+        if rows:
+            out[start : start + rows] = x[start : start + rows].float() @ w[e].float().T
+        start += rows
+    return out
+
+
+def _xe35_n_major(w):
+    return w.transpose(1, 2).contiguous().transpose(1, 2)
+
+
+def _xe35_as_layout(w, layout):
+    return _xe35_n_major(w) if layout == "n_major" else w.contiguous()
+
+
+def _xe35_interleave_gate_up(w):
+    """[E, 2I, K] gate rows then up rows -> 32-row blocks gate/up/gate/up."""
+    e, n2, k = w.shape
+    gate, up = w.chunk(2, dim=1)
+    return torch.stack(
+        (gate.reshape(e, -1, 32, k), up.reshape(e, -1, 32, k)), dim=2
+    ).reshape(e, n2, k)
+
+
+def _xe35_silu_mul_reference(gate_up_f32):
+    """torch rounding points: gate/up rounded, silu rounded, product rounded."""
+    gate, up = gate_up_f32.to(_XE35_DTYPE).chunk(2, dim=-1)
+    return (
+        (F.silu(gate.float()).to(_XE35_DTYPE).float() * up.float())
+        .to(_XE35_DTYPE)
+        .float()
+    )
+
+
+def _xe35_assert_matches(out, expected):
+    # fp32 accumulation of bf16 products; the output is rounded once.
+    atol = 1.6e-2 * expected.abs().max().clamp_min(1.0).item()
+    torch.testing.assert_close(out.float(), expected, atol=atol, rtol=0.0)
+
+
+def _xe35_run(out, x, w, counts, *, fuse=False, row_dest=None, bias=None):
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe35.default(
+        out, x, w, bias, counts, counts.numel(), 0, fuse, 1.702, 7.0, fuse, row_dest
+    )
+
+
+@_xe35_bf16_only
+@_xe35_tile_configs
+@_xe35_layouts
+@pytest.mark.parametrize(
+    "counts_spec,n,k",
+    [
+        (_XE35_RESIDUES, 256, 256),
+        (_XE35_RESIDUES, 2048 + 256, 1024),
+        (_XE35_MUSE, 2048, 4096),
+        (_XE35_MUSE, 4096, 1024),
+        ([300, 70, 513, 1129, 0, 1, 400, 900], 288, 96),  # 32-aligned N and K
+        ([400] * 37 + [5, 0, 1000], 256, 64),  # expert count off the 16-lane scan
+    ],
+)
+def test_moe_grouped_mm_nt_xe35_plain_prefill(xe35_tile_env, layout, counts_spec, n, k):
+    counts, x, w = _xe35_make_inputs(counts_spec, n, k)
+    out = torch.full(
+        (x.shape[0], n), float("nan"), device=_XE35_DEVICE, dtype=_XE35_DTYPE
+    )
+    _xe35_run(out, x, _xe35_as_layout(w, layout), counts)
+    _xe35_assert_matches(out, _xe35_reference(x, w, counts))
+
+
+@_xe35_bf16_only
+@_xe35_tile_configs
+@_xe35_layouts
+@pytest.mark.parametrize(
+    "counts_spec,n,k",
+    [(_XE35_MUSE, 2048, 4096), (_XE35_RESIDUES, 64 * 9, 256), (_XE35_DECODE, 256, 512)],
+    ids=["muse", "residues", "decode"],
+)
+def test_moe_grouped_mm_nt_xe35_fused_silu_mul(
+    xe35_tile_env, layout, counts_spec, n, k
+):
+    counts, x, w = _xe35_make_inputs(counts_spec, n, k)
+    expected = _xe35_silu_mul_reference(_xe35_reference(x, w, counts))
+    out = torch.full(
+        (x.shape[0], n // 2), float("nan"), device=_XE35_DEVICE, dtype=_XE35_DTYPE
+    )
+    _xe35_run(
+        out, x, _xe35_as_layout(_xe35_interleave_gate_up(w), layout), counts, fuse=True
+    )
+    _xe35_assert_matches(out, expected)
+
+
+@_xe35_bf16_only
+@_xe35_tile_configs
+@_xe35_layouts
+@pytest.mark.parametrize(
+    "counts_spec,n,k",
+    [(_XE35_MUSE, 4096, 1024), (_XE35_RESIDUES, 64 * 9, 256), (_XE35_DECODE, 256, 512)],
+    ids=["muse", "residues", "decode"],
+)
+def test_moe_grouped_mm_nt_xe35_fused_restore(xe35_tile_env, layout, counts_spec, n, k):
+    """Sorted rows land on their routes with the columns unpermuted."""
+    counts, x, w = _xe35_make_inputs(counts_spec, n, k)
+    rows = x.shape[0]
+    routes = rows + 37
+    generator = torch.Generator().manual_seed(3)
+    row_dest = torch.randperm(routes, generator=generator)[:rows].to(torch.int32)
+    row_dest[::97] = -1  # routes without a local expert are skipped
+    row_dest = row_dest.to(_XE35_DEVICE)
+    sorted_rows = _xe35_reference(x, w, counts)
+    expected = torch.zeros((routes, n), dtype=torch.float32, device=_XE35_DEVICE)
+    valid = row_dest >= 0
+    expected[row_dest[valid].long()] = sorted_rows[valid]
+    w_perm = w[:, restore_gemm_column_permutation(n, _XE35_DEVICE), :]
+    out = torch.zeros((routes, n), device=_XE35_DEVICE, dtype=_XE35_DTYPE)
+    _xe35_run(out, x, _xe35_as_layout(w_perm, layout), counts, row_dest=row_dest)
+    _xe35_assert_matches(out, expected)
+    untouched = torch.ones(routes, dtype=torch.bool, device=_XE35_DEVICE)
+    untouched[row_dest[valid].long()] = False
+    assert (out[untouched] == 0).all()
+
+
+@_xe35_bf16_only
+@pytest.mark.parametrize(
+    "spec", [_XE35_DECODE, [3, 0, 17, 1, 40, 0, 9, 128]], ids=["decode", "small"]
+)
+def test_moe_grouped_mm_nt_xe35_plain_below_threshold(spec):
+    """N-major weights use the prefill kernel at any row count; K-major stays on the persistent kernels."""
+    counts, x, w = _xe35_make_inputs(spec, 256, 512)
+    for weights in (w, _xe35_n_major(w)):
+        out = torch.full(
+            (x.shape[0], 256), float("nan"), device=_XE35_DEVICE, dtype=_XE35_DTYPE
+        )
+        _xe35_run(out, x, weights, counts)
+        _xe35_assert_matches(out, _xe35_reference(x, w, counts))
+
+
+@_xe35_bf16_only
+def test_moe_grouped_mm_nt_xe35_rejects_unsupported_modes():
+    counts, x, w = _xe35_make_inputs(_XE35_MUSE, 256, 64)
+    out = torch.empty((x.shape[0], 256), device=_XE35_DEVICE, dtype=_XE35_DTYPE)
+    bias = torch.zeros(len(_XE35_MUSE), 256, device=_XE35_DEVICE, dtype=torch.float32)
+    row_dest = torch.arange(x.shape[0], dtype=torch.int32, device=_XE35_DEVICE)
+    with pytest.raises(RuntimeError, match="bias"):
+        _xe35_run(out, x, w, counts, row_dest=row_dest, bias=bias)
+    with pytest.raises(RuntimeError, match="bias"):
+        _xe35_run(out, x, _xe35_n_major(w), counts, bias=bias)
+    with pytest.raises(RuntimeError, match="fuse_act"):
+        _xe35_run(
+            torch.empty_like(out[:, :128]), x, w, counts, fuse=True, row_dest=row_dest
+        )
+    with pytest.raises(RuntimeError, match="prefill-kernel shape"):
+        # N not a multiple of 64 cannot interleave 32-row gate/up blocks.
+        small = torch.empty((x.shape[0], 48), device=_XE35_DEVICE, dtype=_XE35_DTYPE)
+        _xe35_run(
+            small,
+            x,
+            torch.zeros(
+                len(_XE35_MUSE), 96, 64, device=_XE35_DEVICE, dtype=_XE35_DTYPE
+            ),
+            counts,
+            fuse=True,
+        )
+    with pytest.raises(RuntimeError, match="bfloat16"):
+        _xe35_run(out.half(), x.half(), w.half(), counts)
+
+
+@_xe35_bf16_only
+def test_restore_gemm_column_permutation():
+    index = restore_gemm_column_permutation(128, _XE35_DEVICE)
+    assert sorted(index.tolist()) == list(range(128))
+    # Position 16 i + l holds column 4 l + i inside each 64-row block.
+    assert index[16 * 2 + 5].item() == 4 * 5 + 2
+    assert index[64 + 16 * 3 + 7].item() == 64 + 4 * 7 + 3
+    with pytest.raises(ValueError):
+        restore_gemm_column_permutation(96)
 
 
 # ---------------------------------------------------------------------------

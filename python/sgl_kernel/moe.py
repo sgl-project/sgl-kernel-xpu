@@ -2705,3 +2705,18 @@ def cutlass_fused_experts_mxfp4(
         routed_scaling_factor,
     )
     return output
+
+
+def restore_gemm_column_permutation(n: int, device=None) -> torch.Tensor:
+    """Index that permutes a weight's N rows for the fused row restore.
+
+    ``moe_grouped_mm_nt_xe35(..., row_dest=...)`` writes sorted GEMM rows to
+    their routes; it needs the weights' N rows permuted within each 64-row
+    block so that position ``16 * i + l`` holds column ``4 * l + i``: the
+    fused GEMM's lane ``l`` then owns four adjacent output columns and stores
+    each row with one contiguous write. Apply as ``weights[:, index, :]`` to
+    ``[E, N, K]`` weights (N a multiple of 64).
+    """
+    if n % 64:
+        raise ValueError("restore GEMM weights need N as a multiple of 64")
+    return torch.arange(n, device=device).view(-1, 16, 4).transpose(1, 2).reshape(-1)

@@ -11,7 +11,13 @@ import itertools
 
 import pytest
 import torch
+import utils
 from sgl_kernel.flash_attn import build_bidirectional_block_ids, flash_attn_with_kvcache
+
+pytestmark = pytest.mark.skipif(
+    utils.is_xe3_device(),
+    reason="flash_attentionXe35: bidirectional blocks are not supported",
+)
 
 P = 128  # page size (must be a multiple of the K-tile; page_size==1 is a separate path)
 H, HKV, D = 8, 4, 128

@@ -100,9 +100,7 @@ def test_sageattn_v3_hybrid(shape, hmt):
     if hmt and shape[3] != 128:
         pytest.skip("the Hadamard rotation needs head_dim 128")
     q, k, v = _qkv(*shape)
-    _check(
-        sageattn_v3_hybrid(q, k, v, hmt=hmt), _reference(q, k, v), q, "hybrid"
-    )
+    _check(sageattn_v3_hybrid(q, k, v, hmt=hmt), _reference(q, k, v), q, "hybrid")
 
 
 @pytest.mark.parametrize("shape", SHAPES[:3], ids=str)

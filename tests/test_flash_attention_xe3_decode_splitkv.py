@@ -145,7 +145,9 @@ CASES = [
     # on the tuned HD256 KV-split tile, so these take the GQA decode tile.
     pytest.param([4097, 130, 1], 64, 8, 256, 64, (-1, -1), id="hd256-global"),
     pytest.param([4097, 130, 1], 64, 8, 256, 64, (2047, 0), id="hd256-swa2047"),
-    pytest.param([4097, 130, 1], 64, 8, 256, 128, (2047, 0), id="hd256-page128-swa2047"),
+    pytest.param(
+        [4097, 130, 1], 64, 8, 256, 128, (2047, 0), id="hd256-page128-swa2047"
+    ),
     # Page size 128 uses the generic tile-in-page addressing.
     pytest.param([4097, 130, 1], 128, 16, 64, 128, (-1, -1), id="page128-global"),
     pytest.param([4097, 130, 1], 128, 16, 64, 128, (2047, 0), id="page128-swa2047"),

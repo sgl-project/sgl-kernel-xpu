@@ -103,7 +103,6 @@ inline void decode_splitkv_workspace(
   *partials = base + ws.counter_bytes;
 }
 
-
 // Number of KV splits per (batch, kv head) for the GQA decode tile
 // (use_gqa_decode_tile), picked when the caller passes num_kv_splits = 0.
 //

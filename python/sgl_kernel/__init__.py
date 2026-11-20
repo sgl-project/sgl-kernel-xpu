@@ -236,6 +236,7 @@ from sgl_kernel.moe import (
     mxfp4_blockwise_scaled_grouped_mm,
     prepare_moe_input,
     remap_hidden_states,
+    restore_gemm_column_permutation,
     scatter_tokens_to_experts,
     swiglu_gpt_oss_sigmoid_alpha,
     topk_sigmoid,

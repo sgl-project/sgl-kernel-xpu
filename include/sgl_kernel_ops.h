@@ -886,7 +886,9 @@ void mxfp4_blockwise_scaled_grouped_mm(
     const torch::Tensor& scales_b,
     const torch::Tensor& problem_sizes,
     const torch::Tensor& expert_offsets,
-    const torch::Tensor& workspace);
+    const torch::Tensor& workspace,
+    const std::optional<at::Tensor>& rows_per_expert = std::nullopt,
+    const std::optional<at::Tensor>& bias = std::nullopt);
 
 void moe_grouped_mm_nt_xe20(
     torch::Tensor& output,
@@ -1817,7 +1819,9 @@ void mxfp4_blockwise_scaled_grouped_mm(
     const torch::Tensor& scales_b,
     const torch::Tensor& problem_sizes,
     const torch::Tensor& expert_offsets,
-    const torch::Tensor& workspace);
+    const torch::Tensor& workspace,
+    const std::optional<at::Tensor>& rows_per_expert,
+    const std::optional<at::Tensor>& bias);
 #endif
 
 /*

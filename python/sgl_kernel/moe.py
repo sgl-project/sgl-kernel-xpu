@@ -413,7 +413,28 @@ def mxfp4_blockwise_scaled_grouped_mm(
     problem_sizes,
     expert_offsets,
     workspace,
+    rows_per_expert=None,
+    bias=None,
 ):
+    """MXFP4 x MXFP4 block-scaled grouped GEMM (E2M1 data, UE8M0 scales, block 32).
+
+    Flat-2D mode (empty pointer tables, ``a`` [sum(M), K/2], row-major ``scales_a``
+    [sum(M), K/32], ``b`` [E, N, K/2], row-major ``scales_b`` [E, N, K/32] or its N-dense
+    ``[E, K/32, N].transpose(1, 2)`` view, tokens of expert e starting at
+    ``expert_offsets[e]``) with a bfloat16 ``output`` runs on the vLLM Xe3 grouped-GEMM
+    collective. An fp32 ``output`` or a caller-built pointer table runs on the
+    pointer-table CUTLASS mainloop.
+
+    ``rows_per_expert`` (int32 [E], on device) selects a sync-free mode: pointer tables,
+    ``problem_sizes``, ``expert_offsets`` and ``workspace`` are ignored (pass empty
+    tensors), N/K/E come from the shapes, ``output`` is bf16 [total_M, N], and
+    ``scales_b`` must be N-dense ([E, K/32, N] contiguous, or the [E, N, K/32] transposed view; row-major
+    [E, N, K/32] is only accepted by the flat mode, which transposes it), and ``scales_a`` must already be MN-major: [padded_M, K/32] holding, per expert, a
+    K/32 x round_up(M_e, 4) block with M fastest. ``bias`` (fp32 [total_M, N]) is added
+    to the result. The caller guarantees ``sum(rows_per_expert) <= total_M`` and that
+    ``scales_a`` has at least ``sum(round_up(M_e, 4))`` rows; nothing is checked on the
+    host (that would need a device-to-host sync).
+    """
     assert (
         is_xe3_arch()
     ), "mxfp4_blockwise_scaled_grouped_mm is only supported on CRI (Xe3P) devices"
@@ -431,6 +452,8 @@ def mxfp4_blockwise_scaled_grouped_mm(
         problem_sizes,
         expert_offsets,
         workspace,
+        rows_per_expert,
+        bias,
     )
 
 

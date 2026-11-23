@@ -323,15 +323,20 @@ if(DPCPP_SYCL_TARGET MATCHES "cri")
   set(XE35_OFFLINE_COMPILER_FLAGS "${SYCL_OFFLINE_COMPILER_FLAGS}")
   # Same codegen options with the 512-GRF grid pinned in place of
   # -cl-intel-enable-auto-large-GRF-mode: the 256x256-tile MoE prefill GEMM
-  # keeps 4x4 subgroups of 64x64 fp32 accumulators.
+  # keeps 4x4 subgroups of 64x64 fp32 accumulators, and the kernels ported from
+  # vllm-xpu-kernels are tuned for the pinned 512-GRF grid.
   string(REPLACE "-options -cl-intel-enable-auto-large-GRF-mode" "-internal_options -cl-intel-512-GRF-per-thread"
     XE35_GRF512_COMPILER_FLAGS "${XE35_OFFLINE_COMPILER_FLAGS}")
+  if(XE35_GRF512_COMPILER_FLAGS STREQUAL XE35_OFFLINE_COMPILER_FLAGS)
+    message(FATAL_ERROR "XE35 512-GRF flags: auto-large-GRF option not found in ${XE35_OFFLINE_COMPILER_FLAGS}")
+  endif()
   foreach(sycl_src ${ATen_XPU_SYCL_XE35})
     get_filename_component(name ${sycl_src} NAME_WLE REALPATH)
     set(sycl_lib sgl-ops-sycl-${name})
-    set(sycl_src_flags "${XE35_OFFLINE_COMPILER_FLAGS}")
-    if(sycl_src MATCHES "/moe_grouped_mm_prefill\\.cpp$")
+    if(sycl_src MATCHES "/(moe_grouped_mm_prefill|mxfp4_w4a4_collective)\\.cpp$")
       set(sycl_src_flags "${XE35_GRF512_COMPILER_FLAGS}")
+    else()
+      set(sycl_src_flags "${XE35_OFFLINE_COMPILER_FLAGS}")
     endif()
     sycl_add_library(
       ${sycl_lib}
@@ -349,6 +354,11 @@ if(DPCPP_SYCL_TARGET MATCHES "cri")
       BUILD_WITH_INSTALL_RPATH TRUE
     )
   endforeach()
+endif()
+
+# mxfp4_blockwise_scaled_grouped_mm calls into the W4A4 collective's library.
+if(TARGET sgl-ops-sycl-blockwise_moe_mxfp4 AND TARGET sgl-ops-sycl-mxfp4_w4a4_collective)
+  target_link_libraries(sgl-ops-sycl-blockwise_moe_mxfp4 PUBLIC sgl-ops-sycl-mxfp4_w4a4_collective)
 endif()
 
 set(SYCL_LINK_LIBRARIES_KEYWORD)

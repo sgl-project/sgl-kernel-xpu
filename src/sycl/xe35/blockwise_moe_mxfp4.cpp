@@ -20,6 +20,7 @@
 #include "blockwise_moe_runner.hpp"
 #include "sgl_kernel_export.h"
 #include "moe_group_gemm_helper.hpp"
+#include "mxfp4_w4a4_collective.h"
 
 using namespace cute;
 using namespace cutlass::gemm;
@@ -156,7 +157,18 @@ SGL_KERNEL_EXPORT void mxfp4_blockwise_scaled_grouped_mm(
     const torch::Tensor& scales_b,
     const torch::Tensor& problem_sizes,
     const torch::Tensor& expert_offsets,
-    const torch::Tensor& workspace) {
+    const torch::Tensor& workspace,
+    const std::optional<at::Tensor>& rows_per_expert,
+    const std::optional<at::Tensor>& bias) {
+  // rows_per_expert mode: sync-free. Pointer tables, problem_sizes, expert_offsets and
+  // workspace are ignored (pass empty tensors); N, K and the expert count come from
+  // the operand shapes, and scales_a / scales_b must already be in the collective's
+  // layout (see run_w4a4_rows_mode).
+  if (rows_per_expert) {
+    sgl_mxfp4_w4a4_rows_mode(output, a, scales_a, b, scales_b, bias, *rows_per_expert);
+    return;
+  }
+
   TORCH_CHECK(a.device().is_xpu(), "Input tensor A must be on XPU device");
   TORCH_CHECK(b.device().is_xpu(), "Input tensor B must be on XPU device");
   TORCH_CHECK(scales_a.device().is_xpu(), "Scales tensor A must be on XPU device");
@@ -200,6 +212,16 @@ SGL_KERNEL_EXPORT void mxfp4_blockwise_scaled_grouped_mm(
     if (psz[e * 3] > max_m) max_m = psz[e * 3];
   }
 
+  if (need_prep && max_m > 0 && a.dim() == 2 && scales_a.dim() == 2 && output.dim() == 2 && b.dim() == 3 &&
+      scales_b.dim() == 3 && b_ptrs.numel() == 0 && out_ptrs.numel() == 0 && a_scales_ptrs.numel() == 0 &&
+      b_scales_ptrs.numel() == 0 && expert_offsets.size(0) == E && scales_a.size(1) == a.size(1) * 2 / 32 &&
+      scales_b.size(0) == E && scales_b.size(1) == output.size(1) && scales_b.size(2) == a.size(1) * 2 / 32 &&
+      b.size(0) == E && b.size(1) == output.size(1) && b.size(2) == a.size(1) &&
+      sgl_mxfp4_w4a4_try_flat(
+          output, a, b, scales_a, scales_b, problem_sizes, expert_offsets, problem_sizes_host, bias)) {
+    return;
+  }
+  TORCH_CHECK(!bias, "bias is only supported by the bf16-output collective path");
   if (need_prep) {
     TORCH_CHECK(a.dim() == 2,
                 "On-device prep requires flat 2D A (sum_m_i, K/2), got ", a.dim(), " dimensions");

@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import statistics
 from dataclasses import dataclass
 from typing import List, Tuple
 
@@ -499,6 +500,195 @@ def benchmark_one_shape(
     return all_results
 
 
+# ---------------------------------------------------------------------------
+# rows_per_expert (sync-free) mode on Muse Spark TP4 shapes.
+#
+# Routed, non-uniform per-expert row counts (top-8 of 256 experts, each count padded
+# to the 4-row alignment the MN-major A-scale layout requires), bf16 output, N-dense
+# B-scales. Operands are random bytes: the timing does not depend on the values and
+# CPU quantization of 256 experts would dominate the run. Serving batch is B=8:
+#   decode:  one token per request -> 8 tokens
+#   prefill: ISL=4096 per request  -> 32768 tokens
+# Each sample times LAUNCHES_PER_SAMPLE back-to-back launches between one event pair
+# (a single launch per event pair is host-bound for the 10-35 us decode kernels) and
+# the reported time is the median over samples, so numbers stay comparable with the
+# earlier Muse measurements. When the installed wheel also has the Muse-Spark-branch
+# moe_grouped_mm_nt_xe35_mxfp4_w4a4, it is timed on the same inputs for A/B.
+# ---------------------------------------------------------------------------
+
+ROWS_ALIGNMENT = 4
+LAUNCHES_PER_SAMPLE = 10
+
+
+@dataclass
+class RoutedShapeArg:
+    name: str
+    tokens: int
+    n: int
+    k: int
+    num_experts: int
+    topk: int
+
+
+def muse_tp4_shapes() -> List[RoutedShapeArg]:
+    experts, topk, hidden, intermediate_tp4 = 256, 8, 4096, 1024
+    shapes = []
+    for phase, tokens in (("decode", 8), ("prefill", 8 * 4096)):
+        shapes.append(
+            RoutedShapeArg(
+                f"muse_{phase}/gate_up",
+                tokens,
+                2 * intermediate_tp4,
+                hidden,
+                experts,
+                topk,
+            )
+        )
+        shapes.append(
+            RoutedShapeArg(
+                f"muse_{phase}/down", tokens, hidden, intermediate_tp4, experts, topk
+            )
+        )
+    return shapes
+
+
+def routed_rows_bound(tokens: int, num_experts: int, topk: int) -> int:
+    routed = tokens * topk
+    return routed + (ROWS_ALIGNMENT - 1) * min(num_experts, routed)
+
+
+def routed_padded_counts(
+    tokens: int, num_experts: int, topk: int, seed: int
+) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    routed = torch.rand((tokens, num_experts), generator=gen).topk(topk, dim=1).indices
+    counts = torch.bincount(routed.flatten(), minlength=num_experts).to(torch.int32)
+    return ceil_div(counts, ROWS_ALIGNMENT) * ROWS_ALIGNMENT
+
+
+def _median_event_us(launch, num_warmup: int, num_samples: int) -> Tuple[float, float]:
+    for _ in range(num_warmup):
+        launch()
+    torch.xpu.synchronize()
+    samples = []
+    for _ in range(num_samples):
+        start = torch.xpu.Event(enable_timing=True)
+        end = torch.xpu.Event(enable_timing=True)
+        start.record()
+        for _ in range(LAUNCHES_PER_SAMPLE):
+            launch()
+        end.record()
+        torch.xpu.synchronize()
+        samples.append(start.elapsed_time(end) * 1000 / LAUNCHES_PER_SAMPLE)
+    return statistics.median(samples), min(samples)
+
+
+def bench_rows_per_expert_one(
+    shape: RoutedShapeArg, num_warmup: int, num_samples: int, seed: int = 0
+) -> dict:
+    import sgl_kernel
+    from sgl_kernel import mxfp4_blockwise_scaled_grouped_mm
+
+    dev = "xpu"
+    n, k, e = shape.n, shape.k, shape.num_experts
+    counts = routed_padded_counts(shape.tokens, e, shape.topk, seed)
+    active = int((counts != 0).sum())
+    padded_rows = int(counts.sum())
+    rows_bound = routed_rows_bound(shape.tokens, e, shape.topk)
+    rows = counts.to(dev)
+
+    torch.manual_seed(seed)
+    a = torch.randint(0, 256, (rows_bound, k // 2), dtype=torch.uint8, device=dev)
+    a_scale = torch.randint(
+        112, 143, (rows_bound, k // MXFP4_BLOCK_SIZE), dtype=torch.uint8, device=dev
+    )
+    b = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8, device=dev)
+    # N-dense weight scales: strides [N*K/32, 1, N].
+    b_scale = torch.randint(
+        112, 143, (e, k // MXFP4_BLOCK_SIZE, n), dtype=torch.uint8, device=dev
+    ).transpose(1, 2)
+    out = torch.empty((rows_bound, n), dtype=torch.bfloat16, device=dev)
+    empty = torch.empty((0,), dtype=torch.int64, device=dev)
+    empty_sizes = torch.empty((0, 3), dtype=torch.int32, device=dev)
+
+    def launch():
+        mxfp4_blockwise_scaled_grouped_mm(
+            out,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            a,
+            b,
+            a_scale,
+            b_scale,
+            empty_sizes,
+            rows,
+            empty,
+            rows_per_expert=rows,
+        )
+
+    median_us, min_us = _median_event_us(launch, num_warmup, num_samples)
+
+    # Bytes the kernel must touch: A and its scales for the padded rows, the weights
+    # and scales of every active expert once, and the bf16 output.
+    k_bytes = k // 2 + k // MXFP4_BLOCK_SIZE
+    logical_bytes = padded_rows * k_bytes + active * n * k_bytes + padded_rows * n * 2
+    # Useful work is the routed rows (padding rows are not counted).
+    flops = 2 * shape.tokens * shape.topk * n * k
+    time_s = median_us / 1e6
+    result = {
+        "shape": shape.name,
+        "expected_m": shape.tokens * shape.topk,
+        "actual_m": padded_rows,
+        "n": n,
+        "k": k,
+        "num_groups": e,
+        "active_experts": active,
+        "time_us": median_us,
+        "min_us": min_us,
+        "bandwidth_gbs": logical_bytes / 1e9 / time_s,
+        "total_bytes_mb": logical_bytes / 1e6,
+        "gflops": flops / 1e9 / time_s,
+        "tflops": flops / 1e12 / time_s,
+        "total_flops_g": flops / 1e9,
+    }
+    print(
+        f"  {shape.name} N={n} K={k} rows={rows_bound} active={active} "
+        f"padded_rows={padded_rows} median={median_us:.2f} us min={min_us:.2f} us "
+        f"logical={result['bandwidth_gbs']:.1f} GB/s {result['tflops']:.2f} TFLOPS"
+    )
+
+    if hasattr(sgl_kernel, "moe_grouped_mm_nt_xe35_mxfp4_w4a4"):
+        branch_op = sgl_kernel.moe_grouped_mm_nt_xe35_mxfp4_w4a4
+
+        def launch_branch():
+            branch_op(out, a, a_scale, b, b_scale, rows, n, k, e)
+
+        branch_us, _ = _median_event_us(launch_branch, num_warmup, num_samples)
+        result["branch_op_us"] = branch_us
+        print(
+            f"    moe_grouped_mm_nt_xe35_mxfp4_w4a4 median={branch_us:.2f} us "
+            f"(this op / branch op = {median_us / branch_us:.3f})"
+        )
+    return result
+
+
+def benchmark_rows_per_expert(
+    shapes: List[RoutedShapeArg], num_warmup: int, num_samples: int
+) -> List[dict]:
+    results = []
+    for shape in shapes:
+        try:
+            results.append(bench_rows_per_expert_one(shape, num_warmup, num_samples))
+        except Exception as e:
+            print(f"  {shape.name}: FAILED - {e}")
+            results.append({"shape": shape.name, "time_us": None, "error": str(e)})
+        torch.xpu.synchronize()
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Benchmark MXFP4 blockwise group GEMM kernel"
@@ -508,6 +698,12 @@ def main():
     )
     parser.add_argument(
         "--num-run", type=int, default=10, help="Number of benchmark iterations"
+    )
+    parser.add_argument(
+        "--num-samples",
+        type=int,
+        default=50,
+        help="Median samples per shape in the rows_per_expert (Muse) section",
     )
     parser.add_argument(
         "--prep-mode",
@@ -584,10 +780,26 @@ def main():
             ShapeArg(expected_m_per_group=4, n=2880, k=2880, num_groups=32),
         ]
 
+    if IS_CI:
+        routed_shapes = [
+            RoutedShapeArg("small_decode", 8, 256, 256, num_experts=16, topk=4),
+        ]
+    else:
+        routed_shapes = muse_tp4_shapes()
+
     results = benchmark_one_shape(
         shape_args, args.num_warmup, args.num_run, prep_mode=args.prep_mode
     )
     print_summary(results, title="MXFP4 Blockwise Group GEMM Benchmark Results")
+
+    print("\nrows_per_expert mode (routed rows, bf16 output, median timing)")
+    routed_results = benchmark_rows_per_expert(
+        routed_shapes, args.num_warmup, args.num_samples
+    )
+    print_summary(
+        routed_results,
+        title="MXFP4 Blockwise Group GEMM rows_per_expert Results (median)",
+    )
 
     if args.prep_mode == "compare":
         print("\n" + "=" * 100)

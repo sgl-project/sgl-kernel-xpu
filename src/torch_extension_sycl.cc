@@ -434,7 +434,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "mxfp4_blockwise_scaled_grouped_mm(Tensor! output, Tensor! a_ptrs, Tensor! b_ptrs, Tensor! out_ptrs, "
       "Tensor! a_scales_ptrs, Tensor! b_scales_ptrs, Tensor a, Tensor b, Tensor scales_a, Tensor scales_b, "
-      "Tensor problem_sizes, Tensor expert_offsets, Tensor workspace) -> ()");
+      "Tensor problem_sizes, Tensor expert_offsets, Tensor workspace, Tensor? rows_per_expert=None, "
+      "Tensor? bias=None) -> ()");
   m.impl("mxfp4_blockwise_scaled_grouped_mm", torch::kXPU, &mxfp4_blockwise_scaled_grouped_mm);
 
   m.def(

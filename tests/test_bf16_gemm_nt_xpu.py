@@ -148,6 +148,12 @@ REJECTS = {
     "k_mismatch": lambda w: bf16_gemm_nt(_bf16(8, 128), w),
     "dtype": lambda w: bf16_gemm_nt(_bf16(8, 256).float(), w),
     "non_contiguous": lambda w: bf16_gemm_nt(_bf16(8, 512)[:, ::2], w),
+    # Column views must start and end on the 256-column packing grid.
+    "view_unaligned_start": lambda w: bf16_gemm_nt(_bf16(8, 256), w[:, 16:272]),
+    "view_strided_columns": lambda w: bf16_gemm_nt(_bf16(8, 256), w[:, ::2]),
+    "op_view_unaligned_start": lambda w: _op(
+        _bf16(8, 256), _bf16(8, 256), w[:, 16:272]
+    ),
     "not_2d": lambda w: bf16_gemm_nt(_bf16(256), w),
     "op_k_mismatch": lambda w: _op(_bf16(8, 1024), _bf16(8, 128), w),
     "op_out_dtype": lambda w: _op(_bf16(8, 1024).float(), _bf16(8, 256), w),
@@ -176,3 +182,73 @@ def test_pack_bf16_gemm_weight(n, k):
     assert packed.shape == (k, (n + 255) // 256 * 256) and packed.is_contiguous()
     assert torch.equal(packed[:, :n], w.T)
     assert (packed[:, n:] == 0).all()
+
+
+# Column views (wide weight, view N) of a wider packed weight, at the two
+# narrow-N small-M tile classes (N <= 1024 and N <= 2048).
+COLUMN_VIEWS = {
+    "n1024_k8192": ("pre_expert_proj", 1024),
+    "n2048_k4096": ("post_expert_proj", 2048),
+}
+
+
+@pytest.mark.parametrize("m", [1, 8, 9, 16, 17, 32, 33])
+@pytest.mark.parametrize("view_index", [0, 3])
+@pytest.mark.parametrize("view", list(COLUMN_VIEWS))
+def test_bf16_gemm_nt_column_view(view, view_index, m):
+    # Through M=32 the narrow-N tiles run the view and must match the wide
+    # GEMM's columns bitwise; M=33 runs the 256x256 tile on the same view.
+    torch.manual_seed(42)
+    full, view_n = COLUMN_VIEWS[view]
+    packed, w64 = _weight(full)
+    n, k = SHAPES[full]
+    start = view_index * view_n
+    cols = packed[:, start : start + view_n]
+    assert not cols.is_contiguous()
+    a = _bf16(m, k)
+    actual = bf16_gemm_nt(a, cols)
+    assert actual.shape == (m, view_n) and actual.is_contiguous()
+    _assert_accurate(actual, a, w64[start : start + view_n])
+    if m <= 32:
+        wide = bf16_gemm_nt(a, packed, output_n=n)
+        assert torch.equal(actual, wide[:, start : start + view_n])
+
+
+@pytest.mark.long_test
+@pytest.mark.parametrize(
+    "view,m",
+    [
+        # Large-M row counts on 32 Xe cores, including a partial last tile
+        # (5000, 7000 rows) and a single wave.
+        ("n1024_k8192", 6144),
+        ("n1024_k8192", 8192),
+        ("n1024_k8192", 12288),
+        ("n1024_k8192", 16384),
+        ("n1024_k8192", 5000),
+        ("n2048_k4096", 4096),
+        ("n2048_k4096", 6144),
+        ("n2048_k4096", 8192),
+        ("n2048_k4096", 12288),
+        ("n2048_k4096", 7000),
+        ("n2048_k4096", 2048),
+    ],
+)
+def test_bf16_gemm_nt_column_view_large_m(view, m):
+    # A view of a wider packed weight and its contiguous copy run the same
+    # 256x256 schedule; both match FP64 on sampled rows plus the (possibly
+    # partial) last tile row and repeat bitwise.
+    torch.manual_seed(42)
+    full, view_n = COLUMN_VIEWS[view]
+    packed, w64 = _weight(full)
+    n, k = SHAPES[full]
+    start = 3 * view_n
+    a = _activation("outlier", m, k)
+    cols = packed[:, start : start + view_n]
+    own = cols.contiguous()
+    actual = bf16_gemm_nt(a, cols)
+    assert torch.equal(actual, bf16_gemm_nt(a, own))
+    assert torch.equal(actual, bf16_gemm_nt(a, cols))
+    rows = torch.cat(
+        [torch.arange(64), torch.arange(m // 2, m // 2 + 64), torch.arange(m - 64, m)]
+    ).xpu()
+    _assert_accurate(actual[rows], a[rows], w64[start : start + view_n])

@@ -339,8 +339,9 @@ cutlass::Status launch(
   const int m = static_cast<int>(mat_a.size(0));
   const int n = static_cast<int>(output.size(1));
   const int k = static_cast<int>(mat_a.size(1));
-  // The packed weight keeps its physical width even when fewer columns are written.
-  const int packed_b_width = static_cast<int>(mat_b.size(1));
+  // The packed weight keeps its physical width even when fewer columns are
+  // written, or when mat_b is a column view of a wider packed weight.
+  const int packed_b_width = static_cast<int>(mat_b.stride(0));
   typename Gemm::GemmKernel::Arguments args{
       cutlass::gemm::GemmUniversalMode::kGemm,
       make_shape(m, n, k, 1),
@@ -374,13 +375,20 @@ SGL_KERNEL_EXPORT void bf16_gemm_nt_xpu(at::Tensor& output, const at::Tensor& ma
       mat_a.scalar_type() == at::kBFloat16 && mat_b.scalar_type() == at::kBFloat16 &&
           output.scalar_type() == at::kBFloat16,
       "bf16_gemm_nt currently supports BF16 inputs and output");
-  TORCH_CHECK(mat_a.is_contiguous() && mat_b.is_contiguous() && output.is_contiguous(), "tensors must be contiguous");
-  // mat_b is the packed [K, padded_N] weight from pack_bf16_gemm_weight.
+  // mat_b is the packed [K, padded_N] weight from pack_bf16_gemm_weight, or a
+  // 256-aligned unit-stride column view of one, read in place; stride(0) is
+  // its physical width.
+  TORCH_CHECK(
+      mat_a.is_contiguous() && output.is_contiguous() && mat_b.stride(1) == 1 && mat_b.stride(0) >= mat_b.size(1),
+      "tensors must be contiguous (the packed weight may be a unit-stride column view)");
   TORCH_CHECK(mat_a.size(1) == mat_b.size(0), "K mismatch");
   TORCH_CHECK(
       output.size(0) == mat_a.size(0) && output.size(1) > 0 && output.size(1) <= mat_b.size(1),
       "output shape mismatch");
-  TORCH_CHECK(mat_b.size(1) % 256 == 0, "bf16_gemm_nt needs a packed weight padded to a multiple of 256");
+  TORCH_CHECK(
+      mat_b.size(1) % 256 == 0 && mat_b.stride(0) % 256 == 0 && mat_b.storage_offset() % 256 == 0,
+      "bf16_gemm_nt needs a packed weight (or column view) padded and aligned to a multiple of 256");
+  TORCH_CHECK(mat_b.stride(0) <= INT_MAX, "packed weight too wide");
   TORCH_CHECK(mat_a.size(0) > 0 && mat_b.size(0) > 0 && mat_a.size(1) > 0, "dimensions must be positive");
   TORCH_CHECK(mat_a.size(0) <= INT_MAX && mat_b.size(0) <= INT_MAX && mat_a.size(1) <= INT_MAX, "dimension too large");
 
@@ -396,7 +404,21 @@ SGL_KERNEL_EXPORT void bf16_gemm_nt_xpu(at::Tensor& output, const at::Tensor& ma
   cutlass::Status status;
   // Small M is bound by reading the weight: tiles of 8/16/32 rows with a deep
   // prefetch. Larger M is compute bound: the 256x256 tile with 512 GRF.
-  if (m <= 32) {
+  if (m <= 32 && n <= 2048) {
+    // Narrow N: the 256-wide tiles below leave too few work-groups (N=1024:
+    // 4, 43 us; N=2048: 8, 24 us at M=4, K=8192/4096). A CRI graph sweep
+    // (62 distinct LLC-cold weights) of N=1024 K=8192 and N=2048 K=4096
+    // picked 64-wide tiles with a 128-deep K step at small M (14.8-15.2 us),
+    // a 128-wide one next (15.4-18.1 us) and, at N=2048 M=17..32, a 16-row
+    // tile (17.9 us).
+    if (m <= (n <= 1024 ? 16 : 8)) {
+      status = launch<GemmNTSmallTile<8, 64, 1, 4, 128, 4>>(mat_a, mat_b, output, hw_info, queue);
+    } else if (n <= 1024 || m <= 16) {
+      status = launch<GemmNTSmallTile<8, 128, 1, 8, 128, 4>>(mat_a, mat_b, output, hw_info, queue);
+    } else {
+      status = launch<GemmNTSmallTile<16, 64, 2, 4, 32, 4>>(mat_a, mat_b, output, hw_info, queue);
+    }
+  } else if (m <= 32) {
     // Small-M tiles by row count. A CRI sweep of tile, subgroup layout,
     // K tile and prefetch depth (profiler device time, LLC-cold weights) on
     // the Muse TP4 rank projections picked a four-deep prefetch with a

@@ -144,10 +144,13 @@ def bf16_gemm_nt(
     """Run the XPU BF16 CuTe GEMM ``mat_a @ W.T`` on a prepacked weight.
 
     ``packed_weight`` is the contiguous ``[K, padded_N]`` tensor from
-    :func:`pack_bf16_gemm_weight`. ``output_n`` selects the unpadded number of
-    output columns (default: the packed width). The kernel is chosen by the
-    row count: small-M tiles up to 32 rows, the 256x256 tile above.
-    Unsupported inputs raise; there is no fallback.
+    :func:`pack_bf16_gemm_weight`, or a unit-stride column view of one whose
+    width and first column are multiples of 256, read in place without a
+    copy. ``output_n``
+    selects the unpadded number of output columns (default: the packed
+    width). The kernel is chosen by the row count: small-M tiles up to 32
+    rows, the 256x256 tile above. Unsupported inputs raise; there is no
+    fallback.
     """
     if mat_a.ndim != 2 or packed_weight.ndim != 2:
         raise ValueError("bf16_gemm_nt expects 2D mat_a and packed_weight")
@@ -159,8 +162,18 @@ def bf16_gemm_nt(
         raise ValueError("output_n must be a multiple of 16 within the packed width")
     if mat_a.dtype != torch.bfloat16 or packed_weight.dtype != torch.bfloat16:
         raise ValueError("bf16_gemm_nt requires BF16 inputs")
-    if not mat_a.is_contiguous() or not packed_weight.is_contiguous():
-        raise ValueError("bf16_gemm_nt requires contiguous inputs")
+    if not mat_a.is_contiguous():
+        raise ValueError("bf16_gemm_nt requires a contiguous mat_a")
+    if not packed_weight.is_contiguous() and not (
+        packed_weight.stride(1) == 1
+        and packed_weight.stride(0) % 256 == 0
+        and packed_weight.shape[1] % 256 == 0
+        and packed_weight.storage_offset() % 256 == 0
+    ):
+        raise ValueError(
+            "bf16_gemm_nt requires a contiguous packed weight or a 256-aligned "
+            "unit-stride column view of one"
+        )
     out = torch.empty((rows, n), dtype=torch.bfloat16, device=mat_a.device)
     torch.ops.sgl_kernel.bf16_gemm_nt.default(out, mat_a, packed_weight)
     return out

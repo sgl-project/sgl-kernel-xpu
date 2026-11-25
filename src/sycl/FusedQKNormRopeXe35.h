@@ -101,6 +101,13 @@ inline int partner_lanes_for(int rotary_dim, int elements_per_lane) {
   return (lanes & (lanes - 1)) == 0 ? lanes : 0;
 }
 
+// Whether the wide kernel can take this head_dim: a head must split into whole
+// lanes, and its lanes must tile the sub-group. 16-bit head_dim 96 needs 6
+// lanes, which do not tile 16, so callers keep it on another kernel.
+template <typename scalar_t, int HeadDim>
+inline constexpr bool supports_head_dim = HeadDim % (kBytesPerLane / sizeof(scalar_t)) == 0 &&
+                                          kSubgroupSize % (HeadDim / (kBytesPerLane / sizeof(scalar_t))) == 0;
+
 template <typename scalar_t, int HeadDim, bool Interleave, bool UseTable>
 struct Kernel {
   static constexpr int kElementsPerLane = kBytesPerLane / sizeof(scalar_t);

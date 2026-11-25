@@ -600,7 +600,8 @@ SGL_KERNEL_EXPORT void fused_qk_norm_rope(
 #endif
 
   // The wide-access kernel (exact host-side frequency tables, 32-byte vector
-  // accesses) handles every 16-bit layout with the same or lower error than the
+  // accesses) handles every 16-bit layout whose head_dim it supports (64, 128 and
+  // 256, not 96; see supports_head_dim) with the same or lower error than the
   // kernels below, but it only wins on speed once the Q/K work is large enough
   // to fill the device: it is ~2% slower in the launch-bound regime. Measured
   // crossovers (Q/K elements = tokens * (heads_q + heads_k) * head_dim) are
@@ -619,7 +620,7 @@ SGL_KERNEL_EXPORT void fused_qk_norm_rope(
     using scalar_t = typename decltype(scalar_tag)::type;
     dispatchFusedQKNormRopeHeadDim(head_dim, "fusedQKNormRope", [&](auto head_dim_tag) {
       constexpr int64_t kHeadDimConst = decltype(head_dim_tag)::value;
-      if constexpr (sizeof(scalar_t) == 2) {
+      if constexpr (sizeof(scalar_t) == 2 && fused_qk_norm_rope_xe35::supports_head_dim<scalar_t, kHeadDimConst>) {
         if (use_wide) {
           auto launch_wide = [&]<bool kInterleave>() {
             fused_qk_norm_rope_xe35::launch<scalar_t, kHeadDimConst, kInterleave>(

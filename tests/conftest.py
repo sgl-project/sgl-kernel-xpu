@@ -1,8 +1,22 @@
+import importlib.util
 import os
+import sys
 
 import pytest
 import torch
 from _xpu import KNOWN_ARCHS, current_arch
+
+# tests/ has no __init__.py, so pytest puts tests/ on sys.path, and there the
+# tests/deepklox/ folder imports as a namespace package named `deepklox`. When
+# the real deepklox is not installed, `import deepklox` then succeeds, every
+# "is deepklox installed?" skip guard passes, and the tests fail with
+# AttributeError. The real package is a regular one (it has an __init__.py),
+# which always wins over a namespace package, so only a namespace match needs
+# blocking. A None entry in sys.modules makes `import deepklox` raise
+# ImportError.
+_deepklox_spec = importlib.util.find_spec("deepklox")
+if _deepklox_spec is not None and _deepklox_spec.origin is None:
+    sys.modules["deepklox"] = None
 
 
 # Arch gate (arch-aware tests). An op author declares which

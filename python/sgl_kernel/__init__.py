@@ -73,6 +73,7 @@ from sgl_kernel.diffusion import fused_scale_residual_norm_scale_shift
 from sgl_kernel.elementwise import (
     apply_rope_with_cos_sin_cache_inplace,
     fused_add_rmsnorm,
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
     fused_inplace_qknorm_rope,
     fused_k_norm_rope_flashmla,
     fused_q_norm_rope,

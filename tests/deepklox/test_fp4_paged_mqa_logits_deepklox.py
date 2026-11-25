@@ -138,6 +138,42 @@ def test_deepklox_masks_invalid_logits(
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
+def test_fp4_deepklox_keeps_invalid_logits_when_asked(monkeypatch):
+    """zero_invalid_logits=False returns DeepKloX's logits as is: no pass over
+    the positions >= seq_len, which length-aware top-k consumers never read."""
+    logits = torch.full((2, 8), float("nan"))
+    logits[:, :3] = 1.0
+    original = logits.clone()
+    monkeypatch.setattr(nsa, "use_deepklox_api", lambda: True)
+    monkeypatch.setattr(
+        nsa,
+        "import_deepklox",
+        lambda: types.SimpleNamespace(
+            fp8_fp4_paged_mqa_logits=lambda *args, **kwargs: logits
+        ),
+    )
+    monkeypatch.setattr(
+        nsa,
+        "_zero_invalid_logits",
+        lambda *a: pytest.fail("must not touch the invalid positions"),
+    )
+    result = nsa.fp4_paged_mqa_logits(
+        (
+            torch.empty((2, 1, 4, 64), dtype=torch.uint8),
+            torch.empty((2, 1, 4, 4), dtype=torch.uint8),
+        ),
+        torch.empty((2, 64, 1, 68), dtype=torch.uint8),
+        torch.ones((2, 4)),
+        torch.tensor([3, 3], dtype=torch.int32),
+        torch.zeros((2, 1), dtype=torch.int32),
+        None,
+        8,
+        zero_invalid_logits=False,
+    )
+    assert result is logits
+    torch.testing.assert_close(result, original, equal_nan=True, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("precision", ["fp4", "fp8"])
 @pytest.mark.parametrize("shape", [(), (2, 2), (2, 1, 1)])
 def test_deepklox_rejects_invalid_lengths(monkeypatch, precision, shape):

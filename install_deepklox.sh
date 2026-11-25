@@ -42,9 +42,10 @@ ONEAPI_SETVARS=${ONEAPI_SETVARS:-/opt/intel/oneapi/setvars.sh}
 CLEAN=${CLEAN:-1}
 PIP_TOOL=${PIP_TOOL:-auto}
 # The groups behind sgl-kernel-xpu's deepklox paths: FA (mha_*), sparse MLA,
-# mHC, GDN (gdn + causal_conv1d), QSA, HC, the MoE grouped GEMM and
-# SageAttention V3 (sageattn).
-DEEPKLOX_KERNELS=${DEEPKLOX_KERNELS:-"mha_prefill,mha_decode,sparse_mla_prefill,sparse_mla_decode,mhc,gdn,causal_conv1d,qsa,hc,moe_gemm,sageattn"}
+# the indexer's paged MQA logits (mqa_logits), mHC, GDN (gdn + causal_conv1d),
+# QSA, HC, the MoE grouped GEMM, SageAttention V3 (sageattn) and norm (the
+# DeepSeek-V4.1 v41_new KV insert).
+DEEPKLOX_KERNELS=${DEEPKLOX_KERNELS:-"mha_prefill,mha_decode,sparse_mla_prefill,sparse_mla_decode,mqa_logits,mhc,gdn,causal_conv1d,qsa,hc,moe_gemm,sageattn,norm"}
 # sgl-kernel-xpu calls only SageAttention V3 (pure and hybrid, on by default in
 # deepklox), so skip the V1/V2 families of the sageattn group unless asked for.
 DEEPKLOX_SAGEATTN_V1=${DEEPKLOX_SAGEATTN_V1:-0}

@@ -1,6 +1,9 @@
+import weakref
 from typing import List, Optional
 
 import torch
+from sgl_kernel.deepklox_flag import use_deepklox_api
+from sgl_kernel.deepklox_utils import import_deepklox
 from sgl_kernel.utils import get_xpu_stream
 
 
@@ -892,7 +895,7 @@ def fused_k_norm_rope_flashmla(
     Parameters
     ----------
     kv: torch.Tensor
-        Shape ``(B, 512)``, bf16/fp16/fp32.
+        Shape ``(B, 512)``, bf16/fp16/fp32 (bf16 only for ``"v41_new"``).
     kv_weight: torch.Tensor
         Shape ``(512,)``, same dtype as ``kv``.
     freqs_cis: torch.Tensor
@@ -911,11 +914,196 @@ def fused_k_norm_rope_flashmla(
         ``"v4"`` (584 B/token: 448 e4m3 + 64 bf16, 7 ue8m0 scales per 64 values) or
         ``"v41"`` (528 B/token: 512 e4m3, 16 ue8m0 scales per 32 values; needs
         ``(B, 512)`` kv, rope dim 64 and a ``ceil(528 * page_size / 512) * 512``
-        byte page stride).
+        byte page stride) or ``"v41_new"`` (the same 528 B records, each token's
+        16 scales right after its 512 e4m3 bytes; needs ``USE_DEEPKLOX=1``; the
+        first call per ``freqs_cis`` table must run before graph capture).
     """
     layout = str(getattr(layout, "value", layout)).lower()
+    if layout == "v41_new":
+        _k_norm_rope_store_v41_new_deepklox(
+            kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, page_size
+        )
+        return
     torch.ops.sgl_kernel.fused_k_norm_rope_flashmla(
         kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, page_size, layout
+    )
+
+
+# deepklox's RoPE table per freqs table: DeepSeek-V4 layers share one freqs_cis
+# buffer, so each table is converted once. key -> (source version, cos_sin).
+# An entry is dropped when its source storage is freed, so a reused address
+# never hits a stale table and reloaded models do not accumulate tables.
+_DEEPKLOX_COS_SIN_CACHE: dict = {}
+
+
+def _stream_capturing(t: torch.Tensor) -> bool:
+    return t.device.type == "xpu" and torch.xpu.is_current_stream_capturing()
+
+
+def _sync_current_stream(t: torch.Tensor) -> None:
+    if t.device.type == "xpu":
+        torch.xpu.current_stream(t.device).synchronize()
+
+
+def _deepklox_cos_sin_cache(freqs_cis: torch.Tensor) -> torch.Tensor:
+    """``[max_pos, 32]`` complex or ``[max_pos, 64]`` interleaved fp32 freqs as
+    deepklox's ``[max_pos, cos(32) | sin(32)]`` fp32 table.
+
+    The first call for a table (or the first after an in-place update of it)
+    converts and synchronizes the current stream, so callers on any stream see a
+    finished table; it must not run during graph capture. In-place updates of a
+    table created under ``torch.inference_mode()`` are not detected.
+    """
+    key = (freqs_cis.data_ptr(), freqs_cis.shape[0], freqs_cis.device)
+    # Views share the version counter of their base, so callers may pass a fresh
+    # view per call (e.g. view_as_real(freqs_cis).flatten(-2)). Inference tensors
+    # have no version counter; they are treated as immutable tables.
+    version = None if freqs_cis.is_inference() else freqs_cis._version
+    cached = _DEEPKLOX_COS_SIN_CACHE.get(key)
+    if cached is not None and cached[0] == version:
+        return cached[1]
+    if _stream_capturing(freqs_cis):
+        raise RuntimeError(
+            'fused_k_norm_rope_flashmla(layout="v41_new"): the first call for a '
+            "freqs_cis table (or the first after updating it in place) converts "
+            "it and must run eagerly, before graph capture"
+        )
+    freqs = torch.view_as_real(freqs_cis) if freqs_cis.is_complex() else freqs_cis
+    freqs = freqs.reshape(freqs.shape[0], -1)
+    assert freqs.shape[1] == 64 and freqs.dtype == torch.float32, (
+        freqs.shape,
+        freqs.dtype,
+    )
+    cos_sin = freqs.view(-1, 32, 2).transpose(1, 2).reshape(-1, 64).contiguous()
+    _sync_current_stream(cos_sin)
+    if cached is None:
+        # Tied to the storage, not the tensor: callers may pass a fresh view per
+        # call, and views of inference tensors have no _base.
+        weakref.finalize(
+            freqs_cis.untyped_storage(), _DEEPKLOX_COS_SIN_CACHE.pop, key, None
+        )
+    _DEEPKLOX_COS_SIN_CACHE[key] = (version, cos_sin)
+    return cos_sin
+
+
+def _k_norm_rope_store_v41_new_deepklox(
+    kv: torch.Tensor,
+    kv_weight: torch.Tensor,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    kvcache: torch.Tensor,
+    eps: float,
+    page_size: int,
+) -> None:
+    """``v41_new`` branch of :func:`fused_k_norm_rope_flashmla`.
+
+    The native kernel writes the block-split ``v41`` only. deepklox's
+    ``fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert`` writes the interleaved
+    records but does not RMS-norm the KV row, so the norm runs first
+    (:func:`rmsnorm`, which rounds to ``kv.dtype`` like the fused kernel) and the
+    insert does RoPE + MXFP8 quant + store with zero query heads.
+    """
+    if not use_deepklox_api():
+        raise RuntimeError(
+            'fused_k_norm_rope_flashmla(layout="v41_new") is implemented by '
+            "deepklox only; set USE_DEEPKLOX=1"
+        )
+    if kv.dtype != torch.bfloat16:
+        raise TypeError(
+            f'fused_k_norm_rope_flashmla(layout="v41_new") needs bf16 kv, got {kv.dtype}'
+        )
+    num_tokens = kv.shape[0]
+    if num_tokens == 0:
+        return
+    assert kv.dim() == 2 and kv.shape[1] == 512 and kv.stride(1) == 1, (
+        kv.shape,
+        kv.stride(),
+    )
+    # Row i of kv pairs with positions[i] and out_loc[i]; longer (padded) index
+    # tensors are fine, shorter ones would be read out of bounds.
+    assert positions.shape[0] >= num_tokens and out_loc.shape[0] >= num_tokens, (
+        num_tokens,
+        positions.shape,
+        out_loc.shape,
+    )
+    # rmsnorm reads strided rows (kv is often a column slice of qkv_a); the
+    # deepklox insert needs a contiguous kv, so write the output densely.
+    normed = rmsnorm(
+        kv,
+        kv_weight,
+        eps,
+        out=torch.empty(kv.shape, dtype=kv.dtype, device=kv.device),
+    )
+    cos_sin = _deepklox_cos_sin_cache(freqs_cis)
+
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+        normed.new_empty((num_tokens, 0, 512)),  # no query heads
+        normed,
+        kvcache.view(kvcache.shape[0], -1).view(torch.uint8),
+        out_loc[:num_tokens].long(),  # deepklox takes int64
+        positions[:num_tokens].long(),  # rows of cos_sin
+        cos_sin,
+        0,  # q_head_padded
+        eps,
+        page_size,
+        False,  # apply_q_norm
+        True,  # kv_mxfp8: interleaved V4.1 records
+        False,  # apply_q_rope
+        False,  # is_q_interleaved
+    )
+
+
+def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+    q_in: torch.Tensor,
+    kv: torch.Tensor,
+    k_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    position_ids: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    q_head_padded: int,
+    eps: float,
+    cache_block_size: int,
+    apply_q_norm: bool,
+    kv_mxfp8: bool,
+    apply_q_rope: bool,
+    is_q_interleaved: bool,
+) -> torch.Tensor:
+    r"""DeepSeek-V4 / V4.1 Q preparation + KV RoPE + quant + paged cache insert.
+
+    deepklox-only (Xe3P); same signature as deepklox's op of the same name.
+
+    Q side: optional per-head RMSNorm (no weight), optional GPT-J RoPE of the
+    last 64 dims, zero-padded to ``q_head_padded`` heads; returned as a new
+    ``(T, q_head_padded, 512)`` bf16 tensor. KV side (the KV row is expected to be
+    normed already): GPT-J RoPE of the last 64 dims, then with ``kv_mxfp8`` a
+    V4.1 record per token (512 e4m3 bytes followed by its 16 ue8m0 scales, one
+    per 32 values); otherwise the V4 584 B layout. Slots ``< 0`` are skipped.
+
+    Parameters
+    ----------
+    q_in : ``(T, H, 512)`` bf16, contiguous; ``H`` may be 0 for a KV-only insert.
+    kv : ``(T_kv, 512)`` bf16, contiguous, ``T_kv <= T``.
+    k_cache : ``(num_blocks, block_bytes)`` uint8; each block holds
+        ``cache_block_size`` records.
+    slot_mapping : ``(T_kv,)`` int64 cache slots.
+    position_ids : ``(T,)`` int64 rows of ``cos_sin_cache``.
+    cos_sin_cache : ``(max_pos, 64)`` fp32, 32 cosines followed by 32 sines.
+    """
+    return import_deepklox().fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+        q_in,
+        kv,
+        k_cache,
+        slot_mapping,
+        position_ids,
+        cos_sin_cache,
+        q_head_padded,
+        eps,
+        cache_block_size,
+        apply_q_norm,
+        kv_mxfp8,
+        apply_q_rope,
+        is_q_interleaved,
     )
 
 

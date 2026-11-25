@@ -27,7 +27,7 @@ To see whether MoE calls reach deepklox, add `PYTEST_EXTRA="-o log_cli=true --lo
 | --- | --- | --- |
 | `deepklox_api` | set by the tests | FA flag routing and argument guards, native/deepklox signature parity, how GDN/conv/QSA calls map onto deepklox, `mhc_post` results |
 | `contract` | - | signatures of the deepklox-only ops (delayed mHC, HC) and the SageAttention V3 API (NHD default, argument forwarding, deepklox signature parity) |
-| `numerics` | 1 (set by the tests) | GDN, conv1d, QSA, mHC, HC and SageAttention V3 results against torch references |
+| `numerics` | 1 (set by the tests) | GDN, conv1d, QSA, mHC, HC, SageAttention V3 and the DSv4.1 `v41_new` KV insert results against torch references |
 | `moe_deepklox` | 1 | MoE on deepklox: `fused_experts` (bf16, per-tensor FP8, and the forwarding) and `cutlass_fused_experts_*` (MXFP8, FP8 block, MXFP4) end to end, scale packing; the cutlass wrappers' activations on both backends |
 | `native` | 0 | the existing UTs of every op the integration touches |
 | `existing_on_deepklox` | 1 | the existing UTs of the ops with a deepklox backend |
@@ -55,4 +55,5 @@ Expected failures in `existing_on_deepklox`:
 | `test_deepklox_hc_numerics.py` | HC results |
 | `test_sage_attn_api.py` | `sageattn_v3`, `sageattn_v3_hybrid`: argument forwarding (incl. `hmt`), NHD default, device check left to deepklox, deepklox signature parity |
 | `test_deepklox_sage_attn_numerics.py` | `sageattn_v3`, `sageattn_v3_hybrid` results and LSE against fp32 SDPA |
+| `test_dsv41_kv_insert_deepklox.py` | `fused_k_norm_rope_flashmla(layout="v41_new")` (RMSNorm + deepklox `fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert`): dispatch and bytes against a torch reference |
 | `test_moe_deepklox.py` | `prepack_moe_weights_xe3`, `prepack_moe_weight_scales_xe3`, `fused_experts` on deepklox |

@@ -132,7 +132,8 @@ run_tests contract 0 deepklox/test_deepklox_hc_ops.py deepklox/test_sage_attn_ap
 # Results through sgl_kernel against torch references (GDN, QSA, mHC, HC).
 run_tests numerics 0 deepklox/test_deepklox_gdn_numerics.py \
     deepklox/test_deepklox_qsa_numerics.py deepklox/test_deepklox_mhc_numerics.py \
-    deepklox/test_deepklox_hc_numerics.py deepklox/test_deepklox_sage_attn_numerics.py
+    deepklox/test_deepklox_hc_numerics.py deepklox/test_deepklox_sage_attn_numerics.py \
+    deepklox/test_dsv41_kv_insert_deepklox.py
 run_tests moe_deepklox 1 deepklox/test_moe_deepklox.py
 # Native UTs of every file the integration touches, flag off.
 run_tests native 0 "${FA_MLA_TESTS[@]}" "${MHC_TESTS[@]}" "${GDN_TESTS[@]}" \

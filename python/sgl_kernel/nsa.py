@@ -260,12 +260,20 @@ def fp4_paged_mqa_logits(
     schedule_metadata: Optional[torch.Tensor],
     max_seq_len: int,
     clean_logits: bool = False,
+    *,
+    zero_invalid_logits: bool = True,
 ) -> torch.Tensor:
     """FP4 E2M1/UE8M0 paged MQA logits on XPU.
 
     Uses DeepKloX when USE_DEEPKLOX is enabled, otherwise the native kernel.
     Both paths match the native kernel's semantics: positions >= seq_len are
     zero and `q_fp4` may be 3D (next_n=1) or 4D, with uint8 or int8 payload.
+
+    zero_invalid_logits=False leaves invalid positions unspecified on the
+    DeepKloX path, skipping a full pass over the logits. Row i*next_n+j is valid
+    only below seq_lens[i] - next_n + j + 1 (seq_lens[i] when next_n == 1), so
+    the consumer must read only those positions: e.g. topk_transform* /
+    topk_among_blocks with per-row lengths, as with next_n == 1 rows.
     """
 
     if use_deepklox_api():
@@ -301,6 +309,8 @@ def fp4_paged_mqa_logits(
             clean_logits=False,
             logits_dtype=torch.float32,
         )
+        if not zero_invalid_logits:
+            return logits
         # The native kernel zero-initializes its output, so positions >=
         # seq_len are 0. DeepKloX leaves them unspecified (clean_logits=True
         # would write -inf, not 0), so zero them here.

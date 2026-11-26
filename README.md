@@ -172,3 +172,25 @@ Please read our [Contributing Guidelines](./CONTRIBUTING.md) before submitting a
 ### Release new version
 
 Update version in [pyproject.toml](https://github.com/sgl-project/sgl-kernel-xpu/blob/main/pyproject.toml) and [version.py](https://github.com/sgl-project/sgl-kernel-xpu/blob/main/python/sgl_kernel/version.py)
+# MegaMoE decode API
+
+`has_megamoe()` checks the global `USE_DEEPKLOX` / `set_deepklox_api` flag
+and the optional native implementation. `megamoe_supported(...)` additionally
+checks the actual XPU device and per-rank dimensions. Missing optional APIs or
+native kernels return unavailable; a broken installed dependency raises.
+`megamoe_workspace(device, hidden, shared_intermediate)` returns package-owned
+`MegaMoeWorkspace` scratch buffers for reuse across layers and graph captures.
+`megamoe_max_tokens()` reports the installed implementation's MXFP4 batch limit.
+`prepare_megamoe_weights(...)` converts packed scale surfaces and normalizes
+shared-down strides once after loading, keeping layout rules out of callers.
+`megamoe_decode(...)` dispatches through the registered
+`torch.ops.sgl_kernel.megamoe_decode` operator, with explicit output,
+workspace and logits mutation. The schema is always registered; execution and
+availability are disabled when the global flag is off. No wheel rebuild is
+needed for this Python dispatcher adapter. Tensor validation remains the native
+implementation's responsibility; failures are not converted into fallback.
+The former `megamoe_decode_mxfp4` name remains available as a Python alias
+and registered operator. Decode supports the upstream expert-parallel,
+sigmoid-router, quantized-router-input, and MXFP4 shared-expert arguments.
+The support probe forwards `router_scoring` to DeepKLOX, which owns device
+and dimension validation.

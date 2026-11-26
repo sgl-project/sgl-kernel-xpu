@@ -133,6 +133,8 @@ suites = {
         TestFile("deepklox/test_deepklox_mhc_numerics.py"),
         TestFile("deepklox/test_deepklox_hc_numerics.py"),
         TestFile("deepklox/test_moe_deepklox.py"),
+        TestFile("test_megamoe_api.py"),
+        TestFile("test_megamoe_native.py"),
     ],
     # Nightly suite: exercises the wheel installed in the intel/sgl-kernel-xpu-dev
     # nightly image. Populate with longer-running or full-shape tests that are

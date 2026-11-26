@@ -220,6 +220,16 @@ from sgl_kernel.mamba import (
     qwen4_short_conv_state,
     qwen4_verify_conv,
 )
+from sgl_kernel.megamoe import (
+    MegaMoeWorkspace,
+    has_megamoe,
+    megamoe_decode,
+    megamoe_decode_mxfp4,
+    megamoe_max_tokens,
+    megamoe_supported,
+    megamoe_workspace,
+    prepare_megamoe_weights,
+)
 from sgl_kernel.memory import weak_ref_tensor
 from sgl_kernel.mhc import (
     fused_hc_head,

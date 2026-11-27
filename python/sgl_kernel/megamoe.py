@@ -109,7 +109,17 @@ def _prepare_scales(
     experts, n, half_k = weight.shape
     groups = half_k * 2 // _MXFP4_GROUP_SIZE
     if scale.ndim == 1:
-        scale = scale.view(experts, groups, -1)[:, :, :n].transpose(1, 2)
+        # A packed surface [E, K/GROUP_SIZE, round_up(N, 64)]: the kernel reads
+        # its K-major [E, N, K/GROUP_SIZE] view in place; only a padded surface
+        # (N not a multiple of 64) is copied.
+        surface = scale.view(experts, groups, -1)
+        if surface.shape[2] < n:
+            raise ValueError(
+                "MXFP4 scales must be packed surfaces or [E, N, K/GROUP_SIZE] grids"
+            )
+        if surface.shape[2] != n:
+            surface = surface[:, :, :n].contiguous()
+        return surface.transpose(1, 2)
     if scale.shape != (experts, n, groups):
         raise ValueError("MXFP4 scales must be packed surfaces or [E, N, K/GROUP_SIZE] grids")
     return scale.contiguous()

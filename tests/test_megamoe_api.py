@@ -139,6 +139,9 @@ def test_prepare_scales_and_shared_layout(packed, layout):
     assert prepared["w13"] is weight and prepared["w2"] is weight
     torch.testing.assert_close(prepared["w13_scale"], logical)
     torch.testing.assert_close(prepared["w2_scale"], logical)
+    if packed:  # an unpadded surface is passed as its K-major view, no copy
+        assert prepared["w13_scale"].data_ptr() == scale.data_ptr()
+        assert prepared["w13_scale"].stride() == (128, 1, 64)
     torch.testing.assert_close(prepared["shared_down"], expected)
     if layout == "strided":
         assert prepared["shared_down"].is_contiguous()
@@ -157,6 +160,12 @@ def test_prepare_padded_scale_surface_and_unquantized_weights():
     torch.testing.assert_close(prepared["w13_scale"], logical)
     with pytest.raises(ValueError, match="MXFP4 scales"):
         megamoe.prepare_megamoe_weights(weight, logical[:, :1], weight, logical)
+    undersized_weight = torch.zeros(2, 128, 128, dtype=torch.uint8)
+    undersized_scale = torch.zeros(2 * 8 * 64, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="MXFP4 scales"):
+        megamoe.prepare_megamoe_weights(
+            undersized_weight, undersized_scale, undersized_weight, undersized_scale
+        )
     unquantized = weight.to(torch.bfloat16)
     prepared = megamoe.prepare_megamoe_weights(unquantized, None, unquantized, None)
     assert prepared["w13"] is unquantized

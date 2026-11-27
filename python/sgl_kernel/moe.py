@@ -611,6 +611,29 @@ def scatter_tokens_to_experts(input, src2dst_map, output):
     torch.ops.sgl_kernel.scatter_tokens_to_experts.default(input, src2dst_map, output)
 
 
+def shuffle_rows_with_scales(
+    q: torch.Tensor,
+    scale: torch.Tensor,
+    dst2src_map: torch.Tensor,
+    num_dst_rows: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Gather quantized rows and scales using the first ``num_dst_rows`` map entries.
+
+    The default is to use the whole map. Entries outside ``[0, q.size(0))``,
+    including -1, produce all-zero bytes in both outputs. Bounds checks stay
+    on-device, without a device-to-host synchronization.
+
+    Out-of-range entries matter for maps from ``prepare_moe_input``: under
+    expert parallelism it leaves the tail of its ``torch.empty``-allocated map
+    unwritten beyond the local-route count.
+    """
+    if num_dst_rows is None:
+        num_dst_rows = int(dst2src_map.numel())
+    return torch.ops.sgl_kernel.shuffle_rows_with_scales.default(
+        q, scale, dst2src_map, num_dst_rows
+    )
+
+
 def cutlass_fp4_group_mm(
     a_fp4,
     b_fp4,

@@ -1045,6 +1045,9 @@ void ep_moe_post_reorder(
 void scatter_tokens_to_experts(
     const torch::Tensor& input_tensor, const torch::Tensor& src2dst_map, torch::Tensor& output_tensor);
 
+std::tuple<torch::Tensor, torch::Tensor> shuffle_rows_with_scales(
+    const torch::Tensor& q, const torch::Tensor& scales, const torch::Tensor& dst2src_map, int64_t num_dst_rows);
+
 void apply_shuffle_mul_sum(
     const torch::Tensor& input,
     torch::Tensor& output,

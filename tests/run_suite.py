@@ -53,6 +53,7 @@ suites = {
         TestFile("test_per_token_group_quant_8bit_v2.py"),
         TestFile("test_activation.py"),
         TestFile("test_scatter_tokens_to_experts.py"),
+        TestFile("test_shuffle_rows_with_scales.py"),
         TestFile("test_sampling.py"),
         TestFile("test_hc_split_sinkhorn.py"),
         TestFile("test_hc_pre_fuse.py"),

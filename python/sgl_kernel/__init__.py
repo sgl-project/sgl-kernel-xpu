@@ -244,6 +244,7 @@ from sgl_kernel.moe import (
     remap_hidden_states,
     restore_gemm_column_permutation,
     scatter_tokens_to_experts,
+    shuffle_rows_with_scales,
     swiglu_gpt_oss_sigmoid_alpha,
     topk_sigmoid,
     topk_softmax,

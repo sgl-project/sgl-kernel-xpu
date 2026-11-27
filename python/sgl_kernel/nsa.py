@@ -327,3 +327,58 @@ def fp4_paged_mqa_logits(
         max_seq_len,
         clean_logits,
     )
+
+
+def fp4_paged_sparse_mqa_logits(
+    q_fp4: tuple[torch.Tensor, torch.Tensor],
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    sparse_block_ids: torch.Tensor,
+    sparse_block_size: int,
+) -> torch.Tensor:
+    """FP4 paged MQA logits of each row's sparse blocks only (DeepKloX, XE3P).
+
+    q_fp4: ``([rows, heads, 64] or [rows, 1, heads, 64]`` int8/uint8 payload,
+    the matching int32 packed UE8M0 scales); 32 heads, or 4.
+    kv_cache: uint8 ``[pages, page_size, 1, 68]``, page stride a multiple of
+    512 bytes. weights: ``[rows, heads]``, scored in bf16. seq_lens: ``[rows]``
+    KV length of each row; block_tables: ``[rows, pages]``.
+    sparse_block_ids: int32 ``[rows, n]`` context-relative block ids, n a
+    positive multiple of 4; each row lists its first
+    ``min(n, ceil(seq_len / sparse_block_size))`` entries as valid blocks.
+
+    Returns bf16 ``[rows, n * sparse_block_size]``: column
+    ``j * sparse_block_size + o`` scores token
+    ``sparse_block_ids[:, j] * sparse_block_size + o``. Columns of invalid
+    entries and of tokens >= seq_len in a row's last block are unspecified.
+    """
+    if not use_deepklox_api():
+        raise RuntimeError("fp4_paged_sparse_mqa_logits requires USE_DEEPKLOX=1")
+    deepklox = import_deepklox()
+    q_packed, q_scale = q_fp4
+    if q_packed.dtype == torch.int8:
+        q_packed = q_packed.view(torch.uint8)
+    if q_packed.ndim == 3:
+        q_packed = q_packed.unsqueeze(1)
+        q_scale = q_scale.unsqueeze(1)
+    seq_lens = seq_lens.to(dtype=torch.int32).contiguous()
+    metadata = deepklox.get_paged_sparse_mqa_logits_metadata(
+        seq_lens,
+        block_tables.to(dtype=torch.int32),
+        # Request ids only pair queries, which the kernel does not do yet.
+        torch.zeros_like(seq_lens),
+        kv_cache.shape[1],
+        sparse_block_ids,
+        q_packed.dtype,
+        sparse_block_size,
+    )
+    return deepklox.fp8_fp4_paged_sparse_mqa_logits(
+        (q_packed, q_scale),
+        kv_cache,
+        weights.to(dtype=torch.bfloat16),
+        metadata,
+        sparse_block_ids.shape[1],
+        sparse_block_size,
+    )

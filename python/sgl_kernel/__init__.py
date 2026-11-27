@@ -277,7 +277,12 @@ from sgl_kernel.moe import (
     topk_softmax,
     zero_unrouted_moe_rows,
 )
-from sgl_kernel.nsa import fp4_paged_mqa_logits, fp8_mqa_logits, fp8_paged_mqa_logits
+from sgl_kernel.nsa import (
+    fp4_paged_mqa_logits,
+    fp4_paged_sparse_mqa_logits,
+    fp8_mqa_logits,
+    fp8_paged_mqa_logits,
+)
 from sgl_kernel.qsa_mqa import qsa_mqa_decode, qsa_mqa_prefill
 from sgl_kernel.qsa_prepare import (
     qsa_index_k_compress_store,

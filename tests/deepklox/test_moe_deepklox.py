@@ -730,6 +730,88 @@ def test_fused_experts_mxfp4_drops_negative_ids(monkeypatch, num_tokens, topk, E
         assert _cosine(out.cpu(), ref) > 0.98
 
 
+@requires_deepklox
+@pytest.mark.parametrize("swiglu_limit", [None, 7.0])
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("act,gather", [(True, False), (False, True), (True, True)])
+# 2048 tokens x topk 4 = 8192 routes >= _DEEPKLOX_TRIM_MIN_ROWS: under EP the
+# gather runs on the routed rows only.
+@pytest.mark.parametrize("num_tokens", [300, 2048])
+def test_fused_experts_mxfp4_fused_quant(
+    monkeypatch, swiglu_limit, ep, act, gather, num_tokens
+):
+    """SGL_KERNEL_DEEPKLOX_MOE_FUSED_GATHER_QUANT / _FUSED_ACT_QUANT: the first /
+    second GEMM's A operands come from one gather (or SwiGLU) + MXFP4 +
+    scale-surface launch. The gather is bit-exact; the SwiGLU differs from the
+    unfused path only in the sigmoid, within the MXFP4 noise."""
+    from sgl_kernel import deepklox_moe_act_quant
+
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    torch.manual_seed(0)
+    topk, E, intermediate = 4, 8, 256
+    x = torch.randn(num_tokens, H, dtype=torch.bfloat16).xpu() * 0.5
+    w1_q, w1_s, _ = _mxfp4_quant(torch.randn(E, 2 * intermediate, H) * 0.05)
+    w2_q, w2_s, _ = _mxfp4_quant(torch.randn(E, H, intermediate) * 0.05)
+    topk_w, topk_ids = torch.topk(torch.softmax(torch.randn(num_tokens, E), -1), topk)
+    if ep:  # other ranks' experts are -1
+        topk_ids = torch.where(topk_ids < E // 2, topk_ids, -1)
+
+    def run(fused):
+        monkeypatch.setattr(deepklox_moe_act_quant, "_fused_act_quant", fused and act)
+        monkeypatch.setattr(
+            deepklox_moe_act_quant, "_fused_gather_quant", fused and gather
+        )
+        return moe_mod.fused_experts(
+            x,
+            *_prepacked(w1_q, w2_q),
+            topk_w.xpu(),
+            topk_ids.int().xpu(),
+            use_mxfp4_w4a16=True,
+            w1_scale=moe_mod.prepack_moe_weight_scales_xe3(w1_s.xpu()),
+            w2_scale=moe_mod.prepack_moe_weight_scales_xe3(w2_s.xpu()),
+            swiglu_limit=swiglu_limit,
+        )
+
+    unfused, fused = run(False), run(True)
+    if not act:
+        assert torch.equal(fused, unfused)
+    assert _cosine(fused.cpu(), unfused.cpu().float()) > 0.999
+
+
+@requires_deepklox
+@pytest.mark.parametrize("ep", [False, True])
+def test_fused_experts_mxfp4_triton_combine(monkeypatch, ep):
+    """SGL_KERNEL_MOE_TRITON_COMBINE: the weighted combine after the second GEMM
+    runs as one Triton launch; it matches apply_shuffle_mul_sum, EP drops included."""
+    from sgl_kernel import moe_combine_triton
+
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    torch.manual_seed(0)
+    num_tokens, topk, E, intermediate = 300, 4, 8, 256
+    x = torch.randn(num_tokens, H, dtype=torch.bfloat16).xpu() * 0.5
+    w1_q, w1_s, _ = _mxfp4_quant(torch.randn(E, 2 * intermediate, H) * 0.05)
+    w2_q, w2_s, _ = _mxfp4_quant(torch.randn(E, H, intermediate) * 0.05)
+    topk_w, topk_ids = torch.topk(torch.softmax(torch.randn(num_tokens, E), -1), topk)
+    if ep:  # other ranks' experts are -1
+        topk_ids = torch.where(topk_ids < E // 2, topk_ids, -1)
+
+    def run(triton_combine):
+        monkeypatch.setattr(moe_combine_triton, "_triton_combine", triton_combine)
+        return moe_mod.fused_experts(
+            x,
+            *_prepacked(w1_q, w2_q),
+            topk_w.xpu(),
+            topk_ids.int().xpu(),
+            use_mxfp4_w4a16=True,
+            w1_scale=moe_mod.prepack_moe_weight_scales_xe3(w1_s.xpu()),
+            w2_scale=moe_mod.prepack_moe_weight_scales_xe3(w2_s.xpu()),
+            routed_scaling_factor=1.5,
+        )
+
+    sycl, triton_out = run(False), run(True)
+    torch.testing.assert_close(triton_out.float(), sycl.float(), rtol=2**-7, atol=1e-6)
+
+
 # ---------------------------------------------------------------------------
 # The kinds this file's first end-to-end tests do not cover, the cutlass
 # wrappers called directly, and the activations between the GEMMs on both of

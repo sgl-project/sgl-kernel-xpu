@@ -1,3 +1,5 @@
+import functools
+import logging
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, NamedTuple, Optional, Tuple
@@ -5,9 +7,18 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple
 import torch
 
 from .deepklox_flag import use_deepklox_api
+from .deepklox_moe_act_quant import (
+    gather_mxfp4_quant_deepklox,
+    swiglu_mxfp4_quant_deepklox,
+    use_fused_act_quant,
+    use_fused_gather_quant,
+)
 from .deepklox_utils import import_deepklox
 from .gemm import sgl_per_token_group_quant_8bit, sgl_per_token_group_quant_fp4
+from .moe_combine_triton import moe_combine, use_triton_combine
 from .utils import is_xe2_arch, is_xe3_arch
+
+logger = logging.getLogger(__name__)
 
 _MOE_SCORING_FUNC_MAP = {
     "sigmoid": 0,
@@ -54,6 +65,9 @@ _DEEPKLOX_BLOCK_SCALED = ("mxfp8", "fp8_block", "mxfp4")
 # MXFP8 and per-tensor scales are equally long when (K/32) * round_up(N, 64)
 # == 128; no block_shape then means per-tensor, and MXFP8 must pass [1, 32].
 _DEEPKLOX_FP8_KINDS_UNHINTED = ("fp8_block", "fp8_tensor", "mxfp8")
+# Arbitrary floor on token-expert rows for reading the routed row count back
+# to the host; smaller (decode-sized) calls run every row instead of syncing.
+_DEEPKLOX_TRIM_MIN_ROWS = 4096
 
 
 def _round_up(value: int, alignment: int) -> int:
@@ -325,12 +339,37 @@ def get_moe_weight_plan(
         ) from exc
 
     aligned = _validate_moe_weight_inputs(quantization, weights, scales)
+    deepklox = use_deepklox_api() and is_xe3_arch()
+    if deepklox and not (aligned and not has_bias):
+        _warn_native_moe_fallback(
+            quantization.value,
+            tuple(tuple(w.shape) for w in weights),
+            _moe_weight_scale_spec(quantization, weights[0])[2],
+            "a bias" if has_bias else "N or K off deepklox's alignment",
+        )
     layout = (
         MoeWeightLayout.PREPACKED
-        if use_deepklox_api() and is_xe3_arch() and not has_bias and aligned
+        if deepklox and not has_bias and aligned
         else MoeWeightLayout.STANDARD
     )
     return MoeWeightPlan(quantization, layout, layout)
+
+
+@functools.lru_cache(maxsize=None)
+def _warn_native_moe_fallback(
+    quantization: str, shapes: tuple, k_alignment: int, reason: str
+) -> None:
+    # Once per shape: every MoE layer of a model plans the same shapes.
+    logger.warning(
+        "USE_DEEPKLOX is set but the %s MoE weights %s run on sgl-kernel-xpu's "
+        "native kernels: %s (deepklox needs N %% %d == 0 and K %% %d == 0, K "
+        "counted in elements)",
+        quantization,
+        shapes,
+        reason,
+        _DEEPKLOX_DIM_ALIGN,
+        k_alignment,
+    )
 
 
 def prepare_moe_weights(
@@ -485,19 +524,40 @@ def _deepklox_grouped_gemm(
     if quant == "bf16":
         import_deepklox().moe_gemm(a.contiguous(), w, m_counts=m_counts, out=out)
         return
-    if quant == "mxfp4":
-        w = w.view(torch.uint8)
-    if quant != "fp8_block":
-        w_scale = w_scale.view(torch.float8_e8m0fnu)
     if isinstance(a, tuple):
         a_q, a_scale = a
         a_scale = a_scale.view(torch.float8_e8m0fnu)
     else:
         a_q, a_scale = _deepklox_quantize_a(a.contiguous(), quant)
+    _deepklox_quantized_gemm(
+        out,
+        a_q,
+        _deepklox_pack_a_scales(a_scale, m_counts),
+        w,
+        w_scale,
+        m_counts,
+        quant,
+    )
+
+
+def _deepklox_quantized_gemm(
+    out: torch.Tensor,
+    a_q: torch.Tensor,
+    a_surface: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    m_counts: torch.Tensor,
+    quant: str,
+) -> None:
+    """deepklox.moe_gemm on quantized A with its scales already in the surface."""
+    if quant == "mxfp4":
+        w = w.view(torch.uint8)
+    if quant != "fp8_block":
+        w_scale = w_scale.view(torch.float8_e8m0fnu)
     import_deepklox().moe_gemm(
         a_q,
         w,
-        a_scale=_deepklox_pack_a_scales(a_scale, m_counts),
+        a_scale=a_surface,
         b_scale=w_scale,
         m_counts=m_counts,
         out=out,
@@ -556,8 +616,22 @@ def _moe_unfused_activation(
     return out
 
 
+def _routed_rows(m_counts: torch.Tensor, num_rows: int) -> int:
+    """How many leading rows of the expert-grouped activations hold routes.
+
+    prepare_moe_input drops the -1 ids expert parallelism gives other ranks'
+    experts and packs the rest from row 0, so the rows past sum(m_counts) are
+    never read by moe_gemm or the combine. Reading the sum back syncs with the
+    host, so small calls and graph capture keep every row."""
+    if num_rows < _DEEPKLOX_TRIM_MIN_ROWS or (
+        m_counts.device.type == "xpu" and torch.xpu.is_current_stream_capturing()
+    ):
+        return num_rows
+    return int(m_counts.sum())
+
+
 def _deepklox_fused_moe(
-    rep_a: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
+    rep_a: Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]],
     w1: torch.Tensor,
     w2: torch.Tensor,
     w1_scale: Optional[torch.Tensor],
@@ -573,18 +647,50 @@ def _deepklox_fused_moe(
     swiglu_limit: Optional[float],
     routed_scaling_factor: Optional[float],
     cache3: Optional[torch.Tensor] = None,
+    gemm1_a: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
-    """Both MoE GEMMs on deepklox from expert-grouped activations (bf16 or
-    prequantized MXFP4 with scales), then the weighted combine into out."""
-    rows = (rep_a[0] if isinstance(rep_a, tuple) else rep_a).shape[0]
+    """Both MoE GEMMs on deepklox from expert-grouped activations (bf16, or
+    prequantized MXFP4 with its scales), then the weighted combine into out.
+    gemm1_a, given instead of rep_a, is the first GEMM's quantized A and its
+    scale surface (gather_mxfp4_quant_deepklox)."""
+    assert (rep_a is None) != (gemm1_a is None)
+    if gemm1_a is not None:
+        rows = gemm1_a[0].shape[0]
+    else:
+        rows = (rep_a[0] if isinstance(rep_a, tuple) else rep_a).shape[0]
+    if rows == 0:
+        # Every route went to another rank's experts.
+        return out.zero_()
+    if cache3 is not None:
+        cache3 = cache3[:rows]
     cache1 = torch.empty((rows, w1.shape[1]), device=out.device, dtype=out.dtype)
-    _deepklox_grouped_gemm(cache1, rep_a, w1, w1_scale, m_counts, quant)
-    cache2 = _moe_unfused_activation(
-        cache1, activation, gemm1_alpha, gemm1_limit, swiglu_limit
-    )
+    if gemm1_a is not None:
+        _deepklox_quantized_gemm(cache1, *gemm1_a, w1, w1_scale, m_counts, quant)
+    else:
+        _deepklox_grouped_gemm(cache1, rep_a, w1, w1_scale, m_counts, quant)
     if cache3 is None:
         cache3 = torch.empty((rows, w2.shape[1]), device=out.device, dtype=out.dtype)
-    _deepklox_grouped_gemm(cache3, cache2, w2, w2_scale, m_counts, quant)
+    if (
+        quant == "mxfp4"
+        and activation == "silu"
+        and gemm1_alpha is None
+        and cache1.device.type == "xpu"
+        and use_fused_act_quant()
+    ):
+        # One launch for the activation, its MXFP4 quantization and the A-scale
+        # surface, instead of activation + quantize + pack_a_scales.
+        a_q, a_surface = swiglu_mxfp4_quant_deepklox(
+            cache1, m_counts.to(torch.int32), swiglu_limit
+        )
+        _deepklox_quantized_gemm(cache3, a_q, a_surface, w2, w2_scale, m_counts, quant)
+    else:
+        cache2 = _moe_unfused_activation(
+            cache1, activation, gemm1_alpha, gemm1_limit, swiglu_limit
+        )
+        _deepklox_grouped_gemm(cache3, cache2, w2, w2_scale, m_counts, quant)
+    if out.device.type == "xpu" and use_triton_combine():
+        moe_combine(cache3, out, c_map, topk_weights, routed_scaling_factor)
+        return out
     torch.ops.sgl_kernel.apply_shuffle_mul_sum.default(
         cache3,
         out,
@@ -2664,11 +2770,25 @@ def cutlass_fused_experts_mxfp4(
         # prepare_moe_input assumes a gated GEMM1 (N = 2n); relu2's w1 is n wide.
         problem_sizes1[:, 1] = n
 
-    rep_a: torch.Tensor | Tuple[torch.Tensor, torch.Tensor]
-    if deepklox_quant == "mxfp4":
+    rep_a: Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]] = None
+    gemm1_a = None
+    if (
+        deepklox_quant is not None
+        and device.type == "xpu"
+        and a.stride(1) == 1
+        and use_fused_gather_quant()
+    ):
+        # One launch gathers the routed rows, quantizes them and writes the
+        # A-scale surface, instead of scatter + quantize + pack_a_scales.
+        # Under EP only the leading routed rows are gathered; the rest would
+        # be other ranks' routes that no GEMM or combine reads.
+        routed = _routed_rows(expert_offsets, a_map.numel())
+        gemm1_a = gather_mxfp4_quant_deepklox(a, a_map[:routed], expert_offsets)
+    elif deepklox_quant == "mxfp4":
         a_q, a_scale = sgl_per_token_group_quant_fp4(a, group_size=_MXFP8_MXFP4_GROUP)
         rep_a = shuffle_rows_with_scales(a_q, a_scale, a_map, m * topk)
     else:
+        # XPU scatter doesn't support uint8/fp4; scatter bf16 then quantize.
         rep_a = torch.empty((m * topk, k), dtype=a.dtype, device=device)
         scatter_tokens_to_experts(a, c_map, rep_a)
 
@@ -2691,6 +2811,7 @@ def cutlass_fused_experts_mxfp4(
             gemm1_limit,
             swiglu_limit,
             routed_scaling_factor,
+            gemm1_a=gemm1_a,
         )
 
     # Flat-2D kernel needs cumulative start offsets.

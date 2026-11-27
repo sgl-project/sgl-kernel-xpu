@@ -1364,5 +1364,53 @@ def test_topk_transform_ragged_length_ragged(
     )
 
 
+def _distinct_scores(rows, width, generator):
+    # Distinct values, so both selections are the same set with no tie to break.
+    return torch.stack(
+        [torch.randperm(width, generator=generator).float() for _ in range(rows)]
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,width", [(600, 2048), (4096, 8192), (64, 16384), (8, 32768)]
+)
+@pytest.mark.parametrize("ragged", [False, True])
+def test_dsa_topk_transform_matches_radix(monkeypatch, rows, width, ragged):
+    """SGL_KERNEL_DSA_TOPK_TRANSFORM: topk_transform / topk_transform_ragged through
+    fast_topk's DSA kernels pick the same set as the radix kernels, write the same
+    pool slots or offset positions, and pad short rows with -1 the same way."""
+    import sgl_kernel.top_k as top_k_mod
+
+    g = torch.Generator().manual_seed(0)
+    topk, page_size = 512, 64
+    scores = _distinct_scores(rows, width, g).xpu()
+    lengths = torch.randint(0, width + 1, (rows,), generator=g, dtype=torch.int32)
+    lengths[:3] = torch.tensor([0, topk, topk + 1], dtype=torch.int32)
+    lengths = lengths.xpu()
+
+    def run(dsa):
+        monkeypatch.setattr(top_k_mod, "_dsa_topk_transform", dsa)
+        if ragged:
+            out = torch.full((rows, topk), -2, dtype=torch.int32, device="xpu")
+            offsets = torch.arange(rows, dtype=torch.int32, device="xpu") * 7
+            top_k_mod.topk_transform_ragged(scores, lengths, out, offsets)
+            return (out,)
+        pages = width // page_size
+        table = torch.stack(
+            [torch.randperm(4 * pages, generator=g)[:pages] for _ in range(rows)]
+        ).to("xpu", torch.int32)
+        out_pages = torch.full((rows, topk), -2, dtype=torch.int32, device="xpu")
+        out_raw = torch.full_like(out_pages, -2)
+        top_k_mod.topk_transform(scores, lengths, table, out_pages, page_size, out_raw)
+        return out_pages, out_raw
+
+    g_state = g.get_state()
+    want = run(False)
+    g.set_state(g_state)
+    got = run(True)
+    for w, o in zip(want, got):
+        assert torch.equal(torch.sort(o, -1).values, torch.sort(w, -1).values)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

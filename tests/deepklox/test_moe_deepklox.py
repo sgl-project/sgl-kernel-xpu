@@ -664,7 +664,7 @@ def test_fused_experts_mxfp8(monkeypatch):
 
 @requires_deepklox
 @pytest.mark.parametrize("intermediate", [256, 320])
-@pytest.mark.parametrize("num_tokens,topk,E", [(1, 1, 4), (37, 2, 8)])
+@pytest.mark.parametrize("num_tokens,topk,E", [(1, 1, 4), (37, 2, 8), (37, 8, 32)])
 def test_fused_experts_mxfp4(monkeypatch, num_tokens, topk, E, intermediate):
     from mxfp4_utils import dequantize_mxfp4_2d, quantize_mxfp4_2d
 
@@ -698,6 +698,36 @@ def test_fused_experts_mxfp4(monkeypatch, num_tokens, topk, E, intermediate):
     )
     ref = _reference_moe(x, w1_dq, w2_dq, topk_ids, topk_w, _mxfp4_qdq)
     assert _cosine(out.cpu(), ref) > 0.98
+
+
+@requires_deepklox
+@pytest.mark.parametrize(
+    "num_tokens,topk,E", [(1, 4, 8), (37, 4, 8), (300, 4, 8), (37, 8, 32)]
+)
+def test_fused_experts_mxfp4_drops_negative_ids(monkeypatch, num_tokens, topk, E):
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    torch.manual_seed(0)
+    H, I = 512, 256
+    x = torch.randn(num_tokens, H, dtype=torch.bfloat16) * 0.5
+    w1_q, w1_s, w1_dq = _mxfp4_quant(torch.randn(E, 2 * I, H) * 0.05)
+    w2_q, w2_s, w2_dq = _mxfp4_quant(torch.randn(E, H, I) * 0.05)
+    topk_w, topk_ids = torch.topk(torch.softmax(torch.randn(num_tokens, E), -1), topk)
+    local = topk_ids < E // 2
+    local[0] = False
+
+    out = moe_mod.fused_experts(
+        x.xpu(),
+        *_prepacked(w1_q, w2_q),
+        topk_w.xpu(),
+        torch.where(local, topk_ids, -1).int().xpu(),
+        use_mxfp4_w4a16=True,
+        w1_scale=moe_mod.prepack_moe_weight_scales_xe3(w1_s.xpu()),
+        w2_scale=moe_mod.prepack_moe_weight_scales_xe3(w2_s.xpu()),
+    )
+    ref = _reference_moe(x, w1_dq, w2_dq, topk_ids, topk_w * local, _mxfp4_qdq)
+    assert torch.count_nonzero(out[0]) == 0
+    if num_tokens > 1:
+        assert _cosine(out.cpu(), ref) > 0.98
 
 
 # ---------------------------------------------------------------------------
@@ -951,16 +981,18 @@ def _as_bytes(t: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize(
     "counts",
     [
+        [0] * 8,
         [1] * 8,
         [32] * 8,
         [64] + [1] * 7,
+        [63, 64, 65, 0, 1, 0, 0, 0],
         [9, 11, 7, 9, 12, 10, 10, 6],
         [40, 0, 3, 0, 70, 0, 0, 0],
         [16] * 64,
         [0] * 120 + [100] * 8,
     ],
 )
-@pytest.mark.parametrize("kind", ["fp8_block", "mxfp8", "fp8_tensor"])
+@pytest.mark.parametrize("kind", ["fp8_block", "mxfp8", "mxfp4", "fp8_tensor"])
 def test_pack_kernel_matches_reference(kind, counts):
     # The XPU packer kernel against the CPU packer, which the tests above pin
     # to deepklox's own; torch-op packing gave wrong surfaces this large on CRI.

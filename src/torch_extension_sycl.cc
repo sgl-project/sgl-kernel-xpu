@@ -457,6 +457,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("prepare_moe_input_small", torch::kXPU, &prepare_moe_input_small);
   m.def("scatter_tokens_to_experts(Tensor input, Tensor src2dst_map, Tensor! output) -> ()");
   m.impl("scatter_tokens_to_experts", torch::kXPU, &scatter_tokens_to_experts);
+  m.def("shuffle_rows_with_scales(Tensor q, Tensor scales, Tensor dst2src_map, int num_dst_rows) -> (Tensor, Tensor)");
+  m.impl("shuffle_rows_with_scales", torch::kXPU, &shuffle_rows_with_scales);
   m.def(
       "remap_hidden_states(Tensor hidden_states, Tensor? hidden_states_scales, "
       "Tensor! remapped_hidden_states, Tensor(a!)? remapped_hidden_states_scales, "

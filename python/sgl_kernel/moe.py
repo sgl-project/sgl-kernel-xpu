@@ -474,7 +474,7 @@ def _deepklox_quantize_a(a: torch.Tensor, quant: str):
 
 def _deepklox_grouped_gemm(
     out: torch.Tensor,
-    a: torch.Tensor,
+    a: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
     w: torch.Tensor,
     w_scale: Optional[torch.Tensor],
     m_counts: torch.Tensor,
@@ -482,15 +482,18 @@ def _deepklox_grouped_gemm(
 ) -> None:
     """out[rows of expert e] = quant(a)[rows of e] @ w[e].T via deepklox.moe_gemm.
     w and w_scale are prepacked."""
-    a = a.contiguous()
     if quant == "bf16":
-        import_deepklox().moe_gemm(a, w, m_counts=m_counts, out=out)
+        import_deepklox().moe_gemm(a.contiguous(), w, m_counts=m_counts, out=out)
         return
     if quant == "mxfp4":
         w = w.view(torch.uint8)
     if quant != "fp8_block":
         w_scale = w_scale.view(torch.float8_e8m0fnu)
-    a_q, a_scale = _deepklox_quantize_a(a, quant)
+    if isinstance(a, tuple):
+        a_q, a_scale = a
+        a_scale = a_scale.view(torch.float8_e8m0fnu)
+    else:
+        a_q, a_scale = _deepklox_quantize_a(a.contiguous(), quant)
     import_deepklox().moe_gemm(
         a_q,
         w,
@@ -554,7 +557,7 @@ def _moe_unfused_activation(
 
 
 def _deepklox_fused_moe(
-    rep_a: torch.Tensor,
+    rep_a: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
     w1: torch.Tensor,
     w2: torch.Tensor,
     w1_scale: Optional[torch.Tensor],
@@ -571,18 +574,16 @@ def _deepklox_fused_moe(
     routed_scaling_factor: Optional[float],
     cache3: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Both MoE GEMMs on deepklox from expert-grouped bf16 activations
-    (scatter_tokens_to_experts output), then the weighted combine into out."""
-    rows = rep_a.shape[0]
-    cache1 = torch.empty((rows, w1.shape[1]), device=rep_a.device, dtype=rep_a.dtype)
+    """Both MoE GEMMs on deepklox from expert-grouped activations (bf16 or
+    prequantized MXFP4 with scales), then the weighted combine into out."""
+    rows = (rep_a[0] if isinstance(rep_a, tuple) else rep_a).shape[0]
+    cache1 = torch.empty((rows, w1.shape[1]), device=out.device, dtype=out.dtype)
     _deepklox_grouped_gemm(cache1, rep_a, w1, w1_scale, m_counts, quant)
     cache2 = _moe_unfused_activation(
         cache1, activation, gemm1_alpha, gemm1_limit, swiglu_limit
     )
     if cache3 is None:
-        cache3 = torch.empty(
-            (rows, w2.shape[1]), device=rep_a.device, dtype=rep_a.dtype
-        )
+        cache3 = torch.empty((rows, w2.shape[1]), device=out.device, dtype=out.dtype)
     _deepklox_grouped_gemm(cache3, cache2, w2, w2_scale, m_counts, quant)
     torch.ops.sgl_kernel.apply_shuffle_mul_sum.default(
         cache3,
@@ -1128,6 +1129,30 @@ def zero_unrouted_moe_rows(row_map, output):
 
 def scatter_tokens_to_experts(input, src2dst_map, output):
     torch.ops.sgl_kernel.scatter_tokens_to_experts.default(input, src2dst_map, output)
+
+
+def shuffle_rows_with_scales(
+    q: torch.Tensor,
+    scale: torch.Tensor,
+    dst2src_map: torch.Tensor,
+    num_dst_rows: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Gather quantized rows and scales using the first ``num_dst_rows`` map entries.
+
+    The default is to use the whole map. Entries outside ``[0, q.size(0))``,
+    including -1, produce all-zero bytes in both outputs. Bounds checks stay
+    on-device, without a device-to-host synchronization.
+
+    ``cutlass_fused_experts_mxfp4`` relies on accepting out-of-range entries:
+    under expert parallelism, ``prepare_moe_input`` leaves the tail of its
+    ``torch.empty``-allocated map unwritten beyond the local-route count.
+    Only the local-route prefix is consumed by the grouped GEMMs.
+    """
+    if num_dst_rows is None:
+        num_dst_rows = int(dst2src_map.numel())
+    return torch.ops.sgl_kernel.shuffle_rows_with_scales.default(
+        q, scale, dst2src_map, num_dst_rows
+    )
 
 
 def cutlass_fp4_group_mm(
@@ -2639,9 +2664,13 @@ def cutlass_fused_experts_mxfp4(
         # prepare_moe_input assumes a gated GEMM1 (N = 2n); relu2's w1 is n wide.
         problem_sizes1[:, 1] = n
 
-    # XPU scatter doesn't support uint8/fp4; scatter bf16 then quantize.
-    rep_a = torch.empty((m * topk, k), dtype=a.dtype, device=device)
-    scatter_tokens_to_experts(a, c_map, rep_a)
+    rep_a: torch.Tensor | Tuple[torch.Tensor, torch.Tensor]
+    if deepklox_quant == "mxfp4":
+        a_q, a_scale = sgl_per_token_group_quant_fp4(a, group_size=_MXFP8_MXFP4_GROUP)
+        rep_a = shuffle_rows_with_scales(a_q, a_scale, a_map, m * topk)
+    else:
+        rep_a = torch.empty((m * topk, k), dtype=a.dtype, device=device)
+        scatter_tokens_to_experts(a, c_map, rep_a)
 
     if output is None:
         output = torch.empty((m, k), dtype=out_dtype, device=device)

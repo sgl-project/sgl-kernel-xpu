@@ -730,6 +730,70 @@ def test_fused_experts_mxfp4_drops_negative_ids(monkeypatch, num_tokens, topk, E
         assert _cosine(out.cpu(), ref) > 0.98
 
 
+@pytest.mark.parametrize("num_rows,expected", [(64, 64), (8192, 3000)])
+def test_routed_rows_trims_large_calls_only(num_rows, expected):
+    m_counts = torch.tensor([1000, 0, 2000], dtype=torch.int32)
+    assert moe_mod._routed_rows(m_counts, num_rows) == expected
+
+
+def test_deepklox_fused_moe_with_no_local_route_zeroes_output(monkeypatch):
+    def no_gemm(*args, **kwargs):
+        raise AssertionError("no row is routed here")
+
+    monkeypatch.setattr(moe_mod, "_deepklox_grouped_gemm", no_gemm)
+    rows = 2 * moe_mod._DEEPKLOX_TRIM_MIN_ROWS
+    out = torch.ones(rows // 4, 64, dtype=torch.bfloat16)
+    moe_mod._deepklox_fused_moe(
+        torch.empty(rows, 64, dtype=torch.bfloat16),
+        None,
+        None,
+        None,
+        None,
+        "mxfp4",
+        torch.zeros(4, dtype=torch.int32),
+        torch.full((rows,), -1, dtype=torch.int32),
+        torch.ones(rows // 4, 4),
+        out,
+        "silu",
+        None,
+        None,
+        None,
+        None,
+    )
+    assert torch.count_nonzero(out) == 0
+
+
+@requires_deepklox
+def test_fused_experts_mxfp4_ep_trims_unrouted_rows(monkeypatch):
+    # Expert parallelism: half the experts live on other ranks (-1 ids). The
+    # trimmed call must match running every row bit for bit.
+    monkeypatch.setattr(moe_mod, "use_deepklox_api", lambda: True)
+    torch.manual_seed(0)
+    num_tokens, topk, E, intermediate = 2048, 4, 8, 256
+    x = torch.randn(num_tokens, H, dtype=torch.bfloat16).xpu() * 0.5
+    w1_q, w1_s, _ = _mxfp4_quant(torch.randn(E, 2 * intermediate, H) * 0.05)
+    w2_q, w2_s, _ = _mxfp4_quant(torch.randn(E, H, intermediate) * 0.05)
+    topk_w, topk_ids = torch.topk(torch.softmax(torch.randn(num_tokens, E), -1), topk)
+    local_ids = torch.where(topk_ids < E // 2, topk_ids, -1).int()
+    assert num_tokens * topk >= moe_mod._DEEPKLOX_TRIM_MIN_ROWS
+
+    def run():
+        return moe_mod.fused_experts(
+            x,
+            *_prepacked(w1_q, w2_q),
+            topk_w.xpu(),
+            local_ids.xpu(),
+            use_mxfp4_w4a16=True,
+            w1_scale=moe_mod.prepack_moe_weight_scales_xe3(w1_s.xpu()),
+            w2_scale=moe_mod.prepack_moe_weight_scales_xe3(w2_s.xpu()),
+        )
+
+    trimmed = run()
+    monkeypatch.setattr(moe_mod, "_DEEPKLOX_TRIM_MIN_ROWS", 1 << 62)
+    full = run()
+    assert torch.equal(trimmed, full)
+
+
 @requires_deepklox
 @pytest.mark.parametrize("swiglu_limit", [None, 7.0])
 @pytest.mark.parametrize("ep", [False, True])

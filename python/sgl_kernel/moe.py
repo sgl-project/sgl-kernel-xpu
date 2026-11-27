@@ -44,7 +44,8 @@ _MOE_BIASED_TOPK_SCORING_MAP = {
 # prepack_moe_weights_xe3 and prepack_moe_weight_scales_xe3; the entry points
 # never pack them. The A scales depend on each call's per-expert token
 # counts, so they are packed per call on the device, without reading the
-# counts back to the host.
+# counts back to the host. The one host read is _routed_rows, for large eager
+# calls only.
 # ---------------------------------------------------------------------------
 
 _FP8_E4M3_MAX = 448.0
@@ -652,12 +653,18 @@ def _deepklox_fused_moe(
     """Both MoE GEMMs on deepklox from expert-grouped activations (bf16, or
     prequantized MXFP4 with its scales), then the weighted combine into out.
     gemm1_a, given instead of rep_a, is the first GEMM's quantized A and its
-    scale surface (gather_mxfp4_quant_deepklox)."""
+    scale surface (gather_mxfp4_quant_deepklox), already cut to the routed rows."""
     assert (rep_a is None) != (gemm1_a is None)
     if gemm1_a is not None:
         rows = gemm1_a[0].shape[0]
     else:
-        rows = (rep_a[0] if isinstance(rep_a, tuple) else rep_a).shape[0]
+        rows = _routed_rows(
+            m_counts, (rep_a[0] if isinstance(rep_a, tuple) else rep_a).shape[0]
+        )
+        if isinstance(rep_a, tuple):
+            rep_a = tuple(t[:rows] for t in rep_a)
+        else:
+            rep_a = rep_a[:rows]
     if rows == 0:
         # Every route went to another rank's experts.
         return out.zero_()

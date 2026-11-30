@@ -227,9 +227,7 @@ def test_long_prefill_matches_sequential_without_mutating_inputs(
     # expected -> sequential kernel (token_indx forces it); inputs -> chunk
     # kernel (no remap, single long sequence). Both are bf16, so this is a
     # chunk-vs-sequential comparison. Tolerances are kept well above the
-    # observed per-element error (~1e-3) -- an earlier (rtol=3e-2, atol=5e-2)
-    # pair was ~50x that and would let a common-mode scale/offset error of a
-    # few percent pass undetected -- while still comfortably below it.
+    # observed per-element error (~1e-3).
     # In addition, the (chunk-path) result is validated against the
     # INDEPENDENT fp32 reference on both output and final state: a
     # chunk-vs-sequential comparison alone can share a common-mode error

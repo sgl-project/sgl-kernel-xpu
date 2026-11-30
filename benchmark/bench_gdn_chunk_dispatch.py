@@ -16,10 +16,12 @@ own SSM-state row):
     chunking overhead, which stays competitive (or faster) for short prompts.
 
 The selection threshold is the C++ constant ``gdn::kChunkMinTokens``
-(see ``src/sycl/gdn_attn/gdn_attn_utils.h``). Because the crossover between the
-two kernels is geometry- and device-dependent (head counts, head dims, batch),
-this sweep exists to RE-MEASURE it whenever that constant or the target
-hardware/geometry changes, rather than to hardcode the conclusion.
+(see ``src/sycl/gdn_attn/gdn_attn_utils.h``). The switch of ``natural`` to
+chunk execution at that threshold reflects the configured dispatch rule, not
+necessarily the performance crossover: below the threshold both measurements
+run the sequential kernel, so this sweep VALIDATES the current threshold on
+the target device/geometry. Locating a lower crossover would require forcing
+chunk execution below the threshold, which this benchmark does not do.
 
 What it measures
 ----------------
@@ -35,9 +37,10 @@ batches, including the "two 4096 prefill" shape from prior reviews):
     ``token_indx is None``, so a remap always routes to the sequential kernel
     while producing the identical output layout).
 
-For single sequences, the kink where ``natural`` switches from tracking
-``sequential`` to dropping below it is the measured crossover -- tune
-``kChunkMinTokens`` to sit at/just above it for the target geometry.
+For single sequences, the switchover of ``natural`` to chunk execution happens
+exactly at ``kChunkMinTokens`` -- use this sweep to confirm that dispatch
+boundary and to check chunk/sequential relative performance at and above it
+for the target geometry.
 For multi-sequence batches, the interesting axis is inverted: the per-sequence
 token count is what the sequential kernel pays for, so a batch of many modest
 sequences is where the parallel chunk path should win even when each sequence
@@ -63,7 +66,8 @@ DEVICE = "xpu"
 # MUST be kept in sync with gdn::kChunkMinTokens in
 # src/sycl/gdn_attn/gdn_attn_utils.h. Used only to LABEL which kernel the op's
 # natural dispatch is expected to pick for a given T (and to annotate the
-# crossover) -- it does not control the op itself, which owns the threshold.
+# dispatch boundary) -- it does not control the op itself, which owns the
+# threshold.
 K_CHUNK_MIN_TOKENS = 512
 
 HEAD_K_DIM = 128
@@ -285,8 +289,11 @@ def main():
         f"multi-seq shapes={['+'.join(map(str, s)) for s in multi_shapes]}"
     )
     print("  natural/seq < 1.0 => natural (chunk) is faster than sequential.")
-    print("  Re-tune gdn::kChunkMinTokens to the T where natural first beats")
-    print("  the forced sequential kernel for the target geometry/device.")
+    print("  The switch of natural to chunk at kChunkMinTokens reflects the")
+    print("  configured dispatch threshold, not necessarily the performance")
+    print("  crossover: below it both measurements run the sequential kernel.")
+    print("  Use this sweep to validate the current threshold; locating a")
+    print("  lower crossover requires forcing chunk execution below it.")
 
     for label, nk, nv in GEOMETRIES:
         run_geometry(label, nk, nv, shapes, dtype, args.warmup, args.iters)

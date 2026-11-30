@@ -144,6 +144,13 @@ from sgl_kernel.gemm import (
     sgl_per_token_group_quant_int8,
     sgl_per_token_quant_fp8,
 )
+from sgl_kernel.gguf import (
+    PreparedWeight,
+    gguf_q4_k_prepare,
+    gguf_q5_k_prepare,
+    gguf_q6_k_prepare,
+    gguf_q8_0_prepare,
+)
 from sgl_kernel.grammar import apply_token_bitmask_inplace_cuda
 from sgl_kernel.hisparse import (
     load_cache_to_device_buffer_dsv4_mla,

@@ -141,9 +141,13 @@ from sgl_kernel.gemm import (
     sgl_per_token_quant_fp8,
 )
 from sgl_kernel.gguf import (
+    gguf_q4_k_dequantize,
     gguf_q4_k_prepare,
+    gguf_q5_k_dequantize,
     gguf_q5_k_prepare,
+    gguf_q6_k_dequantize,
     gguf_q6_k_prepare,
+    gguf_q8_0_dequantize,
     gguf_q8_0_prepare,
 )
 from sgl_kernel.grammar import apply_token_bitmask_inplace_cuda

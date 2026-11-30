@@ -9,6 +9,11 @@ exactly as large as the GGUF one:
     Q5_K  low uint8 [N, K/2], meta uint8 [N, K/16], high uint8 [N, K/8]
     Q6_K  low uint8 [N, K/2], scales int8 [N, K/16], high uint8 [N, K/4],
           d fp16 [N, K/256]
+
+The prepared planes are read by
+- gguf_<type>_dequantize: expands them into a dense weight [N, K], for a dense
+  GEMM at large M (each plane may also be split-K slices [S, N, K/S/..], K/S a
+  multiple of the block);
 """
 
 from __future__ import annotations
@@ -89,12 +94,32 @@ def _prepare(fmt: str, raw_qweight: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return planes
 
 
+def _dequantize(
+    fmt: str, planes: tuple[torch.Tensor, ...], dtype: torch.dtype
+) -> torch.Tensor:
+    first = planes[0]
+    if first.ndim not in (2, 3):
+        raise ValueError("prepared planes must be [N, ..] or split-K [S, N, ..]")
+    slices = first.shape[0] if first.ndim == 3 else 1
+    k = first.shape[-1] * _FORMATS[fmt].planes[0].div * slices
+    output = torch.empty((first.shape[-2], k), dtype=dtype, device=first.device)
+    getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_dequantize")(output, *planes)
+    return output
+
+
 # Q8_0
 
 
 def gguf_q8_0_prepare(raw_qweight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Prepare raw Q8_0 blocks [N, blocks * 34] -> (weights int8 [N, K], scales fp16 [N, K/32])."""
     return _prepare("q8_0", raw_qweight)
+
+
+def gguf_q8_0_dequantize(
+    weights: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.float16
+) -> torch.Tensor:
+    """Expand prepared Q8_0 into a dense [N, K] weight."""
+    return _dequantize("q8_0", (weights, scales), dtype)
 
 
 # Q4_K
@@ -105,6 +130,13 @@ def gguf_q4_k_prepare(raw_qweight: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     return _prepare("q4_k", raw_qweight)
 
 
+def gguf_q4_k_dequantize(
+    low: torch.Tensor, meta: torch.Tensor, dtype: torch.dtype = torch.float16
+) -> torch.Tensor:
+    """Expand prepared Q4_K into a dense [N, K] weight."""
+    return _dequantize("q4_k", (low, meta), dtype)
+
+
 # Q5_K
 
 
@@ -113,6 +145,16 @@ def gguf_q5_k_prepare(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare raw Q5_K blocks [N, blocks * 176] -> (low [N, K/2], meta [N, K/16], high [N, K/8])."""
     return _prepare("q5_k", raw_qweight)
+
+
+def gguf_q5_k_dequantize(
+    low: torch.Tensor,
+    meta: torch.Tensor,
+    high: torch.Tensor,
+    dtype: torch.dtype = torch.float16,
+) -> torch.Tensor:
+    """Expand prepared Q5_K into a dense [N, K] weight."""
+    return _dequantize("q5_k", (low, meta, high), dtype)
 
 
 # Q6_K
@@ -126,13 +168,28 @@ def gguf_q6_k_prepare(
     return _prepare("q6_k", raw_qweight)
 
 
+def gguf_q6_k_dequantize(
+    low: torch.Tensor,
+    scales: torch.Tensor,
+    high: torch.Tensor,
+    d: torch.Tensor,
+    dtype: torch.dtype = torch.float16,
+) -> torch.Tensor:
+    """Expand prepared Q6_K into a dense [N, K] weight."""
+    return _dequantize("q6_k", (low, scales, high, d), dtype)
+
+
 __all__ = [
     "Q8_0_BLOCK_BYTES",
     "Q4_K_BLOCK_BYTES",
     "Q5_K_BLOCK_BYTES",
     "Q6_K_BLOCK_BYTES",
     "gguf_q8_0_prepare",
+    "gguf_q8_0_dequantize",
     "gguf_q4_k_prepare",
+    "gguf_q4_k_dequantize",
     "gguf_q5_k_prepare",
+    "gguf_q5_k_dequantize",
     "gguf_q6_k_prepare",
+    "gguf_q6_k_dequantize",
 ]

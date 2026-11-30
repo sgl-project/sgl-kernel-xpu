@@ -91,4 +91,21 @@ struct gguf_q6_k {
   using ElementB = uint8_t;
 };
 
+// planes: the format's p0..p2 above, unused ones null.
+template <class Format, class Policy, typename ElementA>
+void gguf_launch(
+    sycl::queue stream,
+    const void* activations,
+    const void* weights,
+    const void* p0,
+    const void* p1,
+    const void* p2,
+    void* outputs,
+    const int gemm_n,
+    const int gemm_k,
+    const int* rows_per_expert,
+    const int total_rows,
+    const int num_experts,
+    int32_t* atomic_buffer);
+
 }  // namespace moe_w4a16

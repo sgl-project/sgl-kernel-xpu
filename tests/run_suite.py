@@ -37,6 +37,7 @@ suites = {
         TestFile("test_gguf_prepare.py"),
         TestFile("test_gguf_dequantize.py"),
         TestFile("test_gguf_gemv.py"),
+        TestFile("test_gguf_grouped_mm.py"),
         TestFile("test_minimax_decode_topk.py"),
         TestFile("test_mrope.py"),
         TestFile("test_per_tensor_quant_fp8.py"),

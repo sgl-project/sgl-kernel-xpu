@@ -401,6 +401,22 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "moe_grouped_mm_nt_xe20_w4a16(Tensor! output, Tensor activations, Tensor packed_weights, Tensor scales, "
       "Tensor? zeros, Tensor? bias, Tensor rows_per_expert, int n_experts, bool is_int4, int group_size) -> ()");
   m.impl("moe_grouped_mm_nt_xe20_w4a16", torch::kXPU, &moe_grouped_mm_nt_xe20_w4a16);
+  m.def(
+      "gguf_q8_0_grouped_mm(Tensor! output, Tensor activations, Tensor weights, Tensor scales, "
+      "Tensor rows_per_expert, int n_experts) -> ()");
+  m.impl("gguf_q8_0_grouped_mm", torch::kXPU, &gguf_q8_0_grouped_mm);
+  m.def(
+      "gguf_q4_k_grouped_mm(Tensor! output, Tensor activations, Tensor low, Tensor meta, "
+      "Tensor rows_per_expert, int n_experts) -> ()");
+  m.impl("gguf_q4_k_grouped_mm", torch::kXPU, &gguf_q4_k_grouped_mm);
+  m.def(
+      "gguf_q5_k_grouped_mm(Tensor! output, Tensor activations, Tensor low, Tensor meta, Tensor high, "
+      "Tensor rows_per_expert, int n_experts) -> ()");
+  m.impl("gguf_q5_k_grouped_mm", torch::kXPU, &gguf_q5_k_grouped_mm);
+  m.def(
+      "gguf_q6_k_grouped_mm(Tensor! output, Tensor activations, Tensor low, Tensor scales, Tensor high, Tensor d, "
+      "Tensor rows_per_expert, int n_experts) -> ()");
+  m.impl("gguf_q6_k_grouped_mm", torch::kXPU, &gguf_q6_k_grouped_mm);
 
   m.def(
       "moe_grouped_mm_nt_xe20_w8a16(Tensor! output, Tensor activations, Tensor weights, "

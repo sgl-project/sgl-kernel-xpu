@@ -16,6 +16,11 @@ The prepared planes are read by
   multiple of the block);
 - gguf_<type>_gemv: multiplies one activation row [1, K] (decode; split-K slices
   as for dequantize);
+- gguf_<type>_grouped_mm: the MoE grouped GEMM, every plane [E, N, ..] (prepare
+  all experts' raw rows [E * N, ..] at once and view each plane as [E, N, ..]).
+  The activation rows of expert e follow those of experts < e, and
+  rows_per_expert (int32, on the device) must sum to the activation row count --
+  not checked, as that would need a device sync.
 """
 
 from __future__ import annotations
@@ -110,6 +115,27 @@ def _gemv(
     return output
 
 
+def _grouped_mm(
+    fmt: str,
+    activations: torch.Tensor,
+    planes: tuple[torch.Tensor, ...],
+    rows_per_expert: torch.Tensor,
+) -> torch.Tensor:
+    if activations.ndim != 2:
+        raise ValueError("activations must be rank 2 [total_m, K]")
+    if planes[0].ndim != 3:
+        raise ValueError("prepared planes must be rank 3 [E, N, ..]")
+    output = torch.empty(
+        (activations.shape[0], planes[0].shape[1]),
+        dtype=activations.dtype,
+        device=activations.device,
+    )
+    getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_grouped_mm")(
+        output, activations, *planes, rows_per_expert, planes[0].shape[0]
+    )
+    return output
+
+
 def _dequantize(
     fmt: str, planes: tuple[torch.Tensor, ...], dtype: torch.dtype
 ) -> torch.Tensor:
@@ -138,6 +164,16 @@ def gguf_q8_0_gemv(
     return _gemv("q8_0", activations, (weights, scales))
 
 
+def gguf_q8_0_grouped_mm(
+    activations: torch.Tensor,
+    weights: torch.Tensor,
+    scales: torch.Tensor,
+    rows_per_expert: torch.Tensor,
+) -> torch.Tensor:
+    """Grouped [total_m, K] x prepared Q8_0 experts [E, N, ..] -> [total_m, N]."""
+    return _grouped_mm("q8_0", activations, (weights, scales), rows_per_expert)
+
+
 def gguf_q8_0_dequantize(
     weights: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.float16
 ) -> torch.Tensor:
@@ -158,6 +194,16 @@ def gguf_q4_k_gemv(
 ) -> torch.Tensor:
     """[1, K] x prepared Q4_K [N, K] -> [1, N]."""
     return _gemv("q4_k", activations, (low, meta))
+
+
+def gguf_q4_k_grouped_mm(
+    activations: torch.Tensor,
+    low: torch.Tensor,
+    meta: torch.Tensor,
+    rows_per_expert: torch.Tensor,
+) -> torch.Tensor:
+    """Grouped [total_m, K] x prepared Q4_K experts [E, N, ..] -> [total_m, N]."""
+    return _grouped_mm("q4_k", activations, (low, meta), rows_per_expert)
 
 
 def gguf_q4_k_dequantize(
@@ -182,6 +228,17 @@ def gguf_q5_k_gemv(
 ) -> torch.Tensor:
     """[1, K] x prepared Q5_K [N, K] -> [1, N]."""
     return _gemv("q5_k", activations, (low, meta, high))
+
+
+def gguf_q5_k_grouped_mm(
+    activations: torch.Tensor,
+    low: torch.Tensor,
+    meta: torch.Tensor,
+    high: torch.Tensor,
+    rows_per_expert: torch.Tensor,
+) -> torch.Tensor:
+    """Grouped [total_m, K] x prepared Q5_K experts [E, N, ..] -> [total_m, N]."""
+    return _grouped_mm("q5_k", activations, (low, meta, high), rows_per_expert)
 
 
 def gguf_q5_k_dequantize(
@@ -216,6 +273,18 @@ def gguf_q6_k_gemv(
     return _gemv("q6_k", activations, (low, scales, high, d))
 
 
+def gguf_q6_k_grouped_mm(
+    activations: torch.Tensor,
+    low: torch.Tensor,
+    scales: torch.Tensor,
+    high: torch.Tensor,
+    d: torch.Tensor,
+    rows_per_expert: torch.Tensor,
+) -> torch.Tensor:
+    """Grouped [total_m, K] x prepared Q6_K experts [E, N, ..] -> [total_m, N]."""
+    return _grouped_mm("q6_k", activations, (low, scales, high, d), rows_per_expert)
+
+
 def gguf_q6_k_dequantize(
     low: torch.Tensor,
     scales: torch.Tensor,
@@ -234,14 +303,18 @@ __all__ = [
     "Q6_K_BLOCK_BYTES",
     "gguf_q8_0_prepare",
     "gguf_q8_0_gemv",
+    "gguf_q8_0_grouped_mm",
     "gguf_q8_0_dequantize",
     "gguf_q4_k_prepare",
     "gguf_q4_k_gemv",
+    "gguf_q4_k_grouped_mm",
     "gguf_q4_k_dequantize",
     "gguf_q5_k_prepare",
     "gguf_q5_k_gemv",
+    "gguf_q5_k_grouped_mm",
     "gguf_q5_k_dequantize",
     "gguf_q6_k_prepare",
     "gguf_q6_k_gemv",
+    "gguf_q6_k_grouped_mm",
     "gguf_q6_k_dequantize",
 ]

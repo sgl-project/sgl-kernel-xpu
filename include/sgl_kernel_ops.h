@@ -908,6 +908,41 @@ void gguf_q6_k_gemv(
     const torch::Tensor& high,
     const torch::Tensor& d);
 
+// Grouped GEMMs: every plane [E, N, ..]; activations [total_m, K] with expert
+// e's rows after those of experts < e; rows_per_expert [E] int32, summing to
+// total_m (not checked). Dense layers use E = 1.
+void gguf_q8_0_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& weights,
+    const torch::Tensor& scales,
+    const torch::Tensor& rows_per_expert,
+    const int64_t n_experts);
+void gguf_q4_k_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& low,
+    const torch::Tensor& meta,
+    const torch::Tensor& rows_per_expert,
+    const int64_t n_experts);
+void gguf_q5_k_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& low,
+    const torch::Tensor& meta,
+    const torch::Tensor& high,
+    const torch::Tensor& rows_per_expert,
+    const int64_t n_experts);
+void gguf_q6_k_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& low,
+    const torch::Tensor& scales,
+    const torch::Tensor& high,
+    const torch::Tensor& d,
+    const torch::Tensor& rows_per_expert,
+    const int64_t n_experts);
+
 // W8A16 grouped GEMM. Activations are BF16, weights are 8-bit (FP8 E4M3),
 // and weight_scales is 1D [E] / 2D [E, 1] / [E, 2] for float32 per-expert scalar scales,
 // 3D [E, ceil(N/128), K/128] for 128x128 float32 block scales, or

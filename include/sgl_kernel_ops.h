@@ -22,6 +22,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <optional>
+#include <string_view>
 #include <sycl/sycl.hpp>
 #include <tuple>
 #include <vector>
@@ -206,7 +207,7 @@ void fused_k_norm_rope_flashmla(
     torch::Tensor& kvcache,
     double eps,
     int64_t page_size,
-    c10::string_view layout);
+    std::string_view layout);
 void fused_inplace_qknorm_rope(
     torch::Tensor& q,
     torch::Tensor& k,
@@ -338,7 +339,7 @@ void sgl_per_token_group_quant_fp4(
 void store_cache(at::Tensor& k, at::Tensor& v, at::Tensor& k_cache, at::Tensor& v_cache, at::Tensor& indices);
 // DeepSeek-V4 FlashMLA paged K cache store; layout is "v4" (584 B/token) or "v41" (528 B/token).
 void fused_store_cache_flashmla(
-    const at::Tensor& input, at::Tensor& cache, const at::Tensor& indices, int64_t page_size, c10::string_view layout);
+    const at::Tensor& input, at::Tensor& cache, const at::Tensor& indices, int64_t page_size, std::string_view layout);
 void biased_topk(
     const at::Tensor& input,
     const std::optional<at::Tensor>& bias,

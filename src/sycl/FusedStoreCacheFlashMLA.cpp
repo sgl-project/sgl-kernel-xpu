@@ -210,7 +210,7 @@ void dispatch_dtype(
 }  // namespace
 
 SGL_KERNEL_EXPORT void fused_store_cache_flashmla(
-    const at::Tensor& input, at::Tensor& cache, const at::Tensor& indices, int64_t page_size, c10::string_view layout) {
+    const at::Tensor& input, at::Tensor& cache, const at::Tensor& indices, int64_t page_size, std::string_view layout) {
   StoreLayout store_layout;
   if (layout == "v4") {
     store_layout = StoreLayout::V4;

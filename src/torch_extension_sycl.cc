@@ -331,6 +331,17 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "int src_row_stride=0, int dst_row_stride=0) -> ()");
   m.impl("transfer_kv_all_layer_mla_lf_pf", torch::kXPU, &transfer_kv_all_layer_mla_lf_pf);
 
+  // GGUF prepared weights (sgl_kernel_ops.h). Not tied to the optional MoE build;
+  // the grouped GEMMs are registered with the MoE ops below.
+  m.def("gguf_q8_0_prepare(Tensor raw_qweight, Tensor! weights, Tensor! scales) -> ()");
+  m.impl("gguf_q8_0_prepare", torch::kXPU, &gguf_q8_0_prepare);
+  m.def("gguf_q4_k_prepare(Tensor raw_qweight, Tensor! low, Tensor! meta) -> ()");
+  m.impl("gguf_q4_k_prepare", torch::kXPU, &gguf_q4_k_prepare);
+  m.def("gguf_q5_k_prepare(Tensor raw_qweight, Tensor! low, Tensor! meta, Tensor! high) -> ()");
+  m.impl("gguf_q5_k_prepare", torch::kXPU, &gguf_q5_k_prepare);
+  m.def("gguf_q6_k_prepare(Tensor raw_qweight, Tensor! low, Tensor! scales, Tensor! high, Tensor! d) -> ()");
+  m.impl("gguf_q6_k_prepare", torch::kXPU, &gguf_q6_k_prepare);
+
   // Mamba HiCache state transfer (single fused copy per page; no K/V split)
   m.def(
       "transfer_kv_mamba_pf_lf(Tensor src, Tensor(a!) dst, "

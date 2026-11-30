@@ -579,7 +579,7 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
         // A work-group barrier (matching the idiom already used for the
         // analogous WAR on `u` above) guarantees every work-item's S reads
         // have completed before any of them stores to S.
-        item.barrier(sycl::access::fence_space::local_space);
+        item.barrier(sycl::access::fence_space::global_and_local);
       }
 
       auto K_tensor_T_shape = make_shape(head_k_dim, chunk_size);

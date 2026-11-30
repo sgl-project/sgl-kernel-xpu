@@ -11,7 +11,18 @@ exactly as large as the GGUF one:
           d fp16 [N, K/256]
 
 gguf_<type>_prepare returns a PreparedWeight: the planes with the format and the
-logical shape [N, K] of the weight.
+logical shape [N, K] of the weight. The prepared planes are read by
+- gguf_<type>_dequantize: expands them into a dense weight [N, K], for a dense
+  GEMM at large M (each plane may also be split-K slices [S, N, K/S/..], K/S a
+  multiple of the block; use weight._replace(planes=...), N and K stay the same).
+
+Every plane must be 64-byte aligned. The prepare functions allocate the planes
+with torch.empty, which gives such tensors; a view at an offset into one may not
+be, so shard or stack before preparing, or .clone() a view.
+
+The ops only reject aliasing between the tensors of one call. Keeping a prepared
+plane unchanged while an op reads it (for example, not preparing into it again)
+is the caller's job.
 """
 
 from __future__ import annotations
@@ -101,12 +112,46 @@ def _prepare(fmt: str, raw_qweight: torch.Tensor) -> PreparedWeight:
     return PreparedWeight(fmt, planes, rows, k)
 
 
+def _dequantize(fmt: str, weight: PreparedWeight, dtype: torch.dtype) -> torch.Tensor:
+    if not isinstance(weight, PreparedWeight):
+        raise TypeError(
+            f"gguf_{fmt}_dequantize takes the PreparedWeight returned by "
+            f"gguf_{fmt}_prepare, got {type(weight).__name__}"
+        )
+    if weight.fmt != fmt:
+        raise ValueError(f"expected a {fmt} weight, got {weight.fmt}")
+    spec = _FORMATS[fmt]
+    if len(weight.planes) != len(spec.planes):
+        raise ValueError(f"a {fmt} weight has {len(spec.planes)} planes")
+    first = weight.planes[0]
+    if first.ndim not in (2, 3):
+        raise ValueError("prepared planes must be [N, ..] or split-K [S, N, ..]")
+    slices = first.shape[0] if first.ndim == 3 else 1
+    if (first.shape[-2], first.shape[-1] * spec.planes[0].div * slices) != (
+        weight.n,
+        weight.k,
+    ):
+        raise ValueError(
+            f"the planes hold a [{first.shape[-2]}, "
+            f"{first.shape[-1] * spec.planes[0].div * slices}] weight, "
+            f"not [{weight.n}, {weight.k}]"
+        )
+    output = torch.empty((weight.n, weight.k), dtype=dtype, device=first.device)
+    getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_dequantize")(output, *weight.planes)
+    return output
+
+
 # Q8_0
 
 
 def gguf_q8_0_prepare(raw_qweight: torch.Tensor) -> PreparedWeight:
     """Prepare raw Q8_0 blocks [N, blocks * 34] -> planes (weights int8 [N, K], scales fp16 [N, K/32])."""
     return _prepare("q8_0", raw_qweight)
+
+
+def gguf_q8_0_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Tensor:
+    """Expand a prepared Q8_0 weight into a dense [N, K] weight."""
+    return _dequantize("q8_0", weight, dtype)
 
 
 # Q4_K
@@ -117,12 +162,22 @@ def gguf_q4_k_prepare(raw_qweight: torch.Tensor) -> PreparedWeight:
     return _prepare("q4_k", raw_qweight)
 
 
+def gguf_q4_k_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Tensor:
+    """Expand a prepared Q4_K weight into a dense [N, K] weight."""
+    return _dequantize("q4_k", weight, dtype)
+
+
 # Q5_K
 
 
 def gguf_q5_k_prepare(raw_qweight: torch.Tensor) -> PreparedWeight:
     """Prepare raw Q5_K blocks [N, blocks * 176] -> planes (low [N, K/2], meta [N, K/16], high [N, K/8])."""
     return _prepare("q5_k", raw_qweight)
+
+
+def gguf_q5_k_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Tensor:
+    """Expand a prepared Q5_K weight into a dense [N, K] weight."""
+    return _dequantize("q5_k", weight, dtype)
 
 
 # Q6_K
@@ -134,6 +189,11 @@ def gguf_q6_k_prepare(raw_qweight: torch.Tensor) -> PreparedWeight:
     return _prepare("q6_k", raw_qweight)
 
 
+def gguf_q6_k_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Tensor:
+    """Expand a prepared Q6_K weight into a dense [N, K] weight."""
+    return _dequantize("q6_k", weight, dtype)
+
+
 __all__ = [
     "PreparedWeight",
     "Q8_0_BLOCK_BYTES",
@@ -141,7 +201,11 @@ __all__ = [
     "Q5_K_BLOCK_BYTES",
     "Q6_K_BLOCK_BYTES",
     "gguf_q8_0_prepare",
+    "gguf_q8_0_dequantize",
     "gguf_q4_k_prepare",
+    "gguf_q4_k_dequantize",
     "gguf_q5_k_prepare",
+    "gguf_q5_k_dequantize",
     "gguf_q6_k_prepare",
+    "gguf_q6_k_dequantize",
 ]

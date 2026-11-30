@@ -2241,7 +2241,7 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
     torch::Tensor& kvcache,
     double eps,
     int64_t page_size,
-    c10::string_view layout) {
+    std::string_view layout) {
   const bool is_v41 = layout == "v41";
   TORCH_CHECK(
       is_v41 || layout == "v4",

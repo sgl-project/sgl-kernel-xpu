@@ -888,6 +888,26 @@ void gguf_q6_k_dequantize(
     const torch::Tensor& high,
     const torch::Tensor& d);
 
+// Single-row (M = 1) GEMVs for decode; input [1, K], output [1, N]. Each plane
+// may also be split-K slices [S, N, K/S/..].
+void gguf_q8_0_gemv(
+    torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& weights, const torch::Tensor& scales);
+void gguf_q4_k_gemv(
+    torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& low, const torch::Tensor& meta);
+void gguf_q5_k_gemv(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& low,
+    const torch::Tensor& meta,
+    const torch::Tensor& high);
+void gguf_q6_k_gemv(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& low,
+    const torch::Tensor& scales,
+    const torch::Tensor& high,
+    const torch::Tensor& d);
+
 // W8A16 grouped GEMM. Activations are BF16, weights are 8-bit (FP8 E4M3),
 // and weight_scales is 1D [E] / 2D [E, 1] / [E, 2] for float32 per-expert scalar scales,
 // 3D [E, ceil(N/128), K/128] for 128x128 float32 block scales, or

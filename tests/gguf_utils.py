@@ -45,6 +45,59 @@ def reference_weight(fmt: str, raw: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(dequantize(raw, GGML_TYPE[fmt]).astype(np.float32))
 
 
+def unit_roundoff(dtype: torch.dtype) -> float:
+    """Relative error bound of one round-to-nearest-even conversion to dtype: 2^-p
+    for p significant bits (bf16 8, fp16 11)."""
+    return {torch.bfloat16: 2.0**-8, torch.float16: 2.0**-11}[dtype]
+
+
+def assert_matmul_close(
+    actual: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    weight_rounded: bool = False,
+    c_weight: float = 4.0,
+    c_acc: float = 4.0,
+) -> None:
+    """Check actual [m, n] against x [m, k] @ weight [n, k].T elementwise.
+
+    The reference is computed in fp64 from the inputs the kernel sees (weight is
+    the gguf package's dequantization), so the bound below is the kernel's own
+    error. With S[i, j] = sqrt(sum_k (x[i, k] * weight[j, k])^2) the error of a
+    sum of k independent terms scales with S, and
+
+        |actual - y| <= u * |y| + (c_weight * u * [weight_rounded] + c_acc * 2^-24 * sqrt(k)) * S
+
+    - u * |y|: the one rounding of the fp32 result to the output dtype (u =
+      unit_roundoff). GEMV only has this term: it decodes and accumulates in fp32.
+    - weight_rounded: the grouped GEMM rounds each decoded weight once to the
+      activation dtype before the dpas, a relative error <= u per weight. These
+      are independent and about uniform, so the sum's error has standard
+      deviation u / sqrt(3) * S; the largest of the ~1e5 outputs of the sweep is
+      about 4.5 sigma = 2.6 u S. Observed maximum: 3.07 u S (bf16), 2.82 u S
+      (fp16), so c_weight = 4 leaves ~30% margin.
+    - c_acc * 2^-24 * sqrt(k) * S: fp32 accumulation over k terms in a different
+      order than the reference (observed: below the output rounding in every
+      case, the term only keeps the bound honest).
+    """
+    dtype = actual.dtype
+    u = unit_roundoff(dtype)
+    x64, w64 = x.double(), weight.double()
+    y = x64 @ w64.T
+    s = ((x64**2) @ (w64**2).T).sqrt()
+    k = x.shape[1]
+    slack = c_acc * 2.0**-24 * k**0.5 + (c_weight * u if weight_rounded else 0.0)
+    tol = u * y.abs() + slack * s
+    err = (actual.double() - y).abs()
+    # Compare, not divide: an all-zero weight row (real MoE experts have them) has
+    # S = 0 and y = 0, so the bound is 0 and the output must be exactly 0.
+    assert (err <= tol).all(), (
+        f"max error is {(err / tol)[err > tol].max().item():.2f}x the derived bound "
+        f"(dtype {dtype})"
+    )
+
+
 def _pack_nibbles(codes: np.ndarray) -> np.ndarray:
     return (codes[..., 0::2] | (codes[..., 1::2] << 4)).astype(np.uint8)
 

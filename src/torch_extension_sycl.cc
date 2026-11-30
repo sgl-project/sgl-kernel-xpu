@@ -349,6 +349,16 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("gguf_q5_k_dequantize", torch::kXPU, &gguf_q5_k_dequantize);
   m.def("gguf_q6_k_dequantize(Tensor(a!) output, Tensor low, Tensor scales, Tensor high, Tensor d) -> ()");
   m.impl("gguf_q6_k_dequantize", torch::kXPU, &gguf_q6_k_dequantize);
+#if SYCL_INTEL_TARGET == 20
+  m.def("gguf_q8_0_gemv(Tensor(a!) output, Tensor input, Tensor weights, Tensor scales) -> ()");
+  m.impl("gguf_q8_0_gemv", torch::kXPU, &gguf_q8_0_gemv);
+  m.def("gguf_q4_k_gemv(Tensor(a!) output, Tensor input, Tensor low, Tensor meta) -> ()");
+  m.impl("gguf_q4_k_gemv", torch::kXPU, &gguf_q4_k_gemv);
+  m.def("gguf_q5_k_gemv(Tensor(a!) output, Tensor input, Tensor low, Tensor meta, Tensor high) -> ()");
+  m.impl("gguf_q5_k_gemv", torch::kXPU, &gguf_q5_k_gemv);
+  m.def("gguf_q6_k_gemv(Tensor(a!) output, Tensor input, Tensor low, Tensor scales, Tensor high, Tensor d) -> ()");
+  m.impl("gguf_q6_k_gemv", torch::kXPU, &gguf_q6_k_gemv);
+#endif
 
   // Mamba HiCache state transfer (single fused copy per page; no K/V split)
   m.def(

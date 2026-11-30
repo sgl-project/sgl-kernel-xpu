@@ -14,6 +14,8 @@ The prepared planes are read by
 - gguf_<type>_dequantize: expands them into a dense weight [N, K], for a dense
   GEMM at large M (each plane may also be split-K slices [S, N, K/S/..], K/S a
   multiple of the block);
+- gguf_<type>_gemv: multiplies one activation row [1, K] (decode; split-K slices
+  as for dequantize);
 """
 
 from __future__ import annotations
@@ -94,6 +96,20 @@ def _prepare(fmt: str, raw_qweight: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return planes
 
 
+def _gemv(
+    fmt: str, activations: torch.Tensor, planes: tuple[torch.Tensor, ...]
+) -> torch.Tensor:
+    if activations.ndim != 2 or activations.shape[0] != 1:
+        raise ValueError("activations must be [1, K]")
+    if planes[0].ndim not in (2, 3):
+        raise ValueError("prepared planes must be [N, ..] or split-K [S, N, ..]")
+    output = torch.empty(
+        (1, planes[0].shape[-2]), dtype=activations.dtype, device=activations.device
+    )
+    getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_gemv")(output, activations, *planes)
+    return output
+
+
 def _dequantize(
     fmt: str, planes: tuple[torch.Tensor, ...], dtype: torch.dtype
 ) -> torch.Tensor:
@@ -115,6 +131,13 @@ def gguf_q8_0_prepare(raw_qweight: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     return _prepare("q8_0", raw_qweight)
 
 
+def gguf_q8_0_gemv(
+    activations: torch.Tensor, weights: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    """[1, K] x prepared Q8_0 [N, K] -> [1, N]."""
+    return _gemv("q8_0", activations, (weights, scales))
+
+
 def gguf_q8_0_dequantize(
     weights: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.float16
 ) -> torch.Tensor:
@@ -128,6 +151,13 @@ def gguf_q8_0_dequantize(
 def gguf_q4_k_prepare(raw_qweight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Prepare raw Q4_K blocks [N, blocks * 144] -> (low [N, K/2], meta [N, K/16])."""
     return _prepare("q4_k", raw_qweight)
+
+
+def gguf_q4_k_gemv(
+    activations: torch.Tensor, low: torch.Tensor, meta: torch.Tensor
+) -> torch.Tensor:
+    """[1, K] x prepared Q4_K [N, K] -> [1, N]."""
+    return _gemv("q4_k", activations, (low, meta))
 
 
 def gguf_q4_k_dequantize(
@@ -145,6 +175,13 @@ def gguf_q5_k_prepare(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare raw Q5_K blocks [N, blocks * 176] -> (low [N, K/2], meta [N, K/16], high [N, K/8])."""
     return _prepare("q5_k", raw_qweight)
+
+
+def gguf_q5_k_gemv(
+    activations: torch.Tensor, low: torch.Tensor, meta: torch.Tensor, high: torch.Tensor
+) -> torch.Tensor:
+    """[1, K] x prepared Q5_K [N, K] -> [1, N]."""
+    return _gemv("q5_k", activations, (low, meta, high))
 
 
 def gguf_q5_k_dequantize(
@@ -168,6 +205,17 @@ def gguf_q6_k_prepare(
     return _prepare("q6_k", raw_qweight)
 
 
+def gguf_q6_k_gemv(
+    activations: torch.Tensor,
+    low: torch.Tensor,
+    scales: torch.Tensor,
+    high: torch.Tensor,
+    d: torch.Tensor,
+) -> torch.Tensor:
+    """[1, K] x prepared Q6_K [N, K] -> [1, N]."""
+    return _gemv("q6_k", activations, (low, scales, high, d))
+
+
 def gguf_q6_k_dequantize(
     low: torch.Tensor,
     scales: torch.Tensor,
@@ -185,11 +233,15 @@ __all__ = [
     "Q5_K_BLOCK_BYTES",
     "Q6_K_BLOCK_BYTES",
     "gguf_q8_0_prepare",
+    "gguf_q8_0_gemv",
     "gguf_q8_0_dequantize",
     "gguf_q4_k_prepare",
+    "gguf_q4_k_gemv",
     "gguf_q4_k_dequantize",
     "gguf_q5_k_prepare",
+    "gguf_q5_k_gemv",
     "gguf_q5_k_dequantize",
     "gguf_q6_k_prepare",
+    "gguf_q6_k_gemv",
     "gguf_q6_k_dequantize",
 ]

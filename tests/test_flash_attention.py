@@ -3520,5 +3520,250 @@ def test_flash_attention_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, capture_gra
     )
 
 
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("max_seqlen_k", [1024, 4096])
+@pytest.mark.parametrize("layout_case", ["partial_bucket", "full_bucket", "mixed_q1"])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_flash_attn_with_kvcache_zero_seqlen_q_sentinel_slots(
+    causal, max_seqlen_k, layout_case, return_lse
+):
+    """Ensure zero-length sentinel request slots (seqlen_q == 0) in full prefill
+    graphs do not trigger NaN writes or out-of-bounds memory corruption."""
+    if return_lse and is_cri_device():
+        pytest.skip("Xe35 does not support LSE")
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+
+    torch.manual_seed(7)
+    bucket_tokens = 64
+    canary_rows = 16
+    page_size = 64
+    num_pages = 64
+    nheads_q, nheads_kv, head_dim = 8, 2, 128
+    max_pages_per_seq = max_seqlen_k // page_size
+
+    q_bucket = torch.randn(
+        bucket_tokens, nheads_q, head_dim, device=device, dtype=torch.bfloat16
+    )
+    k_cache = torch.randn(
+        num_pages, page_size, nheads_kv, head_dim, device=device, dtype=torch.bfloat16
+    )
+    v_cache = torch.randn_like(k_cache)
+
+    if layout_case == "partial_bucket":
+        active_q_lens = [40]
+        active_k_lens = [40]
+    elif layout_case == "full_bucket":
+        active_q_lens = [64]
+        active_k_lens = [64]
+    else:
+        active_q_lens = [1, 24]
+        active_k_lens = [37, 56]
+
+    req_slots = 4
+    raw_q = sum(active_q_lens)
+    padded_q_lens = active_q_lens + [0] * (req_slots - len(active_q_lens))
+    padded_k_lens = active_k_lens + [0] * (req_slots - len(active_k_lens))
+
+    cu_seqlens_q = torch.zeros(req_slots + 1, dtype=torch.int32, device=device)
+    cu_seqlens_q[1:] = torch.tensor(
+        padded_q_lens, dtype=torch.int32, device=device
+    ).cumsum(0)
+    cache_seqlens = torch.tensor(padded_k_lens, dtype=torch.int32, device=device)
+    page_table = torch.zeros(
+        (req_slots, max_pages_per_seq), dtype=torch.int32, device=device
+    )
+    for i in range(len(active_q_lens)):
+        page_table[i, 0] = i + 1
+
+    canary_val = 7.0
+    out_backing = torch.full(
+        (bucket_tokens + canary_rows, nheads_q, head_dim),
+        canary_val,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    out_view = out_backing[:bucket_tokens]
+
+    ret = flash_attn_with_kvcache(
+        q=q_bucket,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=bucket_tokens,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=head_dim**-0.5,
+        causal=causal,
+        out=out_view,
+        return_softmax_lse=return_lse,
+    )
+    if return_lse:
+        _, lse, *_ = ret
+        assert torch.isfinite(lse[:, :raw_q]).all()
+
+    active_cu_q = cu_seqlens_q[: len(active_q_lens) + 1].contiguous()
+    active_sk = cache_seqlens[: len(active_q_lens)].contiguous()
+    active_pt = page_table[: len(active_q_lens)].contiguous()
+    ref = flash_attn_with_kvcache(
+        q=q_bucket[:raw_q],
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=active_pt,
+        cache_seqlens=active_sk,
+        cu_seqlens_q=active_cu_q,
+        max_seqlen_q=max(active_q_lens),
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=head_dim**-0.5,
+        causal=causal,
+    )
+    torch.xpu.synchronize()
+
+    torch.testing.assert_close(out_view[:raw_q], ref, atol=1e-2, rtol=1e-2)
+    if raw_q < bucket_tokens:
+        assert torch.all(out_view[raw_q:] == canary_val).item()
+    assert torch.all(out_backing[bucket_tokens:] == canary_val).item()
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("max_seqlen_k", [1024, 4096])
+def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_k):
+    """Test direct decode (max_seqlen_q == 1) and XPUGraph capture/replay when
+    some batch slots have seqlen_q == 0."""
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+
+    torch.manual_seed(11)
+    page_size = 64
+    num_pages = 32
+    nheads_q, nheads_kv, head_dim = 8, 2, 128
+    max_pages_per_seq = max_seqlen_k // page_size
+
+    k_cache = torch.randn(
+        num_pages, page_size, nheads_kv, head_dim, device=device, dtype=torch.bfloat16
+    )
+    v_cache = torch.randn_like(k_cache)
+
+    # 1. Direct decode (max_seqlen_q == 1) with interleaved & trailing zero-len slots
+    q_decode = torch.randn(2, nheads_q, head_dim, device=device, dtype=torch.bfloat16)
+    cu_q_decode = torch.tensor([0, 1, 1, 2, 2], dtype=torch.int32, device=device)
+    sk_decode = torch.tensor([33, 0, 75, 0], dtype=torch.int32, device=device)
+    pt_decode = torch.zeros((4, max_pages_per_seq), dtype=torch.int32, device=device)
+    pt_decode[0, 0] = 1
+    pt_decode[2, 0] = 2
+    pt_decode[2, 1] = 3
+
+    canary_val = -3.5
+    decode_backing = torch.full(
+        (6, nheads_q, head_dim), canary_val, device=device, dtype=torch.bfloat16
+    )
+    decode_out = decode_backing[:2]
+    flash_attn_with_kvcache(
+        q=q_decode,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=pt_decode,
+        cache_seqlens=sk_decode,
+        cu_seqlens_q=cu_q_decode,
+        max_seqlen_q=1,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=head_dim**-0.5,
+        causal=causal,
+        out=decode_out,
+    )
+    ref_decode = flash_attn_with_kvcache(
+        q=q_decode,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=pt_decode[[0, 2]].contiguous(),
+        cache_seqlens=sk_decode[[0, 2]].contiguous(),
+        cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+        max_seqlen_q=1,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=head_dim**-0.5,
+        causal=causal,
+    )
+    torch.xpu.synchronize()
+    torch.testing.assert_close(decode_out, ref_decode, atol=1e-2, rtol=1e-2)
+    assert torch.all(decode_backing[2:] == canary_val).item()
+
+    # 2. XPUGraph capture at full bucket [64, 0, 0, 0] and replay at [1, 24, 0, 0]
+    bucket_tokens = 64
+    q_graph = torch.randn(
+        bucket_tokens, nheads_q, head_dim, device=device, dtype=torch.bfloat16
+    )
+    cu_q_graph = torch.tensor([0, 64, 64, 64, 64], dtype=torch.int32, device=device)
+    sk_graph = torch.tensor([64, 0, 0, 0], dtype=torch.int32, device=device)
+    pt_graph = torch.zeros((4, max_pages_per_seq), dtype=torch.int32, device=device)
+    pt_graph[0, 0] = 4
+    graph_backing = torch.full(
+        (bucket_tokens + 8, nheads_q, head_dim),
+        canary_val,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    graph_out = graph_backing[:bucket_tokens]
+
+    # Warmup before XPUGraph capture
+    for _ in range(2):
+        flash_attn_with_kvcache(
+            q=q_graph,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=pt_graph,
+            cache_seqlens=sk_graph,
+            cu_seqlens_q=cu_q_graph,
+            max_seqlen_q=bucket_tokens,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=head_dim**-0.5,
+            causal=causal,
+            out=graph_out,
+        )
+    torch.xpu.synchronize()
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        flash_attn_with_kvcache(
+            q=q_graph,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=pt_graph,
+            cache_seqlens=sk_graph,
+            cu_seqlens_q=cu_q_graph,
+            max_seqlen_q=bucket_tokens,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=head_dim**-0.5,
+            causal=causal,
+            out=graph_out,
+        )
+
+    # Mutate metadata in-place for replay: 1 decode-len request + 1 prefill request + 2 empty slots
+    graph_backing.fill_(canary_val)
+    cu_q_graph.copy_(torch.tensor([0, 1, 25, 25, 25], dtype=torch.int32, device=device))
+    sk_graph.copy_(torch.tensor([29, 48, 0, 0], dtype=torch.int32, device=device))
+    pt_graph.zero_()
+    pt_graph[0, 0] = 5
+    pt_graph[1, 0] = 6
+
+    graph.replay()
+    ref_replay = flash_attn_with_kvcache(
+        q=q_graph[:25],
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=pt_graph[:2].contiguous(),
+        cache_seqlens=sk_graph[:2].contiguous(),
+        cu_seqlens_q=cu_q_graph[:3].contiguous(),
+        max_seqlen_q=24,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=head_dim**-0.5,
+        causal=causal,
+    )
+    torch.xpu.synchronize()
+    torch.testing.assert_close(graph_out[:25], ref_replay, atol=1e-2, rtol=1e-2)
+    assert torch.all(graph_out[25:] == canary_val).item()
+    assert torch.all(graph_backing[bucket_tokens:] == canary_val).item()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

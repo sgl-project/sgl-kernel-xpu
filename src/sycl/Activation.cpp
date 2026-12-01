@@ -159,11 +159,11 @@ void run_activation_and_mul(at::Tensor& out, const at::Tensor& input, float limi
 }  // namespace
 
 SGL_KERNEL_EXPORT void silu_and_mul(at::Tensor& out, at::Tensor& input) {
-  launch_activation_and_mul<ActivationKind::kSilu>(out, input);
+  run_activation_and_mul<ActivationKind::kSilu>(out, input);
 }
 
 SGL_KERNEL_EXPORT void gelu_tanh_and_mul(at::Tensor& out, at::Tensor& input) {
-  launch_activation_and_mul<ActivationKind::kGeluTanh>(out, input);
+  run_activation_and_mul<ActivationKind::kGeluTanh>(out, input);
 }
 
 SGL_KERNEL_EXPORT void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
@@ -173,5 +173,5 @@ SGL_KERNEL_EXPORT void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
 SGL_KERNEL_EXPORT void silu_and_mul_clamp(at::Tensor& out, at::Tensor& input, double swiglu_limit) {
   TORCH_CHECK(swiglu_limit > 0.0, "silu_and_mul_clamp: swiglu_limit must be > 0");
   const float limit_bf16 = static_cast<float>(static_cast<at::BFloat16>(static_cast<float>(swiglu_limit)));
-  launch_activation_and_mul<ActivationKind::kSiluClamp>(out, input, limit_bf16);
+  run_activation_and_mul<ActivationKind::kSiluClamp>(out, input, limit_bf16);
 }

@@ -2,7 +2,7 @@
 XPU/SYCL fused activation-and-mul kernel wrappers.
 
 JIT-compiled SwiGLU/GeGLU activations for Intel XPU: silu_and_mul,
-gelu_and_mul (erf), and gelu_tanh_and_mul. Ports the AOT TripleOps.cpp kernels;
+gelu_and_mul (erf), and gelu_tanh_and_mul. Ports the AOT Activation.cpp kernels;
 one compiled .so per dtype serves all three activations (the activation is
 selected at runtime), mirroring the CUDA JIT run_activation design.
 """

@@ -84,7 +84,7 @@ struct SwigluScalarKernel {
 // full-width contiguous.
 //
 // aligned_vec rather than sycl::vec<scalar_t, 16>
-// because it is the in-tree idiom for exactly this (SiluAndMulClamp.cpp:99)
+// because it is the in-tree idiom for exactly this (Activation.cpp)
 // and is a bare alignas POD array with no element-type traits to satisfy.
 template <typename scalar_t, int VP>
 struct SwigluInterleavedVecKernel {

@@ -9,6 +9,7 @@
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
+#include "VecUtils.h"
 #include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
@@ -23,41 +24,13 @@ enum class ActivationKind : int32_t {
   kSiluClamp,
 };
 
-constexpr const char* activation_name(ActivationKind kind) {
-  switch (kind) {
-    case ActivationKind::kSilu:
-      return "silu_and_mul";
-    case ActivationKind::kGelu:
-      return "gelu_and_mul";
-    case ActivationKind::kGeluTanh:
-      return "gelu_tanh_and_mul";
-    case ActivationKind::kSiluClamp:
-      return "silu_and_mul_clamp";
-  }
-  return "activation";
-}
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-constexpr double activation_flops(ActivationKind kind) {
-  switch (kind) {
-    case ActivationKind::kSilu:
-      return 6.0;
-    case ActivationKind::kGelu:
-      return 6.0;
-    case ActivationKind::kGeluTanh:
-      return 11.0;
-    case ActivationKind::kSiluClamp:
-      return 8.0;
-  }
-  return 0.0;
-}
-#endif
-
 template <ActivationKind Kind>
 struct ActivationOp;
 
 template <>
 struct ActivationOp<ActivationKind::kSilu> {
+  static constexpr const char* name = "silu_and_mul";
+  static constexpr double flops = 6.0;
   static float apply(float a, float b, float) {
     return (a / (1.0f + expf(-a))) * b;
   }
@@ -65,6 +38,8 @@ struct ActivationOp<ActivationKind::kSilu> {
 
 template <>
 struct ActivationOp<ActivationKind::kGelu> {
+  static constexpr const char* name = "gelu_and_mul";
+  static constexpr double flops = 6.0;
   static float apply(float a, float b, float) {
     return (a * 0.5f * (1.0f + ::erf(a * static_cast<float>(M_SQRT1_2)))) * b;
   }
@@ -72,6 +47,8 @@ struct ActivationOp<ActivationKind::kGelu> {
 
 template <>
 struct ActivationOp<ActivationKind::kGeluTanh> {
+  static constexpr const char* name = "gelu_tanh_and_mul";
+  static constexpr double flops = 11.0;
   static float apply(float a, float b, float) {
     constexpr float kBeta = static_cast<float>(M_SQRT2 * M_2_SQRTPI * 0.5);
     constexpr float kKappa = 0.044715f;
@@ -81,12 +58,12 @@ struct ActivationOp<ActivationKind::kGeluTanh> {
 
 template <>
 struct ActivationOp<ActivationKind::kSiluClamp> {
+  static constexpr const char* name = "silu_and_mul_clamp";
+  static constexpr double flops = 8.0;
   static float apply(float a, float b, float limit_bf16) {
     using bf16_t = sycl::ext::oneapi::bfloat16;
-    const float gate_c =
-        static_cast<float>(static_cast<bf16_t>(sycl::fmin(static_cast<float>(static_cast<bf16_t>(a)), limit_bf16)));
-    const float up_c = static_cast<float>(static_cast<bf16_t>(
-        sycl::fmax(-limit_bf16, sycl::fmin(static_cast<float>(static_cast<bf16_t>(b)), limit_bf16))));
+    const float gate_c = sycl::fmin(static_cast<float>(static_cast<bf16_t>(a)), limit_bf16);
+    const float up_c = sycl::fmax(-limit_bf16, sycl::fmin(static_cast<float>(static_cast<bf16_t>(b)), limit_bf16));
     return gate_c * sycl::native::recip(1.0f + sycl::native::exp2(-gate_c * LOG2E)) * up_c;
   }
 };
@@ -134,26 +111,20 @@ void launch_activation_and_mul(sycl::queue& queue, const at::Tensor& input, at::
     wg_size <<= 1;
   }
 
-  int vec_size = sizeof(float) * 4 / sizeof(scalar_t);
-  while ((vec_size >> 1) * wg_size >= dim) {
+  int vec_size = get_vec_size<scalar_t>({input, output});
+  while (vec_size > 1 && (vec_size >> 1) * wg_size >= dim) {
     vec_size >>= 1;
-  }
-  const std::uintptr_t in_addr = reinterpret_cast<std::uintptr_t>(input_ptr);
-  const std::uintptr_t out_addr = reinterpret_cast<std::uintptr_t>(output_ptr);
-  const std::uintptr_t vec_bytes = static_cast<std::uintptr_t>(vec_size) * sizeof(scalar_t);
-  if (dim % vec_size != 0 || (in_addr % vec_bytes) != 0 || (out_addr % vec_bytes) != 0) {
-    vec_size = 1;
   }
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   const double out_elems = static_cast<double>(output.numel());
-  const double flops = activation_flops(Kind) * out_elems;
+  const double flops = ActivationOp<Kind>::flops * out_elems;
   const double bytes = 2.0 * out_elems * static_cast<double>(input.element_size()) +
                        out_elems * static_cast<double>(output.element_size());
-  SGL_KERNEL_PERF_SCOPE(activation_name(Kind), queue, bytes, flops);
+  SGL_KERNEL_PERF_SCOPE(ActivationOp<Kind>::name, queue, bytes, flops);
 #endif
 
-  SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
+  SGL_DISPATCH_VEC_SIZE_SET(vec_size, (1, 2, 4, 8), [&] {
     ActivationAndMulKernel<scalar_t, Kind, VEC_SIZE> kernel{input_ptr, output_ptr, dim, limit};
     sycl_kernel_submit(num_group * wg_size, wg_size, queue, kernel);
   });
@@ -180,7 +151,7 @@ void run_activation_and_mul(at::Tensor& out, const at::Tensor& input, float limi
 
   c10::DeviceGuard guard(input.device());
   auto queue = at::xpu::getCurrentXPUStream().queue();
-  SYCL_DISPATCH_FLOATING_TYPES_V1(input.scalar_type(), activation_name(Kind), [&] {
+  SYCL_DISPATCH_FLOATING_TYPES_V1(input.scalar_type(), ActivationOp<Kind>::name, [&] {
     launch_activation_and_mul<scalar_t, Kind>(queue, input, out, limit);
   });
 }

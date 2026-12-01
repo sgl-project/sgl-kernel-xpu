@@ -1,303 +1,206 @@
-#include <ATen/ATen.h>
-#include <ATen/OpMathType.h>
-#include <ATen/Parallel.h>
+#include <ATen/MemoryOverlap.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
 #include <cmath>
 #include <cstdint>
-#include <iostream>
 #include <sycl/sycl.hpp>
-#include <vector>
 
+#include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
 #include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
+namespace {
+
+constexpr float LOG2E = 1.442695040888963f;
+
+enum class ActivationKind : int32_t {
+  kSilu,
+  kGelu,
+  kGeluTanh,
+  kSiluClamp,
+};
+
+constexpr const char* activation_name(ActivationKind kind) {
+  switch (kind) {
+    case ActivationKind::kSilu:
+      return "silu_and_mul";
+    case ActivationKind::kGelu:
+      return "gelu_and_mul";
+    case ActivationKind::kGeluTanh:
+      return "gelu_tanh_and_mul";
+    case ActivationKind::kSiluClamp:
+      return "silu_and_mul_clamp";
+  }
+  return "activation";
+}
+
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-#include <cutlass/util/GPU_Clock.hpp>
+constexpr double activation_flops(ActivationKind kind) {
+  switch (kind) {
+    case ActivationKind::kSilu:
+      return 6.0;
+    case ActivationKind::kGelu:
+      return 6.0;
+    case ActivationKind::kGeluTanh:
+      return 11.0;
+    case ActivationKind::kSiluClamp:
+      return 8.0;
+  }
+  return 0.0;
+}
 #endif
 
-#define DPCPP_CONSTANT __attribute__((opencl_constant))
+template <ActivationKind Kind>
+struct ActivationOp;
 
-#define DPCPP_KER_STRING(var, str) static const DPCPP_CONSTANT char var[] = str;
-#define DPCPP_KER_PRINTF sycl::ext::oneapi::experimental::printf
-
-#define DPCPP_K_PRINT(fmt_str, ...)           \
-  {                                           \
-    DPCPP_KER_STRING(fmt_var, fmt_str);       \
-    DPCPP_KER_PRINTF(fmt_var, ##__VA_ARGS__); \
-  }
-
-template <typename scalar_t, typename accscalar_t>
-struct silu_mul_dpcpp_functor {
-  scalar_t operator()(scalar_t a, scalar_t b) const {
-    return (accscalar_t(a)) / (1.0f + expf(accscalar_t(-a))) * accscalar_t(b);
+template <>
+struct ActivationOp<ActivationKind::kSilu> {
+  static float apply(float a, float b, float) {
+    return (a / (1.0f + expf(-a))) * b;
   }
 };
 
-template <typename scalar_t, typename accscalar_t>
-struct gelu_tanh_mul_dpcpp_functor {
-  scalar_t operator()(scalar_t a, scalar_t b) const {
-    const accscalar_t kBeta = M_SQRT2 * M_2_SQRTPI * accscalar_t(0.5);
-    const accscalar_t kKappa = 0.044715;
-    auto x_cube = accscalar_t(a) * accscalar_t(a) * accscalar_t(a);
-    auto inner = kBeta * (accscalar_t(a) + kKappa * x_cube);
-    return (accscalar_t(0.5) * accscalar_t(a) * (accscalar_t(1) + std::tanh(accscalar_t(inner)))) * accscalar_t(b);
+template <>
+struct ActivationOp<ActivationKind::kGelu> {
+  static float apply(float a, float b, float) {
+    return (a * 0.5f * (1.0f + ::erf(a * static_cast<float>(M_SQRT1_2)))) * b;
   }
 };
 
-template <typename scalar_t, typename accscalar_t>
-struct gelu_erf_mul_dpcpp_functor {
-  scalar_t operator()(scalar_t a, scalar_t b) const {
-    return (accscalar_t(a) * accscalar_t(0.5) * (accscalar_t(1) + ::erf(accscalar_t(a) * accscalar_t(M_SQRT1_2)))) *
-           accscalar_t(b);
+template <>
+struct ActivationOp<ActivationKind::kGeluTanh> {
+  static float apply(float a, float b, float) {
+    constexpr float kBeta = static_cast<float>(M_SQRT2 * M_2_SQRTPI * 0.5);
+    constexpr float kKappa = 0.044715f;
+    return (0.5f * a * (1.0f + std::tanh(kBeta * (a + kKappa * a * a * a)))) * b;
   }
 };
 
-template <typename scalar_t, typename func_t, int N>
-struct op_and_mul_functor {
+template <>
+struct ActivationOp<ActivationKind::kSiluClamp> {
+  static float apply(float a, float b, float limit_bf16) {
+    using bf16_t = sycl::ext::oneapi::bfloat16;
+    const float gate_c =
+        static_cast<float>(static_cast<bf16_t>(sycl::fmin(static_cast<float>(static_cast<bf16_t>(a)), limit_bf16)));
+    const float up_c = static_cast<float>(static_cast<bf16_t>(
+        sycl::fmax(-limit_bf16, sycl::fmin(static_cast<float>(static_cast<bf16_t>(b)), limit_bf16))));
+    return gate_c * sycl::native::recip(1.0f + sycl::native::exp2(-gate_c * LOG2E)) * up_c;
+  }
+};
+
+template <typename scalar_t, ActivationKind Kind, int N>
+struct ActivationAndMulKernel {
+  using Vec = aligned_vec<scalar_t, N>;
+
+  const scalar_t* input;
+  scalar_t* output;
+  int64_t dim;
+  float limit;
+
   void operator()(sycl::nd_item<1> item) const {
-    using accscalar_t [[maybe_unused]] = at::opmath_type<scalar_t>;
-    int64_t offset = item.get_local_linear_id();
-    int64_t step = item.get_local_range(0);
-    int64_t token_id = item.get_group(0);
-    func_t fn;
-    int64_t bound = dim / N;
+    const int64_t offset = item.get_local_linear_id();
+    const int64_t step = item.get_local_range(0);
+    const int64_t token = item.get_group(0);
+    const int64_t bound = dim / N;
+
     for (int64_t i = offset; i < bound; i += step) {
-      auto unary_val = reinterpret_cast<aligned_vec<scalar_t, N>*>(input_ptr)[token_id * bound * 2 + i];
-      auto mul_val = reinterpret_cast<aligned_vec<scalar_t, N>*>(input_ptr)[token_id * bound * 2 + i + bound];
+      const Vec gate = reinterpret_cast<const Vec*>(input)[token * bound * 2 + i];
+      const Vec up = reinterpret_cast<const Vec*>(input)[token * bound * 2 + i + bound];
+      Vec result;
 #pragma unroll
-      for (int i = 0; i < N; ++i) {
-        [[maybe_unused]] auto a = unary_val[i], b = mul_val[i];
-        unary_val[i] = fn(unary_val[i], mul_val[i]);
+      for (int k = 0; k < N; ++k) {
+        result[k] = static_cast<scalar_t>(
+            ActivationOp<Kind>::apply(static_cast<float>(gate[k]), static_cast<float>(up[k]), limit));
       }
-      reinterpret_cast<aligned_vec<scalar_t, N>*>(output_ptr)[token_id * bound + i] = unary_val;
+      reinterpret_cast<Vec*>(output)[token * bound + i] = result;
     }
   }
-
-  scalar_t* input_ptr;
-  scalar_t* output_ptr;
-  int64_t num_;
-  int64_t dim;
 };
 
-template <typename T = float>
-void get_config(
-    [[maybe_unused]] const at::Tensor& input,
-    const at::Tensor& out,
-    int64_t& numel,
-    int64_t& dim,
-    int64_t& wg_size,
-    int64_t& num_group,
-    int& vec_size) {
-  auto dev_id = current_device_id();
-  int64_t max_wg_size = device_max_work_group_size(dev_id);
-  numel = out.numel();
-  dim = out.size(-1);
-  int64_t tokens = numel / dim;
-  wg_size = std::min(dim, max_wg_size);
-  num_group = tokens;
+template <typename scalar_t, ActivationKind Kind>
+void launch_activation_and_mul(sycl::queue& queue, const at::Tensor& input, at::Tensor& output, float limit) {
+  const scalar_t* input_ptr = reinterpret_cast<const scalar_t*>(input.data_ptr());
+  scalar_t* output_ptr = reinterpret_cast<scalar_t*>(output.data_ptr());
 
-  vec_size = sizeof(float) * 4 / sizeof(T);
-  while ((vec_size >> 1) * wg_size >= dim) {
-    vec_size = vec_size >> 1;
+  const int64_t dim = output.size(-1);
+  const int64_t num_group = output.numel() / dim;
+  const int64_t wg_cap = std::min(dim, device_max_work_group_size(current_device_id()));
+
+  int64_t wg_size = 1;
+  while ((wg_size << 1) <= wg_cap) {
+    wg_size <<= 1;
   }
-  if (dim % vec_size != 0) vec_size = 1;
-}
 
-template <typename T_to = float, typename T_from = float>
-void silu_and_mul_sycl(sycl::queue& q, at::Tensor& input, at::Tensor& out) {
-  auto _input = reinterpret_cast<T_to*>(input.data_ptr<T_from>());
-  auto _out = reinterpret_cast<T_to*>(out.data_ptr<T_from>());
+  int vec_size = sizeof(float) * 4 / sizeof(scalar_t);
+  while ((vec_size >> 1) * wg_size >= dim) {
+    vec_size >>= 1;
+  }
+  const std::uintptr_t in_addr = reinterpret_cast<std::uintptr_t>(input_ptr);
+  const std::uintptr_t out_addr = reinterpret_cast<std::uintptr_t>(output_ptr);
+  const std::uintptr_t vec_bytes = static_cast<std::uintptr_t>(vec_size) * sizeof(scalar_t);
+  if (dim % vec_size != 0 || (in_addr % vec_bytes) != 0 || (out_addr % vec_bytes) != 0) {
+    vec_size = 1;
+  }
 
-  int64_t numel;
-  int64_t dim;
-  int64_t wg_size;
-  int64_t num_group;
-  int vec_size;
-  get_config<T_to>(input, out, numel, dim, wg_size, num_group, vec_size);
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  const double out_elems = static_cast<double>(output.numel());
+  const double flops = activation_flops(Kind) * out_elems;
+  const double bytes = 2.0 * out_elems * static_cast<double>(input.element_size()) +
+                       out_elems * static_cast<double>(output.element_size());
+  SGL_KERNEL_PERF_SCOPE(activation_name(Kind), queue, bytes, flops);
+#endif
 
-  using accscalar_t = at::opmath_type<T_to>;
-  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<T_to>(), vec_size, [&] {
-    op_and_mul_functor<T_to, silu_mul_dpcpp_functor<T_to, accscalar_t>, VEC_SIZE> kfn = {
-        .input_ptr = _input, .output_ptr = _out, .num_ = numel, .dim = dim};
-    sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);
+  SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
+    ActivationAndMulKernel<scalar_t, Kind, VEC_SIZE> kernel{input_ptr, output_ptr, dim, limit};
+    sycl_kernel_submit(num_group * wg_size, wg_size, queue, kernel);
   });
-
-  return;
 }
+
+template <ActivationKind Kind>
+void run_activation_and_mul(at::Tensor& out, const at::Tensor& input, float limit = 0.0f) {
+  CHECK_INPUT(input);
+  CHECK_INPUT(out);
+  TORCH_CHECK(input.device() == out.device(), "input and out must be on the same device");
+  CHECK_EQ(input.scalar_type(), out.scalar_type());
+  TORCH_CHECK(input.dim() >= 1, "input must be at least 1D");
+  CHECK_EQ(input.dim(), out.dim());
+  TORCH_CHECK(input.size(-1) > 0 && input.size(-1) % 2 == 0, "input last dim must be even and non-zero");
+  TORCH_CHECK(
+      out.sizes().slice(0, input.dim() - 1) == input.sizes().slice(0, input.dim() - 1) &&
+          out.size(-1) * 2 == input.size(-1),
+      "out shape must match input leading dims and half of input last dim");
+  at::assert_no_partial_overlap(out, input);
+
+  if (out.numel() == 0) {
+    return;
+  }
+
+  c10::DeviceGuard guard(input.device());
+  auto queue = at::xpu::getCurrentXPUStream().queue();
+  SYCL_DISPATCH_FLOATING_TYPES_V1(input.scalar_type(), activation_name(Kind), [&] {
+    launch_activation_and_mul<scalar_t, Kind>(queue, input, out, limit);
+  });
+}
+
+}  // namespace
 
 SGL_KERNEL_EXPORT void silu_and_mul(at::Tensor& out, at::Tensor& input) {
-  input = input.contiguous();
-  out = out.contiguous();
-
-  auto stream = at::xpu::getCurrentXPUStream();
-  auto queue = stream.queue();
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  GPU_Clock timer;
-  timer.start();
-#endif
-
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "silu_and_mul", [&] {
-    silu_and_mul_sycl<sycl_type_t<scalar_t>, scalar_t>(queue, input, out);
-  });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  queue.wait();
-  const double elapsed_s = timer.seconds();
-  const double out_elems = static_cast<double>(out.numel());
-  // silu(gate)*value: sigmoid (~4 flops) + mul + mul = ~6 flops per output element.
-  const double flops = 6.0 * out_elems;
-  const double bytes =
-      2.0 * out_elems * static_cast<double>(input.element_size()) + out_elems * static_cast<double>(out.element_size());
-  const double tflops = elapsed_s > 0.0 ? (flops * 1e-12) / elapsed_s : 0.0;
-  const double gbps = elapsed_s > 0.0 ? (bytes * 1e-9) / elapsed_s : 0.0;
-  ::printf(
-      "silu_and_mul perf(gpu_clock): time=%.9f ms (%.3f us), bandwidth=%.6f GB/s, "
-      "compute=%.6f TFLOPS (%.3f GFLOPS)\n",
-      elapsed_s * 1000.0,
-      elapsed_s * 1e6,
-      gbps,
-      tflops,
-      tflops * 1e3);
-  if (elapsed_s <= 0.0) {
-    ::printf(
-        "silu_and_mul perf(gpu_clock): unavailable (reported 0). Check SYCL profiling event path and "
-        "CUTLASS_SYCL_PROFILING_ENABLED build flag.\n");
-  }
-#endif
-  return;
-}
-
-template <typename T_to = float, typename T_from = float>
-void gelu_tanh_and_mul_sycl(sycl::queue& q, at::Tensor& input, at::Tensor& out) {
-  auto _input = reinterpret_cast<T_to*>(input.data_ptr<T_from>());
-  auto _out = reinterpret_cast<T_to*>(out.data_ptr<T_from>());
-
-  int64_t numel;
-  int64_t dim;
-  int64_t wg_size;
-  int64_t num_group;
-  int vec_size;
-  get_config<T_to>(input, out, numel, dim, wg_size, num_group, vec_size);
-
-  using accscalar_t = at::opmath_type<T_to>;
-  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<T_to>(), vec_size, [&] {
-    op_and_mul_functor<T_to, gelu_tanh_mul_dpcpp_functor<T_to, accscalar_t>, VEC_SIZE> kfn = {
-        .input_ptr = _input, .output_ptr = _out, .num_ = numel, .dim = dim};
-    sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);
-  });
-
-  return;
+  launch_activation_and_mul<ActivationKind::kSilu>(out, input);
 }
 
 SGL_KERNEL_EXPORT void gelu_tanh_and_mul(at::Tensor& out, at::Tensor& input) {
-  input = input.contiguous();
-  out = out.contiguous();
-
-  auto stream = at::xpu::getCurrentXPUStream();
-  auto queue = stream.queue();
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  GPU_Clock timer;
-  timer.start();
-#endif
-
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "gelu_tanh_and_mul", [&] {
-    gelu_tanh_and_mul_sycl<sycl_type_t<scalar_t>, scalar_t>(queue, input, out);
-  });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  queue.wait();
-  const double elapsed_s = timer.seconds();
-  const double out_elems = static_cast<double>(out.numel());
-  // GELU-tanh approx: 0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x^3))) ~ 10 flops + 1 mul = ~11 flops per output.
-  const double flops = 11.0 * out_elems;
-  const double bytes =
-      2.0 * out_elems * static_cast<double>(input.element_size()) + out_elems * static_cast<double>(out.element_size());
-  const double tflops = elapsed_s > 0.0 ? (flops * 1e-12) / elapsed_s : 0.0;
-  const double gbps = elapsed_s > 0.0 ? (bytes * 1e-9) / elapsed_s : 0.0;
-  ::printf(
-      "gelu_tanh_and_mul perf(gpu_clock): time=%.9f ms (%.3f us), bandwidth=%.6f GB/s, "
-      "compute=%.6f TFLOPS (%.3f GFLOPS)\n",
-      elapsed_s * 1000.0,
-      elapsed_s * 1e6,
-      gbps,
-      tflops,
-      tflops * 1e3);
-  if (elapsed_s <= 0.0) {
-    ::printf(
-        "gelu_tanh_and_mul perf(gpu_clock): unavailable (reported 0). Check SYCL profiling event path and "
-        "CUTLASS_SYCL_PROFILING_ENABLED build flag.\n");
-  }
-#endif
-  return;
-}
-
-template <typename T_to = float, typename T_from = float>
-void gelu_and_mul_sycl(sycl::queue& q, at::Tensor& input, at::Tensor& out) {
-  auto _input = reinterpret_cast<T_to*>(input.data_ptr<T_from>());
-  auto _out = reinterpret_cast<T_to*>(out.data_ptr<T_from>());
-
-  int64_t numel;
-  int64_t dim;
-  int64_t wg_size;
-  int64_t num_group;
-  int vec_size;
-  get_config<T_to>(input, out, numel, dim, wg_size, num_group, vec_size);
-
-  using accscalar_t = at::opmath_type<T_to>;
-  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<T_to>(), vec_size, [&] {
-    op_and_mul_functor<T_to, gelu_erf_mul_dpcpp_functor<T_to, accscalar_t>, VEC_SIZE> kfn = {
-        .input_ptr = _input, .output_ptr = _out, .num_ = numel, .dim = dim};
-    sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);
-  });
-
-  return;
+  launch_activation_and_mul<ActivationKind::kGeluTanh>(out, input);
 }
 
 SGL_KERNEL_EXPORT void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
-  input = input.contiguous();
-  out = out.contiguous();
+  run_activation_and_mul<ActivationKind::kGelu>(out, input);
+}
 
-  auto stream = at::xpu::getCurrentXPUStream();
-  auto queue = stream.queue();
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  GPU_Clock timer;
-  timer.start();
-#endif
-
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "gelu_and_mul", [&] {
-    gelu_and_mul_sycl<sycl_type_t<scalar_t>, scalar_t>(queue, input, out);
-  });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  queue.wait();
-  const double elapsed_s = timer.seconds();
-  const double out_elems = static_cast<double>(out.numel());
-  // GELU-erf: 0.5*x*(1+erf(x/sqrt(2))) ~ 5 flops + 1 mul = ~6 flops per output.
-  const double flops = 6.0 * out_elems;
-  const double bytes =
-      2.0 * out_elems * static_cast<double>(input.element_size()) + out_elems * static_cast<double>(out.element_size());
-  const double tflops = elapsed_s > 0.0 ? (flops * 1e-12) / elapsed_s : 0.0;
-  const double gbps = elapsed_s > 0.0 ? (bytes * 1e-9) / elapsed_s : 0.0;
-  ::printf(
-      "gelu_and_mul perf(gpu_clock): time=%.9f ms (%.3f us), bandwidth=%.6f GB/s, "
-      "compute=%.6f TFLOPS (%.3f GFLOPS)\n",
-      elapsed_s * 1000.0,
-      elapsed_s * 1e6,
-      gbps,
-      tflops,
-      tflops * 1e3);
-  if (elapsed_s <= 0.0) {
-    ::printf(
-        "gelu_and_mul perf(gpu_clock): unavailable (reported 0). Check SYCL profiling event path and "
-        "CUTLASS_SYCL_PROFILING_ENABLED build flag.\n");
-  }
-#endif
-  return;
+SGL_KERNEL_EXPORT void silu_and_mul_clamp(at::Tensor& out, at::Tensor& input, double swiglu_limit) {
+  TORCH_CHECK(swiglu_limit > 0.0, "silu_and_mul_clamp: swiglu_limit must be > 0");
+  const float limit_bf16 = static_cast<float>(static_cast<at::BFloat16>(static_cast<float>(swiglu_limit)));
+  launch_activation_and_mul<ActivationKind::kSiluClamp>(out, input, limit_bf16);
 }

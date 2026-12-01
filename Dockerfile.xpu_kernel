@@ -73,7 +73,7 @@ ENV PATH="${VIRTUAL_ENV}/bin:$PATH"
 
 # Install Torch
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install torch==2.14.0 torchvision triton-xpu --index-url https://download.pytorch.org/whl/xpu
+    uv pip install torch==2.15.0 torchvision triton-xpu --index-url https://download.pytorch.org/whl/xpu
 
 # Install SGlang from source
 RUN --mount=type=cache,target=/root/.cache/uv \

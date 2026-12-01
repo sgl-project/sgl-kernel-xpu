@@ -132,6 +132,11 @@ suites = {
             ],
             estimated_time=30,
         ),
+        BenchFile(
+            "bench_rmsnorm_scale_gate.py",
+            args=["--case", "32,3840", "--case", "1024,3840", "--case", "8192,3840"],
+            estimated_time=30,
+        ),
         BenchFile("bench_top_k_top_p_sampling_from_probs.py"),
         BenchFile("bench_min_p_sampling_from_probs.py"),
         BenchFile("bench_biased_topk.py"),

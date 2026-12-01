@@ -224,17 +224,8 @@ def test_long_prefill_matches_sequential_without_mutating_inputs(
     }
     original = {key: inputs[key].clone() for key in ("q", "k", "v", "a", "b")}
     identity = torch.arange(length, device="xpu", dtype=torch.int32)
-    # expected -> sequential kernel (token_indx forces it); inputs -> chunk
-    # kernel (no remap, single long sequence). Both are bf16, so this is a
-    # chunk-vs-sequential comparison. Tolerances are kept well above the
-    # observed per-element error (~1e-3).
-    # In addition, the (chunk-path) result is validated against the
-    # INDEPENDENT fp32 reference on both output and final state: a
-    # chunk-vs-sequential comparison alone can share a common-mode error
-    # between the two bf16 kernels, and historical regressions (a
-    # write-after-read on the committed state, visible only with
-    # has_initial_state=True and a large max-diff of O(0.1-0.2) vs the
-    # sequential kernel's O(5e-4)) are caught directly here.
+    # Compare chunk path against both the sequential bf16 kernel and the
+    # independent fp32 reference on output and final state.
     _run_op(expected, token_indx=identity)
     ssm_state_before = inputs["ssm_state"].clone()
     _run_op(inputs)
@@ -288,6 +279,7 @@ def test_long_prefill_selects_chunk_kernel(tmp_path):
         for event in json.loads(path.read_text())["traceEvents"]
         if event.get("cat") == "kernel"
     }
+    assert any("ChunkPackInputsKernel" in name for name in kernels), kernels
     assert any("ChunkFwdOKernel" in name for name in kernels), kernels
     assert not any("gated_delta_rule_kernel<" in name for name in kernels), kernels
 
@@ -299,11 +291,7 @@ def test_long_prefill_selects_chunk_kernel(tmp_path):
     ids=["just-below-threshold", "at-threshold"],
 )
 def test_dispatch_boundary_selects_expected_kernel(length, expect_chunk, tmp_path):
-    """Pin the chunk/sequential dispatch BOUNDARY. A single long sequence at
-    length == gdn::kChunkMinTokens - 1 must NOT run the chunk kernel; at length
-    == gdn::kChunkMinTokens it must. Keep the two lengths in sync with
-    gdn::kChunkMinTokens (src/sycl/gdn_attn/gdn_attn_utils.h). Catches someone
-    silently widening or narrowing the fast-path guard's token gate."""
+    """Verify single-sequence dispatch switches at gdn::kChunkMinTokens (512)."""
     inputs = _make_inputs([length], torch.bfloat16, torch.device("xpu"), nk=4, nv=12)
     inputs["ssm_state"] = inputs["ssm_state"].float()
     _run_op(inputs)
@@ -345,13 +333,7 @@ def test_dispatch_boundary_selects_expected_kernel(length, expect_chunk, tmp_pat
 def test_multiseq_dispatch_boundary_selects_expected_kernel(
     seq_lens, expect_chunk, tmp_path
 ):
-    """Multi-sequence counterpart of test_dispatch_boundary_selects_expected_kernel:
-    the token gate is on TOTAL tokens across sequences, so two sequences whose
-    totals straddle gdn::kChunkMinTokens must dispatch to (and only to) the
-    expected kernel. Guards that the multi-sequence rollout kept the same
-    boundary it had as a single sequence, and that the per-sequence
-    multi-length predicate (num_prefills == numel(query_start_loc) - 1)
-    agrees with the total-length gate."""
+    """Verify multi-sequence dispatch switches on total tokens at gdn::kChunkMinTokens (512)."""
     inputs = _make_inputs(seq_lens, torch.bfloat16, torch.device("xpu"), nk=4, nv=12)
     inputs["ssm_state"] = inputs["ssm_state"].float()
     _run_op(inputs)
@@ -405,16 +387,7 @@ def test_multiseq_dispatch_boundary_selects_expected_kernel(
     ],
 )
 def test_non_selected_dispatch_stays_correct(dtype, state_dtype, strided_qkv, length):
-    """The chunk fast path is a PERFORMANCE choice restricted to
-    (bf16 activation, fp32 state, pure-prefill, no remap). Inputs that match
-    the SHAPE gate but violate exactly one other dimension of the predicate --
-    fp16 activations, a bf16 state (both at chunk-eligible token counts), and
-    strided q/k/v (which the fast path's stride-aware scatter supports, while
-    the sequential kernel needs the re-fixup from review item #2) -- must keep
-    producing correct results on the path they are actually routed to. These
-    are the negative selections that previously had no coverage: if someone
-    widens or drops a gate without understanding the fallback, one of these
-    will break first."""
+    """Verify fallback and strided-QKV paths match the fp32 reference."""
     device = torch.device("xpu")
     i = _make_inputs([length], dtype, device, nk=4, nv=12)
     i["ssm_state"] = i["ssm_state"].to(state_dtype)
@@ -462,12 +435,7 @@ def test_non_selected_dispatch_stays_correct(dtype, state_dtype, strided_qkv, le
 
 
 def test_sequential_strided_qkv_bit_exact():
-    """On the SEQUENTIAL path, a strided q/k/v (head-slices of a packed
-    projection) must match the contiguous copy BIT-EXACTLY:
-    ``.contiguous()`` copies the identical bf16 values, so the (pure) kernel
-    products are unchanged. This is the exact scenario the pre-PR sequential
-    kernel got ~60% off (the reviewer's finding), and any layout-dependent
-    non-determinism in the copy would violate this."""
+    """Strided Q/K/V views on the sequential path must match contiguous inputs bit-exactly."""
     device = torch.device("xpu")
     i = _make_inputs([255], torch.bfloat16, device, nk=4, nv=12)
     i["ssm_state"] = i["ssm_state"].float()
@@ -490,13 +458,7 @@ def test_sequential_strided_qkv_bit_exact():
 
 
 def test_long_prefill_matches_fp32_reference():
-    """The chunk-selected bf16 output/state must also agree with an independent
-    fp32 sequential reference, not just with the bf16 sequential kernel. A
-    chunk-vs-sequential comparison (same op, same dtype) can share a
-    common-mode scale/offset error between the two paths and thus miss it; an
-    fp32 re-derivation cannot. Tolerances are looser than the tight
-    chunk-vs-sequential gate (bf16 op vs fp32 ref) but still catch a ~2%
-    common-mode error."""
+    """Verify chunk-selected bf16 output and final state against the fp32 reference."""
     device = torch.device("xpu")
     i = _make_inputs([2048], torch.bfloat16, device, nk=4, nv=12)
     i["ssm_state"] = i["ssm_state"].float()
@@ -537,17 +499,7 @@ def test_long_prefill_matches_fp32_reference():
     ],
 )
 def test_multiseq_long_total_stays_correct(seq_lens):
-    """A MULTI-sequence prefill batch -- on BOTH sides of the chunk threshold,
-    ragged or balanced -- must produce correct output and final state against
-    the independent fp32 reference. The chunk fast path handles any number of
-    sequences now, so these dispatch on TOTAL token count: totals >=
-    gdn::kChunkMinTokens run the (padded, per-sequence) chunk path with
-    per-sequence state reads/writes, totals below it run the sequential
-    kernel. The ragged [2048, 5] case exercises a sequence shorter than ONE
-    chunk; [2048, 5] also spans the old 2048 single-seq cutoff to guard the
-    migration. (Which kernel runs is pinned by
-    test_dispatch_boundary_selects_expected_kernel and its multi-sequence
-    sibling, which also use the profiler.)"""
+    """Verify balanced and ragged multi-sequence batches on both sides of the chunk threshold."""
     device = torch.device("xpu")
     i = _make_inputs(seq_lens, torch.bfloat16, device, nk=4, nv=12)
     i["ssm_state"] = i["ssm_state"].float()
@@ -587,19 +539,7 @@ def test_multiseq_long_total_stays_correct(seq_lens):
 def test_multiseq_chunk_seeded_state_matches_fp32_reference(
     seq_lens, has_initial_state
 ):
-    """Seeded-state correctness for the MULTI-SEQUENCE chunk path, which
-    previously carried a write-after-read race on ``ssm_state`` (the output
-    state-READ of chunk c raced the state-WRITE of chunk c-1+ ... concretely:
-    the W@S/Q@S phase of a chunk read from ``ssm_state`` while the state-update
-    of the same chunk already stored the new state, so with
-    ``has_initial_state=True`` the read occasionally observed the just-written
-    state instead of the seed, amplifying forward). All totals here are >=
-    gdn::kChunkMinTokens so the calls take the chunk path (verified by the
-    boundary tests), lengths are ragged so sequences contain internal chunk
-    boundaries, and per-sequence masks exercise every (seeded, unseeded)
-    combination per sequence. Both OUTPUT and FINAL STATE are validated
-    against the independent fp32 reference (not only against the bf16
-    sequential kernel, which could share a common-mode error)."""
+    """Verify per-sequence seeded/unseeded state handling on ragged multi-sequence chunk batches."""
     device = torch.device("xpu")
     i = _make_inputs(
         seq_lens,
@@ -644,17 +584,7 @@ def test_multiseq_chunk_seeded_state_matches_fp32_reference(
     ids=["scalar_low", "scalar_high"],
 )
 def test_prefill_count_mismatch_is_not_corrupted(seq_lens, caller_num_prefills):
-    """Regression guard for the review finding that an inconsistent
-    (num_prefills, query_start_loc) pair could silently select the chunk path
-    with the wrong batch count: the chunk kernels re-derive batch_size from
-    query_start_loc while the private scratch / mask were sized for a
-    different count, which emitted NaN in ~8% of the outputs and read
-    has_initial_state out of bounds. The fast path is now gated on the scalar
-    counts AND the tensor shapes agreeing on the pure-prefill batch, so every
-    mismatch (in either direction) must fall back to the sequential kernel
-    and stay finite. Finiteness / no-crash is asserted only: the mismatch is a
-    caller-contract violation, and the sequential kernel -- not the op --
-    defines its (tolerable) numeric behavior for such inputs."""
+    """Mismatched num_prefills vs. query_start_loc must fall back safely without NaNs."""
     device = torch.device("xpu")
     i = _make_inputs(seq_lens, torch.bfloat16, device, nk=4, nv=12)
     i["ssm_state"] = i["ssm_state"].float()

@@ -1,58 +1,17 @@
-"""Benchmark the standalone ``sgl_kernel.gated_delta_rule`` op's CHUNK vs
-SEQUENTIAL dispatch across a token-length sweep, for re-tuning the
-``gdn::kChunkMinTokens`` dispatch threshold.
+"""Benchmark standalone ``sgl_kernel.gated_delta_rule`` chunk vs. sequential
+dispatch across single- and multi-sequence prefill shapes.
 
-Background
-----------
-``gated_delta_rule`` (the SSM-only half of the fused ``gdn_attention``, minus
-conv1d) selects between two kernels for a prefill batch (single- or
-multi-sequence; the chunk path handles any number of sequences, each with its
-own SSM-state row):
+Compares ``natural`` dispatch (chunk when total tokens >= ``gdn::kChunkMinTokens``)
+against ``seq_forced`` (passing an identity ``token_indx`` remap to force the
+sequential kernel) to validate the dispatch threshold on the target device.
 
-  * the CHUNK (parallel) kernel -- 64-token-aligned chunked delta rule, fast
-    for long sequences but with per-call fixed overhead (padded-buffer
-    allocation + per-chunk launches); and
-  * the SEQUENTIAL (token-serial) kernel -- one recurrent step per token, no
-    chunking overhead, which stays competitive (or faster) for short prompts.
+Usage::
 
-The selection threshold is the C++ constant ``gdn::kChunkMinTokens``
-(see ``src/sycl/gdn_attn/gdn_attn_utils.h``). The switch of ``natural`` to
-chunk execution at that threshold reflects the configured dispatch rule, not
-necessarily the performance crossover: below the threshold both measurements
-run the sequential kernel, so this sweep VALIDATES the current threshold on
-the target device/geometry. Locating a lower crossover would require forcing
-chunk execution below the threshold, which this benchmark does not do.
-
-What it measures
-----------------
-For each geometry (``nk``/``nv`` key/value head split) and prefill-batch shape
-(single- or multi-sequence; the multi-sequence set covers ragged and balanced
-batches, including the "two 4096 prefill" shape from prior reviews):
-
-  * ``natural``  -- the op's own dispatch (chunk when the batch's TOTAL token
-    count is >= kChunkMinTokens and the basic constraints hold, else
-    sequential); and
-  * ``seq_forced`` -- the SEQUENTIAL kernel forced on, by passing an identity
-    ``token_indx`` remap (the op's chunk predicate requires
-    ``token_indx is None``, so a remap always routes to the sequential kernel
-    while producing the identical output layout).
-
-For single sequences, the switchover of ``natural`` to chunk execution happens
-exactly at ``kChunkMinTokens`` -- use this sweep to confirm that dispatch
-boundary and to check chunk/sequential relative performance at and above it
-for the target geometry.
-For multi-sequence batches, the interesting axis is inverted: the per-sequence
-token count is what the sequential kernel pays for, so a batch of many modest
-sequences is where the parallel chunk path should win even when each sequence
-would individually be below the chunk threshold.
-
-Run
----
-  ZE_AFFINITY_MASK=0 python benchmark/bench_gdn_chunk_dispatch.py
-  ZE_AFFINITY_MASK=0 python benchmark/bench_gdn_chunk_dispatch.py --iters 100
-  ZE_AFFINITY_MASK=0 python benchmark/bench_gdn_chunk_dispatch.py --dtype fp16
-  ZE_AFFINITY_MASK=0 python benchmark/bench_gdn_chunk_dispatch.py \
-    --multi-shapes "4096+4096" "2048+2048+2048" "1025+1023"
+    ZE_AFFINITY_MASK=0 python benchmark/bench_gdn_chunk_dispatch.py
+    ZE_AFFINITY_MASK=0 python benchmark/bench_gdn_chunk_dispatch.py --iters 100
+    ZE_AFFINITY_MASK=0 python benchmark/bench_gdn_chunk_dispatch.py --dtype fp16
+    ZE_AFFINITY_MASK=0 python benchmark/bench_gdn_chunk_dispatch.py \\
+        --multi-shapes "4096+4096" "2048+2048+2048" "1025+1023"
 """
 
 import argparse
@@ -63,11 +22,8 @@ import torch
 
 DEVICE = "xpu"
 
-# MUST be kept in sync with gdn::kChunkMinTokens in
-# src/sycl/gdn_attn/gdn_attn_utils.h. Used only to LABEL which kernel the op's
-# natural dispatch is expected to pick for a given T (and to annotate the
-# dispatch boundary) -- it does not control the op itself, which owns the
-# threshold.
+# Keep in sync with gdn::kChunkMinTokens in src/sycl/gdn_attn/gdn_attn_utils.h.
+# Used for display labels only; the C++ op owns the actual threshold.
 K_CHUNK_MIN_TOKENS = 512
 
 HEAD_K_DIM = 128
@@ -83,12 +39,7 @@ GEOMETRIES = [
 
 
 def _make_inputs(seq_lens, nk: int, nv: int, dtype: torch.dtype):
-    """Build a prefill batch (one or more sequences, jagged as required) for
-    the standalone op. Returns ``(call, token_indx_identity)`` where ``call``
-    invokes ``sgl_kernel.gated_delta_rule`` with the harness inputs (its
-    ``token_indx=None`` lets the op dispatch naturally, and passing the
-    identity remap always forces the sequential kernel), and
-    ``token_indx_identity`` is that identity remap."""
+    """Build a prefill batch and return ``(call, token_indx_identity)``."""
     if isinstance(seq_lens, int):
         seq_lens = [seq_lens]
     assert len(seq_lens) >= 1 and all(l > 0 for l in seq_lens)
@@ -106,15 +57,11 @@ def _make_inputs(seq_lens, nk: int, nv: int, dtype: torch.dtype):
     a = rnd(total, nv)
     A_log = rndf(nv)
     dt_bias = rnd(nv)
-    # Committed state pool, one DISTINCT row per sequence: this exercises
-    # per-sequence read/scatter/write in the chunk path (not a shared single
-    # row). Always fp32 -- the dtype the chunk path requires (the sequential
-    # path accepts any dtype); the `--dtype` flag only drives q/k/v/b/a.
+    # Distinct fp32 state row per sequence (chunk path requires fp32 state).
     cache_bs = max(64, num_seqs)
-    ssm_state = rndf(cache_bs, nv, HEAD_V_DIM, HEAD_K_DIM)  # committed pool (fp32)
+    ssm_state = rndf(cache_bs, nv, HEAD_V_DIM, HEAD_K_DIM)
     ssm_state_indices = torch.arange(num_seqs, dtype=torch.int32, device=DEVICE)
 
-    # Ragged query_start_loc (cumulative sums); all rows are pure-prefill.
     query_start_loc = torch.tensor(
         [0] + list(torch.tensor(seq_lens).cumsum(0).tolist()),
         dtype=torch.int32,
@@ -123,11 +70,6 @@ def _make_inputs(seq_lens, nk: int, nv: int, dtype: torch.dtype):
     core_attn_out = torch.zeros(total, nv, HEAD_V_DIM, dtype=dtype, device=DEVICE)
 
     def call(token_indx=None):
-        # Wrapper signature: (core_attn_out, q, k, v, b, a, A_log, dt_bias,
-        # ssm_state, query_start_loc, cache_indices, num_prefills, num_decodes,
-        # token_indx=None, has_initial_state=None). token_indx=None lets the op
-        # pick the chunk path; passing a remap always routes to the sequential
-        # kernel (its chunk predicate requires token_indx is None).
         sgl_kernel.gated_delta_rule(
             core_attn_out,
             q,
@@ -206,11 +148,7 @@ def run_geometry(
         # Force the sequential kernel via an identity token_indx remap.
         t_seq = time_ms(lambda: call(identity), warmup=warmup, iters=iters)
 
-        # The op's natural path is chunk iff all its predicate constraints
-        # hold here (pure prefill; the harness always satisfies the shape and
-        # state-dtype parts) AND the batch's TOTAL token count is >=
-        # kChunkMinTokens. fp16 activations never take the chunk path, so the
-        # label below is correct only for --dtype bf16.
+        # Natural dispatch selects chunk iff total_tokens >= kChunkMinTokens (bf16 only).
         expected = (
             "chunk"
             if total_tokens >= K_CHUNK_MIN_TOKENS and dtype == torch.bfloat16

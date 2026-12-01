@@ -27,6 +27,16 @@ struct gated_delta_rule_kernel {
       const T* v,
       const T* b,
       const T* a,
+      const int64_t q_stride_0,
+      const int64_t q_stride_1,
+      const int64_t k_stride_0,
+      const int64_t k_stride_1,
+      const int64_t v_stride_0,
+      const int64_t v_stride_1,
+      const int64_t b_stride_0,
+      const int64_t b_stride_1,
+      const int64_t a_stride_0,
+      const int64_t a_stride_1,
       const float* A_log,
       const T* dt_bias,
       StateT* ssm_state,
@@ -48,6 +58,16 @@ struct gated_delta_rule_kernel {
         v(v),
         b(b),
         a(a),
+        q_stride_0(q_stride_0),
+        q_stride_1(q_stride_1),
+        k_stride_0(k_stride_0),
+        k_stride_1(k_stride_1),
+        v_stride_0(v_stride_0),
+        v_stride_1(v_stride_1),
+        b_stride_0(b_stride_0),
+        b_stride_1(b_stride_1),
+        a_stride_0(a_stride_0),
+        a_stride_1(a_stride_1),
         A_log(A_log),
         dt_bias(dt_bias),
         ssm_state(ssm_state),
@@ -137,24 +157,24 @@ struct gated_delta_rule_kernel {
     int seq_end_offset = query_start_loc[batch_id + 1];
 
     // The state of each token is calculated iteratively.
+    const int64_t qk_head_id = num_v_heads_id / kv_ratio;
     for (int t = seq_start_offset; t < seq_end_offset; ++t) {
       // act beta(t), g(t)
-      float b_local = b[t * num_v_heads + num_v_heads_id];
+      float b_local = b[static_cast<int64_t>(t) * b_stride_0 + static_cast<int64_t>(num_v_heads_id) * b_stride_1];
       float beta = act_sigmoid(b_local);
-      float a_local = a[t * num_v_heads + num_v_heads_id] + dt_bias_local;
+      float a_local =
+          a[static_cast<int64_t>(t) * a_stride_0 + static_cast<int64_t>(num_v_heads_id) * a_stride_1] + dt_bias_local;
       float g = sycl::exp(A_log_local * act_softplus(a_local));
 
       float q_sum = 0.0f;
       float k_sum = 0.0f;
+      const T* q_row = q + static_cast<int64_t>(t) * q_stride_0 + qk_head_id * q_stride_1;
+      const T* k_row = k + static_cast<int64_t>(t) * k_stride_0 + qk_head_id * k_stride_1;
 // load q(t), k(t) and l2norm
 #pragma unroll
       for (int i = 0; i < k_bucket_size; ++i) {
-        q_local[i] =
-            q[t * num_k_heads * head_k_dim + (num_v_heads_id / kv_ratio) * head_k_dim +
-              (k_bucket_size * sg_local_id + i)];
-        k_local[i] =
-            k[t * num_k_heads * head_k_dim + (num_v_heads_id / kv_ratio) * head_k_dim +
-              (k_bucket_size * sg_local_id + i)];
+        q_local[i] = q_row[k_bucket_size * sg_local_id + i];
+        k_local[i] = k_row[k_bucket_size * sg_local_id + i];
         q_sum += q_local[i] * q_local[i];
         k_sum += k_local[i] * k_local[i];
       }
@@ -188,9 +208,10 @@ struct gated_delta_rule_kernel {
         kv_mem[i] = sycl::reduce_over_group(sg, kv_mem[i], sycl::plus<>());
       }
 
+      const T* v_row = v + static_cast<int64_t>(t) * v_stride_0 + static_cast<int64_t>(num_v_heads_id) * v_stride_1;
 #pragma unroll
       for (int i = 0; i < v_dim_per_sg; ++i) {
-        v_local[i] = v[t * num_v_heads * head_v_dim + num_v_heads_id * head_v_dim + head_v_dim_id + i];
+        v_local[i] = v_row[head_v_dim_id + i];
       }
       float delta[v_dim_per_sg];
 #pragma unroll
@@ -248,6 +269,16 @@ struct gated_delta_rule_kernel {
   const T* v;
   const T* b;
   const T* a;
+  const int64_t q_stride_0;
+  const int64_t q_stride_1;
+  const int64_t k_stride_0;
+  const int64_t k_stride_1;
+  const int64_t v_stride_0;
+  const int64_t v_stride_1;
+  const int64_t b_stride_0;
+  const int64_t b_stride_1;
+  const int64_t a_stride_0;
+  const int64_t a_stride_1;
   const float* A_log;
   const T* dt_bias;
   StateT* ssm_state;
@@ -1057,6 +1088,16 @@ void kernel_launcher(
     const T* v,
     const T* b,
     const T* a,
+    const int64_t q_stride_0,
+    const int64_t q_stride_1,
+    const int64_t k_stride_0,
+    const int64_t k_stride_1,
+    const int64_t v_stride_0,
+    const int64_t v_stride_1,
+    const int64_t b_stride_0,
+    const int64_t b_stride_1,
+    const int64_t a_stride_0,
+    const int64_t a_stride_1,
     const float* A_log,
     const T* dt_bias,
     StateT* ssm_state,
@@ -1082,6 +1123,16 @@ void kernel_launcher(
       v,
       b,
       a,
+      q_stride_0,
+      q_stride_1,
+      k_stride_0,
+      k_stride_1,
+      v_stride_0,
+      v_stride_1,
+      b_stride_0,
+      b_stride_1,
+      a_stride_0,
+      a_stride_1,
       A_log,
       dt_bias,
       ssm_state,
@@ -1211,16 +1262,24 @@ void gated_delta_rule(
   TORCH_CHECK(head_k_dim % sub_group_size == 0);
   const int k_bucket_size = head_k_dim / sub_group_size;
 
+  // Non-spec kernel indexes q/k/v via (stride(0), stride(1)) and requires only
+  // unit inner stride; b/a accept arbitrary 2D strides with zero copies.
+  const auto q_in = (!is_spec && q.stride(2) == 1) ? q : q.contiguous();
+  const auto k_in = (!is_spec && k.stride(2) == 1) ? k : k.contiguous();
+  const auto v_in = (!is_spec && v.stride(2) == 1) ? v : v.contiguous();
+  const auto b_in = is_spec ? b.contiguous() : b;
+  const auto a_in = is_spec ? a.contiguous() : a;
+
 #define KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size)                                          \
   if (is_spec) {                                                                                          \
     kernel_launcher_spec<scalar_t, state_scalar_t, k_bucket_size>(                                        \
         queue,                                                                                            \
         reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                            \
-        reinterpret_cast<scalar_t*>(q.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(k.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(v.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(b.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(a.data_ptr()),                                                        \
+        reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                                     \
+        reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                                     \
+        reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                                     \
+        reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                                     \
+        reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                                     \
         reinterpret_cast<float*>(A_log.data_ptr()),                                                       \
         reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),                                                  \
         reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                          \
@@ -1239,11 +1298,21 @@ void gated_delta_rule(
     kernel_launcher<scalar_t, state_scalar_t, k_bucket_size>(                                             \
         queue,                                                                                            \
         reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                            \
-        reinterpret_cast<scalar_t*>(q.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(k.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(v.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(b.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(a.data_ptr()),                                                        \
+        reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                                     \
+        reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                                     \
+        reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                                     \
+        reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                                     \
+        reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                                     \
+        q_in.stride(0),                                                                                   \
+        q_in.stride(1),                                                                                   \
+        k_in.stride(0),                                                                                   \
+        k_in.stride(1),                                                                                   \
+        v_in.stride(0),                                                                                   \
+        v_in.stride(1),                                                                                   \
+        b_in.stride(0),                                                                                   \
+        b_in.stride(1),                                                                                   \
+        a_in.stride(0),                                                                                   \
+        a_in.stride(1),                                                                                   \
         reinterpret_cast<float*>(A_log.data_ptr()),                                                       \
         reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),                                                  \
         reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                          \

@@ -15,20 +15,9 @@
 
 #include <sycl/sycl.hpp>
 
-// ── JIT cache-invalidation contract ─────────────────────────────────────────
-// sgl::jit::get_or_compile (src/jit/sycl_template_jit.cpp) keys its on-disk
-// .so cache on the RENDERED text of this file (after @KEY@ substitution) plus
-// the compile flags, include dirs, link flags, entry symbol and compiler
-// identity. It does NOT hash the headers this file #includes. Consequently, if
-// a kernel header below is changed in a way that alters the generated code
-// (e.g. adding/removing an in-kernel guard such as the `v_head_id >=
-// num_v_heads` bounds check in chunk_gated_delta_rule_kernels.hpp), a .so
-// cached from the OLD header is still served from the cache -- it predates the
-// change. To force every previously-cached .so to recompile, you MUST also
-// change THIS file whenever the included kernel headers change behaviorally:
-// bump the revision marker below (any text change to this file does it) and
-// describe WHAT changed and WHY in the git commit message -- do not grow a
-// revision history here.
+// The runtime-JIT cache keys on the rendered text of this file, not on included
+// headers. Bump this revision whenever an included kernel header changes
+// behaviorally, and document the change in the commit message.
 #define SGL_GDN_CHUNK_JIT_HEADER_REVISION 4
 #include "sycl/kernels/gdn_attn/chunk_gated_delta_rule_kernels.hpp"
 // Defines launch_chunk_compute_A_inverse_fused (declared in the header above),

@@ -179,6 +179,25 @@ def test_page_size_1_real_xpu_graph_capture_replay():
     torch.xpu.synchronize()
     assert torch.allclose(static_out.float().cpu(), eager.float().cpu(), **tol)
 
+    # Update the sequence length and the page-table entries in place and
+    # replay again: the graph must pick up the new length and slots from
+    # the static buffers, not the values present at capture time.
+    seqlen_k2 = 50
+    gen3 = torch.Generator().manual_seed(123)
+    slots2 = torch.randperm(k_cache.shape[0], generator=gen3)[:seqlen_k2]
+    page_table2 = torch.full((1, TABLE_WIDTH), -1, dtype=torch.int32)
+    page_table2[0, :seqlen_k2] = slots2.to(torch.int32)
+    q3 = torch.randn(1, 1, HEADS_Q, HEAD_DIM, generator=gen3)
+    static_page_table.copy_(page_table2.to(DEVICE))
+    static_seqlens.copy_(torch.tensor([seqlen_k2], dtype=torch.int32, device=DEVICE))
+    static_q.copy_(q3.to(device=DEVICE, dtype=torch.float16))
+    graph.replay()
+    torch.xpu.synchronize()
+    ref2 = reference(q3, k_cache, v_cache, slots2, causal=True)
+    assert torch.allclose(
+        static_out.float().cpu(), ref2.to(torch.float16).float(), **tol
+    )
+
 
 def test_page_size_1_multi_request_masked_path():
     # Batch > 1 takes the masked gather; both rows must match their

@@ -5,7 +5,8 @@ the per-token cache slots into a dense ragged buffer and runs the varlen
 kernel. The single-request branch gathers a fixed-width row (for XPU
 graph capture) with the padding indices clamped into range; these tests
 check that path, the eager sliced path, and the multi-request masked
-path against an fp32 reference over the valid prefix only.
+path against an fp32 reference over the valid prefix only. One test
+captures the decode path into a real XPU graph and replays it.
 """
 
 import pytest
@@ -113,6 +114,70 @@ def test_page_size_1_capture_width_clamps_padding(monkeypatch, sentinel):
     assert torch.allclose(
         out.float().cpu(), ref.to(torch.float16).float(), atol=2e-2, rtol=2e-2
     )
+
+
+def test_page_size_1_real_xpu_graph_capture_replay():
+    # Real capture/replay (not a monkeypatched capturing flag): capture
+    # the single-request decode into an XPU graph, load a new query into
+    # the static input buffer, replay, and check the graph's static
+    # output against the fp32 reference and an eager run of the new
+    # query. The captured output is only populated by replay.
+    if not hasattr(torch.xpu, "graph") or not hasattr(torch.xpu, "XPUGraph"):
+        pytest.skip("torch.xpu graph capture is not available")
+    seqlen_k = 37
+    slots, page_table, k_cache, v_cache = build_case(seqlen_k, seed=0)
+    gen = torch.Generator().manual_seed(1)
+    q = torch.randn(1, 1, HEADS_Q, HEAD_DIM, generator=gen)
+
+    static_q = q.to(device=DEVICE, dtype=torch.float16).clone()
+    static_k = k_cache.to(device=DEVICE, dtype=torch.float16).clone()
+    static_v = v_cache.to(device=DEVICE, dtype=torch.float16).clone()
+    static_page_table = page_table.to(DEVICE).clone()
+    static_seqlens = torch.tensor([seqlen_k], dtype=torch.int32, device=DEVICE)
+
+    def call(q_, k_, v_, table, seqlens):
+        return flash_attn_with_kvcache(
+            q_,
+            k_,
+            v_,
+            cache_seqlens=seqlens,
+            page_table=table,
+            causal=True,
+        )
+
+    # Warm up on the static inputs so any lazy kernel loading/JIT happens
+    # outside capture.
+    for _ in range(3):
+        call(static_q, static_k, static_v, static_page_table, static_seqlens)
+    torch.xpu.synchronize()
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        static_out = call(
+            static_q, static_k, static_v, static_page_table, static_seqlens
+        )
+
+    # New query in the static buffer, then replay.
+    gen2 = torch.Generator().manual_seed(99)
+    q2 = torch.randn(1, 1, HEADS_Q, HEAD_DIM, generator=gen2)
+    static_q.copy_(q2.to(device=DEVICE, dtype=torch.float16))
+    graph.replay()
+    torch.xpu.synchronize()
+
+    ref = reference(q2, k_cache, v_cache, slots, causal=True)
+    tol = dict(atol=2e-2, rtol=2e-2)
+    assert torch.allclose(
+        static_out.float().cpu(), ref.to(torch.float16).float(), **tol
+    )
+    eager = call(
+        q2.to(device=DEVICE, dtype=torch.float16),
+        static_k,
+        static_v,
+        static_page_table,
+        static_seqlens,
+    )
+    torch.xpu.synchronize()
+    assert torch.allclose(static_out.float().cpu(), eager.float().cpu(), **tol)
 
 
 def test_page_size_1_multi_request_masked_path():

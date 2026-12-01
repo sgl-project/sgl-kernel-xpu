@@ -118,6 +118,10 @@ inline DeviceInfo query_device_info(DeviceId dev_id) {
   return info;
 }
 
+inline void init_device_info(DeviceInfo* slot, DeviceId dev_id) {
+  *slot = query_device_info(dev_id);
+}
+
 }  // namespace detail
 
 // Per-device lazy-initialized cache (thread-safe via std::once_flag).
@@ -130,7 +134,12 @@ inline const DeviceInfo& get_device_info(DeviceId dev_id = -1) {
 
   static std::vector<DeviceInfo> infos(static_cast<size_t>(count));
   static std::unique_ptr<std::once_flag[]> flags = std::make_unique<std::once_flag[]>(static_cast<size_t>(count));
-  std::call_once(flags[dev_id], [&] { infos[dev_id] = detail::query_device_info(dev_id); });
+  // Pass &infos[dev_id] explicitly rather than referencing the local static
+  // inside a lambda: libstdc++ emits std::call_once's _Prepare_execution::_FUN
+  // as a global weak symbol, so across multiple -fvisibility=hidden .so files
+  // the linker can interpose _FUN from another .so whose local `infos` vector
+  // has not been initialized yet.
+  std::call_once(flags[dev_id], detail::init_device_info, &infos[dev_id], dev_id);
   return infos[dev_id];
 }
 

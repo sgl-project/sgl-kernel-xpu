@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <sycl/sycl.hpp>
 #include <vector>
 
@@ -583,7 +584,7 @@ void RMSNormKernelImplInternal(
       sizeof(scalar_t),
       input_batch_stride,
       output_batch_stride,
-      [&](int /*plane*/, int max_vec_size) { return get_vec_size(max_vec_size, {X, Y, gemma}); },
+      [&](int plane, int max_vec_size) { return get_vec_size(std::gcd(max_vec_size, plane), {X, Y, gemma}); },
       input_inner0_size,
       input_inner0_stride,
       output_inner0_size,
@@ -633,7 +634,7 @@ void FusedAddRMSNormKernelImplInternal(
       sizeof(scalar_t),
       N,
       N,
-      [&](int /*plane*/, int max_vec_size) { return get_vec_size(max_vec_size, {X, gemma, residual}); },
+      [&](int plane, int max_vec_size) { return get_vec_size(std::gcd(max_vec_size, plane), {X, gemma, residual}); },
       1,
       0,
       1,
@@ -672,7 +673,7 @@ void GemmaRMSNormKernelImplInternal(
       sizeof(scalar_t),
       input_batch_stride,
       output_batch_stride,
-      [&](int /*plane*/, int max_vec_size) { return get_vec_size(max_vec_size, {X, Y, gemma}); },
+      [&](int plane, int max_vec_size) { return get_vec_size(std::gcd(max_vec_size, plane), {X, Y, gemma}); },
       input_inner0_size,
       input_inner0_stride,
       output_inner0_size,
@@ -700,7 +701,7 @@ void GemmaFusedAddRMSNormKernelImplInternal(
       sizeof(scalar_t),
       N,
       N,
-      [&](int /*plane*/, int max_vec_size) { return get_vec_size(max_vec_size, {X, gemma, residual}); },
+      [&](int plane, int max_vec_size) { return get_vec_size(std::gcd(max_vec_size, plane), {X, gemma, residual}); },
       1,
       0,
       1,

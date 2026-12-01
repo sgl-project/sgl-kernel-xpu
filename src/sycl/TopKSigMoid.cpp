@@ -227,8 +227,6 @@ struct TopkGatingSigmoid {
 
     // Determine the pointer type to use to read in the data depending on the BYTES_PER_LDG template param. In theory,
     // this can support all powers of 2 up to 16.
-    // NOTE(woosuk): The original implementation uses CUTLASS aligned array here.
-    // We defined our own aligned array and use it here to avoid the dependency on CUTLASS.
     using AccessType = aligned_vec<T, ELTS_PER_LDG>;
 
     // Finally, we pull in the data from global mem

@@ -19,7 +19,7 @@
 //
 // Performance design mirrors TripleOps.cpp:
 //   - One work-group per token row  →  no per-element integer division
-//   - Device-adaptive work-group size via dpcppMaxWorkGroupSize()
+//   - Device-adaptive work-group size via device_max_work_group_size()
 //   - Vectorised loads/stores via aligned_vec<scalar_t, N> (N up to 16)
 
 #include <ATen/ATen.h>
@@ -104,8 +104,8 @@ static void silu_and_mul_clamp_sycl(sycl::queue& q, at::Tensor& input, at::Tenso
   auto* _input = reinterpret_cast<KernelDType*>(input.data_ptr<TensorDType>());
   auto* _output = reinterpret_cast<KernelDType*>(output.data_ptr<TensorDType>());
 
-  auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-  int64_t max_wg = dpcppMaxWorkGroupSize(dev_id);
+  auto dev_id = current_device_id();
+  int64_t max_wg = device_max_work_group_size(dev_id);
   int64_t numel = output.numel();  // M * H
   int64_t dim = output.size(-1);   // H
   int64_t tokens = numel / dim;    // M

@@ -81,8 +81,8 @@ void moe_sum_reduce_impl(at::Tensor& input_tensor, at::Tensor& output_tensor, do
   constexpr int VEC = 1;
   using Kernel = moe_sum_reduce_impl_sycl_k<T, VEC>;
 
-  auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-  uint32_t max_wg_size = dpcppMaxWorkGroupSize(dev_id);
+  auto dev_id = current_device_id();
+  uint32_t max_wg_size = device_max_work_group_size(dev_id);
   uint32_t max_wg_dims = static_cast<uint32_t>(sycl::min(max_wg_size, hidden_dim));
 
   sycl::range<1> global_range{token_num * max_wg_size};

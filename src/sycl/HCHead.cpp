@@ -208,7 +208,7 @@ at::Tensor SGL_KERNEL_EXPORT fused_hc_head(
   TORCH_CHECK(T < std::numeric_limits<int>::max(), "T must fit in int32, got ", T);
   TORCH_CHECK(D < std::numeric_limits<int>::max(), "hidden_size must fit in int32, got ", D);
 
-  auto q = dpcppGetCurrentQueue();
+  auto q = get_current_queue();
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   // Head computation: hc_fn matmul (2 * T * hc_mult * (hc_mult * D)) + norm/scale/base (~4 * T * hc_mult * D).

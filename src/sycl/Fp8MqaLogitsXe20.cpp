@@ -50,8 +50,8 @@ constexpr int kMinWorkgroupsPerSubslice = 4;
 // gather and naive fallback kernels below, both indexed as (batch, kv
 // position)).
 std::pair<sycl::range<2>, sycl::range<2>> compute_2d_launch_ranges(int dim0, int dim1) {
-  int64_t sub_group_size = std::max<int64_t>(1, dpcppMaxSubGroupSize());
-  int64_t target_workgroups = dpcppGpuSubsliceCount() * kMinWorkgroupsPerSubslice;
+  int64_t sub_group_size = std::max<int64_t>(1, device_max_sub_group_size());
+  int64_t target_workgroups = device_subslice_count() * kMinWorkgroupsPerSubslice;
 
   int local1 = std::min(dim1, WG_SIZE);
   while (local1 > sub_group_size) {

@@ -221,8 +221,8 @@ SGL_KERNEL_EXPORT void sgl_per_token_quant_fp8(at::Tensor input, at::Tensor outp
   TORCH_CHECK(hidden_dim % 4 == 0, "hidden_dim must be divisible by 4, got ", hidden_dim);
   if (num_tokens == 0) return;
 
-  auto& Q = dpcppGetCurrentQueue();
-  const int dev_id = dpcppGetDeviceIdOfCurrentQueue();
+  auto& Q = get_current_queue();
+  const int dev_id = current_device_id();
 
   // TODO: Previously this only checked static preferred_vector_width and hidden_dim divisibility
   // (sycl::vec::load/store does not require vector alignment); pass {input, output_q} if switching
@@ -233,7 +233,7 @@ SGL_KERNEL_EXPORT void sgl_per_token_quant_fp8(at::Tensor input, at::Tensor outp
   // Enough tokens to fill the machine → warp kernel (one sub-group per token).
   // Otherwise the block kernel (one work-group per token) gives more parallelism
   // across the hidden dimension for the few tokens present.
-  const int64_t xe_cores = dpcppMaxComputeUnitSize(dev_id);
+  const int64_t xe_cores = device_max_compute_units(dev_id);
   const bool use_warp_kernel = num_tokens >= xe_cores * 2 * TOKENS_PER_WG;
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)

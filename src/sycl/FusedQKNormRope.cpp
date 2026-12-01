@@ -196,15 +196,15 @@ inline int64_t capWorkgroupSize(int64_t maxWgSize, int64_t subgroupSize) {
 //    active blocks per SM * SM count" -- so oversubscribed work is consumed
 //    by the in-kernel grid-stride loop instead of launching extra work-groups.
 inline PersistentLaunchConfig computePersistentLaunchConfig(int64_t totalWork, int64_t subgroupSize) {
-  auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-  const int64_t maxWgSize = capWorkgroupSize(dpcppMaxWorkGroupSize(dev_id), subgroupSize);
+  auto dev_id = current_device_id();
+  const int64_t maxWgSize = capWorkgroupSize(device_max_work_group_size(dev_id), subgroupSize);
 
   const int64_t maxSubgroupsPerWg = std::max<int64_t>(1, maxWgSize / subgroupSize);
   const int64_t subgroupsPerWg = std::max<int64_t>(1, std::min<int64_t>(totalWork, maxSubgroupsPerWg));
   const int64_t blockSize = subgroupsPerWg * subgroupSize;
 
-  const int64_t totalResource =
-      std::max<int64_t>(subgroupSize, dpcppMaxWorkItemsPerTile(dev_id) / dpcppMaxSubGroupSize(dev_id) * subgroupSize);
+  const int64_t totalResource = std::max<int64_t>(
+      subgroupSize, device_max_work_items_per_tile(dev_id) / device_max_sub_group_size(dev_id) * subgroupSize);
   const int64_t maxResidentBlocks = std::max<int64_t>(1, totalResource / blockSize);
   const int64_t neededBlocks = divUp(totalWork, subgroupsPerWg);
   const int64_t gridSize = std::max<int64_t>(1, std::min(neededBlocks, maxResidentBlocks));
@@ -528,7 +528,7 @@ SGL_KERNEL_EXPORT void fused_qk_norm_rope(
   TORCH_CHECK(
       qkv.size(1) == total_heads * head_dim, "QKV tensor size must match total number of heads and head dimension");
 
-  auto queue = dpcppGetCurrentQueue();
+  auto queue = get_current_queue();
   bool interleave = !is_neox;
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
@@ -909,13 +909,12 @@ void launchFusedQKNormRopeCacheCTAImpl(
     float eps,
     sycl::queue& queue) {
   const int64_t num_works = num_tokens * (num_qo_heads + num_kv_heads);
-  const int64_t max_wg_size =
-      capWorkgroupSize(dpcppMaxWorkGroupSize(dpcppGetDeviceIdOfCurrentQueue()), NUM_REDUCE_STAGES);
+  const int64_t max_wg_size = capWorkgroupSize(device_max_work_group_size(current_device_id()), NUM_REDUCE_STAGES);
   const int64_t workgroup_size = std::max<int64_t>(
       NUM_REDUCE_STAGES,
       std::min<int64_t>(max_wg_size, divUp<int64_t>(kHeadDim, NUM_REDUCE_STAGES) * NUM_REDUCE_STAGES));
   const int64_t max_resident_wgs =
-      std::max<int64_t>(1, dpcppMaxWorkItemsPerTile(dpcppGetDeviceIdOfCurrentQueue()) / workgroup_size);
+      std::max<int64_t>(1, device_max_work_items_per_tile(current_device_id()) / workgroup_size);
   const int64_t num_wgs = std::max<int64_t>(1, std::min<int64_t>(num_works, max_resident_wgs));
 
   queue.submit([&](sycl::handler& cgh) {
@@ -1278,8 +1277,7 @@ struct FusedQNormRopeCTAKernel {
 // cover head_dim/vec_size elements, capped by the device max. Mirrors
 // QKNormCommon.h's cta_workgroup_size.
 inline int64_t computeQNormRopeCTAWorkgroupSize(int64_t head_dim, int64_t vec_size) {
-  const int64_t max_wg_size =
-      capWorkgroupSize(dpcppMaxWorkGroupSize(dpcppGetDeviceIdOfCurrentQueue()), NUM_REDUCE_STAGES);
+  const int64_t max_wg_size = capWorkgroupSize(device_max_work_group_size(current_device_id()), NUM_REDUCE_STAGES);
   const int64_t plane_vecs = divUp(head_dim, vec_size);
   int64_t workgroup_size = divUp(plane_vecs, static_cast<int64_t>(NUM_REDUCE_STAGES)) * NUM_REDUCE_STAGES;
   workgroup_size = std::min(workgroup_size, max_wg_size);
@@ -1306,7 +1304,7 @@ void launchFusedQNormRopeCTAImpl(
   const int64_t workgroup_size = computeQNormRopeCTAWorkgroupSize(head_dim, kVecSize);
 
   const int64_t max_resident_wgs =
-      std::max<int64_t>(1, dpcppMaxWorkItemsPerTile(dpcppGetDeviceIdOfCurrentQueue()) / workgroup_size);
+      std::max<int64_t>(1, device_max_work_items_per_tile(current_device_id()) / workgroup_size);
   const int64_t num_wgs = std::max<int64_t>(1, std::min<int64_t>(num_works, max_resident_wgs));
 
   queue.submit([&](sycl::handler& cgh) {
@@ -1356,9 +1354,9 @@ void launchFusedQNormRopeCTA(
   // with head_dim, so an unbounded head_dim could request more SLM than the
   // device provides per work-group. Fail loudly instead of letting the SYCL
   // runtime reject (or silently misbehave on) an oversized local_accessor.
-  const auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
+  const auto dev_id = current_device_id();
   const int64_t required_slm_bytes = head_dim * static_cast<int64_t>(sizeof(float));
-  const int64_t available_slm_bytes = dpcppLocalMemSize(dev_id);
+  const int64_t available_slm_bytes = device_local_mem_size(dev_id);
   TORCH_CHECK(
       required_slm_bytes <= available_slm_bytes,
       "fused_q_norm_rope (CTA path): head_dim=",
@@ -1431,7 +1429,7 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
   const int64_t out_token_stride = q_output.stride(0);
   const int64_t out_head_stride = q_output.stride(1);
 
-  auto queue = dpcppGetCurrentQueue();
+  auto queue = get_current_queue();
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   SGL_KERNEL_PERF_BEGIN(perf, "fused_q_norm_rope", queue);
@@ -1715,7 +1713,7 @@ void launchFusedKNormRopeFlashMLAImpl(
   const int64_t workgroup_size = std::max<int64_t>(NUM_REDUCE_STAGES, num_sgs * NUM_REDUCE_STAGES);
 
   const int64_t max_resident_wgs =
-      std::max<int64_t>(1, dpcppMaxWorkItemsPerTile(dpcppGetDeviceIdOfCurrentQueue()) / workgroup_size);
+      std::max<int64_t>(1, device_max_work_items_per_tile(current_device_id()) / workgroup_size);
   const int64_t num_wgs = std::max<int64_t>(1, std::min<int64_t>(num_tokens, max_resident_wgs));
 
   queue.submit([&](sycl::handler& cgh) {
@@ -1766,9 +1764,9 @@ void launchFusedKNormRopeFlashMLA(
     float eps,
     int vec_size,
     sycl::queue& queue) {
-  const auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
+  const auto dev_id = current_device_id();
   const int64_t required_slm_bytes = 2 * head_dim * static_cast<int64_t>(sizeof(float));
-  const int64_t available_slm_bytes = dpcppLocalMemSize(dev_id);
+  const int64_t available_slm_bytes = device_local_mem_size(dev_id);
   TORCH_CHECK(
       required_slm_bytes <= available_slm_bytes,
       "fused_k_norm_rope_flashmla: head_dim=",
@@ -1868,7 +1866,7 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
   if (num_tokens == 0) return;
 
   const int64_t kv_stride_batch = kv.stride(0);
-  auto queue = dpcppGetCurrentQueue();
+  auto queue = get_current_queue();
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   SGL_KERNEL_PERF_BEGIN(perf, "fused_k_norm_rope_flashmla", queue);
@@ -2014,7 +2012,7 @@ SGL_KERNEL_EXPORT void fused_inplace_qknorm_rope(
   TORCH_CHECK(positions.dim() == 1, "positions must be 1D [num_tokens]");
   TORCH_CHECK(positions.size(0) == num_tokens, "positions size must match flattened q/k tokens");
 
-  auto queue = dpcppGetCurrentQueue();
+  auto queue = get_current_queue();
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   SGL_KERNEL_PERF_BEGIN(perf, "fused_inplace_qknorm_rope", queue);

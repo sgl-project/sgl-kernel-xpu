@@ -197,7 +197,7 @@ SGL_KERNEL_EXPORT void compute_n_gram_ids(
       batch_size,
       exclusive_req_len_sums.data_ptr<int32_t>()};
   const int64_t num_groups = (ne_n - 1) * ne_k * batch_size;
-  sycl_kernel_submit(num_groups * kBlockThreads, kBlockThreads, dpcppGetCurrentQueue(), kernel);
+  sycl_kernel_submit(num_groups * kBlockThreads, kBlockThreads, get_current_queue(), kernel);
 }
 
 SGL_KERNEL_EXPORT void compute_n_gram_ids_decode(
@@ -228,7 +228,7 @@ SGL_KERNEL_EXPORT void compute_n_gram_ids_decode(
           n_gram_ids,
           eos_token_id),
       total_outputs};
-  sycl_kernel_submit(round_up(total_outputs), kBlockThreads, dpcppGetCurrentQueue(), kernel);
+  sycl_kernel_submit(round_up(total_outputs), kBlockThreads, get_current_queue(), kernel);
 }
 
 SGL_KERNEL_EXPORT void update_token_table(
@@ -260,7 +260,7 @@ SGL_KERNEL_EXPORT void update_token_table(
       req_lens.data_ptr<int32_t>(),
       has_ignore ? static_cast<int>(ignore_tokens.numel()) : 0,
       has_ignore ? ignore_tokens.data_ptr<int32_t>() : nullptr};
-  sycl_kernel_submit(batch_size * kBlockThreads, kBlockThreads, dpcppGetCurrentQueue(), kernel);
+  sycl_kernel_submit(batch_size * kBlockThreads, kBlockThreads, get_current_queue(), kernel);
 }
 
 SGL_KERNEL_EXPORT void update_token_table_decode(
@@ -283,5 +283,5 @@ SGL_KERNEL_EXPORT void update_token_table_decode(
       static_cast<int>(ne_token_table.size(1)),
       row_indices.data_ptr<int64_t>(),
       column_starts.data_ptr<int32_t>()};
-  sycl_kernel_submit(round_up(batch_size), kBlockThreads, dpcppGetCurrentQueue(), kernel);
+  sycl_kernel_submit(round_up(batch_size), kBlockThreads, get_current_queue(), kernel);
 }

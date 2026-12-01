@@ -280,7 +280,7 @@ void launch_rotary_embedding(
     const int64_t q_batch_d,
     const int64_t k_num_head_d,
     const int64_t k_batch_d) {
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
 
   constexpr int dim_size = 5;
   constexpr std::array<int, dim_size> allowed_dim = {32, 64, 96, 128, 256};
@@ -340,12 +340,12 @@ void rotary_embedding_2D_kernel_impl(
   int64_t num_kv_heads = key.size(-1) / head_size;
   int64_t query_stride = query.stride(-2);
   int64_t key_stride = key.stride(-2);
-  auto queue = dpcppGetCurrentQueue();
-  auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-  int64_t max_wg_size = dpcppMaxWorkGroupSize(dev_id);
-  [[maybe_unused]] int64_t max_group_num = dpcppMaxWorkItemsPerTile(dev_id) / max_wg_size;
+  auto queue = get_current_queue();
+  auto dev_id = current_device_id();
+  int64_t max_wg_size = device_max_work_group_size(dev_id);
+  [[maybe_unused]] int64_t max_group_num = device_max_work_items_per_tile(dev_id) / max_wg_size;
   int64_t num_groups = num_tokens;
-  int64_t num_eus = dpcppGpuEuCount(dev_id);
+  int64_t num_eus = device_eu_count(dev_id);
   int64_t group_size = std::min(max_wg_size, query.size(-1));
 
   if (num_tokens >= num_eus) {
@@ -389,7 +389,7 @@ void rotary_embedding_2D_kernel_impl(
                 sycl::nd_range<1>(sycl::range<1>(num_groups * group_size), sycl::range<1>(group_size)), kernel);
           }
         };
-        dpcppGetCurrentQueue().submit(cgf);
+        get_current_queue().submit(cgf);
       });
 }
 

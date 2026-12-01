@@ -337,7 +337,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> launch_mhc_fused_post_pre_fma_ker
     TORCH_CHECK(gemm_out_mul.scalar_type() == at::kFloat, "gemm_out_mul must be float32");
     TORCH_CHECK(gemm_out_sqrsum.scalar_type() == at::kFloat, "gemm_out_sqrsum must be float32");
 
-    auto q = dpcppGetCurrentQueue();
+    auto q = get_current_queue();
     MHCFusedPostPreFmaKernel ker(
         reinterpret_cast<const bf16_t*>(x.data_ptr<at::BFloat16>()),
         reinterpret_cast<const bf16_t*>(residual.data_ptr<at::BFloat16>()),

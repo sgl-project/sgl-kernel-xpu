@@ -9,9 +9,10 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "Device.h"
 #include "jit/jit_arch.h"  // sgl::jit::Arch, consumed by arch_profile()
 
-#define SYCL_MAX_SUB_GROUP_SIZE dpcppMaxSubGroupSize()
+#define SYCL_MAX_SUB_GROUP_SIZE device_max_sub_group_size()
 
 #define CHECK_DEVICE(x) TORCH_CHECK(x.is_xpu(), #x " must be on XPU")
 #define CHECK_SHAPE(x, ...) \
@@ -204,162 +205,24 @@ static inline void barrier() {
   asm volatile("barrier\n" ::: "memory");
 }
 
-namespace syclex = sycl::ext::oneapi::experimental;
-
-static inline syclex::architecture get_device_architecture(at::DeviceIndex device_index = -1) {
-  auto device_id = (device_index == -1) ? c10::xpu::current_device() : device_index;
-  auto raw_device = c10::xpu::get_raw_device(device_id);
-  return raw_device.get_info<syclex::info::device::architecture>();
-}
-
-static inline bool is_bmg(at::DeviceIndex device_index = -1) {
-  return get_device_architecture(device_index) == syclex::architecture::intel_gpu_bmg_g21 ||
-         get_device_architecture(device_index) == syclex::architecture::intel_gpu_bmg_g31;
-}
-
 // Runtime-JIT architecture code (== static_cast<int>(sgl::jit::Arch); the value
-// selects the arch_profile used when compiling a kernel). Classifies the real
-// SYCL device architecture, mirroring Device.cpp's query_device switch:
-// bmg_g21/g31 => BMG/Xe20. Returned as int so callers pass it straight into the
-// launch entry points.
-static inline int jit_arch_code(at::DeviceIndex device_index = -1) {
-  switch (get_device_architecture(device_index)) {
-    case syclex::architecture::intel_gpu_bmg_g21:
-    case syclex::architecture::intel_gpu_bmg_g31:
-      return static_cast<int>(sgl::jit::Arch::BMG);
-    // case syclex::architecture::intel_gpu_<xe35>:
-    //   return static_cast<int>(sgl::jit::Arch::XE3P);  // Xe35, when the enum lands
-    default:
-      // Unknown architecture: fail loudly instead of silently compiling BMG
-      // device code, which would produce wrong results at runtime.
-      TORCH_CHECK(
-          false,
-          "Runtime-JIT does not support this XPU architecture yet. "
-          "Set SGLANG_DISABLE_SYCL_JIT=1 or rebuild with USE_SYCL_JIT=OFF to "
-          "use the AOT kernels.");
-      return static_cast<int>(sgl::jit::Arch::BMG);  // unreachable
+// selects the arch_profile used when compiling a kernel). Returned as int so
+// callers pass it straight into the launch entry points.
+static inline int jit_arch_code(DeviceId device_index = -1) {
+  if (is_bmg(device_index)) {
+    return static_cast<int>(sgl::jit::Arch::BMG);
   }
-}
-
-using DeviceId = at::DeviceIndex;
-
-static inline DeviceId dpcppGetDeviceIdOfCurrentQueue() {
-  return at::xpu::current_device();
-}
-
-static inline sycl::queue& dpcppGetCurrentQueue() {
-  return at::xpu::getCurrentXPUStream().queue();
-}
-
-template <class KernelClass>
-static int64_t dpcppMaxWorkGroupSize(at::DeviceIndex dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto q = c10::xpu::getCurrentXPUStream(dev_id).queue();
-  auto ctx = q.get_context();
-  auto dev = q.get_device();
-
-  auto kid = ::sycl::get_kernel_id<KernelClass>();
-  auto kbundle = ::sycl::get_kernel_bundle<::sycl::bundle_state::executable>(ctx, {kid});
-
-  ::sycl::kernel k = kbundle.get_kernel(kid);
-  return k.get_info<::sycl::info::kernel_device_specific::work_group_size>(dev);
-}
-
-template <class KernelClass>
-static int64_t dpcppMaxWorkGroupSize(KernelClass /*kfn*/, at::DeviceIndex dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  return dpcppMaxWorkGroupSize<KernelClass>(dev_id);
-}
-
-static inline int64_t dpcppMaxWorkGroupSize(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  return dev_prop->max_work_group_size;
-}
-
-static inline int64_t dpcppMaxSubGroupSize(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  auto subgroup_sizes = dev_prop->sub_group_sizes;
-  int64_t max_val = 0;
-  for (auto i : subgroup_sizes) {
-    if (i > max_val) max_val = i;
-  }
-  return max_val;
-}
-
-static inline int64_t dpcppMinSubGroupSize(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  auto subgroup_sizes = dev_prop->sub_group_sizes;
-  int64_t min_val = dev_prop->max_work_group_size;
-  for (auto i : subgroup_sizes) {
-    if (i < min_val) min_val = i;
-  }
-  return min_val;
-}
-
-static inline int64_t dpcppMaxComputeUnitSize(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  return dev_prop->max_compute_units;
-}
-
-static inline int64_t dpcppGpuEuCount(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  return dev_prop->gpu_eu_count;
-}
-
-static inline int64_t dpcppGpuEuCountPerSubslice(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  return dev_prop->gpu_eu_count_per_subslice;
-}
-
-static inline int64_t dpcppGpuSubsliceCount(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  int64_t eu_count_per_subslice = dpcppGpuEuCountPerSubslice(dev_id);
-  if (eu_count_per_subslice <= 0) return 1;
-  return std::max<int64_t>(1, dpcppGpuEuCount(dev_id) / eu_count_per_subslice);
-}
-
-static inline int64_t dpcppGpuEuSimdWidth(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  return dev_prop->gpu_eu_simd_width;
-}
-
-static inline int64_t dpcppGpuHWThreadsPerEU(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  return dev_prop->gpu_hw_threads_per_eu;
-}
-
-static inline bool dpcppSupportAtomic64(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  return dev_prop->has_atomic64;
-}
-
-static inline int64_t dpcppMaxWorkItemsPerTile(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  int64_t eu_cnt = dev_prop->gpu_eu_count;
-  int64_t simd_width = dpcppMaxSubGroupSize(dev_id);
-  int64_t hw_threads = dev_prop->gpu_hw_threads_per_eu;
-  return eu_cnt * simd_width * hw_threads;
-}
-
-static inline int64_t dpcppMaxWorkItemsPerEU(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  int64_t simd_width = dpcppMaxSubGroupSize(dev_id);
-  int64_t hw_threads = dev_prop->gpu_hw_threads_per_eu;
-  return simd_width * hw_threads;
-}
-
-static inline int64_t dpcppMaxDSSNum([[maybe_unused]] DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  // TODO: We need to got this info from DPC++ Runtime
-  // Hardcode to 32 for ATS
-  int64_t dss_num = 32;
-  return dss_num;
-}
-
-static inline size_t dpcppGlobalMemSize(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  return dev_prop->global_mem_size;
-}
-
-static inline int64_t dpcppLocalMemSize(DeviceId dev_id = dpcppGetDeviceIdOfCurrentQueue()) {
-  auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  return dev_prop->local_mem_size;
+  // if (is_xe3p(device_index)) {
+  //   return static_cast<int>(sgl::jit::Arch::XE3P);  // Xe35, when JIT profile is enabled
+  // }
+  // Unknown architecture: fail loudly instead of silently compiling BMG
+  // device code, which would produce wrong results at runtime.
+  TORCH_CHECK(
+      false,
+      "Runtime-JIT does not support this XPU architecture yet. "
+      "Set SGLANG_DISABLE_SYCL_JIT=1 or rebuild with USE_SYCL_JIT=OFF to "
+      "use the AOT kernels.");
+  return static_cast<int>(sgl::jit::Arch::BMG);  // unreachable
 }
 
 template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>

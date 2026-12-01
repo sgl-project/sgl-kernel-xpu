@@ -45,7 +45,7 @@ void launch_transfer_cache_dsv4_mla(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_groups) * BLOCK_SIZE), sycl::range<1>(BLOCK_SIZE)),
         kernel);
   };
-  dpcppGetCurrentQueue().submit(cgf);
+  get_current_queue().submit(cgf);
 }
 
 // Validate a uint64 pointer table the same way KVCacheIO.cpp does.
@@ -134,7 +134,7 @@ void launch_load_cache_to_device_buffer(const LoadCacheArgs& a, const SmemLayout
             sycl::range<1>(static_cast<size_t>(a.block_size))),
         kernel);
   };
-  dpcppGetCurrentQueue().submit(cgf);
+  get_current_queue().submit(cgf);
 }
 
 void check_swap_in_tensor(const at::Tensor& t, at::ScalarType expected, const char* name) {
@@ -275,7 +275,7 @@ SGL_KERNEL_EXPORT void load_cache_to_device_buffer_mla(
   if (batch_size == 0) return;
 
   const SmemLayout layout = SmemLayout::make(static_cast<int>(num_top_k), static_cast<int>(hot_buffer_size));
-  const size_t local_mem_size = dpcppGetCurrentQueue().get_device().get_info<sycl::info::device::local_mem_size>();
+  const size_t local_mem_size = get_current_queue().get_device().get_info<sycl::info::device::local_mem_size>();
   TORCH_CHECK(
       layout.bytes() <= local_mem_size,
       "hisparse swap-in needs ",

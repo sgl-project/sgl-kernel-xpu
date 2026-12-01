@@ -165,10 +165,7 @@ void launch_mrope(
   };
 
   sycl_kernel_submit(
-      sycl::range<2>(num_tokens, global_rotary_dim),
-      sycl::range<2>(1, local_rotary_dim),
-      dpcppGetCurrentQueue(),
-      kernel);
+      sycl::range<2>(num_tokens, global_rotary_dim), sycl::range<2>(1, local_rotary_dim), get_current_queue(), kernel);
 }
 
 }  // namespace

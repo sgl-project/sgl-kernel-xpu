@@ -492,8 +492,8 @@ SGL_KERNEL_EXPORT void build_tree_kernel_efficient(
     return;
   }
 
-  auto& queue = dpcppGetCurrentQueue();
-  const int64_t max_wg = dpcppMaxWorkGroupSize();
+  auto& queue = get_current_queue();
+  const int64_t max_wg = device_max_work_group_size();
   // One thread per node, rounded up to a whole 32-lane group.
   const int64_t local_range = std::min<int64_t>(std::max<int64_t>((draft_token_num + 31) / 32 * 32, 32), max_wg);
 

@@ -42,25 +42,25 @@ def _to_tensor_scalar_tuple(x):
         return (None, x)
 
 
-def get_device_capability() -> Tuple[int, int]:
-    device = torch.xpu.current_device()
+@functools.lru_cache(maxsize=None)
+def _query_device(device: int) -> Tuple[int, int]:
     major, minor = torch.ops.sgl_kernel.query_device.default(device)
     return major, minor
 
 
-@functools.lru_cache(maxsize=1)
+def get_device_capability() -> Tuple[int, int]:
+    return _query_device(torch.xpu.current_device())
+
+
 def is_xe2_arch() -> bool:
     # Xe2(BMG-G21) has compute capability 20
-    device = torch.xpu.current_device()
-    major, _ = torch.ops.sgl_kernel.query_device.default(device)
+    major, _ = get_device_capability()
     return major == 2
 
 
-@functools.lru_cache(maxsize=1)
 def is_xe3_arch() -> bool:
     # Xe3P(CRI) has compute capability 35
-    device = torch.xpu.current_device()
-    major, minor = torch.ops.sgl_kernel.query_device.default(device)
+    major, minor = get_device_capability()
     return major == 3 and minor == 5
 
 

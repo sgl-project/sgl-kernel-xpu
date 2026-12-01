@@ -352,7 +352,7 @@ SGL_KERNEL_EXPORT void fused_qk_rope(
   TORCH_CHECK(
       qkv.size(1) == total_heads * head_dim, "QKV tensor size must match total number of heads and head dimension");
 
-  auto queue = dpcppGetCurrentQueue();
+  auto queue = get_current_queue();
   bool interleave = !is_neox;
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
@@ -545,7 +545,7 @@ void launch_fused_rope_cache_kernel_scalar(
       total_workers};
 
   sycl_kernel_submit(
-      sycl::range<1>(num_groups * kWorkGroupSize), sycl::range<1>(kWorkGroupSize), dpcppGetCurrentQueue(), kernel);
+      sycl::range<1>(num_groups * kWorkGroupSize), sycl::range<1>(kWorkGroupSize), get_current_queue(), kernel);
 }
 
 SGL_KERNEL_EXPORT void fused_qk_rope_with_cos_sin_cache_inplace(
@@ -562,7 +562,7 @@ SGL_KERNEL_EXPORT void fused_qk_rope_with_cos_sin_cache_inplace(
       "fused_qk_rope_with_cos_sin_cache_inplace only supports 3D input [num_tokens, num_heads, rope_dim]");
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  auto profiling_queue = dpcppGetCurrentQueue();
+  auto profiling_queue = get_current_queue();
   SGL_KERNEL_PERF_BEGIN(perf, "fused_qk_rope_with_cos_sin_cache_inplace", profiling_queue);
 #endif
 

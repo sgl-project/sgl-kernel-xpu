@@ -92,8 +92,8 @@ void get_config(
     int64_t& wg_size,
     int64_t& num_group,
     int& vec_size) {
-  auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-  int64_t max_wg_size = dpcppMaxWorkGroupSize(dev_id);
+  auto dev_id = current_device_id();
+  int64_t max_wg_size = device_max_work_group_size(dev_id);
   numel = out.numel();
   dim = out.size(-1);
   int64_t tokens = numel / dim;

@@ -174,7 +174,7 @@ sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor outpu
   const int num_blocks =
       std::min((num_elements + block_size - 1) / block_size, is_static ? (int64_t)4096 : (int64_t)2048);
 
-  auto& Q = dpcppGetCurrentQueue();
+  auto& Q = get_current_queue();
   sycl::range<1> global_range(num_blocks * block_size);
   sycl::range<1> local_range(block_size);
 
@@ -210,7 +210,7 @@ sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor outpu
     // TODO: Previously this only queried static preferred_vector_width without pointer alignment
     // checks and ran an unnecessary runtime SGL_DISPATCH_VEC_SIZE. Keep static max_vec_size for
     // sycl::vec::load/store; switch to get_vec_size if vectorized pointer casts are used later.
-    // int vec_size = preferred_vector_width(dpcppGetDeviceIdOfCurrentQueue(), sizeof(sycl_scalar_t));
+    // int vec_size = preferred_vector_width(current_device_id(), sizeof(sycl_scalar_t));
     // SGL_DISPATCH_VEC_SIZE(vec_size, [&] { LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, VEC_SIZE); });
     constexpr int vec_size = max_vec_size<sycl_scalar_t>();
     LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, vec_size);

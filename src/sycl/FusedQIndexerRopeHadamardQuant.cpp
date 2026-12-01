@@ -152,7 +152,7 @@ void launch_fused_q_indexer_rope_hadamard_quant(
   const uint32_t total_works = batch_size * num_heads;
   const uint32_t num_blocks = (total_works + kWarpsPerBlock - 1) / kWarpsPerBlock;
 
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
   auto kernel = FusedQIndexerRopeHadamardQuantKernel<DType, PosT>{
       static_cast<const DType*>(q_input.data_ptr()),
       static_cast<float_e4m3_t*>(q_fp8.data_ptr()),

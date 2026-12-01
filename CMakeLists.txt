@@ -178,6 +178,10 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/sgl_kernel/jit_kernel
         FILES_MATCHING PATTERN "*.hpp")
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/include/sgl_kernel/aligned_vec.h
         DESTINATION sgl_kernel/include/sgl_kernel)
+# The decode stage library, for JIT kernels that fuse stages
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/sgl_kernel/stage
+        DESTINATION sgl_kernel/include/sgl_kernel
+        FILES_MATCHING PATTERN "*.hpp")
 
 if(SGL_BUILD_MEMORY_MONITOR)
   install(CODE

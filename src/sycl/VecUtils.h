@@ -7,15 +7,13 @@
 #include <initializer_list>
 #include <optional>
 
-// Static GPU-architecture limit: per-work-item vector load/store width in bytes,
-// keyed by SYCL_INTEL_TARGET (see CMakeLists.txt).
-#if defined(SYCL_INTEL_TARGET) && SYCL_INTEL_TARGET == 20
+// Compile-time per-work-item vector load/store width limit in bytes (128-bit).
+// Kept compile-time rather than queried at runtime because kernel dispatch sets
+// and template instantiations are bounded by this width, and driver-reported
+// preferred_vector_width does not reliably reflect optimal LSC vector width
+// (e.g. float reports 1 on B60). Gate by SYCL_INTEL_TARGET here if a future
+// architecture widens this alongside its kernel dispatch sets.
 inline constexpr int kArchMaxVecBytes = 16;
-#elif defined(SYCL_INTEL_TARGET) && SYCL_INTEL_TARGET == 35
-inline constexpr int kArchMaxVecBytes = 16;
-#else
-inline constexpr int kArchMaxVecBytes = 16;
-#endif
 
 inline constexpr int max_vec_size_for_bytes(size_t elem_size) {
   return static_cast<int>(kArchMaxVecBytes / elem_size);

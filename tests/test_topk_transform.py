@@ -1376,7 +1376,7 @@ def _distinct_scores(rows, width, generator):
 )
 @pytest.mark.parametrize("ragged", [False, True])
 def test_dsa_topk_transform_matches_radix(monkeypatch, rows, width, ragged):
-    """SGL_KERNEL_DSA_TOPK_TRANSFORM: topk_transform / topk_transform_ragged through
+    """topk_transform / topk_transform_ragged through
     fast_topk's DSA kernels pick the same set as the radix kernels, write the same
     pool slots or offset positions, and pad short rows with -1 the same way."""
     import sgl_kernel.top_k as top_k_mod

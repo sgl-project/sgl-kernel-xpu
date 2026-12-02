@@ -22,6 +22,8 @@ enum class ActivationKind : int32_t {
   kGelu,
   kGeluTanh,
   kSiluClamp,
+  kSigmoidMul,
+  kSwigluGptOss,
 };
 
 template <ActivationKind Kind>
@@ -50,9 +52,9 @@ struct ActivationOp<ActivationKind::kGeluTanh> {
   static constexpr const char* name = "gelu_tanh_and_mul";
   static constexpr double flops = 11.0;
   static float apply(float a, float b, float) {
-    constexpr float kBeta = static_cast<float>(M_SQRT2 * M_2_SQRTPI * 0.5);
-    constexpr float kKappa = 0.044715f;
-    return (0.5f * a * (1.0f + std::tanh(kBeta * (a + kKappa * a * a * a)))) * b;
+    constexpr float BETA = static_cast<float>(M_SQRT2 * M_2_SQRTPI * 0.5);
+    constexpr float KAPPA = 0.044715f;
+    return (0.5f * a * (1.0f + std::tanh(BETA * (a + KAPPA * a * a * a)))) * b;
   }
 };
 
@@ -65,6 +67,43 @@ struct ActivationOp<ActivationKind::kSiluClamp> {
     const float gate_c = sycl::fmin(static_cast<float>(static_cast<bf16_t>(a)), limit_bf16);
     const float up_c = sycl::fmax(-limit_bf16, sycl::fmin(static_cast<float>(static_cast<bf16_t>(b)), limit_bf16));
     return gate_c * sycl::native::recip(1.0f + sycl::native::exp2(-gate_c * LOG2E)) * up_c;
+  }
+};
+
+template <>
+struct ActivationOp<ActivationKind::kSigmoidMul> {
+  static constexpr const char* name = "fused_sigmoid_mul";
+  static constexpr double flops = 5.0;
+
+  template <typename scalar_t, bool RoundSigmoid>
+  static float apply(float x, float gate) {
+    float s = sycl::native::recip(1.0f + sycl::native::exp(-gate));
+    if constexpr (RoundSigmoid) {
+      s = static_cast<float>(static_cast<scalar_t>(s));
+    }
+    return x * s;
+  }
+};
+
+// gate * sigmoid(gate * alpha) * (up + 1), evaluated in fp32.
+// Keep this expression identical to the fused BF16 grouped-GEMM epilogue.
+template <>
+struct ActivationOp<ActivationKind::kSwigluGptOss> {
+  static constexpr const char* name = "swiglu_gpt_oss_sigmoid_alpha";
+  static constexpr double flops = 10.0;
+  template <typename scalar_t>
+  static float apply(float gate, float up, float alpha, float limit) {
+    gate = sycl::fmin(gate, limit);
+    up = sycl::fmax(-limit, sycl::fmin(up, limit));
+
+    const float t = gate * alpha;
+    float s;
+    if constexpr (sizeof(scalar_t) == 2) {
+      s = 1.0f / (1.0f + sycl::native::exp(-t));
+    } else {
+      s = 1.0f / (1.0f + sycl::exp(-t));
+    }
+    return gate * s * (up + 1.0f);
   }
 };
 
@@ -98,7 +137,7 @@ struct ActivationAndMulKernel {
 };
 
 template <typename scalar_t, ActivationKind Kind>
-void launch_activation_and_mul(sycl::queue& queue, const at::Tensor& input, at::Tensor& output, float limit) {
+void dispatch_activation_and_mul(sycl::queue& queue, const at::Tensor& input, at::Tensor& output, float limit) {
   const scalar_t* input_ptr = reinterpret_cast<const scalar_t*>(input.data_ptr());
   scalar_t* output_ptr = reinterpret_cast<scalar_t*>(output.data_ptr());
 
@@ -131,7 +170,7 @@ void launch_activation_and_mul(sycl::queue& queue, const at::Tensor& input, at::
 }
 
 template <ActivationKind Kind>
-void run_activation_and_mul(at::Tensor& out, const at::Tensor& input, float limit = 0.0f) {
+void launch_activation_and_mul(at::Tensor& out, const at::Tensor& input, float limit = 0.0f) {
   CHECK_INPUT(input);
   CHECK_INPUT(out);
   TORCH_CHECK(input.device() == out.device(), "input and out must be on the same device");
@@ -152,26 +191,264 @@ void run_activation_and_mul(at::Tensor& out, const at::Tensor& input, float limi
   c10::DeviceGuard guard(input.device());
   auto queue = at::xpu::getCurrentXPUStream().queue();
   SYCL_DISPATCH_FLOATING_TYPES_V1(input.scalar_type(), ActivationOp<Kind>::name, [&] {
-    launch_activation_and_mul<scalar_t, Kind>(queue, input, out, limit);
+    dispatch_activation_and_mul<scalar_t, Kind>(queue, input, out, limit);
   });
+}
+
+// out[r, c] = input[r, c] * sigmoid(gate[r, c / head_dim, c % head_dim]).
+//  `RoundSigmoid` is true, sigmoid(gate) is rounded to scalar_t
+//  Set True: Qwen3-next
+template <typename scalar_t, int N, bool RoundSigmoid>
+struct SigmoidMulKernel {
+  static constexpr int SG_SIZE = 16;
+  using Vec = aligned_vec<scalar_t, N>;
+  const scalar_t* input;
+  const scalar_t* gate;
+  scalar_t* output;
+  uint32_t vecs_per_row;
+  uint32_t head_dim;
+  int64_t gate_stride_row;
+  int64_t gate_stride_head;
+
+  [[sycl::reqd_sub_group_size(SG_SIZE)]] void operator()(sycl::nd_item<2> item) const {
+    const uint32_t v = item.get_global_id(1);
+    if (v >= vecs_per_row) {
+      return;
+    }
+    const int64_t row = item.get_group(0);
+    const uint32_t col = v * N;
+    const uint32_t head = col / head_dim;
+    const int64_t g_off = row * gate_stride_row + head * gate_stride_head + (col - head * head_dim);
+    const int64_t x_off = row * vecs_per_row * N + col;
+    const Vec x = *reinterpret_cast<const Vec*>(input + x_off);
+    const Vec g = *reinterpret_cast<const Vec*>(gate + g_off);
+    Vec y;
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+      y[i] = static_cast<scalar_t>(ActivationOp<ActivationKind::kSigmoidMul>::apply<scalar_t, RoundSigmoid>(
+          static_cast<float>(x[i]), static_cast<float>(g[i])));
+    }
+    *reinterpret_cast<Vec*>(output + x_off) = y;
+  }
+};
+
+template <typename scalar_t, int N, bool RoundSigmoid>
+void launch_sigmoid_mul(
+    sycl::queue& queue,
+    const at::Tensor& input,
+    const at::Tensor& gate,
+    at::Tensor& output,
+    int64_t head_dim,
+    int64_t gate_stride_head) {
+  constexpr int WG_SIZE = 128;
+  constexpr int SG_SIZE = SigmoidMulKernel<scalar_t, N, RoundSigmoid>::SG_SIZE;
+  const int64_t vecs_per_row = input.size(1) / N;
+  const int64_t wg_size = std::min<int64_t>(WG_SIZE, (vecs_per_row + SG_SIZE - 1) / SG_SIZE * SG_SIZE);
+  const int64_t col_groups = (vecs_per_row + wg_size - 1) / wg_size;
+  sycl_kernel_submit(
+      sycl::range<2>(input.size(0), col_groups * wg_size),
+      sycl::range<2>(1, wg_size),
+      queue,
+      SigmoidMulKernel<scalar_t, N, RoundSigmoid>{
+          reinterpret_cast<const scalar_t*>(input.data_ptr()),
+          reinterpret_cast<const scalar_t*>(gate.data_ptr()),
+          reinterpret_cast<scalar_t*>(output.data_ptr()),
+          static_cast<uint32_t>(vecs_per_row),
+          static_cast<uint32_t>(head_dim),
+          gate.stride(0),
+          gate_stride_head});
+}
+
+template <typename scalar_t>
+struct SwigluScalarKernel {
+  const scalar_t* input;
+  scalar_t* output;
+  int64_t total_pairs;
+  float alpha;
+  float limit;
+
+  void operator()(sycl::nd_item<1> item) const {
+    const int64_t i = item.get_global_linear_id();
+    if (i < total_pairs) {
+      output[i] = static_cast<scalar_t>(ActivationOp<ActivationKind::kSwigluGptOss>::apply<scalar_t>(
+          static_cast<float>(input[2 * i]), static_cast<float>(input[2 * i + 1]), alpha, limit));
+    }
+  }
+};
+
+// One work-item loads a contiguous interleaved pair block and stores one output vector.
+template <typename scalar_t, int N>
+struct SwigluInterleavedKernel {
+  using InputVec = aligned_vec<scalar_t, 2 * N>;
+  using OutputVec = aligned_vec<scalar_t, N>;
+
+  const scalar_t* input;
+  scalar_t* output;
+  int64_t vec_count;
+  int64_t total_pairs;
+  float alpha;
+  float limit;
+
+  void operator()(sycl::nd_item<1> item) const {
+    const int64_t i = item.get_global_linear_id();
+    if (i < vec_count) {
+      const InputVec in = reinterpret_cast<const InputVec*>(input)[i];
+      OutputVec out;
+#pragma unroll
+      for (int k = 0; k < N; ++k) {
+        out[k] = static_cast<scalar_t>(ActivationOp<ActivationKind::kSwigluGptOss>::apply<scalar_t>(
+            static_cast<float>(in[2 * k]), static_cast<float>(in[2 * k + 1]), alpha, limit));
+      }
+      reinterpret_cast<OutputVec*>(output)[i] = out;
+      return;
+    }
+
+    if (i == vec_count) {
+      for (int64_t j = vec_count * N; j < total_pairs; ++j) {
+        output[j] = static_cast<scalar_t>(ActivationOp<ActivationKind::kSwigluGptOss>::apply<scalar_t>(
+            static_cast<float>(input[2 * j]), static_cast<float>(input[2 * j + 1]), alpha, limit));
+      }
+    }
+  }
+};
+
+template <typename scalar_t>
+void launch_swiglu_gpt_oss(sycl::queue& queue, const at::Tensor& input, at::Tensor& output, float alpha, float limit) {
+  constexpr int VEC_ELEMS = max_vec_size<scalar_t>();
+  constexpr int WG_SIZE = 256;
+
+  const int64_t total_pairs = output.numel();
+  const scalar_t* input_ptr = reinterpret_cast<const scalar_t*>(input.data_ptr());
+  scalar_t* output_ptr = reinterpret_cast<scalar_t*>(output.data_ptr());
+  const bool can_vectorize = reinterpret_cast<std::uintptr_t>(input_ptr) % (2 * VEC_ELEMS * sizeof(scalar_t)) == 0 &&
+                             reinterpret_cast<std::uintptr_t>(output_ptr) % (VEC_ELEMS * sizeof(scalar_t)) == 0;
+
+  if (!can_vectorize) {
+    const int64_t global = ((total_pairs + WG_SIZE - 1) / WG_SIZE) * WG_SIZE;
+    sycl_kernel_submit(
+        global, WG_SIZE, queue, SwigluScalarKernel<scalar_t>{input_ptr, output_ptr, total_pairs, alpha, limit});
+    return;
+  }
+
+  const int64_t vec_count = total_pairs / VEC_ELEMS;
+  const int64_t work_items = vec_count + (total_pairs % VEC_ELEMS != 0);
+  const int64_t global = ((work_items + WG_SIZE - 1) / WG_SIZE) * WG_SIZE;
+  sycl_kernel_submit(
+      global,
+      WG_SIZE,
+      queue,
+      SwigluInterleavedKernel<scalar_t, VEC_ELEMS>{input_ptr, output_ptr, vec_count, total_pairs, alpha, limit});
 }
 
 }  // namespace
 
+namespace at::native::xpu {
+
 SGL_KERNEL_EXPORT void silu_and_mul(at::Tensor& out, at::Tensor& input) {
-  run_activation_and_mul<ActivationKind::kSilu>(out, input);
+  launch_activation_and_mul<ActivationKind::kSilu>(out, input);
 }
 
 SGL_KERNEL_EXPORT void gelu_tanh_and_mul(at::Tensor& out, at::Tensor& input) {
-  run_activation_and_mul<ActivationKind::kGeluTanh>(out, input);
+  launch_activation_and_mul<ActivationKind::kGeluTanh>(out, input);
 }
 
 SGL_KERNEL_EXPORT void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
-  run_activation_and_mul<ActivationKind::kGelu>(out, input);
+  launch_activation_and_mul<ActivationKind::kGelu>(out, input);
 }
 
 SGL_KERNEL_EXPORT void silu_and_mul_clamp(at::Tensor& out, at::Tensor& input, double swiglu_limit) {
   TORCH_CHECK(swiglu_limit > 0.0, "silu_and_mul_clamp: swiglu_limit must be > 0");
   const float limit_bf16 = static_cast<float>(static_cast<at::BFloat16>(static_cast<float>(swiglu_limit)));
-  run_activation_and_mul<ActivationKind::kSiluClamp>(out, input, limit_bf16);
+  launch_activation_and_mul<ActivationKind::kSiluClamp>(out, input, limit_bf16);
 }
+
+// output[N, H] = input[N, H] * sigmoid(gate)
+// gate is [N, H] or [N, heads, head_dim] with heads * head_dim == H.
+SGL_KERNEL_EXPORT void fused_sigmoid_mul(at::Tensor& output, at::Tensor& input, at::Tensor& gate, bool round_sigmoid) {
+  CHECK_INPUT(output);
+  CHECK_INPUT(2, input);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(gate);
+  CHECK_SAME_SHAPE(output, input);
+  CHECK_DTYPES(input, at::kBFloat16, at::kHalf);
+  CHECK_DTYPE(input.scalar_type(), output);
+  CHECK_DTYPE(input.scalar_type(), gate);
+  TORCH_CHECK(
+      gate.device() == input.device() && output.device() == input.device(),
+      "input, gate and output must be on the same device");
+
+  const int64_t rows = input.size(0), hidden = input.size(1);
+  CHECK_EQ(gate.size(0), rows);
+  int64_t head_dim, gate_stride_head;
+  if (gate.dim() == 2) {
+    CHECK_EQ(gate.size(1), hidden);
+    head_dim = hidden;
+    gate_stride_head = 0;
+  } else {
+    CHECK_DIM(3, gate);
+    CHECK_EQ(gate.size(1) * gate.size(2), hidden);
+    head_dim = gate.size(2);
+    gate_stride_head = gate.stride(1);
+  }
+  at::assert_no_partial_overlap(output, input);
+  TORCH_CHECK(
+      !output.is_alias_of(gate) || at::get_overlap_status(output, gate) == at::MemOverlapStatus::No,
+      "output and gate must not overlap or share storage when overlap cannot be determined");
+  if (input.numel() == 0) {
+    return;
+  }
+
+  c10::DeviceGuard guard(input.device());
+  auto queue = at::xpu::getCurrentXPUStream().queue();
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  const double out_elems = static_cast<double>(output.numel());
+  const double bytes = 2.0 * out_elems * input.element_size() + out_elems * output.element_size();
+  SGL_KERNEL_PERF_SCOPE(
+      ActivationOp<ActivationKind::kSigmoidMul>::name,
+      queue,
+      bytes,
+      ActivationOp<ActivationKind::kSigmoidMul>::flops * out_elems);
+#endif
+  SYCL_DISPATCH_FLOATING_TYPES_V1(input.scalar_type(), ActivationOp<ActivationKind::kSigmoidMul>::name, [&] {
+    int vec_size = get_vec_size<scalar_t>({output, input, gate});
+    // TODO: evaluate why we need to do this
+    if (vec_size == 2) {
+      vec_size = 1;
+    }
+    SGL_DISPATCH_BOOL(round_sigmoid, ROUND_SIGMOID, [&] {
+      SGL_DISPATCH_VEC_SIZE_SET(vec_size, (1, 4, 8), [&] {
+        launch_sigmoid_mul<scalar_t, VEC_SIZE, ROUND_SIGMOID>(queue, input, gate, output, head_dim, gate_stride_head);
+      });
+    });
+  });
+}
+
+SGL_KERNEL_EXPORT at::Tensor swiglu_gpt_oss_sigmoid_alpha(at::Tensor input, double alpha, double limit) {
+  CHECK_INPUT(2, input);
+  CHECK_DTYPES(input, at::kFloat, at::kHalf, at::kBFloat16);
+  TORCH_CHECK(input.size(1) % 2 == 0, "input last dim must be even");
+
+  const int64_t batch = input.size(0);
+  const int64_t hidden = input.size(1) / 2;
+  auto output = at::empty({batch, hidden}, input.options());
+  if (output.numel() == 0) {
+    return output;
+  }
+
+  c10::DeviceGuard guard(input.device());
+  auto queue = at::xpu::getCurrentXPUStream().queue();
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  const double out_elems = static_cast<double>(output.numel());
+  const double bytes = 2.0 * out_elems * input.element_size() + out_elems * output.element_size();
+  SGL_KERNEL_PERF_SCOPE(
+      ActivationOp<ActivationKind::kSwigluGptOss>::name,
+      queue,
+      bytes,
+      ActivationOp<ActivationKind::kSwigluGptOss>::flops * out_elems);
+#endif
+  SYCL_DISPATCH_FLOATING_TYPES_V2(input.scalar_type(), ActivationOp<ActivationKind::kSwigluGptOss>::name, [&] {
+    launch_swiglu_gpt_oss<scalar_t>(queue, input, output, static_cast<float>(alpha), static_cast<float>(limit));
+  });
+  return output;
+}
+
+}  // namespace at::native::xpu

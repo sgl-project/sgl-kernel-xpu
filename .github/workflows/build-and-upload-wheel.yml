@@ -67,6 +67,13 @@ jobs:
           ls -la dist/
           python3 -c "import zipfile, sys; zipfile.ZipFile('dist/${FNAME}').testzip() or print('wheel OK')"
 
+      - name: Verify per-architecture backends are non-empty
+        run: |
+          set -e
+          for wheel in dist/*.whl; do
+            python3 scripts/check_wheel_arches.py "$wheel"
+          done
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:

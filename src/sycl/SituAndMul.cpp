@@ -178,8 +178,8 @@ void situ_and_mul_dispatch(
 
 SGL_KERNEL_EXPORT void
 situ_and_mul(torch::Tensor& output, torch::Tensor& input, double beta, std::optional<double> linear_beta) {
-  CHECK_INPUT(input)
-  CHECK_INPUT(output)
+  CHECK_INPUT(input);
+  CHECK_INPUT(output);
   TORCH_CHECK(output.dtype() == input.dtype(), "situ_and_mul: dtype mismatch");
   TORCH_CHECK(input.size(-1) % 2 == 0, "situ_and_mul: input last dim must be even");
   TORCH_CHECK(output.size(-1) * 2 == input.size(-1), "situ_and_mul: output last dim must be half of input's");

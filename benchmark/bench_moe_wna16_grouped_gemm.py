@@ -217,6 +217,7 @@ def _build_w8_weights(num_experts, gemm_n, gemm_k, scale_layout):
         quantized, expert_scales = _quantize_w8_weights(source, scale_layout)
         weights[expert].copy_(quantized[0])
         scales[expert].copy_(expert_scales[0])
+    weights = weights.transpose(1, 2).contiguous().transpose(1, 2)
     return weights, scales
 
 

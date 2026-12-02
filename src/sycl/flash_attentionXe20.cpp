@@ -96,6 +96,9 @@ get_per_tensor_descale_ptr(const at::Tensor& descale, const at::Tensor& ref, con
 
 namespace decode {
 
+constexpr int kDecodeMinBlocksToSplit = 32;
+constexpr int kDecodeAlwaysSplitHeadSizeV = 512;
+
 // Non-paged (contiguous ragged KV) decode entry. Dedicated decode path: it
 // drives the decode kernel (FmhaDecodeRunner with PagedKV = false) rather than
 // reusing the prefill kernel, so the single-query decode batches selected by the
@@ -516,9 +519,7 @@ void mha_fwd(
       int const effective_seqlen_k =
           window_size_left >= 0 ? std::min(max_seqlen_k, window_size_left + 1) : max_seqlen_k;
       int const effective_blocks = (effective_seqlen_k + block_size - 1) / block_size;
-      constexpr int kMinBlocksToSplit = 32;
-      constexpr int kAlwaysSplitHeadSizeV = 512;
-      if (effective_blocks <= kMinBlocksToSplit && head_size_v < kAlwaysSplitHeadSizeV) {
+      if (effective_blocks <= kDecodeMinBlocksToSplit && head_size_v < kDecodeAlwaysSplitHeadSizeV) {
         return 1;
       }
 
@@ -1710,5 +1711,13 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     return {out, *softmax_lse};
   }
   return {out, c10::nullopt};
+}
+
+SGL_KERNEL_EXPORT int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks) {
+  (void)has_sinks;
+  if (page_size <= 0 || head_size_v >= decode::kDecodeAlwaysSplitHeadSizeV) {
+    return 0;
+  }
+  return static_cast<int64_t>(decode::kDecodeMinBlocksToSplit) * page_size;
 }
 #undef SYCL_INTEL_TARGET

@@ -3765,5 +3765,100 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
     assert torch.all(graph_backing[bucket_tokens:] == canary_val).item()
 
 
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+def test_flash_attn_decode_context_tier_limits():
+    """Verify per-architecture decode non-split threshold queries and context
+    tier derivations match the compiled XPU target (Xe20 vs Xe35)."""
+    from sgl_kernel.flash_attn import (
+        flash_attn_with_kvcache,
+        get_decode_context_tier_limits,
+        get_decode_max_nosplit_seqlen_k,
+    )
+
+    assert get_decode_max_nosplit_seqlen_k(0, 128) == 0
+
+    if is_cri_device():
+        # Xe35: < 1024 tokens stays single-stage non-split (inclusive max = 1023),
+        # while sinks never split at any length (-1).
+        assert get_decode_max_nosplit_seqlen_k(64, 128, False) == 1023
+        assert get_decode_max_nosplit_seqlen_k(128, 128, False) == 1023
+        assert get_decode_max_nosplit_seqlen_k(64, 64, True) == -1
+
+        assert get_decode_context_tier_limits(32768, 128, ((128, -1, False),)) == (
+            ("short", 1023),
+        )
+        assert get_decode_context_tier_limits(1023, 128, ((128, -1, False),)) == ()
+        assert get_decode_context_tier_limits(32768, 64, ((64, -1, True),)) == ()
+        assert get_decode_context_tier_limits(32768, 128, ((128, 511, False),)) == ()
+    else:
+        # Xe20: <= 32 blocks stays single-stage non-split when head_size_v < 512;
+        # head_size_v >= 512 may split even at short lengths (0).
+        assert get_decode_max_nosplit_seqlen_k(64, 128, False) == 2048
+        assert get_decode_max_nosplit_seqlen_k(128, 128, False) == 4096
+        assert get_decode_max_nosplit_seqlen_k(64, 64, True) == 2048
+        assert get_decode_max_nosplit_seqlen_k(128, 512, False) == 0
+
+        assert get_decode_context_tier_limits(32768, 128, ((128, -1),)) == (
+            ("short", 4096),
+        )
+        assert get_decode_context_tier_limits(4096, 128, ((128, -1),)) == ()
+        assert (
+            get_decode_context_tier_limits(262144, 128, ((512, -1), (256, 1023))) == ()
+        )
+        assert get_decode_context_tier_limits(
+            262144, 128, ((256, -1), (256, 1023))
+        ) == (("short", 4096),)
+
+    # Verify paged decode across the non-split / split-KV transition boundary
+    threshold = get_decode_max_nosplit_seqlen_k(64, 128, False)
+    assert threshold > 0
+    page_size = 64
+    max_seqlen_k = threshold + page_size
+    num_pages = max_seqlen_k // page_size
+    torch.manual_seed(19)
+    q = torch.randn(1, 8, 128, device=device, dtype=torch.bfloat16)
+    k_cache = torch.randn(
+        num_pages, page_size, 2, 128, device=device, dtype=torch.bfloat16
+    )
+    v_cache = torch.randn_like(k_cache)
+    page_table = torch.arange(num_pages, dtype=torch.int32, device=device).view(1, -1)
+    cu_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+
+    for sk in (threshold, threshold + 1):
+        cache_seqlens = torch.tensor([sk], dtype=torch.int32, device=device)
+        out_auto = flash_attn_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_q,
+            max_seqlen_q=1,
+            max_seqlen_k=sk,
+            softmax_scale=128**-0.5,
+            causal=True,
+            num_splits=0,
+        )
+        out_nosplit = flash_attn_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_q,
+            max_seqlen_q=1,
+            max_seqlen_k=sk,
+            softmax_scale=128**-0.5,
+            causal=True,
+            num_splits=1,
+        )
+        torch.xpu.synchronize()
+        if sk == threshold:
+            # Below/at threshold, auto (num_splits=0) must pick the exact non-split path
+            assert torch.equal(out_auto, out_nosplit)
+        else:
+            torch.testing.assert_close(out_auto, out_nosplit, atol=1e-2, rtol=1e-2)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

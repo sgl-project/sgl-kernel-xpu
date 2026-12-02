@@ -57,6 +57,65 @@ def is_fa3_supported(device=None) -> bool:
         return False
 
 
+def get_decode_max_nosplit_seqlen_k(
+    page_size: int,
+    head_size_v: int,
+    has_sinks: bool = False,
+) -> int:
+    """Return the inclusive max effective KV sequence length at which paged
+    decode attention stays on the single-stage non-split kernel for the loaded
+    XPU target architecture:
+
+    - ``> 0``: single-stage non-split for ``[1, threshold]``, transitioning to
+      split-KV above ``threshold``.
+    - ``0``: no guaranteed non-split short regime (may split at any length).
+    - ``-1``: never splits at any sequence length.
+    """
+    return int(
+        torch.ops.sgl_kernel.mha_decode_max_nosplit_seqlen_k.default(
+            page_size, head_size_v, has_sinks
+        )
+    )
+
+
+def get_decode_context_tier_limits(
+    max_context_len: int,
+    page_size: int,
+    layer_shapes: Sequence[Union[Tuple[int, int], Tuple[int, int, bool]]] = ((0, -1),),
+) -> Tuple[Tuple[str, int], ...]:
+    """Return ascending ``(label, max_seq_len_k)`` tiers before the ``'long'``
+    fallback for context-aware decode XPU graphs.
+
+    Each entry in ``layer_shapes`` is either ``(v_head_dim, sliding_window_size)``
+    or ``(v_head_dim, sliding_window_size, has_sinks)``, where ``sliding_window_size < 0``
+    denotes full (unwindowed) attention.
+    """
+    thresholds = sorted(
+        {
+            threshold
+            for shape in layer_shapes
+            for v_head_dim, sw, has_sinks in [
+                (shape[0], shape[1], bool(shape[2]) if len(shape) > 2 else False)
+            ]
+            for effective_bound in [
+                min(max_context_len, sw + 1) if sw >= 0 else max_context_len
+            ]
+            for threshold in [
+                get_decode_max_nosplit_seqlen_k(page_size, v_head_dim, has_sinks)
+            ]
+            if 0 < threshold < effective_bound
+        }
+    )
+    if not thresholds:
+        return ()
+    if len(thresholds) == 1:
+        return (("short", thresholds[0]),)
+    return tuple(
+        ("short" if i == 0 else f"short_{limit}", limit)
+        for i, limit in enumerate(thresholds)
+    )
+
+
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 

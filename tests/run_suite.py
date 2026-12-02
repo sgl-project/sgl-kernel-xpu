@@ -113,6 +113,8 @@ suites = {
         TestFile("test_mono_decode_tp2.py", 240),
         TestFile("test_monokernel_frontend.py", 10),
         TestFile("test_gated_delta_rule.py"),
+        TestFile("minicpm5/test_decode.py", 120),
+        TestFile("minicpm5/test_draft.py", 120),
     ],
     # Nightly suite: exercises the wheel installed in the intel/sgl-kernel-xpu-dev
     # nightly image. Populate with longer-running or full-shape tests that are

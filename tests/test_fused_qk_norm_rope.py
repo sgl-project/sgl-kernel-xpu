@@ -1455,7 +1455,8 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
         torch.randn(num_tokens, rope_dim // 2, device=device, generator=g).cumsum(0)
         * 0.01
     )
-    cache = torch.cat((angles.cos(), angles.sin()), dim=-1).to(dtype)
+    # a genuine float32 cache (not bf16 values widened), or the bf16 cache eager uses
+    cache = torch.cat((angles.cos(), angles.sin()), dim=-1).to(cache_dtype)
     if shuffle_positions:
         positions = torch.randperm(num_tokens, device=device, generator=g)
     else:
@@ -1469,8 +1470,9 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
         )
 
     q, k = split(qkv)
-    ref_q = _eager_rope(norms[0](q), cache[positions], rope_dim, is_neox)
-    ref_k = _eager_rope(norms[1](k), cache[positions], rope_dim, is_neox)
+    # eager type promotion: bf16 * fp32 RoPE stays in fp32 and rounds once in .to(dtype)
+    ref_q = _eager_rope(norms[0](q), cache[positions], rope_dim, is_neox).to(dtype)
+    ref_k = _eager_rope(norms[1](k), cache[positions], rope_dim, is_neox).to(dtype)
 
     out = qkv.clone()
     q, k = split(out)
@@ -1479,7 +1481,7 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
         k,
         norms[0].weight,
         norms[1].weight,
-        cache.to(cache_dtype),  # bf16 values either way, as eager uses them
+        cache,
         positions,
         is_neox,
         eps=1e-5,

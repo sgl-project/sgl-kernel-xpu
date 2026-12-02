@@ -516,6 +516,7 @@ void transfer_kv_mamba_lf_pf(
     int64_t num_layers);
 void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void silu_and_mul_clamp(torch::Tensor& out, torch::Tensor& input, double swiglu_limit);
+void situ_and_mul(torch::Tensor& out, torch::Tensor& input, double beta, std::optional<double> linear_beta);
 void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
 void gelu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void apply_rope_pos_ids_cos_sin_cache(

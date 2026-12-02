@@ -440,6 +440,35 @@ def silu_and_mul_clamp(
     torch.ops.sgl_kernel.silu_and_mul_clamp(out, input, swiglu_limit)
 
 
+def situ_and_mul(
+    input: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    beta: float = 1.0,
+    linear_beta: Optional[float] = None,
+) -> torch.Tensor:
+    """Kimi-K3 SiTU (SoftCap-GLU) activation-and-mul.
+
+    out = beta * tanh(gate / beta) * sigmoid(gate) * up', where gate = input[..., :d],
+    up = input[..., d:], and up' = linear_beta * tanh(up / linear_beta) when linear_beta
+    is set (else up). Computed in fp32; input/out are contiguous fp32, fp16 or bf16.
+    """
+    if out is not None:
+        _check_shape(input, out)
+    else:
+        out = torch.empty(
+            input.shape[:-1] + (input.shape[-1] // 2,),
+            device=input.device,
+            dtype=input.dtype,
+        )
+    torch.ops.sgl_kernel.situ_and_mul(
+        out,
+        input,
+        float(beta),
+        None if linear_beta is None else float(linear_beta),
+    )
+    return out
+
+
 def gelu_tanh_and_mul(input: torch.Tensor, out: torch.Tensor = None) -> torch.Tensor:
     if input.shape[-1] * input.dtype.itemsize % 16 != 0:
         raise ValueError("The pointers must be multiple of 16 bytes.")

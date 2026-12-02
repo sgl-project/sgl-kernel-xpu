@@ -1,0 +1,71 @@
+"""Tests for situ_and_mul (Kimi-K3 SiTU activation)."""
+
+import sys
+from typing import Optional
+
+import pytest
+import sgl_kernel
+import torch
+import utils
+
+device = utils.get_device()
+
+
+def situ_and_mul_ref(
+    x: torch.Tensor, beta: float, linear_beta: Optional[float]
+) -> torch.Tensor:
+    # Mirrors SituAndMul.forward_native in python/sglang/srt/layers/activation.py.
+    d = x.shape[-1] // 2
+    gate = x[..., :d].float()
+    up = x[..., d:].float()
+    gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+    if linear_beta is not None:
+        up = linear_beta * torch.tanh(up / linear_beta)
+    return (gate * up).to(x.dtype)
+
+
+# 512 and 1024 are reduced and full Kimi-K3 MoE intermediate sizes; 100 and 129 hit the
+# narrow-vector and scalar fallbacks.
+@pytest.mark.parametrize("dim", [100, 129, 512, 1024, 2048, 18432])
+@pytest.mark.parametrize("num_tokens", [1, 7, 256])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("beta,linear_beta", [(4.0, 25.0), (4.0, None), (1.0, 2.0)])
+def test_situ_and_mul(dim, num_tokens, dtype, beta, linear_beta):
+    torch.manual_seed(0)
+    # Scale 8 so both tanh softcaps leave their linear region.
+    x = (torch.randn(num_tokens, 2 * dim, dtype=torch.float32) * 8).to(dtype)
+    ref = situ_and_mul_ref(x, beta, linear_beta)
+
+    out = sgl_kernel.situ_and_mul(x.to(device), beta=beta, linear_beta=linear_beta)
+
+    tol = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1.6e-2}[dtype]
+    torch.testing.assert_close(out.cpu(), ref, rtol=tol, atol=tol)
+
+
+# Small inputs exercise the fast-tanh series branch used for 2-byte dtypes.
+@pytest.mark.parametrize("scale", [1e-4, 1e-2, 0.5])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_situ_and_mul_small_inputs(scale, dtype):
+    torch.manual_seed(0)
+    x = (torch.randn(64, 2 * 1024, dtype=torch.float32) * scale).to(dtype)
+    ref = situ_and_mul_ref(x, 4.0, 25.0)
+    out = sgl_kernel.situ_and_mul(x.to(device), beta=4.0, linear_beta=25.0).cpu()
+    rtol = {torch.float16: 2e-3, torch.bfloat16: 1.6e-2}[dtype]
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=0)
+
+
+def test_situ_and_mul_3d_with_out():
+    x = torch.randn(2, 5, 2 * 256, dtype=torch.bfloat16, device=device) * 8
+    out = torch.empty(2, 5, 256, dtype=torch.bfloat16, device=device)
+    sgl_kernel.situ_and_mul(x, out=out, beta=4.0, linear_beta=25.0)
+    ref = situ_and_mul_ref(x.cpu(), 4.0, 25.0)
+    torch.testing.assert_close(out.cpu(), ref, rtol=1.6e-2, atol=1.6e-2)
+
+
+def test_situ_and_mul_empty():
+    x = torch.empty(0, 2 * 512, dtype=torch.bfloat16, device=device)
+    assert sgl_kernel.situ_and_mul(x, beta=4.0, linear_beta=25.0).shape == (0, 512)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

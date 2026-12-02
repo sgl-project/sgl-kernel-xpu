@@ -65,6 +65,17 @@ def _moe_unfused_activation(
     wrappers'), with the same kernels as fused_experts' unfused path."""
     if activation == "relu2":
         return torch.square(torch.relu(gemm1_out))
+    if activation == "situ":
+        # Kimi-K3 SiTU, as in fused_experts: gemm1_alpha carries beta (default
+        # 4.0) and gemm1_limit linear_beta (None = no up clip).
+        out = gemm1_out.new_empty(gemm1_out.shape[0], gemm1_out.shape[1] // 2)
+        torch.ops.sgl_kernel.situ_and_mul(
+            out,
+            gemm1_out,
+            float(gemm1_alpha) if gemm1_alpha is not None else 4.0,
+            float(gemm1_limit) if gemm1_limit is not None else None,
+        )
+        return out
     if activation == "silu" and gemm1_alpha is not None:
         return torch.ops.sgl_kernel.swiglu_gpt_oss_sigmoid_alpha(
             gemm1_out, gemm1_alpha, gemm1_limit
@@ -972,7 +983,18 @@ def fused_experts(
             "silu",
             "gelu",
             "relu2",
-        ), f"Only silu, gelu and relu2 are supported but got {activation}"
+            "situ",
+        ), f"Only silu, gelu, relu2 and situ are supported but got {activation}"
+        if activation == "situ":
+            # gemm1_alpha carries situ's beta and gemm1_limit its linear_beta
+            # (None = no up clip). situ runs only between two unfused GEMMs, on
+            # the 4-bit W4A16 path. The bf16 grouped GEMMs would get an
+            # activation id they do not implement.
+            assert use_mxfp4_w4a16 or use_int4_w4a16, (
+                "situ is only supported on the 4-bit W4A16 path, "
+                "whose activation runs between the two GEMMs"
+            )
+            assert swiglu_limit is None, "situ cannot be combined with swiglu_limit"
 
     # Unified 4-bit W4A16 MoE (mxfp4 or int4). Weights are packed int8/uint8
     # [E, N, K/2]; scales are [E, N, K/group_size] N-outer. For mxfp4 the
@@ -1350,6 +1372,9 @@ def fused_experts(
         activation_type = 1
     elif activation == "relu2":
         activation_type = 3
+    elif activation == "situ":
+        # Python-only id: no GEMM kernel takes it, situ_and_mul runs between the GEMMs.
+        activation_type = 5
     else:
         raise ValueError(f"Unsupported activation {activation}")
 
@@ -1365,14 +1390,21 @@ def fused_experts(
         # WithBias=false (see src/GroupGemmMxfp4W4A16Xe35.cmake); fail fast
         # with a clear message instead of letting the op's own TORCH_CHECK
         # fire deeper in the call stack.
-        assert activation_type in (0, 4), (
+        #
+        # situ (5) runs between the two GEMMs (the situ_and_mul SYCL op), as on
+        # Xe2, where moe_grouped_mm_nt_xe20_w4a16 takes no activation at all.
+        # The 4-bit path always calls the Xe35 op with fuse_act=False, and its
+        # FuseAct=false mainloop never reads ActType, so the op only needs a
+        # compiled ActType id to pick an instance: pass 0 for situ.
+        assert activation_type in (0, 4, 5), (
             "moe_grouped_mm_nt_xe35_mxfp4_w4a16 only supports activation_type "
-            f"0 (silu) or 4 (swiglu_deepseek_v4); got {activation_type} "
+            f"0 (silu), 4 (swiglu_deepseek_v4) or 5 (situ); got {activation_type} "
             f"(activation={activation!r})"
         )
         assert (
             b1 is None and b2 is None
         ), "moe_grouped_mm_nt_xe35_mxfp4_w4a16 does not support bias (b1/b2 must be None)"
+    xe35_activation_type = 0 if activation_type == 5 else activation_type
 
     # Heuristic for choosing fused vs unfused activation. The K*N threshold
     # mirrors the small-weight cutoff in the C++ grouped-GEMM dispatchers
@@ -1412,7 +1444,7 @@ def fused_experts(
                 b1,
                 expert_offsets,
                 E,
-                activation_type,
+                xe35_activation_type,
                 False,  # fuse_act
                 float(gemm1_alpha) if gemm1_alpha is not None else 1.702,
                 float(gemm1_limit) if gemm1_limit is not None else 7.0,
@@ -1469,6 +1501,13 @@ def fused_experts(
             elif activation_type == 3:
                 torch.clamp_min(intermediate_cache1, 0, out=intermediate_cache2)
                 torch.square(intermediate_cache2, out=intermediate_cache2)
+            elif activation_type == 5:
+                torch.ops.sgl_kernel.situ_and_mul(
+                    intermediate_cache2,
+                    intermediate_cache1,
+                    float(gemm1_alpha) if gemm1_alpha is not None else 4.0,
+                    float(gemm1_limit) if gemm1_limit is not None else None,
+                )
         if w2_g_idx_perm is not None:
             # GPTQ desc_act/g_idx: reorder each expert's activation slice to
             # match the K-dim sort applied to w2 at weight-load time.
@@ -1485,7 +1524,7 @@ def fused_experts(
                 b2,
                 expert_offsets,
                 E,
-                activation_type,
+                xe35_activation_type,
                 False,  # fuse_act
                 float(gemm1_alpha) if gemm1_alpha is not None else 1.702,
                 float(gemm1_limit) if gemm1_limit is not None else 7.0,
@@ -2286,7 +2325,10 @@ def cutlass_fused_experts_mxfp4(
     activation between the GEMMs as in fused_experts (relu2 takes an n-wide
     w1); routed_scaling_factor scales the combine. These are supported with
     or without bias1/bias2 below -- the activation runs after the GEMM in
-    both internal modes, so it does not depend on which one is picked.
+    both internal modes, so it does not depend on which one is picked --
+    except activation="situ" (Kimi-K3), which takes beta in gemm1_alpha
+    (default 4.0) and linear_beta in gemm1_limit (None = no up clip) and has
+    no bias support.
 
     bias1 (fp32 [E, gate*n], gate_up) and bias2 (fp32 [E, k], down) add a
     per-expert row bias inside each GEMM's epilogue (GPT-OSS's checkpoints
@@ -2325,7 +2367,12 @@ def cutlass_fused_experts_mxfp4(
     assert w1_q.dim() == 3 and w2_q.dim() == 3, "Weights must be 3D (E, N, K/2)"
     assert w1_q.shape[0] == w2_q.shape[0], "Expert count mismatch w1/w2"
     assert a.dtype in (torch.half, torch.bfloat16), "Invalid input dtype"
-    _validate_moe_activation(activation, gemm1_alpha, gemm1_limit, swiglu_limit)
+    if activation == "situ":
+        # Kimi-K3 SiTU (gated): gemm1_alpha = beta, gemm1_limit = linear_beta.
+        # It runs unfused between the GEMMs (situ_and_mul); no bias support.
+        assert swiglu_limit is None, "situ cannot be combined with swiglu_limit"
+    else:
+        _validate_moe_activation(activation, gemm1_alpha, gemm1_limit, swiglu_limit)
     gate = 1 if activation == "relu2" else 2
 
     out_dtype = a.dtype

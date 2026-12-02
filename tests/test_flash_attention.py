@@ -3520,6 +3520,59 @@ def test_flash_attention_fp8_full_qkv(fp8_dtype, head_dim, seqlen_q, capture_gra
     )
 
 
+def _paged_varlen_fp32_ref(
+    q_ragged: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    q_lens: list[int],
+    k_lens: list[int],
+    softmax_scale: float,
+    causal: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independent FP32 PyTorch reference for paged varlen attention."""
+    total_q, nheads_q, head_dim = q_ragged.shape
+    page_size = k_cache.shape[1]
+    nheads_kv = k_cache.shape[2]
+    head_dim_v = v_cache.shape[-1]
+    gqa_group = nheads_q // nheads_kv
+
+    out_ref = torch.empty(
+        (total_q, nheads_q, head_dim_v), dtype=torch.float32, device="cpu"
+    )
+    lse_ref = torch.empty((nheads_q, total_q), dtype=torch.float32, device="cpu")
+    q_cpu = q_ragged.detach().cpu().float()
+    k_cpu = k_cache.detach().cpu().float()
+    v_cpu = v_cache.detach().cpu().float()
+    pt_cpu = page_table.detach().cpu().long()
+
+    q_offset = 0
+    for b, (ql, kl) in enumerate(zip(q_lens, k_lens)):
+        if ql <= 0:
+            continue
+        num_pages = (kl + page_size - 1) // page_size
+        pages = pt_cpu[b, :num_pages]
+        k_seq = k_cpu[pages].reshape(-1, nheads_kv, head_dim)[:kl]
+        v_seq = v_cpu[pages].reshape(-1, nheads_kv, head_dim_v)[:kl]
+        k_seq = k_seq.repeat_interleave(gqa_group, dim=1)
+        v_seq = v_seq.repeat_interleave(gqa_group, dim=1)
+        q_seq = q_cpu[q_offset : q_offset + ql]
+
+        scores = torch.einsum("qhd,khd->hqk", q_seq, k_seq) * softmax_scale
+        if causal:
+            row_idx = torch.arange(ql).unsqueeze(1) + (kl - ql)
+            col_idx = torch.arange(kl).unsqueeze(0)
+            scores = scores.masked_fill(col_idx > row_idx, float("-inf"))
+        lse_ref[:, q_offset : q_offset + ql] = torch.logsumexp(scores, dim=-1)
+        probs = torch.softmax(scores, dim=-1)
+        out_ref[q_offset : q_offset + ql] = torch.einsum("hqk,khd->qhd", probs, v_seq)
+        q_offset += ql
+
+    return out_ref.to(device=q_ragged.device, dtype=q_ragged.dtype), lse_ref.to(
+        device=q_ragged.device
+    )
+
+
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("max_seqlen_k", [1024, 4096])
@@ -3603,6 +3656,16 @@ def test_flash_attn_with_kvcache_zero_seqlen_q_sentinel_slots(
         _, lse, *_ = ret
         assert torch.isfinite(lse[:, :raw_q]).all()
 
+    pt_ref, lse_pt_ref = _paged_varlen_fp32_ref(
+        q_bucket[:raw_q],
+        k_cache,
+        v_cache,
+        page_table[: len(active_q_lens)],
+        active_q_lens,
+        active_k_lens,
+        head_dim**-0.5,
+        causal,
+    )
     active_cu_q = cu_seqlens_q[: len(active_q_lens) + 1].contiguous()
     active_sk = cache_seqlens[: len(active_q_lens)].contiguous()
     active_pt = page_table[: len(active_q_lens)].contiguous()
@@ -3620,7 +3683,10 @@ def test_flash_attn_with_kvcache_zero_seqlen_q_sentinel_slots(
     )
     torch.xpu.synchronize()
 
+    torch.testing.assert_close(out_view[:raw_q], pt_ref, atol=1.5e-2, rtol=1.5e-2)
     torch.testing.assert_close(out_view[:raw_q], ref, atol=1e-2, rtol=1e-2)
+    if return_lse:
+        torch.testing.assert_close(lse[:, :raw_q], lse_pt_ref, atol=1.5e-2, rtol=1.5e-2)
     if raw_q < bucket_tokens:
         assert torch.all(out_view[raw_q:] == canary_val).item()
     assert torch.all(out_backing[bucket_tokens:] == canary_val).item()
@@ -3684,7 +3750,18 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
         softmax_scale=head_dim**-0.5,
         causal=causal,
     )
+    pt_ref_decode, _ = _paged_varlen_fp32_ref(
+        q_decode,
+        k_cache,
+        v_cache,
+        pt_decode[[0, 2]],
+        [1, 1],
+        [33, 75],
+        head_dim**-0.5,
+        causal,
+    )
     torch.xpu.synchronize()
+    torch.testing.assert_close(decode_out, pt_ref_decode, atol=1.5e-2, rtol=1.5e-2)
     torch.testing.assert_close(decode_out, ref_decode, atol=1e-2, rtol=1e-2)
     assert torch.all(decode_backing[2:] == canary_val).item()
 
@@ -3759,7 +3836,18 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
         softmax_scale=head_dim**-0.5,
         causal=causal,
     )
+    pt_ref_replay, _ = _paged_varlen_fp32_ref(
+        q_graph[:25],
+        k_cache,
+        v_cache,
+        pt_graph[:2],
+        [1, 24],
+        [29, 48],
+        head_dim**-0.5,
+        causal,
+    )
     torch.xpu.synchronize()
+    torch.testing.assert_close(graph_out[:25], pt_ref_replay, atol=1.5e-2, rtol=1.5e-2)
     torch.testing.assert_close(graph_out[:25], ref_replay, atol=1e-2, rtol=1e-2)
     assert torch.all(graph_out[25:] == canary_val).item()
     assert torch.all(graph_backing[bucket_tokens:] == canary_val).item()
@@ -3852,7 +3940,18 @@ def test_flash_attn_decode_context_tier_limits():
             causal=True,
             num_splits=1,
         )
+        pt_ref_boundary, _ = _paged_varlen_fp32_ref(
+            q,
+            k_cache,
+            v_cache,
+            page_table,
+            [1],
+            [sk],
+            128**-0.5,
+            True,
+        )
         torch.xpu.synchronize()
+        torch.testing.assert_close(out_auto, pt_ref_boundary, atol=1.5e-2, rtol=1.5e-2)
         if sk == threshold:
             # Below/at threshold, auto (num_splits=0) must pick the exact non-split path
             assert torch.equal(out_auto, out_nosplit)

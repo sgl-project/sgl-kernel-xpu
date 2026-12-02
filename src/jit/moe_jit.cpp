@@ -1,6 +1,7 @@
 #include "jit/moe_jit.h"
 
 #include <cstdint>
+#include <cstdlib>
 
 #include "jit/jit_arch.h"
 #include "jit/sycl_template_jit.h"
@@ -338,6 +339,7 @@ W8A16Fn resolve_w8a16(int tile_id, bool block_scale, int arch, std::string* err)
     const jit::ArchSpec arch_spec = jit::arch_spec(static_cast<jit::Arch>(arch), "-DSGL_W8A16_JIT_ENTRY");
     spec.extra_flags = arch_spec.extra_flags;
     spec.target = arch_spec.target;
+    if (const char* target = std::getenv("SGLANG_SYCL_AOT_TARGETS"); target && *target) spec.target = target;
     spec.entry_symbol = "sgl_moe_w8a16_entry";
     spec.name = std::string("group_gemm_w8a16_t") + std::to_string(tile_id) + (block_scale ? "_block_" : "_scalar_") +
                 arch_spec.suffix;

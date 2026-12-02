@@ -348,9 +348,11 @@ def fused_inplace_qknorm_rope(
         Optional explicit rotary dimension. Defaults to ``cos_sin_cache.size(-1)`` when set to 0.
     round_norm_before_rope: bool
         Match PyTorch eager ``nn.RMSNorm`` followed by RoPE bit for bit: round the norm output
-        to the activation dtype before RoPE and round each RoPE product and sum. Supported for
-        ``head_dim`` 64 and 128 in bfloat16. With ``is_neox``, ``rope_dim // 2`` must be a
-        multiple of ``head_dim // 16`` (e.g. 96 of 128, or 32 of 64).
+        to the activation dtype before RoPE, then apply RoPE with eager's type promotion. A
+        cache in the activation dtype rounds each RoPE product and sum; a float32 cache keeps
+        the products and sum in float32 and rounds once, as ``x * cos_fp32`` does in eager.
+        Supported for ``head_dim`` 64 and 128 in bfloat16. With ``is_neox``, ``rope_dim // 2``
+        must be a multiple of ``head_dim // 16`` (e.g. 96 of 128, or 32 of 64).
 
     Note
     ----

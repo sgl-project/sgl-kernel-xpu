@@ -1031,6 +1031,17 @@ struct FusedQKNormRopeCacheEagerKernel {
     return static_cast<float>(static_cast<scalar_t>(v));
   }
 
+  // A RoPE product follows eager's type promotion: x * cos in the activation dtype rounds
+  // when the cache holds that dtype; with a float32 cache (bf16 * fp32 -> fp32) it stays
+  // in fp32, and the sum then rounds once when stored, as the CUDA kernel does.
+  static inline float roundRopeProduct(float v) {
+    if constexpr (std::is_same_v<cache_t, float>) {
+      return v;
+    } else {
+      return roundToScalar(v);
+    }
+  }
+
   [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
     // every product and sum must round separately, as the eager ops do
 #pragma clang fp contract(off)
@@ -1133,8 +1144,8 @@ struct FusedQKNormRopeCacheEagerKernel {
 #pragma unroll
           for (uint32_t i = 0; i < kElemsPerThread; ++i) {
             const int64_t half_idx = static_cast<int64_t>(lane_id * kElemsPerThread + i) - half_offset;
-            const float lhs = roundToScalar(elems[i] * static_cast<float>(cos_ptr[half_idx]));
-            const float rhs = roundToScalar(partner[i] * static_cast<float>(sin_ptr[half_idx]));
+            const float lhs = roundRopeProduct(elems[i] * static_cast<float>(cos_ptr[half_idx]));
+            const float rhs = roundRopeProduct(partner[i] * static_cast<float>(sin_ptr[half_idx]));
             elems[i] = first_half ? lhs - rhs : lhs + rhs;
           }
         }
@@ -1147,8 +1158,8 @@ struct FusedQKNormRopeCacheEagerKernel {
             const float sin = static_cast<float>(sin_ptr[dim / 2]);
             const float re = elems[i];
             const float im = elems[i + 1];
-            elems[i] = roundToScalar(re * cos) - roundToScalar(im * sin);
-            elems[i + 1] = roundToScalar(re * sin) + roundToScalar(im * cos);
+            elems[i] = roundRopeProduct(re * cos) - roundRopeProduct(im * sin);
+            elems[i + 1] = roundRopeProduct(re * sin) + roundRopeProduct(im * cos);
           }
         }
       }

@@ -804,7 +804,7 @@ def test_fused_experts_mxfp4_ep_trims_unrouted_rows(monkeypatch):
 def test_fused_experts_mxfp4_fused_quant(
     monkeypatch, swiglu_limit, ep, act, gather, num_tokens
 ):
-    """SGL_KERNEL_DEEPKLOX_MOE_FUSED_GATHER_QUANT / _FUSED_ACT_QUANT: the first /
+    """set_moe_fused_quant (fused gather / act quant): the first /
     second GEMM's A operands come from one gather (or SwiGLU) + MXFP4 +
     scale-surface launch. The gather is bit-exact; the SwiGLU differs from the
     unfused path only in the sigmoid, within the MXFP4 noise."""
@@ -845,7 +845,7 @@ def test_fused_experts_mxfp4_fused_quant(
 @requires_deepklox
 @pytest.mark.parametrize("ep", [False, True])
 def test_fused_experts_mxfp4_triton_combine(monkeypatch, ep):
-    """SGL_KERNEL_MOE_TRITON_COMBINE: the weighted combine after the second GEMM
+    """set_triton_combine: the weighted combine after the second GEMM
     runs as one Triton launch; it matches apply_shuffle_mul_sum, EP drops included."""
     from sgl_kernel import moe_combine_triton
 

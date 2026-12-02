@@ -110,6 +110,13 @@ def test_flash_mla_with_kvcache_sparse_call_without_block_table(monkeypatch):
     (args, kwargs) = calls[0]
     assert args == (q, k_cache, None, None, 512)
     assert kwargs["indices"] is indices and kwargs["return_softmax_lse"] is True
+    # deepklox before the FP8 direct prefill has no is_prefill keyword; decode
+    # calls must not pass it.
+    assert "is_prefill" not in kwargs
+    attention_mod._flash_mla_with_kvcache_deepklox(
+        q=q, k_cache=k_cache, indices=indices, is_fp8_kvcache=True, is_prefill=True
+    )
+    assert calls[1][1]["is_prefill"] is True
 
 
 def test_mhc_post_native_keyword_names(monkeypatch):

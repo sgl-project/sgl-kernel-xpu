@@ -7,7 +7,11 @@ import os
 
 import pytest
 import torch
-from sgl_kernel.moe_combine_triton import moe_combine
+from sgl_kernel.moe_combine_triton import (
+    Fp8BlockTarget,
+    combine_to_fp8_blocks,
+    moe_combine,
+)
 
 if torch.xpu.is_available():
     DEVICE = "xpu"
@@ -81,3 +85,39 @@ def test_against_apply_shuffle_mul_sum(scale, drop):
     got = moe_combine(src, torch.empty_like(want), routes, weights, scale)
     # Same order and fp32 accumulation; a compiler may still contract to FMA.
     torch.testing.assert_close(got.float(), want.float(), rtol=2**-7, atol=1e-6)
+
+
+@pytest.mark.parametrize("own", [(0, 3), (2, 5), (5, 7)])
+def test_fp8_blocks_match_combine_then_quantize(own):
+    """Under combine_to_fp8_blocks, rows outside [own_start, own_end) are the
+    e4m3 blocks quantize_blocks makes of the bf16 combine; own rows stay bf16."""
+    from sgl_kernel.fp8_reduce_scatter import quantize_blocks
+
+    g = torch.Generator().manual_seed(1)
+    m, topk, rows, hidden = 7, 6, 30, 1280
+    src = torch.randn(rows, hidden, generator=g).bfloat16().to(DEVICE)
+    routes = _routes(m, topk, rows, True, g).to(DEVICE)
+    weights = torch.rand(m, topk, generator=g).to(DEVICE)
+    ref = torch.empty((m, hidden), dtype=torch.bfloat16, device=DEVICE)
+    moe_combine(src, ref, routes, weights, 2.5)
+    q_ref, s_ref = quantize_blocks(ref)
+
+    target = Fp8BlockTarget(
+        q=torch.zeros((m, hidden), dtype=torch.float8_e4m3fn, device=DEVICE),
+        s=torch.zeros((m, hidden // 128), dtype=torch.float32, device=DEVICE),
+        own_start=own[0],
+        own_end=own[1],
+    )
+    out = torch.full((m, hidden), float("nan"), dtype=torch.bfloat16, device=DEVICE)
+    with combine_to_fp8_blocks(target) as written:
+        moe_combine(src, out, routes, weights, 2.5)
+        moe_combine(src, ref.clone(), routes, weights, 2.5)  # only the first writes
+    assert written == [True]
+    lo, hi = own
+    other = torch.ones(m, dtype=torch.bool)
+    other[lo:hi] = False
+    assert torch.equal(out[lo:hi].cpu(), ref[lo:hi].cpu())
+    assert torch.equal(
+        target.q[other].view(torch.uint8).cpu(), q_ref[other].view(torch.uint8).cpu()
+    )
+    assert torch.equal(target.s[other].cpu(), s_ref[other].cpu())

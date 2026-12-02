@@ -334,6 +334,7 @@ def _flash_mla_with_kvcache_legacy(
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
+    is_prefill: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     DeepSeek V4 MLA Decode Attention with KVCache.
@@ -345,6 +346,10 @@ def _flash_mla_with_kvcache_legacy(
         out: [B, s_q, H, head_dim_v]  bf16 — final output
         lse: [B, H, s_q]              fp32 — log-sum-exp
     """
+    if is_prefill:
+        raise NotImplementedError(
+            "is_prefill (the sparse MXFP8 paged prefill) needs the deepklox MLA API"
+        )
     assert (
         tile_scheduler_metadata is None
     ), "tile_scheduler_metadata is not supported for xpu"
@@ -504,12 +509,16 @@ def _flash_mla_with_kvcache_deepklox(
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
+    is_prefill: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Same signature and return as `_flash_mla_with_kvcache_legacy`:
     `(out, softmax_lse)`, lse shaped (batch, num_heads_q, seq_len_q). Calls
     applications.ai.gpu.deepklox's own flash_mla_with_kvcache, which accepts
     block_table / cache_seqlens = None for sparse attention like legacy."""
     deepklox_flash_mla_with_kvcache, _ = _import_deepklox_flash_mla()
+    # Only the FP8 direct prefill passes is_prefill: deepklox before 335d61eb does
+    # not take the keyword, and decode must keep working there.
+    prefill_kwargs = {"is_prefill": True} if is_prefill else {}
     out, lse = deepklox_flash_mla_with_kvcache(
         q,
         k_cache,
@@ -529,6 +538,8 @@ def _flash_mla_with_kvcache_deepklox(
         extra_topk_length=extra_topk_length,
         # legacy always returns the lse; deepklox returns None unless asked.
         return_softmax_lse=True,
+        # One query per batch row read straight from the paged FP8 caches.
+        **prefill_kwargs,
     )
     # deepklox lays the lse out (batch, seq_len_q, num_heads_q).
     return out, lse.transpose(1, 2).contiguous()

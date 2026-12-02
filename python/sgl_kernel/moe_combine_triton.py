@@ -10,8 +10,9 @@ matches the SYCL kernel.
 
 from __future__ import annotations
 
-import os
-from typing import Optional
+import threading
+from contextlib import contextmanager
+from typing import Iterator, List, NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -19,13 +20,9 @@ import triton.language as tl
 
 from .deepklox_moe_act_quant import _round_to_bf16
 
-TRITON_COMBINE_ENV_VAR = "SGL_KERNEL_MOE_TRITON_COMBINE"
-_triton_combine = os.environ.get(TRITON_COMBINE_ENV_VAR, "0") not in (
-    "0",
-    "",
-    "false",
-    "False",
-)
+# Off by default; a framework turns it on per model (sglang does for DeepSeek-V4.1
+# on XPU).
+_triton_combine = False
 
 _MAX_TOPK = 16
 # Arbitrary; tune on CRI with the DSv4.1 hidden size.
@@ -34,6 +31,50 @@ _BLOCK = 1024
 
 def use_triton_combine() -> bool:
     return _triton_combine
+
+
+def set_triton_combine(enabled: bool) -> None:
+    """Run the MoE weighted combine as this Triton kernel instead of the SYCL
+    ``apply_shuffle_mul_sum``."""
+    global _triton_combine
+    _triton_combine = bool(enabled)
+
+
+class Fp8BlockTarget(NamedTuple):
+    """Where a combine writes e4m3 rows (one fp32 scale per 128 columns) instead
+    of bf16, for a reduce-scatter that pushes them (sgl_kernel.fp8_reduce_scatter).
+    Rows in ``[own_start, own_end)`` stay bf16 in ``out``: they are summed exactly."""
+
+    q: torch.Tensor  # e4m3 [m, hidden]
+    s: torch.Tensor  # fp32 [m, hidden // 128]
+    own_start: int
+    own_end: int
+
+
+# Per thread, so a combine only ever sees the targets its own call stack pushed.
+_fp8_state = threading.local()
+
+
+def _fp8_stacks() -> Tuple[List[Fp8BlockTarget], List[bool]]:
+    if not hasattr(_fp8_state, "targets"):
+        _fp8_state.targets, _fp8_state.written = [], []
+    return _fp8_state.targets, _fp8_state.written
+
+
+@contextmanager
+def combine_to_fp8_blocks(target: Fp8BlockTarget) -> Iterator[List[bool]]:
+    """The next ``moe_combine`` in the block, on this thread, writes ``target``;
+    the yielded flag list holds True once it did (a rank with no routed rows
+    never combines)."""
+    targets, written_stack = _fp8_stacks()
+    written: List[bool] = []
+    targets.append(target)
+    written_stack.append(False)
+    try:
+        yield written
+    finally:
+        targets.pop()
+        written.append(written_stack.pop())
 
 
 @triton.jit
@@ -48,6 +89,11 @@ def _combine_kernel(
     HAS_SCALE: tl.constexpr,
     IS_BF16: tl.constexpr,
     BLOCK: tl.constexpr,
+    Q=None,
+    S=None,
+    own_start=0,
+    own_end=0,
+    FP8_OUT: tl.constexpr = False,
 ):
     token = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -68,7 +114,19 @@ def _combine_kernel(
         acc = tl.where(route >= 0, acc + term, acc)
     if IS_BF16:
         acc = _round_to_bf16(acc)
-    tl.store(OUT + token * hidden + cols, acc.to(OUT.dtype.element_ty), in_row)
+    if FP8_OUT:
+        if (token >= own_start) & (token < own_end):
+            tl.store(OUT + token * hidden + cols, acc.to(OUT.dtype.element_ty), in_row)
+        else:
+            # Same math as fp8_reduce_scatter._quant_blocks_kernel on the bf16 sum.
+            g = tl.reshape(acc, (BLOCK // 128, 128))
+            sc = tl.maximum(tl.max(tl.abs(g), axis=1) / 448.0, 1e-12)
+            q = (g / sc[:, None]).to(tl.float16).to(tl.float8e4nv)
+            tl.store(Q + token * hidden + cols, tl.reshape(q, (BLOCK,)), in_row)
+            grp = tl.program_id(1) * (BLOCK // 128) + tl.arange(0, BLOCK // 128)
+            tl.store(S + token * (hidden // 128) + grp, sc, grp < hidden // 128)
+    else:
+        tl.store(OUT + token * hidden + cols, acc.to(OUT.dtype.element_ty), in_row)
 
 
 def moe_combine(
@@ -94,6 +152,16 @@ def moe_combine(
     assert out.is_contiguous() and routes.dtype == torch.int32
     assert weights.numel() == m * topk
     scale = 1.0 if routed_scaling_factor is None else float(routed_scaling_factor)
+    fp8 = {}
+    targets, written_stack = _fp8_stacks()
+    if targets and not written_stack[-1]:
+        t = targets[-1]
+        assert t.q.shape == out.shape and hidden % 128 == 0, (t.q.shape, out.shape)
+        # The kernel rounds the sum to bf16 before quantizing; other dtypes would
+        # quantize the fp32 sum instead of the combine result.
+        assert out.dtype == torch.bfloat16, "FP8 combine output needs a bf16 out"
+        fp8 = dict(Q=t.q, S=t.s, own_start=t.own_start, own_end=t.own_end, FP8_OUT=True)
+        written_stack[-1] = True
     _combine_kernel[(m, triton.cdiv(hidden, _BLOCK))](
         src,
         out,
@@ -105,5 +173,6 @@ def moe_combine(
         scale != 1.0,
         out.dtype == torch.bfloat16,
         _BLOCK,
+        **fp8,
     )
     return out

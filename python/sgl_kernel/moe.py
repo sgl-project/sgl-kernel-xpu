@@ -8,10 +8,13 @@ import torch
 
 from .deepklox_flag import use_deepklox_api
 from .deepklox_moe_act_quant import (
+    deepklox_surface_rows,
     gather_mxfp4_quant_deepklox,
+    gather_prequant_mxfp4_deepklox,
     swiglu_mxfp4_quant_deepklox,
     use_fused_act_quant,
     use_fused_gather_quant,
+    use_moe_no_host_sync,
 )
 from .deepklox_utils import import_deepklox
 from .gemm import sgl_per_token_group_quant_8bit, sgl_per_token_group_quant_fp4
@@ -45,7 +48,7 @@ _MOE_BIASED_TOPK_SCORING_MAP = {
 # never pack them. The A scales depend on each call's per-expert token
 # counts, so they are packed per call on the device, without reading the
 # counts back to the host. The one host read is _routed_rows, for large eager
-# calls only.
+# calls only, and none with set_moe_no_host_sync.
 # ---------------------------------------------------------------------------
 
 _FP8_E4M3_MAX = 448.0
@@ -623,12 +626,58 @@ def _routed_rows(m_counts: torch.Tensor, num_rows: int) -> int:
     prepare_moe_input drops the -1 ids expert parallelism gives other ranks'
     experts and packs the rest from row 0, so the rows past sum(m_counts) are
     never read by moe_gemm or the combine. Reading the sum back syncs with the
-    host, so small calls and graph capture keep every row."""
-    if num_rows < _DEEPKLOX_TRIM_MIN_ROWS or (
-        m_counts.device.type == "xpu" and torch.xpu.is_current_stream_capturing()
-    ):
+    host, so small calls, graph capture and set_moe_no_host_sync
+    keep every row: the producers skip the rows past the device count, the
+    buffers are sized for all of them."""
+    if _keep_all_rows(num_rows, m_counts.device):
         return num_rows
     return int(m_counts.sum())
+
+
+def _keep_all_rows(num_rows: int, device: torch.device) -> bool:
+    """Whether a call keeps every expert-grouped row instead of trimming to the
+    routed count read back from the device (see _routed_rows)."""
+    return (
+        num_rows < _DEEPKLOX_TRIM_MIN_ROWS
+        or use_moe_no_host_sync()
+        or (device.type == "xpu" and torch.xpu.is_current_stream_capturing())
+    )
+
+
+def _zeroed_moe_scratch(
+    *,
+    num_experts: int,
+    num_rows: int,
+    k: int,
+    n: int,
+    with_surfaces: bool,
+    device: torch.device,
+) -> Tuple[torch.Tensor, ...]:
+    """prepare_moe_input's zero-initialized outputs (int32 counts [E], problem
+    sizes [E, 3] twice) and, when every row is kept, the two deepklox A-scale
+    surfaces (GEMM1 over k, GEMM2 over n), all carved from one zeroed buffer."""
+    # Rows are trimmed to the routed count only on large eager calls (_routed_rows),
+    # where sizing the surfaces for every row would zero far more than is used.
+    keep_all_rows = _keep_all_rows(num_rows, device)
+    surface_rows = deepklox_surface_rows(num_rows, num_experts)
+    sizes = [num_experts * 7 * 4]
+    if with_surfaces and keep_all_rows:
+        sizes += [
+            k // _MXFP4_BLOCK_SIZE * surface_rows,
+            n // _MXFP4_BLOCK_SIZE * surface_rows,
+        ]
+    # 256-byte aligned pieces, so each surface starts as aligned as its own allocation would.
+    starts = [0]
+    for size in sizes[:-1]:
+        starts.append(starts[-1] + (size + 255) // 256 * 256)
+    scratch = torch.zeros(starts[-1] + sizes[-1], dtype=torch.uint8, device=device)
+    meta = scratch[: sizes[0]].view(torch.int32)
+    counts = meta[:num_experts]
+    problem_sizes1 = meta[num_experts : 4 * num_experts].view(num_experts, 3)
+    problem_sizes2 = meta[4 * num_experts :].view(num_experts, 3)
+    surfaces = [scratch[s : s + size] for s, size in zip(starts[1:], sizes[1:])]
+    a_surface, act_surface = surfaces if surfaces else (None, None)
+    return counts, problem_sizes1, problem_sizes2, a_surface, act_surface
 
 
 def _deepklox_fused_moe(
@@ -649,6 +698,7 @@ def _deepklox_fused_moe(
     routed_scaling_factor: Optional[float],
     cache3: Optional[torch.Tensor] = None,
     gemm1_a: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    act_surface: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Both MoE GEMMs on deepklox from expert-grouped activations (bf16, or
     prequantized MXFP4 with its scales), then the weighted combine into out.
@@ -687,7 +737,7 @@ def _deepklox_fused_moe(
         # One launch for the activation, its MXFP4 quantization and the A-scale
         # surface, instead of activation + quantize + pack_a_scales.
         a_q, a_surface = swiglu_mxfp4_quant_deepklox(
-            cache1, m_counts.to(torch.int32), swiglu_limit
+            cache1, m_counts.to(torch.int32), swiglu_limit, surface=act_surface
         )
         _deepklox_quantized_gemm(cache3, a_q, a_surface, w2, w2_scale, m_counts, quant)
     else:
@@ -1459,10 +1509,15 @@ def fused_experts(
     gemm1_alpha: Optional[float] = None,
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
+    a_mxfp4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
     weights, w1 and w2, and top-k gating mechanism.
+
+    ``a_mxfp4`` (deepklox MXFP4 only) is the tokens already quantized by
+    ``quantize_mxfp4_rows``; ``hidden_states`` then only carries the shape and
+    dtype and is never read (a zero-stride expanded view is enough).
 
     The deepklox path (USE_DEEPKLOX=1 on Xe3, no bias) takes w1, w2 and their
     scales prepacked at weight-load time: the weights with
@@ -1588,6 +1643,10 @@ def fused_experts(
             )
     if deepklox_quant is None:
         _reject_prepacked_on_native(w1, w2, "fused_experts")
+    # Every other backend reads hidden_states, which may then hold dummy rows.
+    assert (
+        a_mxfp4 is None or deepklox_quant == "mxfp4"
+    ), "a_mxfp4 needs deepklox MXFP4 expert weights"
     assert not (use_fp8_weight and is_xe3_arch()) or deepklox_quant is not None, (
         "the W8A16 grouped GEMM (moe_grouped_mm_nt_xe20_w8a16) is not yet ported "
         "to CRI (Xe3); FP8 MoE on Xe3 runs on deepklox (USE_DEEPKLOX=1, no bias, "
@@ -1864,6 +1923,7 @@ def fused_experts(
                 topk_weights,
                 topk_ids,
                 output=out_hidden_states,
+                a_mxfp4=a_mxfp4,
                 **opts,
             )
         device = hidden_states.device
@@ -2699,6 +2759,7 @@ def cutlass_fused_experts_mxfp4(
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
     routed_scaling_factor: Optional[float] = None,
+    a_mxfp4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Fused MoE on XPU using mxfp4_blockwise_scaled_grouped_mm. Slim signature
     mirrors sglang's NVFP4 cutlass_moe_fp4 (no CUDA-only placeholders).
@@ -2714,6 +2775,9 @@ def cutlass_fused_experts_mxfp4(
     With USE_DEEPKLOX=1 on Xe3 and bf16 `a`, the grouped GEMMs run on
     deepklox; the weights and scales must then be prepacked at load time with
     prepack_moe_weights_xe3 and prepack_moe_weight_scales_xe3.
+
+    `a_mxfp4` is `a` already quantized by `quantize_mxfp4_rows` (deepklox
+    only); `a` then only carries the shape and dtype and is never read.
     """
     assert topk_weights.shape == topk_ids.shape, "topk shape mismatch"
     assert w1_q.dtype in (torch.uint8, torch.int8), "w1_q must be uint8 (packed MXFP4)"
@@ -2758,9 +2822,19 @@ def cutlass_fused_experts_mxfp4(
     c_map = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=device)
 
     # prepare_moe_input writes per-expert M counts (not cumulative starts).
-    expert_offsets = torch.zeros(num_experts, dtype=torch.int32, device=device)
-    problem_sizes1 = torch.zeros((num_experts, 3), dtype=torch.int32, device=device)
-    problem_sizes2 = torch.zeros((num_experts, 3), dtype=torch.int32, device=device)
+    expert_offsets, problem_sizes1, problem_sizes2, a_surface, act_surface = (
+        _zeroed_moe_scratch(
+            num_experts=num_experts,
+            num_rows=topk_ids.numel(),
+            k=k,
+            n=n,
+            # Only the fused producers write into these; the unfused path allocates its own.
+            with_surfaces=deepklox_quant is not None
+            and device.type == "xpu"
+            and (use_fused_gather_quant() or use_fused_act_quant()),
+            device=device,
+        )
+    )
 
     prepare_moe_input(
         topk_ids,
@@ -2779,7 +2853,18 @@ def cutlass_fused_experts_mxfp4(
 
     rep_a: Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]] = None
     gemm1_a = None
-    if (
+    if a_mxfp4 is not None:
+        if deepklox_quant is None:
+            raise ValueError(
+                "cutlass_fused_experts_mxfp4: a_mxfp4 runs only on deepklox"
+            )
+        a_q, a_s = a_mxfp4
+        assert a_q.shape == (m, k // 2) and a_s.shape == (m, k // _MXFP4_BLOCK_SIZE)
+        routed = _routed_rows(expert_offsets, a_map.numel())
+        gemm1_a = gather_prequant_mxfp4_deepklox(
+            a_q, a_s, a_map[:routed], expert_offsets
+        )
+    elif (
         deepklox_quant is not None
         and device.type == "xpu"
         and a.stride(1) == 1
@@ -2790,7 +2875,9 @@ def cutlass_fused_experts_mxfp4(
         # Under EP only the leading routed rows are gathered; the rest would
         # be other ranks' routes that no GEMM or combine reads.
         routed = _routed_rows(expert_offsets, a_map.numel())
-        gemm1_a = gather_mxfp4_quant_deepklox(a, a_map[:routed], expert_offsets)
+        gemm1_a = gather_mxfp4_quant_deepklox(
+            a, a_map[:routed], expert_offsets, surface=a_surface
+        )
     elif deepklox_quant == "mxfp4":
         a_q, a_scale = sgl_per_token_group_quant_fp4(a, group_size=_MXFP8_MXFP4_GROUP)
         rep_a = shuffle_rows_with_scales(a_q, a_scale, a_map, m * topk)
@@ -2819,6 +2906,7 @@ def cutlass_fused_experts_mxfp4(
             swiglu_limit,
             routed_scaling_factor,
             gemm1_a=gemm1_a,
+            act_surface=act_surface,
         )
 
     # Flat-2D kernel needs cumulative start offsets.

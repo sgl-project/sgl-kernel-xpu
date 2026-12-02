@@ -11,6 +11,8 @@ import torch
 from sgl_kernel.deepklox_moe_act_quant import (
     deepklox_surface_rows,
     gather_mxfp4_quant_deepklox,
+    gather_prequant_mxfp4_deepklox,
+    quantize_mxfp4_rows,
     swiglu_mxfp4_quant_deepklox,
 )
 
@@ -271,3 +273,224 @@ def test_gather_against_unfused_path(ep):
         surface.view(torch.uint8)[0, :n], surface_ref.view(torch.uint8).reshape(-1)
     )
     assert torch.count_nonzero(surface.view(torch.uint8)[0, n:]) == 0
+
+
+@pytest.mark.parametrize("hidden", [64, 160, 5120])
+def test_quantize_rows_matches_reference(hidden):
+    """Exact: row-major E2M1 rows and biased E8M0 exponents of every token."""
+    tokens = 37
+    torch.manual_seed(hidden)
+    x = torch.randn(tokens, hidden) * torch.logspace(-3, 3, tokens)[:, None]
+    x = x.bfloat16()
+    x[3] = 0
+    q, s = quantize_mxfp4_rows(x.to(DEVICE))
+    q_ref, s_ref = _quantize(x)
+    assert torch.equal(q.cpu(), q_ref)
+    assert torch.equal(s.cpu().reshape(-1), s_ref.reshape(-1))
+
+
+@pytest.mark.parametrize("hidden", [64, 5120])
+@pytest.mark.parametrize("ep", [False, True])
+def test_prequant_gather_equals_fused_gather(hidden, ep):
+    """Quantizing before a token all-gather is bit-exact with gathering bf16
+    tokens and quantizing after, also from a strided packed row buffer."""
+    tokens, topk, num_experts = 37, 6, 16
+    counts, row_token = _routing(tokens, topk, num_experts, 4 if ep else 16, hidden)
+    torch.manual_seed(hidden)
+    x = torch.randn(tokens, hidden) * torch.logspace(-3, 3, tokens)[:, None]
+    x = x.bfloat16().to(DEVICE)
+    row_map = torch.full((tokens * topk,), 1 << 30, dtype=torch.int32)
+    row_map[: row_token.numel()] = row_token
+    row_map = row_map.to(DEVICE)
+    m_counts = torch.tensor(counts, dtype=torch.int32, device=DEVICE)
+    q_ref, s_ref = gather_mxfp4_quant_deepklox(x, row_map, m_counts)
+    q_rows, s_rows = quantize_mxfp4_rows(x)
+    # Rows inside a wider buffer, like the packed all-gather output.
+    packed = torch.cat(
+        [q_rows, s_rows, torch.zeros(tokens, 48, dtype=torch.uint8, device=DEVICE)], 1
+    )
+    q_bytes = hidden // 2
+    q, s = gather_prequant_mxfp4_deepklox(
+        packed[:, :q_bytes],
+        packed[:, q_bytes : q_bytes + hidden // 32].contiguous(),
+        row_map,
+        m_counts,
+    )
+    routed = row_token.numel()
+    assert torch.equal(q[:routed], q_ref[:routed])
+    assert torch.equal(s.view(torch.uint8), s_ref.view(torch.uint8))
+
+
+@pytest.mark.parametrize("ep", [False, True])
+def test_caller_surface_equals_own_surface(ep):
+    """Scales written into a slice of a shared zeroed scratch buffer (as
+    cutlass_fused_experts_mxfp4 passes them) equal the self-allocated surface."""
+    from sgl_kernel.moe import _zeroed_moe_scratch
+
+    tokens, topk, num_experts, hidden, inter = 16, 6, 16, 512, 256
+    counts, row_token = _routing(tokens, topk, num_experts, 4 if ep else 16, 7)
+    torch.manual_seed(7)
+    x = (torch.randn(tokens, hidden) * 2).bfloat16().to(DEVICE)
+    gate_up = (torch.randn(tokens * topk, 2 * inter) * 3).bfloat16().to(DEVICE)
+    row_map = torch.full((tokens * topk,), 1 << 30, dtype=torch.int32)
+    row_map[: row_token.numel()] = row_token
+    row_map = row_map.to(DEVICE)
+    m_counts = torch.tensor(counts, dtype=torch.int32, device=DEVICE)
+    counts_buf, ps1, ps2, a_surface, act_surface = _zeroed_moe_scratch(
+        num_experts=num_experts,
+        num_rows=tokens * topk,
+        k=hidden,
+        n=inter,
+        with_surfaces=True,
+        device=torch.device(DEVICE),
+    )
+    pieces = [counts_buf, ps1, ps2, a_surface, act_surface]
+    assert all(int(t.count_nonzero()) == 0 for t in pieces)
+    assert counts_buf.dtype == ps1.dtype == torch.int32
+    assert ps1.shape == ps2.shape == (num_experts, 3) and ps1.is_contiguous()
+    assert a_surface.data_ptr() % 256 == 0 and act_surface.data_ptr() % 256 == 0
+    assert a_surface.data_ptr() + a_surface.numel() <= act_surface.data_ptr()
+
+    # Rows past the routed ones are never written, so only the routed rows compare.
+    routed = row_token.numel()
+    q_ref, s_ref = gather_mxfp4_quant_deepklox(x, row_map, m_counts)
+    q, s = gather_mxfp4_quant_deepklox(x, row_map, m_counts, surface=a_surface)
+    assert torch.equal(q[:routed], q_ref[:routed])
+    assert torch.equal(s.view(torch.uint8), s_ref.view(torch.uint8))
+    q_ref, s_ref = swiglu_mxfp4_quant_deepklox(gate_up, m_counts, 10.0)
+    q, s = swiglu_mxfp4_quant_deepklox(gate_up, m_counts, 10.0, surface=act_surface)
+    assert torch.equal(q[:routed], q_ref[:routed])
+    assert torch.equal(s.view(torch.uint8), s_ref.view(torch.uint8))
+
+
+@pytest.mark.parametrize("producer", ["gather", "prequant", "swiglu"])
+@pytest.mark.parametrize("ep", [False, True])
+def test_upper_bound_launch_equals_trimmed(producer, ep):
+    """set_moe_no_host_sync launches every (token, slot) row
+    instead of the routed count: whole blocks past the routed rows return early,
+    and the routed rows and their scales equal a launch over the routed rows."""
+    tokens, topk, num_experts, hidden = 40, 6, 16, 128
+    counts, row_token = _routing(tokens, topk, num_experts, 4 if ep else 16, 11)
+    routed, bound = row_token.numel(), tokens * topk
+    torch.manual_seed(11)
+    x = (torch.randn(tokens, hidden) * 3).bfloat16().to(DEVICE)
+    gate_up = (torch.randn(bound, 2 * hidden) * 3).bfloat16().to(DEVICE)
+    m_counts = torch.tensor(counts, dtype=torch.int32, device=DEVICE)
+    # Past the routed prefix the map holds whatever prepare_moe_input left there.
+    row_map = torch.full((bound,), 1 << 30, dtype=torch.int32)
+    row_map[:routed] = row_token
+    row_map = row_map.to(DEVICE)
+
+    def launch(rows):
+        if producer == "gather":
+            return gather_mxfp4_quant_deepklox(x, row_map[:rows], m_counts)
+        if producer == "prequant":
+            x_q, x_s = quantize_mxfp4_rows(x)
+            return gather_prequant_mxfp4_deepklox(x_q, x_s, row_map[:rows], m_counts)
+        return swiglu_mxfp4_quant_deepklox(gate_up[:rows], m_counts, 10.0)
+
+    q_ref, s_ref = launch(routed)
+    q, s = launch(bound)
+    assert q.shape[0] == bound
+    assert torch.equal(q[:routed].cpu(), q_ref.cpu())
+    s, s_ref = (
+        s.view(torch.uint8).reshape(-1).cpu(),
+        s_ref.view(torch.uint8).reshape(-1).cpu(),
+    )
+    # The bound's surface is longer (more worst-case padding); the routed
+    # experts' blocks are a prefix and the rest stays zero.
+    assert torch.equal(s[: s_ref.numel()], s_ref)
+    assert torch.count_nonzero(s[s_ref.numel() :]) == 0
+
+
+@pytest.mark.parametrize("producer", ["gather", "prequant", "swiglu"])
+@pytest.mark.parametrize("programs", [1, 3])
+def test_capped_row_programs_equal_one_per_block(monkeypatch, producer, programs):
+    """set_moe_no_host_sync(surface_programs=...) caps an upper-bound launch's row
+    programs; each strides over the routed blocks and writes the same rows."""
+    import sgl_kernel.deepklox_moe_act_quant as mod
+
+    tokens, topk, num_experts, hidden = 40, 6, 16, 128
+    counts, row_token = _routing(tokens, topk, num_experts, 4, 13)
+    routed, bound = row_token.numel(), tokens * topk
+    torch.manual_seed(13)
+    x = (torch.randn(tokens, hidden) * 3).bfloat16().to(DEVICE)
+    gate_up = (torch.randn(bound, 2 * hidden) * 3).bfloat16().to(DEVICE)
+    m_counts = torch.tensor(counts, dtype=torch.int32, device=DEVICE)
+    row_map = torch.full((bound,), 1 << 30, dtype=torch.int32)
+    row_map[:routed] = row_token
+    row_map = row_map.to(DEVICE)
+
+    def launch():
+        if producer == "gather":
+            return gather_mxfp4_quant_deepklox(x, row_map, m_counts)
+        if producer == "prequant":
+            x_q, x_s = quantize_mxfp4_rows(x)
+            return gather_prequant_mxfp4_deepklox(x_q, x_s, row_map, m_counts)
+        return swiglu_mxfp4_quant_deepklox(gate_up, m_counts, 10.0)
+
+    monkeypatch.setattr(mod, "_no_host_sync", True)
+    q_ref, s_ref = launch()
+    monkeypatch.setattr(mod, "_surface_programs", programs)
+    q, s = launch()
+    assert torch.equal(q[:routed].cpu(), q_ref[:routed].cpu())
+    assert torch.equal(s.view(torch.uint8).cpu(), s_ref.view(torch.uint8).cpu())
+
+
+def test_no_host_sync_keeps_all_rows(monkeypatch):
+    """With the switch, large eager calls neither read the routed count back nor
+    trim the scratch: _routed_rows keeps every row and the zeroed scratch carries
+    the A-scale surfaces sized for all of them, as under graph capture."""
+    import sgl_kernel.deepklox_moe_act_quant as act_quant
+    from sgl_kernel.moe import (
+        _DEEPKLOX_TRIM_MIN_ROWS,
+        _routed_rows,
+        _zeroed_moe_scratch,
+    )
+
+    num_rows = _DEEPKLOX_TRIM_MIN_ROWS * 2
+    m_counts = torch.tensor([3, 0, 5], dtype=torch.int32, device=DEVICE)
+
+    def scratch():
+        return _zeroed_moe_scratch(
+            num_experts=3,
+            num_rows=num_rows,
+            k=64,
+            n=32,
+            with_surfaces=True,
+            device=torch.device(DEVICE),
+        )
+
+    monkeypatch.setattr(act_quant, "_no_host_sync", False)
+    assert _routed_rows(m_counts, num_rows) == 8
+    assert scratch()[3] is None
+    monkeypatch.setattr(act_quant, "_no_host_sync", True)
+    assert _routed_rows(m_counts, num_rows) == num_rows
+    a_surface, act_surface = scratch()[3:]
+    assert a_surface.numel() == 64 // 32 * deepklox_surface_rows(num_rows, 3)
+    assert act_surface.numel() == 32 // 32 * deepklox_surface_rows(num_rows, 3)
+
+
+def test_set_flags():
+    """Off by default (other models keep the unfused path); set_* turns them on."""
+    from sgl_kernel import deepklox_moe_act_quant as act_quant
+    from sgl_kernel import moe_combine_triton
+
+    assert not act_quant.use_fused_act_quant()
+    assert not act_quant.use_fused_gather_quant()
+    assert not act_quant.use_moe_no_host_sync()
+    assert act_quant._max_row_programs() is None
+    assert not moe_combine_triton.use_triton_combine()
+    try:
+        act_quant.set_moe_fused_quant(True)
+        act_quant.set_moe_no_host_sync(True)
+        moe_combine_triton.set_triton_combine(True)
+        assert act_quant.use_fused_act_quant() and act_quant.use_fused_gather_quant()
+        assert act_quant._max_row_programs() == act_quant.DEFAULT_SURFACE_PROGRAMS
+        assert moe_combine_triton.use_triton_combine()
+        with pytest.raises(ValueError):
+            act_quant.set_moe_no_host_sync(True, surface_programs=-1)
+    finally:
+        act_quant.set_moe_fused_quant(False)
+        act_quant.set_moe_no_host_sync(False, surface_programs=0)
+        moe_combine_triton.set_triton_combine(False)

@@ -1,19 +1,13 @@
-import os
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
-# Route topk_transform / topk_transform_ragged through fast_topk, whose DSA
-# kernels (narrow, medium capture, register, streaming) replace the radix select.
-DSA_TOPK_TRANSFORM_ENV_VAR = "SGL_KERNEL_DSA_TOPK_TRANSFORM"
-_dsa_topk_transform = os.environ.get(DSA_TOPK_TRANSFORM_ENV_VAR, "0") not in (
-    "0",
-    "",
-    "false",
-    "False",
-)
+# topk_transform / topk_transform_ragged go through fast_topk, whose DSA kernels
+# (narrow, medium capture, register, streaming) replace the radix select for the
+# top-k sizes below; False keeps the radix kernels (the tests compare both).
+_dsa_topk_transform = True
 _FAST_TOPK_SIZES = (512, 2048)
 
 

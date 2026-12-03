@@ -1,5 +1,7 @@
+#include <c10/core/DeviceGuard.h>
 #include <torch/all.h>
 
+#include <limits>
 #include <sycl/sycl.hpp>
 
 #include "../SGLKernelPerf.h"
@@ -539,20 +541,55 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
     const std::optional<torch::Tensor>& has_initial_state,  // [num_prefills + num_decodes] or None
     const int64_t num_prefills,
     const int64_t num_decodes) {
+  c10::DeviceGuard guard(q.device());
+  TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3, "q, k, v must be 3D tensors");
+  TORCH_CHECK(b.dim() == 2 && a.dim() == 2, "b, a must be 2D tensors");
+  TORCH_CHECK(core_attn_out.dim() == 3, "core_attn_out must be a 3D tensor");
+  TORCH_CHECK(core_attn_out.is_contiguous(), "core_attn_out must be contiguous");
+  TORCH_CHECK(
+      k.size(0) == q.size(0) && v.size(0) == q.size(0) && b.size(0) == q.size(0) && a.size(0) == q.size(0),
+      "q, k, v, b, a must have matching token counts");
+  TORCH_CHECK(
+      core_attn_out.size(0) >= q.size(0) && core_attn_out.size(1) == v.size(1) && core_attn_out.size(2) == v.size(2),
+      "core_attn_out must have shape [>= total_seqlen, num_v_heads, head_v_dim]");
+  TORCH_CHECK(
+      ssm_state.dim() == 4 && ssm_state.size(0) > 0 && ssm_state[0].is_contiguous(),
+      "ssm_state must be 4D with contiguous per-batch slices");
+  TORCH_CHECK(query_start_loc.scalar_type() == at::kInt, "query_start_loc must be int32");
+  TORCH_CHECK(cache_indices.scalar_type() == at::kInt, "cache_indices must be int32");
+  if (token_indx.has_value()) {
+    TORCH_CHECK(token_indx->scalar_type() == at::kInt, "token_indx must be int32");
+  }
+  if (has_initial_state.has_value()) {
+    TORCH_CHECK(
+        has_initial_state->scalar_type() == at::kBool,
+        "has_initial_state must be bool, got ",
+        has_initial_state->scalar_type());
+  }
+  TORCH_CHECK(A_log.dim() == 1 && A_log.size(0) == v.size(1), "A_log must be 1D of shape [num_v_heads]");
+  TORCH_CHECK(dt_bias.dim() == 1 && dt_bias.size(0) == v.size(1), "dt_bias must be 1D of shape [num_v_heads]");
+
   auto& queue = dpcppGetCurrentQueue();
+  const auto A_log_c = A_log.contiguous();
+  const auto dt_bias_c = dt_bias.contiguous();
+  const auto qsl_c = query_start_loc.contiguous();
+  const auto cache_idx_c = cache_indices.contiguous();
+  std::optional<torch::Tensor> init_state_c =
+      has_initial_state.has_value() ? std::optional<torch::Tensor>(has_initial_state->contiguous()) : std::nullopt;
+  std::optional<torch::Tensor> token_indx_c =
+      token_indx.has_value() ? std::optional<torch::Tensor>(token_indx->contiguous()) : std::nullopt;
+
   // Dispatch pure-prefill, non-remapped batches to the chunked (parallel) path.
   // Pin scalar counts to tensor shapes so any caller-contract mismatch fails
   // closed to the sequential kernel (host-side metadata only, no sync).
-  const bool pure_prefill_contract = num_prefills >= 1 && num_decodes == 0 && !token_indx.has_value() &&
-                                     query_start_loc.numel() == num_prefills + 1 &&
-                                     query_start_loc.scalar_type() == at::kInt &&
-                                     cache_indices.numel() == num_prefills && cache_indices.scalar_type() == at::kInt &&
-                                     (!has_initial_state.has_value() || has_initial_state->numel() == num_prefills);
+  const bool pure_prefill_contract = num_prefills >= 1 && num_decodes == 0 && !token_indx_c.has_value() &&
+                                     qsl_c.numel() == num_prefills + 1 && cache_idx_c.numel() == num_prefills &&
+                                     (!init_state_c.has_value() || init_state_c->numel() == num_prefills);
   bool use_chunk = pure_prefill_contract && q.size(0) >= gdn::kChunkMinTokens && q.size(2) == 128 && k.size(2) == 128 &&
                    v.size(2) == 128 && q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
                    v.scalar_type() == at::kBFloat16 && b.scalar_type() == at::kBFloat16 &&
                    a.scalar_type() == at::kBFloat16 && core_attn_out.scalar_type() == at::kBFloat16 &&
-                   core_attn_out.is_contiguous() && ssm_state.scalar_type() == at::kFloat && ssm_state.is_contiguous();
+                   ssm_state.scalar_type() == at::kFloat && ssm_state.stride(0) <= std::numeric_limits<int>::max();
 #ifdef USE_GDN_JIT
   use_chunk = use_chunk && is_bmg();
 #endif
@@ -569,12 +606,8 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
 
     // Single fused kernel: strided gather, register L2-norm, gate sigmoid/cast/
     // transpose, and zero-fill of per-sequence 64-token padding tails.
-    gdn::chunk_pack_inputs(queue, q, k, v, b, a, query_start_loc, normalized_q, normalized_k, padded_v, beta, alpha);
+    gdn::chunk_pack_inputs(queue, q, k, v, b, a, qsl_c, normalized_q, normalized_k, padded_v, beta, alpha);
 
-    std::optional<torch::Tensor> initial_state =
-        has_initial_state.has_value() ? std::optional<torch::Tensor>(has_initial_state->contiguous()) : std::nullopt;
-    const auto qsl_contig = query_start_loc.contiguous();
-    const auto cache_idx_contig = cache_indices.contiguous();
     chunk_gated_delta_rule(
         queue,
         core_attn_out,
@@ -583,12 +616,12 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
         padded_v,
         beta,
         alpha,
-        A_log,
-        dt_bias,
+        A_log_c,
+        dt_bias_c,
         ssm_state,
-        qsl_contig,
-        cache_idx_contig,
-        initial_state,
+        qsl_c,
+        cache_idx_c,
+        init_state_c,
         static_cast<int>(num_prefills),
         static_cast<int>(num_decodes));
     return;
@@ -603,13 +636,13 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
       v,
       b,
       a,
-      A_log,
-      dt_bias,
+      A_log_c,
+      dt_bias_c,
       ssm_state,
-      query_start_loc,
-      token_indx,
-      cache_indices,
-      has_initial_state,
+      qsl_c,
+      token_indx_c,
+      cache_idx_c,
+      init_state_c,
       no_num_accepted_tokens,
       static_cast<int>(num_prefills),
       static_cast<int>(num_decodes),

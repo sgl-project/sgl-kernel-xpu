@@ -1221,6 +1221,30 @@ void gated_delta_rule(
     const int num_decodes,
     const int num_spec_decodes) {
   TORCH_CHECK(query_start_loc.has_value() && cache_indices.has_value());
+  TORCH_CHECK(core_attn_out.is_contiguous(), "core_attn_out must be contiguous");
+  TORCH_CHECK(
+      ssm_state.dim() == 4 && ssm_state.size(0) > 0 && ssm_state[0].is_contiguous(),
+      "ssm_state must be 4D with contiguous per-batch slices");
+  TORCH_CHECK(query_start_loc->scalar_type() == at::kInt, "query_start_loc must be int32");
+  TORCH_CHECK(cache_indices->scalar_type() == at::kInt, "cache_indices must be int32");
+  if (token_indx.has_value()) {
+    TORCH_CHECK(token_indx->scalar_type() == at::kInt, "token_indx must be int32");
+  }
+  if (has_initial_state.has_value()) {
+    TORCH_CHECK(
+        has_initial_state->scalar_type() == at::kBool,
+        "has_initial_state must be bool, got ",
+        has_initial_state->scalar_type());
+  }
+
+  const auto qsl_in = query_start_loc->contiguous();
+  const auto cache_indices_in = cache_indices->contiguous();
+  std::optional<torch::Tensor> token_indx_in =
+      token_indx.has_value() ? std::optional<torch::Tensor>(token_indx->contiguous()) : std::nullopt;
+  std::optional<torch::Tensor> has_init_in =
+      has_initial_state.has_value() ? std::optional<torch::Tensor>(has_initial_state->contiguous()) : std::nullopt;
+  const auto A_log_in = A_log.contiguous();
+  const auto dt_bias_in = dt_bias.contiguous();
 
   // Spec path is selected when num_accepted_tokens is provided. In that case
   // cache_indices is the 2D spec_state_indices_tensor of shape
@@ -1228,7 +1252,7 @@ void gated_delta_rule(
   // non_spec_state_indices_tensor.
   const bool is_spec = num_accepted_tokens.has_value();
 
-  int batch_size = query_start_loc->size(0) - 1;
+  int batch_size = qsl_in.size(0) - 1;
   if (num_prefills == 0 && num_decodes > 0) {
     batch_size = num_decodes;
   }
@@ -1242,20 +1266,20 @@ void gated_delta_rule(
   int num_spec_tokens = 0;
   int cache_indices_stride_0 = 0;
   if (is_spec) {
-    TORCH_CHECK(cache_indices->dim() == 2);
-    TORCH_CHECK(cache_indices->size(0) == num_spec_decodes);
-    num_spec_tokens = cache_indices->size(1);
-    cache_indices_stride_0 = cache_indices->stride(0);
+    TORCH_CHECK(cache_indices_in.dim() == 2);
+    TORCH_CHECK(cache_indices_in.size(0) == num_spec_decodes);
+    num_spec_tokens = cache_indices_in.size(1);
+    cache_indices_stride_0 = cache_indices_in.stride(0);
     TORCH_CHECK(num_accepted_tokens->size(0) == num_spec_decodes);
   }
 
   TORCH_CHECK(num_v_heads % num_k_heads == 0);
-  TORCH_CHECK(A_log.scalar_type() == at::kFloat, "A_log dtype must be float32, but got ", A_log.scalar_type());
+  TORCH_CHECK(A_log_in.scalar_type() == at::kFloat, "A_log dtype must be float32, but got ", A_log_in.scalar_type());
   TORCH_CHECK(
-      dt_bias.scalar_type() == core_attn_out.scalar_type(),
+      dt_bias_in.scalar_type() == core_attn_out.scalar_type(),
       "dt_bias dtype must match core_attn_out dtype (float16/bfloat16), but "
       "got dt_bias=",
-      dt_bias.scalar_type(),
+      dt_bias_in.scalar_type(),
       ", core_attn_out=",
       core_attn_out.scalar_type());
 
@@ -1270,64 +1294,64 @@ void gated_delta_rule(
   const auto b_in = is_spec ? b.contiguous() : b;
   const auto a_in = is_spec ? a.contiguous() : a;
 
-#define KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size)                                          \
-  if (is_spec) {                                                                                          \
-    kernel_launcher_spec<scalar_t, state_scalar_t, k_bucket_size>(                                        \
-        queue,                                                                                            \
-        reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                            \
-        reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                                     \
-        reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                                     \
-        reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                                     \
-        reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                                     \
-        reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                                     \
-        reinterpret_cast<float*>(A_log.data_ptr()),                                                       \
-        reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),                                                  \
-        reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                          \
-        ssm_state_stride_0,                                                                               \
-        token_indx.has_value() ? reinterpret_cast<int*>(token_indx->data_ptr()) : nullptr,                \
-        reinterpret_cast<int*>(cache_indices->data_ptr()),                                                \
-        cache_indices_stride_0,                                                                           \
-        reinterpret_cast<int*>(num_accepted_tokens->data_ptr()),                                          \
-        num_spec_decodes,                                                                                 \
-        num_spec_tokens,                                                                                  \
-        num_k_heads,                                                                                      \
-        head_k_dim,                                                                                       \
-        num_v_heads,                                                                                      \
-        head_v_dim);                                                                                      \
-  } else {                                                                                                \
-    kernel_launcher<scalar_t, state_scalar_t, k_bucket_size>(                                             \
-        queue,                                                                                            \
-        reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                            \
-        reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                                     \
-        reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                                     \
-        reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                                     \
-        reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                                     \
-        reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                                     \
-        q_in.stride(0),                                                                                   \
-        q_in.stride(1),                                                                                   \
-        k_in.stride(0),                                                                                   \
-        k_in.stride(1),                                                                                   \
-        v_in.stride(0),                                                                                   \
-        v_in.stride(1),                                                                                   \
-        b_in.stride(0),                                                                                   \
-        b_in.stride(1),                                                                                   \
-        a_in.stride(0),                                                                                   \
-        a_in.stride(1),                                                                                   \
-        reinterpret_cast<float*>(A_log.data_ptr()),                                                       \
-        reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),                                                  \
-        reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                          \
-        ssm_state_stride_0,                                                                               \
-        reinterpret_cast<int*>(query_start_loc->data_ptr()),                                              \
-        token_indx.has_value() ? reinterpret_cast<int*>(token_indx->data_ptr()) : nullptr,                \
-        reinterpret_cast<int*>(cache_indices->data_ptr()),                                                \
-        has_initial_state.has_value() ? reinterpret_cast<bool*>(has_initial_state->data_ptr()) : nullptr, \
-        /*num_accepted_tokens=*/nullptr,                                                                  \
-        batch_size,                                                                                       \
-        total_seqlen,                                                                                     \
-        num_k_heads,                                                                                      \
-        head_k_dim,                                                                                       \
-        num_v_heads,                                                                                      \
-        head_v_dim);                                                                                      \
+#define KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size)                                 \
+  if (is_spec) {                                                                                 \
+    kernel_launcher_spec<scalar_t, state_scalar_t, k_bucket_size>(                               \
+        queue,                                                                                   \
+        reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                   \
+        reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                            \
+        reinterpret_cast<float*>(A_log_in.data_ptr()),                                           \
+        reinterpret_cast<scalar_t*>(dt_bias_in.data_ptr()),                                      \
+        reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                 \
+        ssm_state_stride_0,                                                                      \
+        token_indx_in.has_value() ? reinterpret_cast<int*>(token_indx_in->data_ptr()) : nullptr, \
+        reinterpret_cast<int*>(cache_indices_in.data_ptr()),                                     \
+        cache_indices_stride_0,                                                                  \
+        reinterpret_cast<int*>(num_accepted_tokens->data_ptr()),                                 \
+        num_spec_decodes,                                                                        \
+        num_spec_tokens,                                                                         \
+        num_k_heads,                                                                             \
+        head_k_dim,                                                                              \
+        num_v_heads,                                                                             \
+        head_v_dim);                                                                             \
+  } else {                                                                                       \
+    kernel_launcher<scalar_t, state_scalar_t, k_bucket_size>(                                    \
+        queue,                                                                                   \
+        reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                   \
+        reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                            \
+        q_in.stride(0),                                                                          \
+        q_in.stride(1),                                                                          \
+        k_in.stride(0),                                                                          \
+        k_in.stride(1),                                                                          \
+        v_in.stride(0),                                                                          \
+        v_in.stride(1),                                                                          \
+        b_in.stride(0),                                                                          \
+        b_in.stride(1),                                                                          \
+        a_in.stride(0),                                                                          \
+        a_in.stride(1),                                                                          \
+        reinterpret_cast<float*>(A_log_in.data_ptr()),                                           \
+        reinterpret_cast<scalar_t*>(dt_bias_in.data_ptr()),                                      \
+        reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                 \
+        ssm_state_stride_0,                                                                      \
+        reinterpret_cast<int*>(qsl_in.data_ptr()),                                               \
+        token_indx_in.has_value() ? reinterpret_cast<int*>(token_indx_in->data_ptr()) : nullptr, \
+        reinterpret_cast<int*>(cache_indices_in.data_ptr()),                                     \
+        has_init_in.has_value() ? reinterpret_cast<bool*>(has_init_in->data_ptr()) : nullptr,    \
+        /*num_accepted_tokens=*/nullptr,                                                         \
+        batch_size,                                                                              \
+        total_seqlen,                                                                            \
+        num_k_heads,                                                                             \
+        head_k_dim,                                                                              \
+        num_v_heads,                                                                             \
+        head_v_dim);                                                                             \
   }
 
 #define BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size) \

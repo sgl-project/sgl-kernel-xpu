@@ -3,6 +3,7 @@
 #include <torch/all.h>
 
 #include <cstdint>
+#include <limits>
 #include <sycl/sycl.hpp>
 
 #include "../SYCLHelpers.h"
@@ -107,7 +108,7 @@ struct ChunkPackInputsKernel {
         T* out_k_ptr = out_k + (static_cast<int64_t>(out_slot) * num_k_heads + k_head) * head_k_dim;
 
         if (pos_in_seq < seq_len) {
-          const int64_t in_tok = static_cast<int64_t>(seq_start + pos_in_seq);
+          const int64_t in_tok = static_cast<int64_t>(seq_start) + static_cast<int64_t>(pos_in_seq);
           const T* in_q_ptr = q + in_tok * q_stride_0 + static_cast<int64_t>(k_head) * q_stride_1;
           const T* in_k_ptr = k + in_tok * k_stride_0 + static_cast<int64_t>(k_head) * k_stride_1;
 
@@ -213,7 +214,7 @@ struct ChunkPackInputsKernel {
         T* out_v_ptr = out_v + (static_cast<int64_t>(out_slot) * num_v_heads + v_head) * head_v_dim;
 
         if (pos_in_seq < seq_len) {
-          const int64_t in_tok = static_cast<int64_t>(seq_start + pos_in_seq);
+          const int64_t in_tok = static_cast<int64_t>(seq_start) + static_cast<int64_t>(pos_in_seq);
           const T* in_v_ptr = v + in_tok * v_stride_0 + static_cast<int64_t>(v_head) * v_stride_1;
           if constexpr (VecAligned) {
             for (int v_idx = sg_local_id; v_idx < num_vec; v_idx += pack_sub_group_size) {
@@ -247,7 +248,7 @@ struct ChunkPackInputsKernel {
         const int out_slot = chunk_base_out + local_id;
         const int64_t gate_out_idx = static_cast<int64_t>(v_head) * total_virtual_seqlen + out_slot;
         if (pos_in_seq < seq_len) {
-          const int64_t in_tok = static_cast<int64_t>(seq_start + pos_in_seq);
+          const int64_t in_tok = static_cast<int64_t>(seq_start) + static_cast<int64_t>(pos_in_seq);
           const float b_val = static_cast<float>(b[in_tok * b_stride_0 + static_cast<int64_t>(v_head) * b_stride_1]);
           const float a_val = static_cast<float>(a[in_tok * a_stride_0 + static_cast<int64_t>(v_head) * a_stride_1]);
           out_beta[gate_out_idx] = 1.0f / (1.0f + sycl::exp(-b_val));
@@ -275,6 +276,8 @@ void chunk_pack_inputs_launch(
     torch::Tensor& out_v,
     torch::Tensor& out_beta,
     torch::Tensor& out_alpha) {
+  TORCH_CHECK(query_start_loc.size(0) - 1 <= std::numeric_limits<int>::max(), "batch_size exceeds int32 range");
+  TORCH_CHECK(out_q.size(0) <= std::numeric_limits<int>::max(), "total_virtual_seqlen exceeds int32 range");
   const int batch_size = static_cast<int>(query_start_loc.size(0) - 1);
   const int total_virtual_seqlen = static_cast<int>(out_q.size(0));
   const int max_chunks = total_virtual_seqlen / chunk_size_xe2;
@@ -360,15 +363,10 @@ inline void chunk_pack_inputs(
   const auto v_in = v.stride(2) == 1 ? v : v.contiguous();
   const auto qsl_in = query_start_loc.contiguous();
 
-  if (q_in.scalar_type() == at::kBFloat16) {
-    chunk_pack_inputs_launch<sycl::ext::oneapi::bfloat16>(
-        queue, q_in, k_in, v_in, b, a, qsl_in, out_q, out_k, out_v, out_beta, out_alpha);
-  } else if (q_in.scalar_type() == at::kHalf) {
-    chunk_pack_inputs_launch<sycl::half>(
-        queue, q_in, k_in, v_in, b, a, qsl_in, out_q, out_k, out_v, out_beta, out_alpha);
-  } else {
-    TORCH_CHECK(false, "chunk_pack_inputs only supports float16/bfloat16, got ", q_in.scalar_type());
-  }
+  TORCH_CHECK(
+      q_in.scalar_type() == at::kBFloat16, "chunk_pack_inputs only supports bfloat16, got ", q_in.scalar_type());
+  chunk_pack_inputs_launch<sycl::ext::oneapi::bfloat16>(
+      queue, q_in, k_in, v_in, b, a, qsl_in, out_q, out_k, out_v, out_beta, out_alpha);
 }
 
 }  // namespace gdn

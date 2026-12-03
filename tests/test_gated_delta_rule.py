@@ -183,14 +183,10 @@ def _run_op(i, token_indx=None):
         token_indx,
         i["cache_indices"],
         i["has_initial_state"],
-        # num_prefills/num_decodes are CALLER scalars that must be consistent
-        # with query_start_loc: the chunk fast path (gated by gdn::kChunkMinTokens)
-        # is taken only when the scalar counts AND the tensor shapes both agree
-        # on a single prefill sequence. Here we pass num_prefills = (number of
-        # sequences) and num_decodes = 0, which matches query_start_loc: one
-        # sequence correctly enables the chunk path (when long enough), while
-        # multi-sequence batches correctly stay on the sequential kernel and
-        # are validated for correctness against the reference below.
+        # Pass num_prefills matching query_start_loc so pure-prefill batches
+        # with total tokens >= gdn::kChunkMinTokens dispatch to the chunk path
+        # (single- or multi-sequence), while shorter batches use the sequential
+        # kernel.
         i["query_start_loc"].numel() - 1,
         0,
     )
@@ -817,3 +813,129 @@ def test_gated_delta_rule_decode_matches_verify(dtype):
         ]
     )
     torch.testing.assert_close(got_state, got_snapshot, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("length", [200, 600], ids=["seq", "chunk"])
+def test_non_contiguous_core_attn_out_rejected(length):
+    """Non-contiguous core_attn_out must raise instead of corrupting adjacent memory."""
+    device = torch.device("xpu")
+    i = _make_inputs([length], torch.bfloat16, device, nk=4, nv=12)
+    i["ssm_state"] = i["ssm_state"].float()
+    backing = torch.full((length, 24, 128), 7.0, dtype=torch.bfloat16, device=device)
+    i["core_attn_out"] = backing[:, :12, :]
+    assert not i["core_attn_out"].is_contiguous()
+    with pytest.raises(RuntimeError, match="core_attn_out must be contiguous"):
+        _run_op(i)
+    torch.testing.assert_close(
+        backing[:, 12:, :], torch.full_like(backing[:, 12:, :], 7.0), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("seq_lens", [[100, 100], [300, 300]], ids=["seq", "chunk"])
+def test_non_bool_has_initial_state_rejected(seq_lens):
+    """Non-bool has_initial_state must raise instead of being reinterpreted as bool*."""
+    device = torch.device("xpu")
+    i = _make_inputs(seq_lens, torch.bfloat16, device, nk=4, nv=12)
+    i["ssm_state"] = i["ssm_state"].float()
+    i["has_initial_state"] = torch.ones(len(seq_lens), dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="has_initial_state must be bool"):
+        _run_op(i)
+
+
+def test_sequential_non_contiguous_metadata_matches_contiguous():
+    """Sliced query_start_loc / cache_indices / has_initial_state on sequential path."""
+    device = torch.device("xpu")
+    i = _make_inputs([100, 100], torch.bfloat16, device, nk=4, nv=12)
+    i["ssm_state"] = i["ssm_state"].float()
+    expected = {
+        k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in i.items()
+    }
+    qsl_pad = torch.zeros(
+        i["query_start_loc"].numel() * 2, dtype=torch.int32, device=device
+    )
+    qsl_pad[::2] = i["query_start_loc"]
+    i["query_start_loc"] = qsl_pad[::2]
+    idx_pad = torch.zeros(
+        i["cache_indices"].numel() * 2, dtype=torch.int32, device=device
+    )
+    idx_pad[::2] = i["cache_indices"]
+    i["cache_indices"] = idx_pad[::2]
+    init_pad = torch.zeros(4, dtype=torch.bool, device=device)
+    init_pad[::2] = torch.tensor([True, False], dtype=torch.bool, device=device)
+    i["has_initial_state"] = init_pad[::2]
+    expected["has_initial_state"] = init_pad[::2].contiguous()
+    assert not i["query_start_loc"].is_contiguous()
+
+    _run_op(expected)
+    _run_op(i)
+    torch.testing.assert_close(
+        i["core_attn_out"], expected["core_attn_out"], rtol=0, atol=0
+    )
+    torch.testing.assert_close(i["ssm_state"], expected["ssm_state"], rtol=0, atol=0)
+
+
+@pytest.mark.arch("xe20")
+def test_row_strided_ssm_state_uses_chunk_path(tmp_path):
+    """Row-strided ssm_state (contiguous per-batch slices) should take the chunk path."""
+    device = torch.device("xpu")
+    i = _make_inputs([1024], torch.bfloat16, device, nk=4, nv=12)
+    cache_bs = i["ssm_state"].size(0)
+    pool = torch.randn(cache_bs, 2, 12, 128, 128, dtype=torch.float32, device=device)
+    i["ssm_state"] = pool[:, 0]
+    assert not i["ssm_state"].is_contiguous() and i["ssm_state"][0].is_contiguous()
+    ssm_state_before = i["ssm_state"].clone()
+
+    _run_op(i)
+    ref_out, ref_state = _reference(
+        i["q"],
+        i["k"],
+        i["v"],
+        i["b"],
+        i["a"],
+        i["A_log"],
+        i["dt_bias"],
+        ssm_state_before,
+        i["query_start_loc"],
+        i["cache_indices"],
+    )
+    torch.testing.assert_close(
+        i["core_attn_out"].float(), ref_out, rtol=2e-2, atol=1e-2
+    )
+    row = int(i["cache_indices"][0])
+    torch.testing.assert_close(
+        i["ssm_state"][row], ref_state[row], rtol=2e-2, atol=1e-2
+    )
+
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.XPU,
+        ]
+    ) as profiler:
+        _run_op(i)
+    path = tmp_path / "row_strided_state.json"
+    profiler.export_chrome_trace(str(path))
+    kernels = {
+        event["name"]
+        for event in json.loads(path.read_text())["traceEvents"]
+        if event.get("cat") == "kernel"
+    }
+    assert any("ChunkFwdOKernel" in name for name in kernels), kernels
+
+
+def test_undersized_output_and_mismatched_tokens_rejected():
+    """Undersized core_attn_out or mismatched token counts must raise."""
+    device = torch.device("xpu")
+    i = _make_inputs([600], torch.bfloat16, device, nk=4, nv=12)
+    i["ssm_state"] = i["ssm_state"].float()
+    bad_out = dict(i)
+    bad_out["core_attn_out"] = torch.empty(
+        (512, 12, 128), dtype=torch.bfloat16, device=device
+    )
+    with pytest.raises(RuntimeError, match="core_attn_out must have shape"):
+        _run_op(bad_out)
+
+    bad_k = dict(i)
+    bad_k["k"] = i["k"][:512]
+    with pytest.raises(RuntimeError, match="matching token counts"):
+        _run_op(bad_k)

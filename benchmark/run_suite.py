@@ -161,6 +161,24 @@ suites = {
         BenchFile("bench_qwen4_short_conv.py"),
         BenchFile("bench_qwen4_hyperconnection.py"),
         BenchFile("bench_sigmoid_mul.py"),
+        # --- GDN ---
+        BenchFile(
+            "bench_gdn_chunk_dispatch.py",
+            args=[
+                "--iters",
+                "20",
+                "--warmup",
+                "5",
+                "--lengths",
+                "256",
+                "512",
+                "4096",
+                "--multi-shapes",
+                "2048+2048",
+                "4096+4096",
+            ],
+            estimated_time=20,
+        ),
     ],
 }
 

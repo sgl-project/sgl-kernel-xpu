@@ -32,6 +32,7 @@ constexpr int Epoch = Phases * 16, Failed = Epoch + 1;
 constexpr int FailureKind = Failed + 1, FailurePhase = Failed + 2;
 constexpr int FailureCall = Failed + 3, FailureObserved = Failed + 4;
 constexpr int DeadlineMillis = Epoch + 6;
+constexpr int FailureLayer = Epoch + 7;
 
 inline uint64_t wait_cycles(const uint32_t* control) {
   // Xe2's subgroup clock is measured in cycles. Only the slow path reads
@@ -56,6 +57,19 @@ inline uint64_t clock_now() {
   return sycl::ext::oneapi::experimental::clock<sycl::ext::oneapi::experimental::clock_scope::sub_group>();
 }
 
+// The subgroup clock can move backwards around the first graph capture.
+// Keep accumulated progress across that sample to avoid unsigned underflow.
+inline uint64_t advance_wait_clock(uint64_t current, uint64_t& previous, uint64_t elapsed) {
+  if (current >= previous) elapsed += current - previous;
+  previous = current;
+  return elapsed;
+}
+
+inline bool wait_expired(uint64_t& previous, uint64_t& elapsed, const uint32_t* control) {
+  elapsed = advance_wait_clock(clock_now(), previous, elapsed);
+  return elapsed > wait_cycles(control);
+}
+
 inline bool failed(uint32_t* control, uint32_t* health) {
   return Flag(control[Failed]).load() || (health && Flag(health[0]).load());
 }
@@ -65,9 +79,20 @@ inline bool launch_failed(sycl::nd_item<1> item, const Step& step) {
   return sycl::group_broadcast(item.get_group(), leader_failed, 0);
 }
 
-inline void
-fail(uint32_t* control, uint32_t kind, uint32_t phase, uint32_t call, uint32_t observed, uint32_t* health = nullptr) {
-  if (health) Flag(health[0]).store(1);
+inline void fail(
+    uint32_t* control,
+    uint32_t kind,
+    uint32_t phase,
+    uint32_t call,
+    uint32_t observed,
+    uint32_t* health = nullptr,
+    int wait_phase = -1) {
+  if (health) {
+    const uint32_t point = (kind << 4) | (uint32_t(wait_phase < 0 ? phase : wait_phase) & 15u);
+    const uint32_t code = (control[FailureLayer] << 8) | point;
+    uint32_t healthy = 0;
+    Flag(health[0]).compare_exchange_strong(healthy, code);
+  }
   uint32_t expected = 0;
   if (Flag(control[Failed]).compare_exchange_strong(expected, 1)) {
     Flag(control[FailureKind]).store(kind);
@@ -121,11 +146,11 @@ inline bool grid_wait(sycl::nd_item<1> item, uint32_t* control, int phase, uint3
   // health/clock checks only on the slow path. An acquire on every poll
   // invalidates L1 repeatedly and stalls the entire persistent grid.
   if (item.get_local_linear_id() == 0) {
-    const uint64_t start = clock_now();
+    uint64_t previous = clock_now(), elapsed = 0;
     uint32_t polls = 0;
     while (int32_t(Flag(control[phase * 16]).load(sycl::memory_order::relaxed) - Groups * call) < 0) {
       if (++polls % 256 == 0 && (Flag(control[Failed]).load() || (health && Flag(health[0]).load()) ||
-                                 clock_now() - start > wait_cycles(control))) {
+                                 wait_expired(previous, elapsed, control))) {
         fail(control, 1, phase, call, Flag(control[phase * 16]).load(), health);
         break;
       }
@@ -205,13 +230,13 @@ inline void rotary_pair(const Step& step, int row, int dim, scalar_t& cs, scalar
 }
 
 inline bool receive_word_slow(
-    uint64_t* pointer, uint32_t tag, uint32_t* control, uint32_t offset, uint32_t* health, uint64_t& value) {
-  const uint64_t start = clock_now();
+    uint64_t* pointer, uint32_t tag, uint32_t* control, uint32_t offset, uint32_t* health, uint64_t& value, int phase) {
+  uint64_t previous = clock_now(), elapsed = 0;
   for (uint32_t polls = 1;; ++polls) {
     value = mb_ref(*pointer).load();
     if (mb_match(value, tag)) return true;
-    if (polls % 256 == 0 && (failed(control, health) || clock_now() - start > wait_cycles(control))) {
-      fail(control, 2, offset, tag, uint32_t(value >> 48) | (uint32_t((value >> 16) & 0xffffu) << 16), health);
+    if (polls % 256 == 0 && (failed(control, health) || wait_expired(previous, elapsed, control))) {
+      fail(control, 2, offset, tag, uint32_t(value >> 48) | (uint32_t((value >> 16) & 0xffffu) << 16), health, phase);
       return false;
     }
   }
@@ -231,7 +256,8 @@ inline bool reduce_pair(float& first, float& second, int phase, int row, int col
     mb_put(step.peer + offset, mb_word(payload, tag));
     auto* mine = step.mailbox + offset;
     uint64_t word = mb_ref(*mine).load();
-    if (!mb_match(word, tag) && !receive_word_slow(mine, tag, step.control, offset, step.health, word)) return false;
+    if (!mb_match(word, tag) && !receive_word_slow(mine, tag, step.control, offset, step.health, word, phase))
+      return false;
     if (active) {
       const uint32_t peer = mb_val(word);
       first += float(sycl::bit_cast<scalar_t>(uint16_t(peer)));
@@ -1427,7 +1453,7 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                     item, work, local_selected, local_experts, local_choices, local_count, step.slots);
               }
               if constexpr (WideMoeGateUp<TP, Rows>) {
-                constexpr int GateUpColumns = CombinedOrdinaryM8 ? 32 : 64;
+                constexpr int GateUpColumns = 16;
                 static_assert(TemporaryWords >= Subgroups * Rows * GateUpColumns);
                 reference_moe_gateup_wide<TP, Rows, GateUpColumns, TailRows4>(
                     item,
@@ -1451,7 +1477,9 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                     local_count[0]);
               }
               grid_signal(item, step.control, 9, call, step.health);
-              if (!reference_moe_down<TP, Rows, IgnorePadding, CompactExperts>(
+              constexpr bool NarrowDown =
+                  Rows == 1 || (FixedVerifyPages && !CombinedOrdinaryM8) || (TP == 2 && Rows == 8);
+              if (!reference_moe_down<TP, Rows, IgnorePadding, CompactExperts, NarrowDown>(
                       item,
                       weights,
                       work,

@@ -59,6 +59,42 @@ inline uint32_t fp8_pair_half(uint32_t bytes) {
   return fp8_half_lanes((bytes & 255u) | ((bytes & 0xff00u) << 8));
 }
 
+// Bind rejects both NaN encodings. Remaining E4M3 values, including signed
+// zeros and subnormals, map exactly to a half multiplied by 2^-8.
+inline uint32_t finite_fp8_half_lanes(uint32_t lanes) {
+  return ((lanes & 0x00800080u) << 8) | ((lanes & 0x007f007fu) << 7);
+}
+
+inline uint32_t finite_fp8_half_pair(uint32_t bytes) {
+  return finite_fp8_half_lanes((bytes & 255u) | ((bytes & 0xff00u) << 8));
+}
+
+inline int bf16_binary_exponent(uint32_t bits) {
+  const int exponent = int(bits >> 7);
+  return exponent ? exponent - 127 : -102 - int(sycl::clz(bits));
+}
+
+inline float row_half_scale(uint32_t minimum, uint32_t maximum) {
+  if (!maximum) return 1.f;
+  if (maximum >= 0x7f80u) return 0.f;
+  const int shift = sycl::clamp(13 - bf16_binary_exponent(maximum), -114, 118);
+  // A BF16 significand has seven fraction bits. Above this threshold it
+  // fits exactly even in a half subnormal; wider rows use BF16 DPAS.
+  if (bf16_binary_exponent(minimum) + shift < -17) return 0.f;
+  return sycl::bit_cast<float>(uint32_t(127 + shift) << 23);
+}
+
+inline float fp8_restore(float scale) {
+  const uint32_t exponent = sycl::bit_cast<uint32_t>(scale) >> 23;
+  return sycl::bit_cast<float>((262u - exponent) << 23);
+}
+
+inline uint32_t pack_scaled_half(scalar_t first, scalar_t second, float scale) {
+  const uint16_t lo = sycl::bit_cast<uint16_t>(sycl::half(float(first) * scale));
+  const uint16_t hi = sycl::bit_cast<uint16_t>(sycl::half(float(second) * scale));
+  return uint32_t(lo) | (uint32_t(hi) << 16);
+}
+
 inline uint32_t half_pair_to_bf16(uint32_t pair) {
   const auto halves = sycl::bit_cast<sycl::vec<sycl::half, 2>>(pair);
   const auto bits = (halves.convert<float>() * 256.f).as<sycl::vec<uint32_t, 2>>();
@@ -167,14 +203,14 @@ using ProjectionAccumulator = sycl::vec<float, Rows>;
 // Projection rows are batch items, unlike the eight simultaneous Q heads in
 // attention. Use the smallest supported physical repeat; non-power-of-two
 // batches ignore the extra physical rows and store only real request rows.
-template <int Rows>
+template <int Rows, bool Half = false>
 inline void dpas_rows(Float8& out, const UInt4& a, const UInt8& b) {
   static_assert(Rows >= 1 && Rows <= 8);
   if constexpr (Rows == 3) {
-    dpas_rows<4>(out, a, b);
+    dpas_rows<4, Half>(out, a, b);
   } else if constexpr (Rows > 4 && Rows < 8) {
-    dpas_rows<8>(out, a, b);
-  } else if constexpr (Rows == 8) {
+    dpas_rows<8, Half>(out, a, b);
+  } else if constexpr (Rows == 8 && !Half) {
     dpas16(out, a, b);
   } else {
     ProjectionAccumulator<Rows> values;
@@ -182,23 +218,30 @@ inline void dpas_rows(Float8& out, const UInt4& a, const UInt8& b) {
     for (int r = 0; r < Rows; ++r)
       values[r] = out[r];
 #ifdef __SYCL_DEVICE_ONLY__
-#define MINICPM5_ROW_DPAS_KIND "dpas.bf.bf.8."
-#define MINICPM5_ROW_DPAS_CASE(R, N)                               \
+#define MINICPM5_ROW_DPAS_CASE(Kind, R, N)                         \
   asm("{\n"                                                        \
       ".decl DST v_type=G type=f num_elts=" #N                     \
       " alias=<%0,0>\n"                                            \
       ".decl SRC1_UD v_type=G type=UD num_elts=128 alias=<%2,0>\n" \
       ".decl SRC2_UD v_type=G type=UD num_elts=64 "                \
-      "alias=<%1,0>\n" MINICPM5_ROW_DPAS_KIND #R                   \
+      "alias=<%1,0>\n" Kind #R                                     \
       " (M1, 16) DST.0 DST.0 SRC1_UD.0 SRC2_UD(0,0)\n"             \
       "}\n"                                                        \
       : "+rw"(values)                                              \
       : "rw"(a), "rw"(b))
-    if constexpr (Rows == 1) MINICPM5_ROW_DPAS_CASE(1, 16);
-    if constexpr (Rows == 2) MINICPM5_ROW_DPAS_CASE(2, 32);
-    if constexpr (Rows == 4) MINICPM5_ROW_DPAS_CASE(4, 64);
+#define MINICPM5_REPEAT(R, N)                        \
+  if constexpr (Rows == R) {                         \
+    if constexpr (Half)                              \
+      MINICPM5_ROW_DPAS_CASE("dpas.hf.hf.8.", R, N); \
+    else                                             \
+      MINICPM5_ROW_DPAS_CASE("dpas.bf.bf.8.", R, N); \
+  }
+    MINICPM5_REPEAT(1, 16)
+    MINICPM5_REPEAT(2, 32)
+    MINICPM5_REPEAT(4, 64)
+    MINICPM5_REPEAT(8, 128)
+#undef MINICPM5_REPEAT
 #undef MINICPM5_ROW_DPAS_CASE
-#undef MINICPM5_ROW_DPAS_KIND
 #else
     (void)a;
     (void)b;

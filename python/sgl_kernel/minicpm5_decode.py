@@ -10,6 +10,7 @@ from torch.distributed import _symmetric_memory as symm_mem
 _HIDDEN, _HEAD_DIM, _ROWS, _EXPERTS, _TOPK = 2048, 128, 8, 160, 16
 _CONTROL_WORDS = 16 * 16 + 16 + _ROWS * 4
 _DEADLINE_MILLIS_WORD = 16 * 16 + 6
+_FAILURE_LAYER_WORD = 16 * 16 + 7
 _TP2_CONTROL_BANKS = 1 + 3 * _ROWS
 _MAILBOX_WORDS = 2 * (_ROWS * (_ROWS + 1) // 2) * _HIDDEN
 _MAILBOX_NEVER = 0x00000000FFFF0000
@@ -32,6 +33,20 @@ def work_groups(device: torch.device) -> int:
         return 0
     index = torch.xpu.current_device() if device.index is None else device.index
     return torch.ops.sgl_kernel.minicpm5_work_groups(index)
+
+
+def format_failure(code: int, rank: int) -> str:
+    kind = {
+        1: "grid wait",
+        2: "mailbox wait",
+        3: "KV metadata",
+        4: "routing",
+        5: "mailbox value",
+    }.get((code & 0xFF) >> 4, "unknown")
+    return (
+        f"rank={rank} sticky=0x{code:08x} layer={(code >> 8) - 1} "
+        f"point={kind}/{code & 15}"
+    )
 
 
 class LayerTable:
@@ -85,6 +100,7 @@ class Workspace:
         if dtype != torch.bfloat16:
             raise ValueError("MiniCPM5 mono requires BF16 activations")
         self.tp, self.device, self.dtype = tp, device, dtype
+        self.rank = 0
         q_heads, inter = 32 // tp, 512 // tp
         q_size = q_heads * _HEAD_DIM
         shapes = (
@@ -112,6 +128,9 @@ class Workspace:
         self.counters[..., _DEADLINE_MILLIS_WORD].fill_(
             max(1, round(deadline_s * 1000))
         )
+        self.counters[..., _FAILURE_LAYER_WORD].copy_(
+            torch.arange(1, layers + 1, device=device, dtype=torch.int32)[:, None]
+        )
         self.health = torch.zeros((1,), device=device, dtype=torch.int32)
         self.host_health = torch.zeros((1,), dtype=torch.int32, pin_memory=True)
         self.local_mailbox = self.peer_mailbox = self.handle = None
@@ -120,7 +139,7 @@ class Workspace:
                 raise ValueError(
                     "MiniCPM5 mono requires a two-rank symmetric memory group"
                 )
-            rank = torch.distributed.get_rank(group)
+            self.rank = torch.distributed.get_rank(group)
             shape = (layers, _MAILBOX_WORDS)
             self.local_mailbox = symm_mem.empty(
                 *shape, dtype=torch.int64, device=device
@@ -130,12 +149,15 @@ class Workspace:
             # tag. This runs once, before any decode or graph capture.
             torch.xpu.synchronize(device)
             self.handle = symm_mem.rendezvous(self.local_mailbox, group)
-            self.peer_mailbox = self.handle.get_buffer(1 - rank, shape, torch.int64)
+            self.peer_mailbox = self.handle.get_buffer(
+                1 - self.rank, shape, torch.int64
+            )
 
     def check_health(self) -> None:
-        if int(self.host_health[0]):
+        if code := int(self.host_health[0]):
             raise RuntimeError(
-                "MiniCPM5 mono decode failed a device hand-off or KV metadata check"
+                "MiniCPM5 mono decode failed a device hand-off or KV metadata check "
+                + format_failure(code, self.rank)
             )
 
     def decode_step(

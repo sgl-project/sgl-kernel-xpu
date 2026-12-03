@@ -425,11 +425,22 @@ def check_final_mailbox_timeout(rank):
         ws.check_health()
     control = ws.counters[0, 1]
     assert control[EPOCH : EPOCH + 5].tolist() == [0, 1, 2, HIDDEN - 1, 1]
+    expected = (1 << 8) | 0x21
+    codes = [None, None]
+    dist.all_gather_object(codes, int(ws.host_health[0]))
+    if rank == 0:
+        print(
+            " | ".join(
+                mono.format_failure(code, rank) for rank, code in enumerate(codes)
+            )
+        )
+    assert codes == [expected, expected]
     old_keys, old_values = data.keys.clone(), data.values.clone()
     data.hidden.fill_(7.0)
     graph.replay()
     torch.xpu.synchronize()
     assert control[EPOCH].item() == 0
+    assert int(ws.host_health[0]) == expected
     assert torch.equal(data.keys, old_keys)
     assert torch.equal(data.values, old_values)
     dist.barrier()

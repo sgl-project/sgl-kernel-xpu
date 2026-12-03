@@ -3702,7 +3702,7 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
 
     torch.manual_seed(11)
     page_size = 64
-    num_pages = 32
+    num_pages = max(32, max_seqlen_k // page_size + 4)
     nheads_q, nheads_kv, head_dim = 8, 2, 128
     max_pages_per_seq = max_seqlen_k // page_size
 
@@ -3711,59 +3711,68 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
     )
     v_cache = torch.randn_like(k_cache)
 
-    # 1. Direct decode (max_seqlen_q == 1) with interleaved & trailing zero-len slots
+    # 1. Direct decode (max_seqlen_q == 1) with interleaved & trailing zero-len slots.
+    # When max_seqlen_k == 4096 (> 32 * 64 = 2048), slot 2 has sk=2100 (> 2048)
+    # so num_splits=0 actually exercises the two-stage SplitKV + ReduceSplitK path.
+    long_sk = 2100 if max_seqlen_k >= 2112 else 75
+    long_pages = (long_sk + page_size - 1) // page_size
     q_decode = torch.randn(2, nheads_q, head_dim, device=device, dtype=torch.bfloat16)
     cu_q_decode = torch.tensor([0, 1, 1, 2, 2], dtype=torch.int32, device=device)
-    sk_decode = torch.tensor([33, 0, 75, 0], dtype=torch.int32, device=device)
+    sk_decode = torch.tensor([33, 0, long_sk, 0], dtype=torch.int32, device=device)
     pt_decode = torch.zeros((4, max_pages_per_seq), dtype=torch.int32, device=device)
     pt_decode[0, 0] = 1
-    pt_decode[2, 0] = 2
-    pt_decode[2, 1] = 3
+    pt_decode[2, :long_pages] = torch.arange(
+        2, 2 + long_pages, dtype=torch.int32, device=device
+    )
 
     canary_val = -3.5
     decode_backing = torch.full(
         (6, nheads_q, head_dim), canary_val, device=device, dtype=torch.bfloat16
     )
     decode_out = decode_backing[:2]
-    flash_attn_with_kvcache(
-        q=q_decode,
-        k_cache=k_cache,
-        v_cache=v_cache,
-        page_table=pt_decode,
-        cache_seqlens=sk_decode,
-        cu_seqlens_q=cu_q_decode,
-        max_seqlen_q=1,
-        max_seqlen_k=max_seqlen_k,
-        softmax_scale=head_dim**-0.5,
-        causal=causal,
-        out=decode_out,
-    )
-    ref_decode = flash_attn_with_kvcache(
-        q=q_decode,
-        k_cache=k_cache,
-        v_cache=v_cache,
-        page_table=pt_decode[[0, 2]].contiguous(),
-        cache_seqlens=sk_decode[[0, 2]].contiguous(),
-        cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
-        max_seqlen_q=1,
-        max_seqlen_k=max_seqlen_k,
-        softmax_scale=head_dim**-0.5,
-        causal=causal,
-    )
-    pt_ref_decode, _ = _paged_varlen_fp32_ref(
-        q_decode,
-        k_cache,
-        v_cache,
-        pt_decode[[0, 2]],
-        [1, 1],
-        [33, 75],
-        head_dim**-0.5,
-        causal,
-    )
-    torch.xpu.synchronize()
-    torch.testing.assert_close(decode_out, pt_ref_decode, atol=1.5e-2, rtol=1.5e-2)
-    torch.testing.assert_close(decode_out, ref_decode, atol=1e-2, rtol=1e-2)
-    assert torch.all(decode_backing[2:] == canary_val).item()
+    for num_splits in (0, 4):
+        decode_backing.fill_(canary_val)
+        flash_attn_with_kvcache(
+            q=q_decode,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=pt_decode,
+            cache_seqlens=sk_decode,
+            cu_seqlens_q=cu_q_decode,
+            max_seqlen_q=1,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=head_dim**-0.5,
+            causal=causal,
+            num_splits=num_splits,
+            out=decode_out,
+        )
+        ref_decode = flash_attn_with_kvcache(
+            q=q_decode,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=pt_decode[[0, 2]].contiguous(),
+            cache_seqlens=sk_decode[[0, 2]].contiguous(),
+            cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+            max_seqlen_q=1,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=head_dim**-0.5,
+            causal=causal,
+            num_splits=num_splits,
+        )
+        pt_ref_decode, _ = _paged_varlen_fp32_ref(
+            q_decode,
+            k_cache,
+            v_cache,
+            pt_decode[[0, 2]],
+            [1, 1],
+            [33, long_sk],
+            head_dim**-0.5,
+            causal,
+        )
+        torch.xpu.synchronize()
+        torch.testing.assert_close(decode_out, pt_ref_decode, atol=1.5e-2, rtol=1.5e-2)
+        torch.testing.assert_close(decode_out, ref_decode, atol=1e-2, rtol=1e-2)
+        assert torch.all(decode_backing[2:] == canary_val).item()
 
     # 2. XPUGraph capture at full bucket [64, 0, 0, 0] and replay at [1, 24, 0, 0]
     bucket_tokens = 64

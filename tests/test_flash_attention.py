@@ -3730,6 +3730,16 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
         (6, nheads_q, head_dim), canary_val, device=device, dtype=torch.bfloat16
     )
     decode_out = decode_backing[:2]
+    pt_ref_decode, _ = _paged_varlen_fp32_ref(
+        q_decode,
+        k_cache,
+        v_cache,
+        pt_decode[[0, 2]],
+        [1, 1],
+        [33, long_sk],
+        head_dim**-0.5,
+        causal,
+    )
     for num_splits in (0, 4):
         decode_backing.fill_(canary_val)
         flash_attn_with_kvcache(
@@ -3758,16 +3768,6 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
             softmax_scale=head_dim**-0.5,
             causal=causal,
             num_splits=num_splits,
-        )
-        pt_ref_decode, _ = _paged_varlen_fp32_ref(
-            q_decode,
-            k_cache,
-            v_cache,
-            pt_decode[[0, 2]],
-            [1, 1],
-            [33, long_sk],
-            head_dim**-0.5,
-            causal,
         )
         torch.xpu.synchronize()
         torch.testing.assert_close(decode_out, pt_ref_decode, atol=1.5e-2, rtol=1.5e-2)

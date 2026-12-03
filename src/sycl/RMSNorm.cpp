@@ -261,8 +261,6 @@ void submit_rmsnorm(
   do {                                                                  \
     if (iters <= 1) {                                                   \
       SUBMIT_RMSNORM_CASE(VEC, 1, true);                                \
-    } else if (iters <= 2) {                                            \
-      SUBMIT_RMSNORM_CASE(VEC, 2, true);                                \
     } else if (iters <= 4) {                                            \
       SUBMIT_RMSNORM_CASE(VEC, 4, true);                                \
     } else if (iters <= at::native::xpu::kMaxCachedIters) {             \

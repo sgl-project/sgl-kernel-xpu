@@ -14,6 +14,7 @@ class TestFile:
 # Add Intel XPU Kernel tests
 suites = {
     "per-commit": [
+        TestFile("test_packaged_backends.py"),
         TestFile("test_awq_dequant.py"),
         TestFile("test_biased_topk.py"),
         TestFile("test_topk_sigmoid.py"),

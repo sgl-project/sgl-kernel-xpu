@@ -117,6 +117,51 @@ Tensor serialize_layer(const Layer& layer) {
   return result;
 }
 
+struct Fp8Span {
+  const uint32_t* words;
+  size_t size;
+};
+
+class CheckFiniteFp8;
+
+void check_finite_fp8(const std::vector<Tensor>& t, int device, bool dense) {
+  const std::array<int, 5> indices = {4, 8, 10, 12, 14};
+  std::array<Fp8Span, 5> spans{};
+  const size_t span_count = dense ? 1 : spans.size();
+  for (size_t index = 0; index < span_count; ++index) {
+    const auto& weight = t[indices[index]];
+    // Binding has already checked the exact shape and contiguous storage,
+    // including [K,N] views of the contiguous linear projection weights.
+    TORCH_INTERNAL_ASSERT(weight.numel() % 4 == 0);
+    spans[index] = {static_cast<const uint32_t*>(weight.const_data_ptr()), size_t(weight.numel()) / 4};
+  }
+  auto flag = at::zeros({1}, t[0].options().dtype(at::kInt));
+  auto* invalid = flag.data_ptr<int32_t>();
+  auto& queue = c10::xpu::getCurrentXPUStream(device).queue();
+  constexpr size_t Threads = 8192;
+  queue.parallel_for<CheckFiniteFp8>(sycl::range<2>(span_count, Threads), [=](sycl::item<2> item) {
+    const auto span = spans[item.get_id(0)];
+    for (size_t index = item.get_id(1); index < span.size; index += Threads) {
+      const uint32_t magnitude = span.words[index] & 0x7f7f7f7fu;
+      // A lane crosses its sign bit only for E4M3 magnitude 0x7f.
+      if ((magnitude + 0x01010101u) & 0x80808080u) {
+        sycl::atomic_ref<
+            int32_t,
+            sycl::memory_order::relaxed,
+            sycl::memory_scope::device,
+            sycl::access::address_space::global_space>(*invalid)
+            .store(1);
+        return;
+      }
+    }
+  });
+  // Binding runs before decode graph capture. Validate the device result
+  // before returning a reusable layer descriptor.
+  int32_t found = 0;
+  queue.memcpy(&found, invalid, sizeof(found)).wait_and_throw();
+  TORCH_CHECK(!found, "MiniCPM5 monokernel cannot bind non-finite E4M3 weights");
+}
+
 Tensor layer_desc(const std::vector<Tensor>& t, int64_t tp, bool dense) {
   TORCH_CHECK((tp == 1 || tp == 2) && t.size() == (dense ? 10 : 16), "Invalid MiniCPM5 layer weights or TP");
   const auto device = t[0].get_device();
@@ -160,6 +205,7 @@ Tensor layer_desc(const std::vector<Tensor>& t, int64_t tp, bool dense) {
     w.shared2 = nk(t[14], H, inter, device);
     w.shared2_scale = projection_scale(t[15], H, device);
   }
+  check_finite_fp8(t, device, dense);
   return serialize_layer({w, device, int(tp), dense});
 }
 

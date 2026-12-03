@@ -6,9 +6,12 @@ inline float reference_b1_dot16(sycl::uint4 weights, const scalar_t* input) {
   float sum = 0.f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const uint32_t pair = fp8_pair_bf16(weights[i / 2] >> (16 * (i % 2)));
-    sum = sycl::fma(sycl::bit_cast<float>(pair << 16), float(input[2 * i]), sum);
-    sum = sycl::fma(sycl::bit_cast<float>(pair & 0xffff0000u), float(input[2 * i + 1]), sum);
+    const uint32_t bytes = weights[i / 2] >> (16 * (i % 2));
+    const uint32_t lanes = (bytes & 255u) | ((bytes & 0xff00u) << 8);
+    const uint32_t half_bits = ((lanes & 0x00800080u) << 8) | ((lanes & 0x007f007fu) << 7);
+    const auto exact = sycl::bit_cast<sycl::vec<sycl::half, 2>>(half_bits).convert<float>() * 256.f;
+    sum = sycl::fma(exact[0], float(input[2 * i]), sum);
+    sum = sycl::fma(exact[1], float(input[2 * i + 1]), sum);
   }
   return sum;
 }

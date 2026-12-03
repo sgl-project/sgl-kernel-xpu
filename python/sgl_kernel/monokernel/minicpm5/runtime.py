@@ -8,7 +8,7 @@ import threading
 import weakref
 
 import torch
-from sgl_kernel.minicpm5_decode import LayerTable, Workspace
+from sgl_kernel.minicpm5_decode import LayerTable, Workspace, format_failure
 
 from sglang.srt.distributed import get_tp_group
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -53,12 +53,14 @@ def _stop_on_failed_replay(workspace):
     stop = threading.Event()
     weakref.finalize(workspace, stop.set)
     health = workspace.host_health
+    rank = workspace.rank
 
     def watch():
         while not stop.wait(0.05):
-            if int(health[0]):
+            if code := int(health[0]):
                 logger.critical(
-                    "MiniCPM5 mono decode failed a work-group hand-off or KV metadata check"
+                    "MiniCPM5 mono decode failed a work-group hand-off or KV metadata check %s",
+                    format_failure(code, rank),
                 )
                 os.kill(os.getppid(), signal.SIGQUIT)
                 return

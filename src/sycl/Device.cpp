@@ -1,5 +1,10 @@
 #include "Device.h"
 
+#include <ATen/xpu/XPUContext.h>
+#include <c10/util/Exception.h>
+#include <c10/xpu/XPUFunctions.h>
+#include <c10/xpu/XPUStream.h>
+
 #include <cstdint>
 #include <tuple>
 
@@ -11,6 +16,9 @@
 // file free of operator registrations and kernel launches so both stay valid.
 
 SGL_KERNEL_EXPORT std::tuple<int64_t, int64_t> query_device(int64_t device_index = -1) {
+  const auto count = static_cast<int64_t>(c10::xpu::device_count());
+  TORCH_CHECK(
+      device_index == -1 || (device_index >= 0 && device_index < count), "Invalid XPU device id: ", device_index);
   return get_device_capability(static_cast<DeviceId>(device_index));
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/core/Tensor.h>
+#include <c10/util/Exception.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -33,24 +34,29 @@ struct OptTensorRef {
 };
 
 // Largest power-of-two V <= max_vec such that for every defined tensor:
-//   1. data_ptr is aligned to V * element_size bytes;
-//   2. all outer strides (dim < ndim - 1 with size(dim) > 1) are multiples of V;
-//   3. when has_tail is false, innermost size(-1) is a multiple of V (covering 1D and batch == 1).
+//   1. ndim > 0 and innermost stride is 1 when size(-1) > 1;
+//   2. data_ptr is aligned to V * element_size bytes;
+//   3. all outer strides (dim < ndim - 1 with size(dim) > 1) are multiples of V;
+//   4. when has_tail is false, innermost size(-1) is a multiple of V (covering 1D and batch == 1).
 // Falls back to 1 when no wider width is valid.
 inline int get_vec_size(int max_vec, std::initializer_list<OptTensorRef> tensors, bool has_tail = false) {
+  TORCH_INTERNAL_ASSERT(
+      max_vec >= 1 && (max_vec & (max_vec - 1)) == 0, "max_vec must be a positive power of two, got ", max_vec);
   int v = max_vec;
   for (const OptTensorRef& ref : tensors) {
     if (v <= 1) return 1;
     const at::Tensor* t = ref.ptr;
     if (t == nullptr) continue;
 
+    const int64_t ndim = t->dim();
+    if (ndim == 0 || (t->size(ndim - 1) > 1 && t->stride(ndim - 1) != 1)) return 1;
+
     const uintptr_t addr = reinterpret_cast<uintptr_t>(t->data_ptr());
     const size_t elem_size = t->element_size();
     while (v > 1 && addr % (v * elem_size) != 0)
       v >>= 1;
 
-    const int64_t ndim = t->dim();
-    uint64_t mask = (!has_tail && ndim > 0) ? static_cast<uint64_t>(t->size(ndim - 1)) : 0;
+    uint64_t mask = !has_tail ? static_cast<uint64_t>(t->size(ndim - 1)) : 0;
     for (int64_t d = 0; d < ndim - 1; ++d) {
       if (t->size(d) > 1) mask |= static_cast<uint64_t>(t->stride(d));
     }

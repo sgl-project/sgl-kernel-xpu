@@ -157,6 +157,22 @@ def test_misaligned_params():
     check_against_reference(residual, x, gate, shift, scale, weight, bias)
 
 
+def test_reshaped_1d_params():
+    hidden, seq_len = 1536, 32
+    residual, x, gate, shift, scale, weight, bias = make_operands(
+        seq_len=seq_len, hidden=hidden, dtype=torch.bfloat16, param_dtype=torch.bfloat16
+    )
+    check_against_reference(
+        residual,
+        x,
+        gate,
+        shift.view(hidden, 1),
+        scale.view(hidden, 1),
+        weight.view(hidden, 1),
+        bias.view(hidden, 1),
+    )
+
+
 _HIDDEN, _SEQ_LEN, _DTYPE = 1536, 32, torch.bfloat16
 _OVER_MAX = 2 * 8192
 

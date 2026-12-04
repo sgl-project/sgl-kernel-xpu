@@ -52,12 +52,14 @@ def get_device_capability() -> Tuple[int, int]:
     return _query_device(torch.xpu.current_device())
 
 
+@functools.lru_cache(maxsize=1)
 def is_xe2_arch() -> bool:
     # Xe2(BMG-G21) has compute capability 20
     major, _ = get_device_capability()
     return major == 2
 
 
+@functools.lru_cache(maxsize=1)
 def is_xe3_arch() -> bool:
     # Xe3P(CRI) has compute capability 35
     major, minor = get_device_capability()

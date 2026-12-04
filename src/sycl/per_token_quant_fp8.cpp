@@ -224,11 +224,8 @@ SGL_KERNEL_EXPORT void sgl_per_token_quant_fp8(at::Tensor input, at::Tensor outp
   auto& Q = get_current_queue();
   const int dev_id = current_device_id();
 
-  // TODO: Previously this only checked static preferred_vector_width and hidden_dim divisibility
-  // (sycl::vec::load/store does not require vector alignment); pass {input, output_q} if switching
-  // to aligned pointer casts.
-  const int max_vec = static_cast<int>(std::gcd<int64_t>(max_vec_size_for_bytes(input.element_size()), hidden_dim));
-  const int vec_size = get_vec_size(max_vec, {});
+  // sycl::vec::load/store does not require vector alignment; hidden_dim % 4 == 0 guarantees vec_size >= 4.
+  const int vec_size = static_cast<int>(std::gcd<int64_t>(max_vec_size_for_bytes(input.element_size()), hidden_dim));
 
   // Enough tokens to fill the machine → warp kernel (one sub-group per token).
   // Otherwise the block kernel (one work-group per token) gives more parallelism

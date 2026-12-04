@@ -505,6 +505,7 @@ SGL_KERNEL_EXPORT void build_tree_kernel_efficient(
 
   const int pack_bytes =
       get_vec_size(std::min(max_vec_size<bool>(), kMaxMaskPackWords * 4), {tree_mask.flatten()}, true);
+  // pack_words == 1 when pack_bytes < 4 relies on the device-side pack_aligned check.
   int pack_words = std::max(1, pack_bytes / 4);
   while (pack_words > 1 && draft_token_num < 4 * pack_words) {
     pack_words >>= 1;

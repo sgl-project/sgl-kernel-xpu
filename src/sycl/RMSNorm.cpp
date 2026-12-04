@@ -609,8 +609,7 @@ void FusedAddRMSNormKernelImplInternal(
   // fast launch: FastRowTag caches the workgroup-sizing device properties (this op is host-bound
   // at decode sizes) and NormFastParams drops the per-row div/mod.
   if constexpr (std::is_same_v<scalar_t, weight_t> && sizeof(scalar_t) == 2) {
-    // Alignment is tested directly: get_update_vec_size() looks up device properties once per
-    // pointer, which cost 0.44 us per call here (9% of a decode-size call on Arc Pro B60).
+    // Alignment is tested directly to keep this host-bound fast path minimal.
     constexpr std::uintptr_t kAlignBytes = 16;
     constexpr int kVec = kAlignBytes / sizeof(scalar_t);
     const auto aligned = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % kAlignBytes == 0; };

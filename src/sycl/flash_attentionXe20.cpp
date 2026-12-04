@@ -38,6 +38,8 @@
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
+#include <limits>
+
 #include "kernels/flash_attention_v2/xe20/relative_attention.hpp"
 #include "kernels/flash_attention_v2/xe20/xe_fmha_fwd_decode_dispatch.hpp"
 #include "kernels/flash_attention_v2/xe20/xe_fmha_fwd_prefill_dispatch.hpp"
@@ -1638,10 +1640,18 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
       "out shape must be [total_q, num_heads, head_size_v]");
   TORCH_CHECK(out.device() == q.device(), "out must be on the same device as q");
   TORCH_CHECK(out.stride(-1) == 1, "out must have a contiguous last dimension");
+  if (seqused_q_.has_value() && out_.has_value()) {
+    // Same as a new output: rows past seqused_q come back as zeros.
+    out.zero_();
+  }
 
   std::optional<at::Tensor> softmax_lse;
   if (return_softmax_lse) {
-    softmax_lse = at::empty({q.size(1), q.size(0)}, q.options().dtype(at::kFloat).device(q.device()));
+    auto const lse_options = q.options().dtype(at::kFloat).device(q.device());
+    // Rows past seqused_q get the LSE of a row with no keys.
+    softmax_lse = seqused_q_.has_value()
+                      ? at::full({q.size(1), q.size(0)}, -std::numeric_limits<float>::infinity(), lse_options)
+                      : at::empty({q.size(1), q.size(0)}, lse_options);
   }
 
   int64_t batch_size = cu_seqlens_q.size(0) - 1;

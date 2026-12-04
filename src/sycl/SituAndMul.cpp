@@ -125,17 +125,17 @@ void situ_and_mul_sycl(sycl::queue& q, const at::Tensor& input, at::Tensor& outp
   const int64_t tokens = output.numel() / dim;
   if (tokens == 0) return;
 
-  // Power-of-2 work-group size keeps it a multiple of the sub-group size for non-pow2 H.
+  // 16 B vectors, narrowed only when dim is not a multiple of the width; then one work-item per
+  // vector of a half-row, rounded up to a multiple of 32 (a sub-group multiple; the i < bound loop
+  // idles the few extras) so each row is a single pass. Rounding down to a power of 2 instead
+  // splits non-power-of-2 rows (dim 7168: bound 896 -> 512 + 384) and runs up to 10% slower.
   const int64_t max_wg = dpcppMaxWorkGroupSize(dpcppGetDeviceIdOfCurrentQueue());
-  int64_t wg_size = 1;
-  while ((wg_size << 1) <= std::min(dim, max_wg))
-    wg_size <<= 1;
-
-  // 16 B per vector, shrunk until every work-item has a vector (TripleOps get_config heuristic).
   int vec_size = sizeof(float) * 4 / sizeof(KernelDType);
-  while (vec_size > 1 && (vec_size >> 1) * wg_size >= dim)
+  while (vec_size > 1 && dim % vec_size != 0)
     vec_size >>= 1;
-  if (dim % vec_size != 0) vec_size = 1;
+  constexpr int64_t kSgMultiple = 32;
+  const int64_t bound = dim / vec_size;
+  const int64_t wg_size = std::min(max_wg, (bound + kSgMultiple - 1) / kSgMultiple * kSgMultiple);
 
   const float inv_beta = 1.0f / beta;
   const float inv_linear_beta = kHasLinearBeta ? 1.0f / linear_beta : 0.0f;

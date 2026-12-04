@@ -542,6 +542,13 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
     const int64_t num_prefills,
     const int64_t num_decodes) {
   c10::DeviceGuard guard(q.device());
+  TORCH_CHECK(q.is_xpu(), "q must be on XPU");
+  TORCH_CHECK(
+      k.device() == q.device() && v.device() == q.device() && b.device() == q.device() && a.device() == q.device() &&
+          A_log.device() == q.device() && dt_bias.device() == q.device() && ssm_state.device() == q.device() &&
+          core_attn_out.device() == q.device() && query_start_loc.device() == q.device() &&
+          cache_indices.device() == q.device(),
+      "all tensors must be on the same XPU device");
   TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3, "q, k, v must be 3D tensors");
   TORCH_CHECK(b.dim() == 2 && a.dim() == 2, "b, a must be 2D tensors");
   TORCH_CHECK(core_attn_out.dim() == 3, "core_attn_out must be a 3D tensor");
@@ -549,25 +556,48 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
   TORCH_CHECK(
       k.size(0) == q.size(0) && v.size(0) == q.size(0) && b.size(0) == q.size(0) && a.size(0) == q.size(0),
       "q, k, v, b, a must have matching token counts");
+  TORCH_CHECK(k.size(1) == q.size(1) && k.size(2) == q.size(2), "k must have the same shape as q");
+  TORCH_CHECK(b.size(1) == v.size(1) && a.size(1) == v.size(1), "b and a must have shape [total_seqlen, num_v_heads]");
   TORCH_CHECK(
       core_attn_out.size(0) >= q.size(0) && core_attn_out.size(1) == v.size(1) && core_attn_out.size(2) == v.size(2),
       "core_attn_out must have shape [>= total_seqlen, num_v_heads, head_v_dim]");
   TORCH_CHECK(
-      ssm_state.dim() == 4 && ssm_state.size(0) > 0 && ssm_state[0].is_contiguous(),
-      "ssm_state must be 4D with contiguous per-batch slices");
-  TORCH_CHECK(query_start_loc.scalar_type() == at::kInt, "query_start_loc must be int32");
-  TORCH_CHECK(cache_indices.scalar_type() == at::kInt, "cache_indices must be int32");
+      ssm_state.dim() == 4 && ssm_state.size(0) > 0 && ssm_state.size(1) == v.size(1) &&
+          ssm_state.size(2) == v.size(2) && ssm_state.size(3) == q.size(2) && ssm_state[0].is_contiguous(),
+      "ssm_state must be 4D [cache_batch_size, num_v_heads, head_v_dim, head_k_dim] with contiguous per-batch slices");
+  const auto act_dtype = core_attn_out.scalar_type();
+  TORCH_CHECK(
+      q.scalar_type() == act_dtype && k.scalar_type() == act_dtype && v.scalar_type() == act_dtype &&
+          b.scalar_type() == act_dtype && a.scalar_type() == act_dtype && dt_bias.scalar_type() == act_dtype,
+      "q, k, v, b, a, dt_bias must match core_attn_out dtype (",
+      act_dtype,
+      ")");
+  TORCH_CHECK(
+      query_start_loc.dim() == 1 && query_start_loc.size(0) >= 1 && query_start_loc.scalar_type() == at::kInt,
+      "query_start_loc must be a 1D int32 tensor with at least 1 element");
+  TORCH_CHECK(
+      cache_indices.dim() == 1 && cache_indices.scalar_type() == at::kInt, "cache_indices must be a 1D int32 tensor");
   if (token_indx.has_value()) {
-    TORCH_CHECK(token_indx->scalar_type() == at::kInt, "token_indx must be int32");
+    TORCH_CHECK(token_indx->device() == q.device(), "token_indx must be on the same XPU device");
+    TORCH_CHECK(
+        token_indx->dim() == 1 && token_indx->size(0) == q.size(0) && token_indx->scalar_type() == at::kInt,
+        "token_indx must be a 1D int32 tensor of shape [total_seqlen]");
   }
   if (has_initial_state.has_value()) {
+    TORCH_CHECK(has_initial_state->device() == q.device(), "has_initial_state must be on the same XPU device");
     TORCH_CHECK(
-        has_initial_state->scalar_type() == at::kBool,
-        "has_initial_state must be bool, got ",
+        has_initial_state->dim() == 1 && has_initial_state->scalar_type() == at::kBool,
+        "has_initial_state must be a 1D bool tensor, got dim=",
+        has_initial_state->dim(),
+        ", dtype=",
         has_initial_state->scalar_type());
   }
   TORCH_CHECK(A_log.dim() == 1 && A_log.size(0) == v.size(1), "A_log must be 1D of shape [num_v_heads]");
   TORCH_CHECK(dt_bias.dim() == 1 && dt_bias.size(0) == v.size(1), "dt_bias must be 1D of shape [num_v_heads]");
+
+  if ((num_prefills == 0 && num_decodes == 0) || q.size(0) == 0) {
+    return;
+  }
 
   auto& queue = dpcppGetCurrentQueue();
   const auto A_log_c = A_log.contiguous();
@@ -583,13 +613,11 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
   // Pin scalar counts to tensor shapes so any caller-contract mismatch fails
   // closed to the sequential kernel (host-side metadata only, no sync).
   const bool pure_prefill_contract = num_prefills >= 1 && num_decodes == 0 && !token_indx_c.has_value() &&
-                                     qsl_c.numel() == num_prefills + 1 && cache_idx_c.numel() == num_prefills &&
-                                     (!init_state_c.has_value() || init_state_c->numel() == num_prefills);
-  bool use_chunk = pure_prefill_contract && q.size(0) >= gdn::kChunkMinTokens && q.size(2) == 128 && k.size(2) == 128 &&
-                   v.size(2) == 128 && q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
-                   v.scalar_type() == at::kBFloat16 && b.scalar_type() == at::kBFloat16 &&
-                   a.scalar_type() == at::kBFloat16 && core_attn_out.scalar_type() == at::kBFloat16 &&
-                   ssm_state.scalar_type() == at::kFloat && ssm_state.stride(0) <= std::numeric_limits<int>::max();
+                                     qsl_c.size(0) == num_prefills + 1 && cache_idx_c.size(0) == num_prefills &&
+                                     (!init_state_c.has_value() || init_state_c->size(0) == num_prefills);
+  bool use_chunk = pure_prefill_contract && q.size(0) >= gdn::kChunkMinTokens && q.size(2) == 128 && v.size(2) == 128 &&
+                   act_dtype == at::kBFloat16 && ssm_state.scalar_type() == at::kFloat &&
+                   ssm_state.stride(0) <= std::numeric_limits<int>::max();
 #ifdef USE_GDN_JIT
   use_chunk = use_chunk && is_bmg();
 #endif

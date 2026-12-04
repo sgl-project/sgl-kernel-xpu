@@ -838,7 +838,7 @@ def test_non_bool_has_initial_state_rejected(seq_lens):
     i = _make_inputs(seq_lens, torch.bfloat16, device, nk=4, nv=12)
     i["ssm_state"] = i["ssm_state"].float()
     i["has_initial_state"] = torch.ones(len(seq_lens), dtype=torch.int32, device=device)
-    with pytest.raises(RuntimeError, match="has_initial_state must be bool"):
+    with pytest.raises(RuntimeError, match="has_initial_state must be a 1D bool"):
         _run_op(i)
 
 
@@ -939,3 +939,88 @@ def test_undersized_output_and_mismatched_tokens_rejected():
     bad_k["k"] = i["k"][:512]
     with pytest.raises(RuntimeError, match="matching token counts"):
         _run_op(bad_k)
+
+
+@pytest.mark.parametrize("length", [64, 512], ids=["seq", "chunk-len"])
+def test_mismatched_activation_dtypes_rejected(length):
+    """Mismatched q/k/v/b/a vs. core_attn_out dtypes must raise instead of silently misreading."""
+    device = torch.device("xpu")
+    i = _make_inputs([length], torch.bfloat16, device, nk=4, nv=12)
+    i["ssm_state"] = i["ssm_state"].float()
+    i["b"] = i["b"].float()
+    i["a"] = i["a"].float()
+    with pytest.raises(RuntimeError, match="must match core_attn_out dtype"):
+        _run_op(i)
+
+
+def test_non_1d_metadata_rejected():
+    """2D metadata tensors must be rejected instead of miscomputing batch_size."""
+    device = torch.device("xpu")
+    i = _make_inputs([600], torch.bfloat16, device, nk=4, nv=12)
+    i["ssm_state"] = i["ssm_state"].float()
+
+    bad_qsl = dict(i)
+    bad_qsl["query_start_loc"] = i["query_start_loc"].unsqueeze(0)
+    with pytest.raises(RuntimeError, match="query_start_loc must be a 1D"):
+        _run_op(bad_qsl)
+
+    bad_idx = dict(i)
+    bad_idx["cache_indices"] = i["cache_indices"].unsqueeze(0)
+    with pytest.raises(RuntimeError, match="cache_indices must be a 1D"):
+        _run_op(bad_idx)
+
+    bad_init = dict(i)
+    bad_init["has_initial_state"] = torch.ones((1, 1), dtype=torch.bool, device=device)
+    with pytest.raises(RuntimeError, match="has_initial_state must be a 1D"):
+        _run_op(bad_init)
+
+    bad_tok = torch.arange(600, dtype=torch.int32, device=device).unsqueeze(0)
+    with pytest.raises(RuntimeError, match="token_indx must be a 1D"):
+        _run_op(i, token_indx=bad_tok)
+
+
+def test_chunk_pack_unaligned_strided_qkv():
+    """Exercise ChunkPackInputsKernel<T, false> (unaligned pointer and non-multiple-of-8 strides)."""
+    device = torch.device("xpu")
+    length, nk, nv, hd = 517, 4, 12, 128
+    i = _make_inputs([length], torch.bfloat16, device, nk=nk, nv=nv)
+    i["ssm_state"] = i["ssm_state"].float()
+
+    # Build a backing buffer with +1 element prefix (ptr % 16 == 2) and padded
+    # head stride 131 (not divisible by 8) while keeping inner stride(2) == 1.
+    def make_unaligned(t, heads):
+        pad_hd = hd + 3  # 131, not divisible by 8
+        buf = torch.randn(length * heads * pad_hd + 1, dtype=t.dtype, device=device)
+        view = buf[1:].as_strided((length, heads, hd), (heads * pad_hd, pad_hd, 1))
+        view.copy_(t)
+        assert view.data_ptr() % 16 == 2
+        assert (
+            view.stride(0) % 8 != 0 and view.stride(1) % 8 != 0 and view.stride(2) == 1
+        )
+        return view
+
+    i["q"] = make_unaligned(i["q"], nk)
+    i["k"] = make_unaligned(i["k"], nk)
+    i["v"] = make_unaligned(i["v"], nv)
+    ssm_state_before = i["ssm_state"].clone()
+
+    _run_op(i)
+    ref_out, ref_state = _reference(
+        i["q"],
+        i["k"],
+        i["v"],
+        i["b"],
+        i["a"],
+        i["A_log"],
+        i["dt_bias"],
+        ssm_state_before,
+        i["query_start_loc"],
+        i["cache_indices"],
+    )
+    torch.testing.assert_close(
+        i["core_attn_out"].float(), ref_out, rtol=2e-2, atol=1e-2
+    )
+    row = int(i["cache_indices"][0])
+    torch.testing.assert_close(
+        i["ssm_state"][row], ref_state[row], rtol=2e-2, atol=1e-2
+    )

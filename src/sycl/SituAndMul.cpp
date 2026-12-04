@@ -45,7 +45,8 @@ struct ToSyclElementType<at::BFloat16> {
 inline float fast_tanh(float x) {
   const float x2 = x * x;
   const float series = x * (1.0f + x2 * (-1.0f / 3.0f + x2 * (2.0f / 15.0f + x2 * (-17.0f / 315.0f))));
-  const float via_exp = 1.0f - 2.0f / (1.0f + sycl::native::exp(2.0f * x));
+  // native::recip instead of an IEEE fp32 divide; its error is far below the bf16/fp16 quantum.
+  const float via_exp = 1.0f - 2.0f * sycl::native::recip(1.0f + sycl::native::exp(2.0f * x));
   return sycl::fabs(x) < 0.25f ? series : via_exp;
 }
 
@@ -63,7 +64,7 @@ inline float situ_tanh(float x) {
 template <typename scalar_t>
 inline float situ_sigmoid(float x) {
   if constexpr (sizeof(scalar_t) == 2) {
-    return 1.0f / (1.0f + sycl::native::exp(-x));
+    return sycl::native::recip(1.0f + sycl::native::exp(-x));
   } else {
     return 1.0f / (1.0f + sycl::exp(-x));
   }

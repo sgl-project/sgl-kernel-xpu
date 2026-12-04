@@ -71,11 +71,16 @@ def get_decode_max_nosplit_seqlen_k(
     - ``0``: no guaranteed non-split short regime (may split at any length).
     - ``-1``: never splits at any sequence length.
     """
-    return int(
-        torch.ops.sgl_kernel.mha_decode_max_nosplit_seqlen_k.default(
-            page_size, head_size_v, has_sinks
-        )
+    op = getattr(
+        getattr(torch.ops, "sgl_kernel", None),
+        "mha_decode_max_nosplit_seqlen_k",
+        None,
     )
+    if op is not None:
+        return int(op.default(page_size, head_size_v, has_sinks))
+    if page_size <= 0 or head_size_v >= 512:
+        return 0
+    return 32 * page_size
 
 
 def get_decode_context_tier_limits(
@@ -90,22 +95,17 @@ def get_decode_context_tier_limits(
     or ``(v_head_dim, sliding_window_size, has_sinks)``, where ``sliding_window_size < 0``
     denotes full (unwindowed) attention.
     """
-    thresholds = sorted(
-        {
-            threshold
-            for shape in layer_shapes
-            for v_head_dim, sw, has_sinks in [
-                (shape[0], shape[1], bool(shape[2]) if len(shape) > 2 else False)
-            ]
-            for effective_bound in [
-                min(max_context_len, sw + 1) if sw >= 0 else max_context_len
-            ]
-            for threshold in [
-                get_decode_max_nosplit_seqlen_k(page_size, v_head_dim, has_sinks)
-            ]
-            if 0 < threshold < effective_bound
-        }
-    )
+    threshold_set = set()
+    for shape in layer_shapes:
+        v_head_dim = shape[0]
+        sw = shape[1]
+        has_sinks = bool(shape[2]) if len(shape) > 2 else False
+        effective_bound = min(max_context_len, sw + 1) if sw >= 0 else max_context_len
+        threshold = get_decode_max_nosplit_seqlen_k(page_size, v_head_dim, has_sinks)
+        if 0 < threshold < effective_bound:
+            threshold_set.add(threshold)
+
+    thresholds = sorted(threshold_set)
     if not thresholds:
         return ()
     if len(thresholds) == 1:

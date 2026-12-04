@@ -176,6 +176,7 @@ suites = {
         BenchFile(
             "bench_silu_and_mul_clamp.py", tee_log="bench_silu_and_mul_clamp.log"
         ),
+        BenchFile("bench_situ_and_mul.py", args=["--quick"]),
         # --- hc / mhc ---
         BenchFile("bench_hc_split_sinkhorn.py"),
         BenchFile("bench_hc_pre_fuse.py"),

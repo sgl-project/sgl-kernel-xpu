@@ -6,6 +6,7 @@
 #include <torch/all.h>
 
 #include <cute/tensor.hpp>
+#include <limits>
 #include <map>
 
 #include "SGLKernelPerf.h"
@@ -174,7 +175,11 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   int gemm_k = static_cast<int>(activations.size(1));
   int gemm_n = static_cast<int>(weights.size(1));
   int avg_m = total_m / static_cast<int>(n_experts);
-  int ld_b = static_cast<int>(weights.stride(1));
+  const int64_t weight_stride = weights.stride(1);
+  TORCH_CHECK(
+      weight_stride >= 0 && weight_stride <= std::numeric_limits<int>::max(),
+      "W8A16 weight stride exceeds the launcher range");
+  const int ld_b = static_cast<int>(weight_stride);
   int scale_mode =
       is_mxfp8 ? static_cast<int>(ScaleMode::BlockMXFP8)
                : (weight_scales.dim() == 1 ? static_cast<int>(ScaleMode::ScalarSingle)
@@ -225,6 +230,10 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
 
 #ifdef USE_MOE_JIT
   std::string jit_err;
+  const auto device = activations.get_device();
+  const int arch = get_device_architecture(device) == syclex::architecture::intel_gpu_bmg_g31
+                       ? static_cast<int>(sgl::jit::Arch::BMG_G31)
+                       : jit_arch_code(device);
   TORCH_CHECK(
       sgl::moe_jit::w8a16_grouped_gemm_launch(
           avg_m,
@@ -242,7 +251,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
           atomic_buffer.data_ptr<int>(),
           ld_b,
           static_scheduler,
-          jit_arch_code(),
+          arch,
           &jit_err),
       jit_err);
 #else

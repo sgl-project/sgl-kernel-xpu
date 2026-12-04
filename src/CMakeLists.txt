@@ -9,7 +9,7 @@
 #   USE_MLA  -> MLA decode/prefill/sparse-decode kernels
 #   USE_QSA  -> QSA attention and MQA (Xe2 only) and indexer preparation (Xe2 and Xe3)
 #   USE_MLA_SPARSE_FUSED -> fused (single-pass) sparse-MLA-decode kernel (optimization track)
-#   USE_MONO_DECODE -> mono decode layer kernels for Qwen3.5 / Qwen3.6 MoE at TP2 (Xe2 only)
+#   USE_MONO_DECODE -> model-specific mono decode layer kernels (Xe2 only)
 #
 # Defaults are set in the option() declarations below. Each toggle can be set either as a CMake option
 # (-DUSE_MOE=OFF) or, for convenience with `pip install`, via an environment
@@ -27,9 +27,8 @@ option(USE_QSA "Build Xe2 BF16 QSA sparse attention" ON)
 # OFF also pins the runtime dispatch to the 2-stage path (see below) so the fused
 # launchers are never referenced.
 option(USE_MLA_SPARSE_FUSED "Build the fused (single-pass) sparse MLA decode kernel (optimization track)" OFF)
-# The mono decode kernels serve one model family on one architecture; building
-# them is opt-in.
-option(USE_MONO_DECODE "Build the Xe2 mono decode layer kernels (Qwen3.5 / Qwen3.6 MoE, TP2)" OFF)
+# The Xe2 mono decode kernels are opt-in.
+option(USE_MONO_DECODE "Build the Xe2 mono decode layer kernels" OFF)
 # Master runtime-JIT switch (opt-in, default OFF). When ON, kernels that support
 # runtime codegen (currently FMHA decode/prefill) are compiled on demand via
 # src/jit instead of being instantiated ahead of time. Enable with USE_SYCL_JIT=ON
@@ -132,6 +131,9 @@ file(GLOB host_cpp "./*.cpp" "./*.cc")
 # mla_*.cpp) are non-Xe20 and would otherwise land in device_cpp_common, which
 # is never filtered; removing them from device_cpp up front is the only way to
 # keep them out of the build.
+if(NOT USE_MONO_DECODE OR NOT DPCPP_SYCL_TARGET MATCHES "bmg")
+    list(FILTER device_cpp EXCLUDE REGEX "/models/(minicpm5|qwen35)/")
+endif()
 if(NOT USE_FMHA)
     list(FILTER device_cpp EXCLUDE REGEX "/flash_attentionXe[0-9]+\\.cpp$")
 elseif(DPCPP_SYCL_TARGET MATCHES "cri")
@@ -153,9 +155,6 @@ if(NOT USE_QSA OR NOT DPCPP_SYCL_TARGET MATCHES "bmg")
 endif()
 if(NOT USE_QSA)
     list(FILTER device_cpp EXCLUDE REGEX "/QSAPrepare\\.cpp$")
-endif()
-if(NOT USE_MONO_DECODE OR NOT DPCPP_SYCL_TARGET MATCHES "bmg")
-    list(FILTER device_cpp EXCLUDE REGEX "/models/qwen35/")
 endif()
 if(NOT USE_MOE)
     list(FILTER device_cpp EXCLUDE REGEX "/(GroupGemm(Xe20|W4A16Xe20|W8A16Xe20)|MoE(Align|PrepareInputs|Sum|_fused_gate|_sum_reduce))\\.cpp$")

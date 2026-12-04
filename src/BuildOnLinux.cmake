@@ -324,7 +324,9 @@ if(DPCPP_SYCL_TARGET MATCHES "cri")
   # Same codegen options with the 512-GRF grid pinned in place of
   # -cl-intel-enable-auto-large-GRF-mode: the 256x256-tile MoE prefill GEMM
   # keeps 4x4 subgroups of 64x64 fp32 accumulators, and the kernels ported from
-  # vllm-xpu-kernels are tuned for the pinned 512-GRF grid.
+  # vllm-xpu-kernels are tuned for the pinned 512-GRF grid. The dense MXFP4 GEMM
+  # (mxfp4_scaled_mm) uses sycl-tla's tile list, which assumes 512 GRF: its 64x64
+  # subgroup tiles spill under the auto mode and run 2% faster pinned.
   string(REPLACE "-options -cl-intel-enable-auto-large-GRF-mode" "-internal_options -cl-intel-512-GRF-per-thread"
     XE35_GRF512_COMPILER_FLAGS "${XE35_OFFLINE_COMPILER_FLAGS}")
   if(XE35_GRF512_COMPILER_FLAGS STREQUAL XE35_OFFLINE_COMPILER_FLAGS)
@@ -333,7 +335,7 @@ if(DPCPP_SYCL_TARGET MATCHES "cri")
   foreach(sycl_src ${ATen_XPU_SYCL_XE35})
     get_filename_component(name ${sycl_src} NAME_WLE REALPATH)
     set(sycl_lib sgl-ops-sycl-${name})
-    if(sycl_src MATCHES "/(moe_grouped_mm_prefill|mxfp4_w4a4_collective)\\.cpp$")
+    if(sycl_src MATCHES "/(moe_grouped_mm_prefill|mxfp4_w4a4_collective|mxfp4_scaled_mm)\\.cpp$")
       set(sycl_src_flags "${XE35_GRF512_COMPILER_FLAGS}")
     else()
       set(sycl_src_flags "${XE35_OFFLINE_COMPILER_FLAGS}")

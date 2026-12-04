@@ -484,6 +484,12 @@ def cutlass_scaled_fp4_mm(
         b: (n, k // 2) uint8, same packing.
         block_scale_a: (m, k // 32) uint8 UE8M0, row-major.
         block_scale_b: (n, k // 32) uint8 UE8M0, row-major.
+
+    The kernel reads the scales MN-major: a (k // 32, pitch) surface with pitch
+    >= m (n) and a multiple of 4, and a 64-byte-aligned base. Row-major scales
+    are transposed into such a surface on every call. A scale tensor that is
+    already an MN-major view -- an (m, k // 32) view with strides (1, pitch) of a
+    (k // 32, pitch) buffer, starting on a 64-byte boundary -- is read in place.
         alpha: optional 1-element fp32 device tensor; read on device, so it
             never forces a host sync.
         out_dtype: float32, bfloat16, or float16.

@@ -270,7 +270,7 @@ jobs:
       COMPUTE_RUNTIME_VERSION: 26.27.39122.11
       IGC_VERSION: 2.38.2+22051
       GMM_VERSION: 22.10.0
-      TORCH_VERSION: 2.14.0
+      TORCH_VERSION: 2.15.0
       UV_VERSION: 0.12.18
       CONTAINER: ci_sglkernel_xpu_cri
     steps:

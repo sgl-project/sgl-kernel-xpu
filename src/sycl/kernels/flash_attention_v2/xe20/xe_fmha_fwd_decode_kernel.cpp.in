@@ -31,6 +31,7 @@
  **************************************************************************************************/
 // Auto-generated from xe_fmha_fwd_decode_kernel.cpp.in
 // Template parameters: QG_SZ=@QG_SZ@, HEAD_DIM=@HEAD_DIM@, PAGE_SIZE=@PAGE_SIZE@, ELEM_TAG=@ELEM_TAG@
+// JIT cache revision: VariableLength carries seqused (fmha_fusion.hpp); headers are not in the cache key.
 #undef SYCL_INTEL_TARGET
 #define SYCL_INTEL_TARGET 20
 

@@ -281,7 +281,7 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit(
   CHECK_EQ(input.numel() % group_size, 0);
   CHECK_DIM(2, output_s);
 
-  auto queue = dpcppGetCurrentQueue();
+  auto queue = get_current_queue();
 
   constexpr int THREADS_PER_GROUP = 16;
 

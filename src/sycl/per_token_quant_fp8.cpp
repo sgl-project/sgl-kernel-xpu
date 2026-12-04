@@ -41,12 +41,13 @@
 #include <c10/xpu/XPUStream.h>
 #include <cutlass/float8.h>
 
+#include <numeric>
 #include <sycl/sycl.hpp>
 
-#include "MemoryAccess.h"
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
+#include "VecUtils.h"
 #include "sgl_kernel_export.h"
 
 // TODO: Remove CUTLASS emulation and use native SYCL FP8 when available.
@@ -220,19 +221,16 @@ SGL_KERNEL_EXPORT void sgl_per_token_quant_fp8(at::Tensor input, at::Tensor outp
   TORCH_CHECK(hidden_dim % 4 == 0, "hidden_dim must be divisible by 4, got ", hidden_dim);
   if (num_tokens == 0) return;
 
-  auto& Q = dpcppGetCurrentQueue();
-  const int dev_id = dpcppGetDeviceIdOfCurrentQueue();
+  auto& Q = get_current_queue();
+  const int dev_id = current_device_id();
 
-  // Choose vector width from device preference, capped so hidden_dim stays divisible.
-  int vec_size = preferred_vector_width(dev_id, input.element_size());
-  while (vec_size > 1 && (hidden_dim % vec_size != 0)) {
-    vec_size /= 2;
-  }
+  // sycl::vec::load/store does not require vector alignment; hidden_dim % 4 == 0 guarantees vec_size >= 4.
+  const int vec_size = static_cast<int>(std::gcd<int64_t>(max_vec_size_for_bytes(input.element_size()), hidden_dim));
 
   // Enough tokens to fill the machine → warp kernel (one sub-group per token).
   // Otherwise the block kernel (one work-group per token) gives more parallelism
   // across the hidden dimension for the few tokens present.
-  const int64_t xe_cores = dpcppMaxComputeUnitSize(dev_id);
+  const int64_t xe_cores = device_max_compute_units(dev_id);
   const bool use_warp_kernel = num_tokens >= xe_cores * 2 * TOKENS_PER_WG;
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)

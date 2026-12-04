@@ -558,7 +558,7 @@ SGL_KERNEL_EXPORT void hc_pre_big_fuse(
     TORCH_CHECK(norm_weight.value().numel() == hidden_size, "norm_weight size must match hidden_size");
   }
 
-  auto q = dpcppGetCurrentQueue();
+  auto q = get_current_queue();
 
   // Dynamic VEC_SIZE selection based on batch size
   int vec_size = (T <= 16) ? 8 : (T <= 48) ? 4 : 2;

@@ -4,16 +4,17 @@
 
 #include <sycl/sycl.hpp>
 
-#include "MemoryAccess.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
+#include "VecUtils.h"
+#include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
 using bf16_t = sycl::ext::oneapi::bfloat16;
 
 template <typename index_t, int N>
 struct IndexedScaleShiftBf16Kernel {
-  using vec_t = aligned_vector_loop<bf16_t, N>;
+  using vec_t = aligned_vec<bf16_t, N>;
 
   bf16_t* x;
   const bf16_t* shift;
@@ -60,7 +61,7 @@ struct IndexedScaleShiftBf16Kernel {
 
 template <typename index_t, int N>
 struct IndexedGateBf16Kernel {
-  using vec_t = aligned_vector_loop<bf16_t, N>;
+  using vec_t = aligned_vec<bf16_t, N>;
 
   bf16_t* x;
   const bf16_t* gate;
@@ -105,34 +106,14 @@ struct IndexedGateBf16Kernel {
 };
 
 static int64_t indexed_modulation_workgroup_size(int64_t hidden_size) {
-  auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-  const int64_t max_wg = dpcppMaxWorkGroupSize(dev_id);
+  auto dev_id = current_device_id();
+  const int64_t max_wg = device_max_work_group_size(dev_id);
   const int64_t wg_cap = std::min(hidden_size, max_wg);
   int64_t wg_size = 1;
   while ((wg_size << 1) <= wg_cap) {
     wg_size <<= 1;
   }
   return wg_size;
-}
-
-// Largest N (lanes of bf16_t packed into one aligned_vector_loop load/store) such that
-// hidden_size, every vectorized operand's row stride, and every vectorized operand's
-// base pointer alignment divide evenly by N (resp. N * sizeof(bf16_t)); falls back to 1 (scalar).
-// Memory-bandwidth-bound, so always prefer the widest N regardless of wg_size/occupancy.
-static int
-select_indexed_modulation_vec_size(int64_t hidden_size, std::initializer_list<const torch::Tensor*> operands) {
-  int vec_size = 16 / sizeof(bf16_t);
-  while (vec_size > 1) {
-    const auto align_bytes = static_cast<uintptr_t>(vec_size) * sizeof(bf16_t);
-    bool ok = hidden_size % vec_size == 0;
-    for (const torch::Tensor* tensor : operands) {
-      ok = ok && (tensor->stride(0) % vec_size == 0) &&
-           (reinterpret_cast<uintptr_t>(tensor->data_ptr()) % align_bytes == 0);
-    }
-    if (ok) break;
-    vec_size >>= 1;
-  }
-  return vec_size;
 }
 
 template <typename Fn>
@@ -180,7 +161,7 @@ indexed_scale_shift_bf16_(torch::Tensor& x, torch::Tensor& shift, torch::Tensor&
   c10::DeviceGuard guard(x.device());
   auto queue = at::xpu::getCurrentXPUStream().queue();
   const int64_t wg_size = indexed_modulation_workgroup_size(hidden_size);
-  const int vec_size = select_indexed_modulation_vec_size(hidden_size, {&x, &shift, &scale});
+  const int vec_size = get_vec_size<bf16_t>({x, shift, scale});
 
   dispatch_index_type(indices, "indexed_scale_shift_bf16_", [&](auto index_tag) {
     using index_t = decltype(index_tag);
@@ -230,7 +211,7 @@ indexed_gate_bf16_(torch::Tensor& x, torch::Tensor& gate, torch::Tensor& other, 
   c10::DeviceGuard guard(x.device());
   auto queue = at::xpu::getCurrentXPUStream().queue();
   const int64_t wg_size = indexed_modulation_workgroup_size(hidden_size);
-  const int vec_size = select_indexed_modulation_vec_size(hidden_size, {&x, &gate, &other});
+  const int vec_size = get_vec_size<bf16_t>({x, gate, other});
 
   dispatch_index_type(indices, "indexed_gate_bf16_", [&](auto index_tag) {
     using index_t = decltype(index_tag);

@@ -496,7 +496,7 @@ static void launch_transfer_kv(
             sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
         kernel);
   };
-  dpcppGetCurrentQueue().submit(cgf);
+  get_current_queue().submit(cgf);
 }
 
 // Launch the page-first transfer kernel.  Uses TransferKVPageFirstKernel.
@@ -573,7 +573,7 @@ static void launch_transfer_kv_page_first(
             sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
         kernel);
   };
-  dpcppGetCurrentQueue().submit(cgf);
+  get_current_queue().submit(cgf);
 }
 
 template <bool IsLfToPh>
@@ -653,7 +653,7 @@ static void launch_transfer_kv_page_head(
             sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
         kernel);
   };
-  dpcppGetCurrentQueue().submit(cgf);
+  get_current_queue().submit(cgf);
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,7 +1090,7 @@ struct MambaChunking {
 
 static MambaChunking mamba_plan_chunks(int64_t num_copy_units, int64_t item_units) {
   const int64_t max_chunks = std::max<int64_t>(1, item_units / (kMambaWgSize * kMambaMinUnitsPerThread));
-  const int64_t target_wgs = kMambaGroupsPerCu * dpcppMaxComputeUnitSize();
+  const int64_t target_wgs = kMambaGroupsPerCu * device_max_compute_units();
   const int64_t wanted = std::clamp<int64_t>(div_up(target_wgs, num_copy_units), 1, max_chunks);
   if (wanted == 1) return {1, item_units};
 
@@ -1198,7 +1198,7 @@ static void launch_mamba_load(
             sycl::range<2>(1, static_cast<size_t>(kMambaWgSize))),
         kernel);
   };
-  dpcppGetCurrentQueue().submit(cgf);
+  get_current_queue().submit(cgf);
 }
 
 template <typename CopyT>
@@ -1238,7 +1238,7 @@ static void launch_mamba_backup(
             sycl::range<3>(1, 1, static_cast<size_t>(kMambaWgSize))),
         kernel);
   };
-  dpcppGetCurrentQueue().submit(cgf);
+  get_current_queue().submit(cgf);
 }
 
 // Dispatch on the runtime-chosen copy width.  The unit type carries no

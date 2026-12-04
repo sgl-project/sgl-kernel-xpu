@@ -143,7 +143,7 @@ SGL_KERNEL_EXPORT void hc_split_sinkhorn(
   TORCH_CHECK(post.numel() == T * HC, "post must have T*HC=", T * HC, " elements, got ", post.numel());
   TORCH_CHECK(comb.numel() == T * HC * HC, "comb must have T*HC*HC=", T * HC * HC, " elements, got ", comb.numel());
 
-  auto q = dpcppGetCurrentQueue();
+  auto q = get_current_queue();
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   // HC split sinkhorn: iterative row/col normalization. Memory-bound; skip flops.

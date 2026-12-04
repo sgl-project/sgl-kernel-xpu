@@ -169,7 +169,7 @@ SGL_KERNEL_EXPORT void hash_topk(
     return;
   }
 
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   // Hash-based topk fuses routed selection + weight scaling: ~3 flops per (token, expert).

@@ -302,7 +302,7 @@ void launch_verify_tree_greedy(
     int64_t bs,
     int64_t num_draft_tokens,
     int64_t num_spec_steps) {
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
   const int32_t nodes = static_cast<int32_t>(num_draft_tokens);
   const int32_t steps = static_cast<int32_t>(num_spec_steps);
 
@@ -340,7 +340,7 @@ void launch_verify_tree_greedy(
     return;
   }
 
-  const int64_t max_wg = dpcppMaxWorkGroupSize();
+  const int64_t max_wg = device_max_work_group_size();
   const int64_t local_range = std::min<int64_t>(
       std::max<int64_t>((num_draft_tokens + kSubGroupSize - 1) / kSubGroupSize * kSubGroupSize, kSubGroupSize), max_wg);
 

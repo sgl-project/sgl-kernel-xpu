@@ -219,7 +219,7 @@ SGL_KERNEL_EXPORT at::Tensor hadamard_transform(const at::Tensor& input, double 
       const int64_t out_batch_stride = out_flat.stride(0);
       const float scale_f = static_cast<float>(scale);
 
-      auto& q = dpcppGetCurrentQueue();
+      auto& q = get_current_queue();
 
       SYCL_DISPATCH_FLOATING_TYPES_V2(x_flat.scalar_type(), "hadamard_transform", [&]() {
         hadamard_dispatch<scalar_t>(

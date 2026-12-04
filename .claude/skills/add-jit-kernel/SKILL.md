@@ -29,7 +29,7 @@ Add a new SYCL kernel that:
 
 | Concern | Location |
 |---------|----------|
-| SYCL kernel headers | `include/sgl_kernel/jit_kernel/` (subdirs: `elementwise/`, `diffusion/`, plus shared `memory.hpp`) |
+| SYCL kernel headers | `include/sgl_kernel/jit_kernel/` (subdirs: `elementwise/`, `diffusion/`, plus shared `include/sgl_kernel/aligned_vec.h`) |
 | JIT compiler / loader | `python/sgl_kernel/jit/compiler.py` (`load_jit_sycl`, `SYCLModule`, module cache) |
 | Cache decorator | `python/sgl_kernel/jit/utils.py` (`cache_once`) |
 | Python kernel wrappers | `python/sgl_kernel/jit/norm.py`, `rope.py`, `timestep_embedding.py` |
@@ -52,11 +52,11 @@ to port from an existing kernel than to write from scratch.
 
 | Kernel | Header | Techniques to reuse |
 |--------|--------|---------------------|
-| RMSNorm | `include/sgl_kernel/jit_kernel/elementwise/rmsnorm.hpp` | `aligned_vector` vectorization, `reduce_over_group`, `[[sycl::reqd_sub_group_size]]`, vectorized+fallback kernel selection, float32 accumulation |
+| RMSNorm | `include/sgl_kernel/jit_kernel/elementwise/rmsnorm.hpp` | `aligned_vec` vectorization, `reduce_over_group`, `[[sycl::reqd_sub_group_size]]`, vectorized+fallback kernel selection, float32 accumulation |
 | QKNorm | `include/sgl_kernel/jit_kernel/elementwise/qknorm.hpp` | per-head normalization, compile-time `head_dim` |
 | RoPE | `include/sgl_kernel/jit_kernel/elementwise/rope.hpp` | neox/interleave specialization, strided head access, fused KV-cache store |
 | Timestep Embedding | `include/sgl_kernel/jit_kernel/diffusion/timestep_embedding.hpp` | vectorized register compute + scalar tail loop |
-| Shared helpers | `include/sgl_kernel/jit_kernel/memory.hpp` | `sgl::sycl::aligned_vector<T, N>` for SIMD loads/stores |
+| Shared helpers | `include/sgl_kernel/aligned_vec.h` | `aligned_vec<T, N>` for SIMD loads/stores |
 
 ### 2. AOT SYCL sources (production kernels — best optimization reference)
 
@@ -66,7 +66,7 @@ mapping from the matching AOT source**:
 
 - `src/sycl/RMSNorm.cpp`, `src/sycl/Rope.cpp`, `src/sycl/FusedQKNormRope.cpp`,
   `src/sycl/Norm.h` — element-wise / normalization references.
-- `src/sycl/SYCLHelpers.h`, `src/sycl/MemoryAccess.h`, `src/sycl/Utils.h` —
+- `src/sycl/SYCLHelpers.h`, `src/sycl/Utils.h` —
   device query, vectorized access, and reduction helpers used by AOT kernels
   (mirror their strategy, but keep the JIT header self-contained).
 - `src/torch_extension_sycl.cc` — the op schema + `torch::kXPU` binding for each
@@ -133,7 +133,7 @@ Match the conventions used by existing headers
 
 #include <sycl/sycl.hpp>
 
-#include "../memory.hpp"  // shared helpers (e.g. aligned_vector), if needed
+#include "sgl_kernel/aligned_vec.h"  // shared aligned_vec<T, N>, if needed
 
 namespace sgl {
 namespace sycl_kernel {
@@ -227,15 +227,15 @@ the Python loader. This keeps each compiled `.so` specialized to one config.
 These are the techniques that make the difference between a correct kernel and an
 **optimized** one. Apply them by default; the existing headers demonstrate each.
 
-### 1. Vectorize memory access with `aligned_vector`
+### 1. Vectorize memory access with `aligned_vec`
 
 Load/store multiple elements per instruction to maximize bandwidth. Use the
-shared `sgl::sycl::aligned_vector<T, N>` from `memory.hpp` and pick `N` from the
+shared `aligned_vec<T, N>` from `sgl_kernel/aligned_vec.h` and pick `N` from the
 contiguous dimension (8 if divisible by 8, else 4, else 2, else 1) — see
 `get_vec_size<T, kHiddenSize>()` in rmsnorm.hpp.
 
 ```cpp
-using Vec = aligned_vector<T, kVecSize>;
+using Vec = aligned_vec<T, kVecSize>;
 const Vec* in_vec = reinterpret_cast<const Vec*>(input_ptr);
 Vec v = in_vec[i];              // one vectorized load
 #pragma unroll
@@ -552,7 +552,7 @@ cache) and delete the stale `.so` from the JIT cache directory.
 - [ ] Header in `include/sgl_kernel/jit_kernel/<category>/<name>.hpp`
       (`sgl::sycl_kernel` namespace, `::sycl::` math, `extern "C"` API with queue
       first arg, per-dtype exported symbols).
-- [ ] Applied the optimization playbook: `aligned_vector` vectorization, float32
+- [ ] Applied the optimization playbook: `aligned_vec` vectorization, float32
       accumulation, `reduce_over_group` + pinned sub-group size, one work-group
       per row, compile-time specialization, `#pragma unroll`, no `.wait()`.
 - [ ] Python wrapper in `python/sgl_kernel/jit/<name>.py` (`@cache_once` loader,

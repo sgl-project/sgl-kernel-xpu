@@ -15,6 +15,10 @@
 
 #include <sycl/sycl.hpp>
 
+// The runtime-JIT cache keys on the rendered text of this file, not on included
+// headers. Bump this revision whenever an included kernel header changes
+// behaviorally, and document the change in the commit message.
+#define SGL_GDN_CHUNK_JIT_HEADER_REVISION 5
 #include "sycl/kernels/gdn_attn/chunk_gated_delta_rule_kernels.hpp"
 // Defines launch_chunk_compute_A_inverse_fused (declared in the header above),
 // matching the AOT TU chunk_gated_delta_rule.cpp.

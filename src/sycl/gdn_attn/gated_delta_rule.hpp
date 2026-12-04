@@ -2,6 +2,7 @@
 
 #include <torch/all.h>
 
+#include <limits>
 #include <sycl/sycl.hpp>
 
 #include "../SYCLHelpers.h"
@@ -27,10 +28,20 @@ struct gated_delta_rule_kernel {
       const T* v,
       const T* b,
       const T* a,
+      const int64_t q_stride_0,
+      const int64_t q_stride_1,
+      const int64_t k_stride_0,
+      const int64_t k_stride_1,
+      const int64_t v_stride_0,
+      const int64_t v_stride_1,
+      const int64_t b_stride_0,
+      const int64_t b_stride_1,
+      const int64_t a_stride_0,
+      const int64_t a_stride_1,
       const float* A_log,
       const T* dt_bias,
       StateT* ssm_state,
-      const int ssm_state_stride_0,
+      const int64_t ssm_state_stride_0,
       const int* query_start_loc,
       const int* token_indx,
       const int* cache_indices,
@@ -48,6 +59,16 @@ struct gated_delta_rule_kernel {
         v(v),
         b(b),
         a(a),
+        q_stride_0(q_stride_0),
+        q_stride_1(q_stride_1),
+        k_stride_0(k_stride_0),
+        k_stride_1(k_stride_1),
+        v_stride_0(v_stride_0),
+        v_stride_1(v_stride_1),
+        b_stride_0(b_stride_0),
+        b_stride_1(b_stride_1),
+        a_stride_0(a_stride_0),
+        a_stride_1(a_stride_1),
         A_log(A_log),
         dt_bias(dt_bias),
         ssm_state(ssm_state),
@@ -137,11 +158,26 @@ struct gated_delta_rule_kernel {
     int seq_end_offset = query_start_loc[batch_id + 1];
 
     // The state of each token is calculated iteratively.
-    for (int t = seq_start_offset; t < seq_end_offset; ++t) {
+    // Strength-reduce per-token pointer arithmetic: hoist base + head/lane
+    // offsets outside the loop and step by stride_0 to avoid 64-bit multiplies
+    // in the hot loop.
+    const int64_t qk_head_id = num_v_heads_id / kv_ratio;
+    const T* b_ptr =
+        b + static_cast<int64_t>(seq_start_offset) * b_stride_0 + static_cast<int64_t>(num_v_heads_id) * b_stride_1;
+    const T* a_ptr =
+        a + static_cast<int64_t>(seq_start_offset) * a_stride_0 + static_cast<int64_t>(num_v_heads_id) * a_stride_1;
+    const T* q_row =
+        q + static_cast<int64_t>(seq_start_offset) * q_stride_0 + qk_head_id * q_stride_1 + k_bucket_size * sg_local_id;
+    const T* k_row =
+        k + static_cast<int64_t>(seq_start_offset) * k_stride_0 + qk_head_id * k_stride_1 + k_bucket_size * sg_local_id;
+    const T* v_row = v + static_cast<int64_t>(seq_start_offset) * v_stride_0 +
+                     static_cast<int64_t>(num_v_heads_id) * v_stride_1 + head_v_dim_id;
+    for (int t = seq_start_offset; t < seq_end_offset;
+         ++t, b_ptr += b_stride_0, a_ptr += a_stride_0, q_row += q_stride_0, k_row += k_stride_0, v_row += v_stride_0) {
       // act beta(t), g(t)
-      float b_local = b[t * num_v_heads + num_v_heads_id];
+      float b_local = *b_ptr;
       float beta = act_sigmoid(b_local);
-      float a_local = a[t * num_v_heads + num_v_heads_id] + dt_bias_local;
+      float a_local = *a_ptr + dt_bias_local;
       float g = sycl::exp(A_log_local * act_softplus(a_local));
 
       float q_sum = 0.0f;
@@ -149,12 +185,8 @@ struct gated_delta_rule_kernel {
 // load q(t), k(t) and l2norm
 #pragma unroll
       for (int i = 0; i < k_bucket_size; ++i) {
-        q_local[i] =
-            q[t * num_k_heads * head_k_dim + (num_v_heads_id / kv_ratio) * head_k_dim +
-              (k_bucket_size * sg_local_id + i)];
-        k_local[i] =
-            k[t * num_k_heads * head_k_dim + (num_v_heads_id / kv_ratio) * head_k_dim +
-              (k_bucket_size * sg_local_id + i)];
+        q_local[i] = q_row[i];
+        k_local[i] = k_row[i];
         q_sum += q_local[i] * q_local[i];
         k_sum += k_local[i] * k_local[i];
       }
@@ -190,7 +222,7 @@ struct gated_delta_rule_kernel {
 
 #pragma unroll
       for (int i = 0; i < v_dim_per_sg; ++i) {
-        v_local[i] = v[t * num_v_heads * head_v_dim + num_v_heads_id * head_v_dim + head_v_dim_id + i];
+        v_local[i] = v_row[i];
       }
       float delta[v_dim_per_sg];
 #pragma unroll
@@ -248,10 +280,20 @@ struct gated_delta_rule_kernel {
   const T* v;
   const T* b;
   const T* a;
+  const int64_t q_stride_0;
+  const int64_t q_stride_1;
+  const int64_t k_stride_0;
+  const int64_t k_stride_1;
+  const int64_t v_stride_0;
+  const int64_t v_stride_1;
+  const int64_t b_stride_0;
+  const int64_t b_stride_1;
+  const int64_t a_stride_0;
+  const int64_t a_stride_1;
   const float* A_log;
   const T* dt_bias;
   StateT* ssm_state;
-  const int ssm_state_stride_0;
+  const int64_t ssm_state_stride_0;
   const int* query_start_loc;
   const int* token_indx;
   const int* cache_indices;
@@ -1057,10 +1099,20 @@ void kernel_launcher(
     const T* v,
     const T* b,
     const T* a,
+    const int64_t q_stride_0,
+    const int64_t q_stride_1,
+    const int64_t k_stride_0,
+    const int64_t k_stride_1,
+    const int64_t v_stride_0,
+    const int64_t v_stride_1,
+    const int64_t b_stride_0,
+    const int64_t b_stride_1,
+    const int64_t a_stride_0,
+    const int64_t a_stride_1,
     const float* A_log,
     const T* dt_bias,
     StateT* ssm_state,
-    const int ssm_state_stride_0,
+    const int64_t ssm_state_stride_0,
     const int* query_start_loc,
     const int* token_indx,
     const int* cache_indices,
@@ -1082,6 +1134,16 @@ void kernel_launcher(
       v,
       b,
       a,
+      q_stride_0,
+      q_stride_1,
+      k_stride_0,
+      k_stride_1,
+      v_stride_0,
+      v_stride_1,
+      b_stride_0,
+      b_stride_1,
+      a_stride_0,
+      a_stride_1,
       A_log,
       dt_bias,
       ssm_state,
@@ -1170,6 +1232,37 @@ void gated_delta_rule(
     const int num_decodes,
     const int num_spec_decodes) {
   TORCH_CHECK(query_start_loc.has_value() && cache_indices.has_value());
+  TORCH_CHECK(core_attn_out.is_contiguous(), "core_attn_out must be contiguous");
+  TORCH_CHECK(
+      ssm_state.dim() == 4 && ssm_state.size(0) > 0 && ssm_state.size(1) == v.size(1) &&
+          ssm_state.size(2) == v.size(2) && ssm_state.size(3) == q.size(2) && ssm_state[0].is_contiguous(),
+      "ssm_state must be 4D with contiguous per-batch slices");
+  TORCH_CHECK(
+      query_start_loc->dim() == 1 && query_start_loc->size(0) >= 1 && query_start_loc->scalar_type() == at::kInt,
+      "query_start_loc must be a 1D int32 tensor");
+  TORCH_CHECK(cache_indices->scalar_type() == at::kInt, "cache_indices must be int32");
+  if (token_indx.has_value()) {
+    TORCH_CHECK(
+        token_indx->dim() == 1 && token_indx->size(0) == q.size(0) && token_indx->scalar_type() == at::kInt,
+        "token_indx must be a 1D int32 tensor");
+  }
+  if (has_initial_state.has_value()) {
+    TORCH_CHECK(
+        has_initial_state->dim() == 1 && has_initial_state->scalar_type() == at::kBool,
+        "has_initial_state must be a 1D bool tensor, got dim=",
+        has_initial_state->dim(),
+        ", dtype=",
+        has_initial_state->scalar_type());
+  }
+
+  const auto qsl_in = query_start_loc->contiguous();
+  const auto cache_indices_in = cache_indices->contiguous();
+  std::optional<torch::Tensor> token_indx_in =
+      token_indx.has_value() ? std::optional<torch::Tensor>(token_indx->contiguous()) : std::nullopt;
+  std::optional<torch::Tensor> has_init_in =
+      has_initial_state.has_value() ? std::optional<torch::Tensor>(has_initial_state->contiguous()) : std::nullopt;
+  const auto A_log_in = A_log.contiguous();
+  const auto dt_bias_in = dt_bias.contiguous();
 
   // Spec path is selected when num_accepted_tokens is provided. In that case
   // cache_indices is the 2D spec_state_indices_tensor of shape
@@ -1177,88 +1270,111 @@ void gated_delta_rule(
   // non_spec_state_indices_tensor.
   const bool is_spec = num_accepted_tokens.has_value();
 
-  int batch_size = query_start_loc->size(0) - 1;
+  TORCH_CHECK(q.size(0) <= std::numeric_limits<int>::max(), "total_seqlen exceeds int32 range");
+  TORCH_CHECK(qsl_in.size(0) - 1 <= std::numeric_limits<int>::max(), "batch_size exceeds int32 range");
+  int batch_size = static_cast<int>(qsl_in.size(0) - 1);
   if (num_prefills == 0 && num_decodes > 0) {
     batch_size = num_decodes;
   }
-  const int total_seqlen = q.size(0);
-  const int num_k_heads = q.size(1);
-  const int head_k_dim = q.size(2);
-  const int num_v_heads = v.size(1);
-  const int head_v_dim = v.size(2);
-  const int ssm_state_stride_0 = ssm_state.stride(0);
+  const int total_seqlen = static_cast<int>(q.size(0));
+  const int num_k_heads = static_cast<int>(q.size(1));
+  const int head_k_dim = static_cast<int>(q.size(2));
+  const int num_v_heads = static_cast<int>(v.size(1));
+  const int head_v_dim = static_cast<int>(v.size(2));
+  const int64_t ssm_state_stride_0 = ssm_state.stride(0);
 
   int num_spec_tokens = 0;
   int cache_indices_stride_0 = 0;
   if (is_spec) {
-    TORCH_CHECK(cache_indices->dim() == 2);
-    TORCH_CHECK(cache_indices->size(0) == num_spec_decodes);
-    num_spec_tokens = cache_indices->size(1);
-    cache_indices_stride_0 = cache_indices->stride(0);
+    TORCH_CHECK(cache_indices_in.dim() == 2);
+    TORCH_CHECK(cache_indices_in.size(0) == num_spec_decodes);
+    num_spec_tokens = cache_indices_in.size(1);
+    cache_indices_stride_0 = cache_indices_in.stride(0);
     TORCH_CHECK(num_accepted_tokens->size(0) == num_spec_decodes);
+    TORCH_CHECK(ssm_state_stride_0 <= std::numeric_limits<int>::max(), "ssm_state stride(0) exceeds int32 range");
+  } else {
+    TORCH_CHECK(cache_indices_in.dim() == 1, "cache_indices must be a 1D int32 tensor");
   }
 
-  TORCH_CHECK(num_v_heads % num_k_heads == 0);
-  TORCH_CHECK(A_log.scalar_type() == at::kFloat, "A_log dtype must be float32, but got ", A_log.scalar_type());
+  TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && num_v_heads % num_k_heads == 0);
+  TORCH_CHECK(A_log_in.scalar_type() == at::kFloat, "A_log dtype must be float32, but got ", A_log_in.scalar_type());
+  const auto act_dtype = core_attn_out.scalar_type();
   TORCH_CHECK(
-      dt_bias.scalar_type() == core_attn_out.scalar_type(),
-      "dt_bias dtype must match core_attn_out dtype (float16/bfloat16), but "
-      "got dt_bias=",
-      dt_bias.scalar_type(),
-      ", core_attn_out=",
-      core_attn_out.scalar_type());
+      q.scalar_type() == act_dtype && k.scalar_type() == act_dtype && v.scalar_type() == act_dtype &&
+          b.scalar_type() == act_dtype && a.scalar_type() == act_dtype && dt_bias_in.scalar_type() == act_dtype,
+      "q, k, v, b, a, dt_bias must match core_attn_out dtype (",
+      act_dtype,
+      ")");
 
   TORCH_CHECK(head_k_dim % sub_group_size == 0);
   const int k_bucket_size = head_k_dim / sub_group_size;
 
-#define KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size)                                          \
-  if (is_spec) {                                                                                          \
-    kernel_launcher_spec<scalar_t, state_scalar_t, k_bucket_size>(                                        \
-        queue,                                                                                            \
-        reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                            \
-        reinterpret_cast<scalar_t*>(q.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(k.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(v.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(b.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(a.data_ptr()),                                                        \
-        reinterpret_cast<float*>(A_log.data_ptr()),                                                       \
-        reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),                                                  \
-        reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                          \
-        ssm_state_stride_0,                                                                               \
-        token_indx.has_value() ? reinterpret_cast<int*>(token_indx->data_ptr()) : nullptr,                \
-        reinterpret_cast<int*>(cache_indices->data_ptr()),                                                \
-        cache_indices_stride_0,                                                                           \
-        reinterpret_cast<int*>(num_accepted_tokens->data_ptr()),                                          \
-        num_spec_decodes,                                                                                 \
-        num_spec_tokens,                                                                                  \
-        num_k_heads,                                                                                      \
-        head_k_dim,                                                                                       \
-        num_v_heads,                                                                                      \
-        head_v_dim);                                                                                      \
-  } else {                                                                                                \
-    kernel_launcher<scalar_t, state_scalar_t, k_bucket_size>(                                             \
-        queue,                                                                                            \
-        reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                            \
-        reinterpret_cast<scalar_t*>(q.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(k.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(v.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(b.data_ptr()),                                                        \
-        reinterpret_cast<scalar_t*>(a.data_ptr()),                                                        \
-        reinterpret_cast<float*>(A_log.data_ptr()),                                                       \
-        reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),                                                  \
-        reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                          \
-        ssm_state_stride_0,                                                                               \
-        reinterpret_cast<int*>(query_start_loc->data_ptr()),                                              \
-        token_indx.has_value() ? reinterpret_cast<int*>(token_indx->data_ptr()) : nullptr,                \
-        reinterpret_cast<int*>(cache_indices->data_ptr()),                                                \
-        has_initial_state.has_value() ? reinterpret_cast<bool*>(has_initial_state->data_ptr()) : nullptr, \
-        /*num_accepted_tokens=*/nullptr,                                                                  \
-        batch_size,                                                                                       \
-        total_seqlen,                                                                                     \
-        num_k_heads,                                                                                      \
-        head_k_dim,                                                                                       \
-        num_v_heads,                                                                                      \
-        head_v_dim);                                                                                      \
+  // Non-spec kernel indexes q/k/v via (stride(0), stride(1)) and requires only
+  // unit inner stride; b/a accept arbitrary 2D strides with zero copies.
+  const auto q_in = (!is_spec && q.stride(2) == 1) ? q : q.contiguous();
+  const auto k_in = (!is_spec && k.stride(2) == 1) ? k : k.contiguous();
+  const auto v_in = (!is_spec && v.stride(2) == 1) ? v : v.contiguous();
+  const auto b_in = is_spec ? b.contiguous() : b;
+  const auto a_in = is_spec ? a.contiguous() : a;
+
+#define KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size)                                 \
+  if (is_spec) {                                                                                 \
+    kernel_launcher_spec<scalar_t, state_scalar_t, k_bucket_size>(                               \
+        queue,                                                                                   \
+        reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                   \
+        reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                            \
+        reinterpret_cast<float*>(A_log_in.data_ptr()),                                           \
+        reinterpret_cast<scalar_t*>(dt_bias_in.data_ptr()),                                      \
+        reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                 \
+        static_cast<int>(ssm_state_stride_0),                                                    \
+        token_indx_in.has_value() ? reinterpret_cast<int*>(token_indx_in->data_ptr()) : nullptr, \
+        reinterpret_cast<int*>(cache_indices_in.data_ptr()),                                     \
+        cache_indices_stride_0,                                                                  \
+        reinterpret_cast<int*>(num_accepted_tokens->data_ptr()),                                 \
+        num_spec_decodes,                                                                        \
+        num_spec_tokens,                                                                         \
+        num_k_heads,                                                                             \
+        head_k_dim,                                                                              \
+        num_v_heads,                                                                             \
+        head_v_dim);                                                                             \
+  } else {                                                                                       \
+    kernel_launcher<scalar_t, state_scalar_t, k_bucket_size>(                                    \
+        queue,                                                                                   \
+        reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                   \
+        reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                            \
+        reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                            \
+        q_in.stride(0),                                                                          \
+        q_in.stride(1),                                                                          \
+        k_in.stride(0),                                                                          \
+        k_in.stride(1),                                                                          \
+        v_in.stride(0),                                                                          \
+        v_in.stride(1),                                                                          \
+        b_in.stride(0),                                                                          \
+        b_in.stride(1),                                                                          \
+        a_in.stride(0),                                                                          \
+        a_in.stride(1),                                                                          \
+        reinterpret_cast<float*>(A_log_in.data_ptr()),                                           \
+        reinterpret_cast<scalar_t*>(dt_bias_in.data_ptr()),                                      \
+        reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                 \
+        ssm_state_stride_0,                                                                      \
+        reinterpret_cast<int*>(qsl_in.data_ptr()),                                               \
+        token_indx_in.has_value() ? reinterpret_cast<int*>(token_indx_in->data_ptr()) : nullptr, \
+        reinterpret_cast<int*>(cache_indices_in.data_ptr()),                                     \
+        has_init_in.has_value() ? reinterpret_cast<bool*>(has_init_in->data_ptr()) : nullptr,    \
+        /*num_accepted_tokens=*/nullptr,                                                         \
+        batch_size,                                                                              \
+        total_seqlen,                                                                            \
+        num_k_heads,                                                                             \
+        head_k_dim,                                                                              \
+        num_v_heads,                                                                             \
+        head_v_dim);                                                                             \
   }
 
 #define BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size) \

@@ -35,6 +35,7 @@ bool grouped_gemm_launch(
     float gemm1_alpha,
     float gemm1_limit,
     int ld_b,
+    int64_t expert_stride_b,
     int arch = 0,  // sgl::jit::Arch code (0=BMG/Xe20, 1=XE3P/Xe35)
     std::string* err = nullptr);
 
@@ -81,6 +82,10 @@ bool w8a16_grouped_gemm_launch(
     int num_experts,
     int* workspace,
     int ld_b,
+    int64_t expert_stride_b,
+    int64_t expert_stride_s,
+    int64_t scale_n_stride,
+    int64_t scale_k_stride,
     bool static_scheduler,
     int arch = 0,
     std::string* err = nullptr);

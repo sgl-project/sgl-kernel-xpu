@@ -421,5 +421,47 @@ def test_prepare_moe_input_drops_negative_ids(num_tokens, routing, hidden_dim):
     torch.testing.assert_close(combined.cpu(), expected)
 
 
+def test_prepare_moe_input_zero_experts():
+    # No experts leaves every route dropped instead of crashing (SIGFPE in the offsets launch).
+    num_tokens, top_k = 4, 2
+    device = "xpu"
+    topk_ids = torch.full((num_tokens, top_k), -1, dtype=torch.int32, device=device)
+    empty = torch.zeros(0, dtype=torch.int32, device=device)
+    input_permutation = torch.empty(
+        num_tokens * top_k, dtype=torch.int32, device=device
+    )
+    output_permutation = torch.empty(
+        num_tokens * top_k, dtype=torch.int32, device=device
+    )
+    prepare_moe_input(
+        topk_ids,
+        empty,
+        empty.clone(),
+        empty.clone(),
+        input_permutation,
+        output_permutation,
+        0,
+        128,
+        top_k,
+    )
+    torch.xpu.synchronize()
+    assert torch.equal(
+        output_permutation.cpu(),
+        torch.full((num_tokens * top_k,), -1, dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize("num_experts", [-1, 2**32])
+def test_prepare_moe_input_rejects_out_of_range_num_experts(num_experts):
+    device = "xpu"
+    topk_ids = torch.zeros((4, 2), dtype=torch.int32, device=device)
+    empty = torch.zeros(0, dtype=torch.int32, device=device)
+    perm = torch.empty(8, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="num_experts"):
+        prepare_moe_input(
+            topk_ids, empty, empty, empty, perm, perm.clone(), num_experts, 128, 2
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

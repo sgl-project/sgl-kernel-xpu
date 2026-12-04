@@ -216,6 +216,10 @@ void compute_expert_offsets_sycl_impl(
 
   using Kernel = compute_expert_offsets_sycl_k_T<T>;
 
+  // No experts, no offsets; also keeps wg_size below from being 0.
+  if (num_experts == 0) {
+    return;
+  }
   const uint32_t max_wg_size = dpcppMaxWorkGroupSize(expert_offsets.device().index());
   const uint32_t wg_size = std::min(max_wg_size, num_experts);
   const uint32_t experts_per_item = (num_experts + wg_size - 1) / wg_size;
@@ -503,6 +507,11 @@ SGL_KERNEL_EXPORT void prepare_moe_input(
       topk_ids.scalar_type() == input_permutation.scalar_type(), "input_permutation must have same type as topk_ids");
   TORCH_CHECK(
       topk_ids.scalar_type() == output_permutation.scalar_type(), "output_permutation must have same type as topk_ids");
+  TORCH_CHECK(
+      num_experts >= 0 && num_experts <= std::numeric_limits<uint32_t>::max(),
+      "prepare_moe_input: num_experts (",
+      num_experts,
+      ") must be in [0, UINT32_MAX]");
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   auto profiling_queue = at::xpu::getCurrentXPUStream().queue();

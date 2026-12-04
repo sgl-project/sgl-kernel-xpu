@@ -6,14 +6,13 @@
 //   architectures (e.g. Xe2/BMG, Xe3P/CRI) and SKUs by querying actual device
 //   properties at runtime instead of hardcoding per-SKU constants.
 //
-// - `Cached once per device`: each device's DeviceInfo is queried once on first
-//   use; all single-property helpers read from the cached record.
+// - `Cached once`: all devices' DeviceInfo are queried once on first use via a
+//   per-.so static vector; all single-property helpers read from the cache.
 //
-// - `Multi-device`: indexed by DeviceId (defaults to the current XPU device) and
-//   lazily initialized per device so unused devices are not touched.
+// - `Multi-device`: indexed by DeviceId (defaults to the current XPU device).
 //
-// - `Thread-safe`: per-device initialization is guarded by std::once_flag /
-//   std::call_once; subsequent reads are lock-free on immutable fields.
+// - `Thread-safe`: C++11 static local initialization guarantees thread-safe
+//   one-time initialization; subsequent reads are lock-free on immutable fields.
 //
 
 #include <ATen/xpu/XPUContext.h>
@@ -24,8 +23,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <sycl/sycl.hpp>
 #include <tuple>
@@ -118,28 +115,26 @@ inline DeviceInfo query_device_info(DeviceId dev_id) {
   return info;
 }
 
-inline void init_device_info(DeviceInfo* slot, DeviceId dev_id) {
-  *slot = query_device_info(dev_id);
+inline std::vector<DeviceInfo> query_all_devices() {
+  const auto count = c10::xpu::device_count();
+  std::vector<DeviceInfo> infos;
+  infos.reserve(static_cast<size_t>(count));
+  for (DeviceId i = 0; i < count; ++i) {
+    infos.push_back(query_device_info(i));
+  }
+  return infos;
 }
 
 }  // namespace detail
 
-// Per-device lazy-initialized cache (thread-safe via std::once_flag).
+// Per-.so static cache of all devices (thread-safe via C++11 static local init).
 inline const DeviceInfo& get_device_info(DeviceId dev_id = -1) {
+  static const std::vector<DeviceInfo> infos = detail::query_all_devices();
   if (dev_id == -1) {
     dev_id = current_device_id();
   }
-  const auto count = c10::xpu::device_count();
-  TORCH_CHECK(dev_id >= 0 && dev_id < count, "Invalid XPU device id: ", dev_id);
-
-  static std::vector<DeviceInfo> infos(static_cast<size_t>(count));
-  static std::unique_ptr<std::once_flag[]> flags = std::make_unique<std::once_flag[]>(static_cast<size_t>(count));
-  // Pass &infos[dev_id] explicitly rather than referencing the local static
-  // inside a lambda: libstdc++ emits std::call_once's _Prepare_execution::_FUN
-  // as a global weak symbol, so across multiple -fvisibility=hidden .so files
-  // the linker can interpose _FUN from another .so whose local `infos` vector
-  // has not been initialized yet.
-  std::call_once(flags[dev_id], detail::init_device_info, &infos[dev_id], dev_id);
+  TORCH_CHECK(
+      dev_id >= 0 && static_cast<size_t>(dev_id) < infos.size(), "Invalid XPU device id: ", static_cast<int>(dev_id));
   return infos[dev_id];
 }
 

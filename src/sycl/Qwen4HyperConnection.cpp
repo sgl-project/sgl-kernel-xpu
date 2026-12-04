@@ -561,7 +561,8 @@ SGL_KERNEL_EXPORT void qwen4_hc_combine_norm(
   // Both kernels must compute the same combine weight as qwen4_hc_combine.
   const float inv_hc = 1.0f / static_cast<float>(hc_count);
   const float inv_hidden = 1.0f / static_cast<float>(hidden);
-  if (get_vec_size(VEC_SIZE, {residual, block_output, weight, combined, normalized}) == VEC_SIZE) {
+  const auto weight_flat = weight.flatten();
+  if (get_vec_size(VEC_SIZE, {residual, block_output, weight_flat, combined, normalized}) == VEC_SIZE) {
     const CombineNormArgs args{
         as<bf16x8>(residual),
         as<bf16x8>(block_output),

@@ -21,10 +21,10 @@ constexpr int kDefaultRowWorkgroupCap = 512;
 constexpr int kWideRowWorkgroupCap = 1024;
 
 // How many kWideRowWorkgroupCap-lane workgroups the device holds at once; 20 on Arc Pro B60.
-inline int wide_rows_per_wave(DeviceId dev_id) {
-  const int64_t threads_per_core = device_eu_count_per_subslice(dev_id) * device_hw_threads_per_eu(dev_id);
+inline int wide_rows_per_wave(const DeviceInfo& info) {
+  const int64_t threads_per_core = info.gpu_eu_count_per_subslice * info.gpu_hw_threads_per_eu;
   const int64_t threads_per_workgroup = kWideRowWorkgroupCap / NUM_REDUCE_STAGES;
-  return static_cast<int>(device_subslice_count(dev_id) * (threads_per_core / threads_per_workgroup));
+  return static_cast<int>(info.gpu_subslice_count * (threads_per_core / threads_per_workgroup));
 }
 
 inline int max_workgroup_for_row(int device_max_wg, int plane_vecs, int batch, int rows_per_wave) {
@@ -235,7 +235,7 @@ class NormConfig {
         static_cast<int>(info.max_work_items_per_tile) / static_cast<int>(info.max_sub_group_size) * NUM_REDUCE_STAGES;
 
     const int plane_vecs = (Plane_ + vec - 1) / vec;
-    const int max_wg = max_workgroup_for_row(device_max_wg, plane_vecs, Batch_, wide_rows_per_wave(dev_id));
+    const int max_wg = max_workgroup_for_row(device_max_wg, plane_vecs, Batch_, wide_rows_per_wave(info));
     workgroup_size = (plane_vecs + NUM_REDUCE_STAGES - 1) / NUM_REDUCE_STAGES * NUM_REDUCE_STAGES;
     workgroup_size = std::min(workgroup_size, max_wg);
 
@@ -373,15 +373,15 @@ class NormConfig {
       update_vec_size = update_vec_size >> 1;
     }
 
-    auto dev_id = current_device_id();
-    int total_resource = static_cast<int>(device_max_work_items_per_tile(dev_id)) /
-                         static_cast<int>(device_max_sub_group_size(dev_id)) * NUM_REDUCE_STAGES;
+    const auto& info = get_device_info(current_device_id());
+    int total_resource =
+        static_cast<int>(info.max_work_items_per_tile) / static_cast<int>(info.max_sub_group_size) * NUM_REDUCE_STAGES;
 
     // Start with the smallest WG that covers all vector lanes, capped at max. The cap depends on the
     // row width and the batch, so plane_vecs has to be known first -- see max_workgroup_for_row.
     int plane_vecs = (Plane + update_vec_size - 1) / update_vec_size;
-    const int max_wg_size = max_workgroup_for_row(
-        static_cast<int>(device_max_work_group_size(dev_id)), plane_vecs, Batch, wide_rows_per_wave(dev_id));
+    const int max_wg_size =
+        max_workgroup_for_row(static_cast<int>(info.max_work_group_size), plane_vecs, Batch, wide_rows_per_wave(info));
     workgroup_size = (plane_vecs + NUM_REDUCE_STAGES - 1) / NUM_REDUCE_STAGES * NUM_REDUCE_STAGES;
     workgroup_size = std::min(workgroup_size, max_wg_size);
 

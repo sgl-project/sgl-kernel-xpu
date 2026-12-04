@@ -336,10 +336,12 @@ SGL_KERNEL_EXPORT std::tuple<torch::Tensor, torch::Tensor> fused_scale_residual_
 
   const int32_t scale_is_vec = scale.numel() == hidden ? 1 : 0;
   const int32_t shift_is_vec = shift.numel() == hidden ? 1 : 0;
-  const OptTensorRef scale_ref = scale_is_vec != 0 ? OptTensorRef(scale) : OptTensorRef{};
-  const OptTensorRef shift_ref = shift_is_vec != 0 ? OptTensorRef(shift) : OptTensorRef{};
+  const auto weight_flat = weight.has_value() ? std::optional<at::Tensor>(weight->flatten()) : std::nullopt;
+  const auto bias_flat = bias.has_value() ? std::optional<at::Tensor>(bias->flatten()) : std::nullopt;
+  const auto scale_flat = scale_is_vec != 0 ? std::optional<at::Tensor>(scale.flatten()) : std::nullopt;
+  const auto shift_flat = shift_is_vec != 0 ? std::optional<at::Tensor>(shift.flatten()) : std::nullopt;
   const int32_t vec_size =
-      get_vec_size(8, {out, residual_output, residual, x, gate, weight, bias, scale_ref, shift_ref});
+      get_vec_size(8, {out, residual_output, residual, x, gate, weight_flat, bias_flat, scale_flat, shift_flat});
 
   const LaunchArgs args = {
       residual_output.data_ptr(),

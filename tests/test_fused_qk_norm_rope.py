@@ -1407,9 +1407,11 @@ def _eager_rope(x, cos_sin_cache, rope_dim, is_neox):
 # head_dim 64 and 128 are where torch-xpu's RMSNorm summation order is reproduced; NeoX
 # rope_dims include MiniMax-H3's 96 of 128 (a non-power-of-2 rotary lane count). Q and K
 # are GQA views of one packed qkv buffer; scales cover unit and large activations.
-# Measured: a different fp32 summation order changes a few elements per 10M; 32768 rows
-# expose one in every case. The last rows are MiniMax-H3's DiT attention (MHA, 56 heads
-# split over TP, head_dim 128, rope_dim 96) with positions 0..N-1 as the model passes them.
+# Measured on B60: other fp32 summation orders (sequential, reversed, pairwise, 16 lanes x 8)
+# change 26-39 bf16 outputs per 10M elements; the 32768- and 18880-token cases hold 34M-68M
+# Q+K elements each, so a reorder in torch-xpu's nn.RMSNorm fails them. The last rows are
+# MiniMax-H3's DiT attention (MHA, 56 heads split over TP, head_dim 128, rope_dim 96) with
+# positions 0..N-1 as the model passes them.
 @pytest.mark.parametrize(
     "num_tokens,num_qo_heads,num_kv_heads,head_dim,is_neox,rope_dim,shuffle_positions",
     [

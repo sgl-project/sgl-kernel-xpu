@@ -13,6 +13,7 @@ from sgl_kernel.mxfp4_moe_permutation import (
     mxfp4_moe_padded_rows_bound,
     mxfp4_moe_small_permutation,
     mxfp4_moe_small_permutation_supported,
+    mxfp4_moe_small_permutation_with_expert,
     mxfp4_moe_write_permutation_maps,
 )
 
@@ -85,6 +86,21 @@ def reference_scale_map(counts, padded, num_rows):
         ),
         dim=1,
     )
+
+
+def reference_row_expert(counts, padded, num_rows):
+    """``row_expert[r]``: the expert owning padded row ``r`` (pad rows take
+    their block's expert; slack past the last block takes expert 0) -- same
+    block-membership logic as ``reference_scale_map``, just returning the
+    expert id itself instead of ``(start, rows)``.
+    """
+    num_experts = counts.numel()
+    ends = torch.cumsum(padded, 0, dtype=torch.int32)
+    rows = torch.arange(num_rows, dtype=torch.int32, device=counts.device)
+    expert = torch.searchsorted(ends, rows, right=True)
+    in_block = expert < num_experts
+    expert = expert.clamp_(max=num_experts - 1)
+    return torch.where(in_block, expert, torch.zeros_like(expert)).to(torch.int32)
 
 
 def make_routing(tokens, topk, num_experts, ep_size, seed):
@@ -172,6 +188,40 @@ def test_small_permutation_matches_reference(num_experts, tokens, ep_size):
     assert torch.equal(got_e2p, want_e2p)
     assert torch.equal(got_src, want_src)
     assert torch.equal(got_map, reference_scale_map(counts, padded, num_rows))
+
+
+@pytest.mark.parametrize("ep_size", [1, 2, 4])
+@pytest.mark.parametrize("num_experts,tokens", [(8, 24), (16, 8), (16, 24), (64, 24)])
+def test_small_permutation_with_expert_matches_reference(num_experts, tokens, ep_size):
+    """``mxfp4_moe_small_permutation_with_expert`` must agree with
+    ``mxfp4_moe_small_permutation`` on every shared output, and its extra
+    ``row_expert`` output must match the torch reference block-membership
+    computation.
+    """
+    topk = 4
+    ids, num_local = make_routing(tokens, topk, num_experts, ep_size, seed=1)
+    alignment = row_alignment(512, 256)
+    routed_rows = tokens * topk
+    assert mxfp4_moe_small_permutation_supported(routed_rows, num_local)
+    num_rows = num_padded_rows(routed_rows, num_local, alignment)
+
+    counts, padded, _, _ = reference_permutation(
+        ids, num_local, alignment, drop_negative_ids=ep_size > 1
+    )
+
+    base_padded, base_src, base_e2p, base_map = mxfp4_moe_small_permutation(
+        ids, num_local, alignment, num_rows
+    )
+    got_padded, got_src, got_e2p, got_map, got_row_expert = (
+        mxfp4_moe_small_permutation_with_expert(ids, num_local, alignment, num_rows)
+    )
+    # The shared outputs must be byte for byte identical to the plain
+    # variant -- WRITE_ROW_EXPERT must not perturb anything else.
+    assert torch.equal(got_padded, base_padded)
+    assert torch.equal(got_src, base_src)
+    assert torch.equal(got_e2p, base_e2p)
+    assert torch.equal(got_map, base_map)
+    assert torch.equal(got_row_expert, reference_row_expert(counts, padded, num_rows))
 
 
 def test_small_permutation_supported_bounds():

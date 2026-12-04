@@ -14,6 +14,9 @@ without a device-to-host sync:
   which lets ``sgl_per_token_group_quant_fp4`` write its scales straight into
   the per-expert MN-major surface the grouped GEMM reads. ``rows`` is negated
   on a block's pad rows and 0 on the slack past the last block.
+- ``row_expert[r]`` (``mxfp4_moe_small_permutation_with_expert`` only): the
+  expert owning row ``r``, for callers that expand a per-expert bias to a
+  per-row bias without a separate ``searchsorted``.
 
 They are Triton for now; a SYCL port can replace them behind the same API.
 """
@@ -131,6 +134,7 @@ def _small_permutation_kernel(
     perm_src_ptr,
     expanded_to_permuted_ptr,
     scale_map_ptr,
+    row_expert_ptr,
     num_pairs,
     num_rows,
     topk,
@@ -138,6 +142,7 @@ def _small_permutation_kernel(
     ALIGNMENT: tl.constexpr,
     BLOCK_PAIRS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
+    WRITE_ROW_EXPERT: tl.constexpr,
 ):
     # One program; pairs are (token, top-k slot) in expanded order.
     pair = tl.arange(0, BLOCK_PAIRS)
@@ -170,11 +175,21 @@ def _small_permutation_kernel(
     tl.store(perm_src_ptr + dst, pair // topk, mask=routed)
     tl.store(scale_map_ptr + 2 * dst, base, mask=routed)
     tl.store(scale_map_ptr + 2 * dst + 1, block_rows, mask=routed)
+    if WRITE_ROW_EXPERT:
+        # The expert owning each row, for callers that must expand a
+        # per-expert bias ([E, N]) to a per-row bias ([num_rows, N]) by
+        # ``bias.index_select(0, row_expert)``. Pad rows take their block's
+        # expert (never read downstream, but must stay a valid expert id
+        # for the index_select bounds check); slack rows take expert 0 for
+        # the same reason.
+        tl.store(row_expert_ptr + dst, safe_expert, mask=routed)
     for k in tl.static_range(1, ALIGNMENT):
         pad = last & (dst + k < base + block_rows)
         tl.store(perm_src_ptr + dst + k, 0, mask=pad)
         tl.store(scale_map_ptr + 2 * (dst + k), base, mask=pad)
         tl.store(scale_map_ptr + 2 * (dst + k) + 1, -block_rows, mask=pad)
+        if WRITE_ROW_EXPERT:
+            tl.store(row_expert_ptr + dst + k, safe_expert, mask=pad)
     total_rows = tl.sum(padded, 0)
     for row0 in range(0, num_rows, BLOCK_ROWS):
         row = row0 + tl.arange(0, BLOCK_ROWS)
@@ -182,6 +197,8 @@ def _small_permutation_kernel(
         tl.store(perm_src_ptr + row, 0, mask=slack)
         tl.store(scale_map_ptr + 2 * row, row, mask=slack)
         tl.store(scale_map_ptr + 2 * row + 1, 0, mask=slack)
+        if WRITE_ROW_EXPERT:
+            tl.store(row_expert_ptr + row, 0, mask=slack)
 
 
 def mxfp4_moe_small_permutation_supported(num_pairs: int, num_experts: int) -> bool:
@@ -205,6 +222,115 @@ def mxfp4_moe_padded_rows_bound(
     return num_pairs + (alignment - 1) * min(num_experts, num_pairs)
 
 
+_NDENSE_SCALE_BLOCK_N = 32
+_NDENSE_SCALE_BLOCK_K = 32
+
+
+@triton.jit
+def _ndense_scale_kernel(
+    scale_ptr,
+    out_ptr,
+    N,
+    K,
+    stride_se,
+    stride_sn,
+    stride_sk,
+    stride_oe,
+    stride_ok,
+    stride_on,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    # Widened to int64 before any multiplication by a stride: program_id and
+    # arange are int32, and a plain int32 * int32 stays int32 even when the
+    # byte offset it computes does not fit (e.g. expert index * per-expert
+    # stride overflows int32 well before either operand alone would).
+    e = tl.program_id(0).to(tl.int64)
+    offs_n = (tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    offs_k = (tl.program_id(2) * BLOCK_K + tl.arange(0, BLOCK_K)).to(tl.int64)
+    mask_n = offs_n < N
+    mask_k = offs_k < K
+    src = (
+        scale_ptr
+        + e * stride_se
+        + offs_n[:, None] * stride_sn
+        + offs_k[None, :] * stride_sk
+    )
+    tile = tl.load(src, mask=mask_n[:, None] & mask_k[None, :], other=0)
+    dst = (
+        out_ptr
+        + e * stride_oe
+        + offs_k[:, None] * stride_ok
+        + offs_n[None, :] * stride_on
+    )
+    tl.store(dst, tl.trans(tile), mask=mask_k[:, None] & mask_n[None, :])
+
+
+def mxfp4_w4a4_ndense_scale_triton(scale: torch.Tensor) -> torch.Tensor:
+    """Triton replacement for ``scale.view(torch.uint8).transpose(1,
+    2).contiguous().transpose(1, 2)``: builds the same N-dense relayout (an
+    ``[E, N, K]`` view, strides making ``N`` the dense dimension, of a fresh
+    ``[E, K, N]``-contiguous uint8 buffer) with a single tiled-transpose
+    launch per call instead of a generic strided copy kernel.
+
+    ``scale`` is ``[E, N, K]`` (``K`` is a weight's ``K/32`` scale-block
+    count); any dtype that views to uint8 without changing the byte layout
+    (the UE8M0 scales this is used for are already uint8).
+    """
+    if scale.ndim != 3:
+        raise ValueError(f"scale must be 3D [E, N, K], got {tuple(scale.shape)}")
+    if scale.device.type != "xpu":
+        raise ValueError("mxfp4_w4a4_ndense_scale_triton requires an XPU tensor")
+    scale_u8 = scale.view(torch.uint8)
+    e, n, k = scale_u8.shape
+    out = torch.empty((e, k, n), dtype=torch.uint8, device=scale.device)
+    if e == 0 or n == 0 or k == 0:
+        return out.transpose(1, 2)
+    block_n = min(_NDENSE_SCALE_BLOCK_N, triton.next_power_of_2(n))
+    block_k = min(_NDENSE_SCALE_BLOCK_K, triton.next_power_of_2(k))
+    grid = (e, triton.cdiv(n, block_n), triton.cdiv(k, block_k))
+    _ndense_scale_kernel[grid](
+        scale_u8,
+        out,
+        n,
+        k,
+        scale_u8.stride(0),
+        scale_u8.stride(1),
+        scale_u8.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+    )
+    return out.transpose(1, 2)
+
+
+def _validate_small_permutation_args(
+    topk_ids: torch.Tensor, num_experts: int, alignment: int, num_rows: int
+) -> int:
+    num_pairs = topk_ids.numel()
+    if topk_ids.ndim != 2 or not mxfp4_moe_small_permutation_supported(
+        num_pairs, num_experts
+    ):
+        raise ValueError(
+            f"unsupported small permutation: topk_ids {tuple(topk_ids.shape)}, "
+            f"{num_experts} experts"
+        )
+    # The grouped GEMM starts each expert's scale block on a 4-row boundary, so
+    # the scale map must place the blocks there too.
+    if alignment < 1 or alignment % 4:
+        raise ValueError(f"alignment must be a positive multiple of 4, got {alignment}")
+    min_rows = mxfp4_moe_padded_rows_bound(num_pairs, num_experts, alignment)
+    if num_rows < min_rows:
+        raise ValueError(
+            f"num_rows={num_rows} is below the padded row bound {min_rows} "
+            f"({num_pairs} pairs, {num_experts} experts, alignment {alignment})"
+        )
+    return num_pairs
+
+
 def mxfp4_moe_small_permutation(
     topk_ids: torch.Tensor, num_experts: int, alignment: int, num_rows: int
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -226,35 +352,24 @@ def mxfp4_moe_small_permutation(
     alignment)`` so every routed and pad row fits; rows past the last expert
     block are written as slack.
     """
-    num_pairs = topk_ids.numel()
-    if topk_ids.ndim != 2 or not mxfp4_moe_small_permutation_supported(
-        num_pairs, num_experts
-    ):
-        raise ValueError(
-            f"unsupported small permutation: topk_ids {tuple(topk_ids.shape)}, "
-            f"{num_experts} experts"
-        )
-    # The grouped GEMM starts each expert's scale block on a 4-row boundary, so
-    # the scale map must place the blocks there too.
-    if alignment < 1 or alignment % 4:
-        raise ValueError(f"alignment must be a positive multiple of 4, got {alignment}")
-    min_rows = mxfp4_moe_padded_rows_bound(num_pairs, num_experts, alignment)
-    if num_rows < min_rows:
-        raise ValueError(
-            f"num_rows={num_rows} is below the padded row bound {min_rows} "
-            f"({num_pairs} pairs, {num_experts} experts, alignment {alignment})"
-        )
+    num_pairs = _validate_small_permutation_args(
+        topk_ids, num_experts, alignment, num_rows
+    )
     device = topk_ids.device
     padded_counts = torch.empty(num_experts, dtype=torch.int32, device=device)
     perm_src = torch.empty(num_rows, dtype=torch.int32, device=device)
     expanded_to_permuted = torch.empty(num_pairs, dtype=torch.int32, device=device)
     scale_map = torch.empty(num_rows, 2, dtype=torch.int32, device=device)
+    # WRITE_ROW_EXPERT=False never dereferences row_expert_ptr; a 1-element
+    # dummy keeps the launch's pointer argument valid without an extra alloc.
+    dummy_row_expert = perm_src[:1]
     _small_permutation_kernel[(1,)](
         topk_ids.contiguous(),
         padded_counts,
         perm_src,
         expanded_to_permuted,
         scale_map,
+        dummy_row_expert,
         num_pairs,
         num_rows,
         topk_ids.size(1),
@@ -262,6 +377,47 @@ def mxfp4_moe_small_permutation(
         ALIGNMENT=alignment,
         BLOCK_PAIRS=max(16, triton.next_power_of_2(num_pairs)),
         BLOCK_ROWS=64,
+        WRITE_ROW_EXPERT=False,
         num_warps=8,
     )
     return padded_counts, perm_src, expanded_to_permuted, scale_map
+
+
+def mxfp4_moe_small_permutation_with_expert(
+    topk_ids: torch.Tensor, num_experts: int, alignment: int, num_rows: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``mxfp4_moe_small_permutation``, plus ``row_expert`` (int32
+    ``[num_rows]``): the expert that owns each padded row, for callers that
+    must expand a per-expert bias (``[E, N]``) to a per-row bias
+    (``[num_rows, N]``) via ``bias.index_select(0, row_expert)`` without an
+    extra ``searchsorted`` over the expert block boundaries. Pad rows get
+    their block's expert (never read downstream); slack rows get expert 0.
+    Same arguments, shape rules and errors as ``mxfp4_moe_small_permutation``.
+    """
+    num_pairs = _validate_small_permutation_args(
+        topk_ids, num_experts, alignment, num_rows
+    )
+    device = topk_ids.device
+    padded_counts = torch.empty(num_experts, dtype=torch.int32, device=device)
+    perm_src = torch.empty(num_rows, dtype=torch.int32, device=device)
+    expanded_to_permuted = torch.empty(num_pairs, dtype=torch.int32, device=device)
+    scale_map = torch.empty(num_rows, 2, dtype=torch.int32, device=device)
+    row_expert = torch.empty(num_rows, dtype=torch.int32, device=device)
+    _small_permutation_kernel[(1,)](
+        topk_ids.contiguous(),
+        padded_counts,
+        perm_src,
+        expanded_to_permuted,
+        scale_map,
+        row_expert,
+        num_pairs,
+        num_rows,
+        topk_ids.size(1),
+        NUM_EXPERTS=num_experts,
+        ALIGNMENT=alignment,
+        BLOCK_PAIRS=max(16, triton.next_power_of_2(num_pairs)),
+        BLOCK_ROWS=64,
+        WRITE_ROW_EXPERT=True,
+        num_warps=8,
+    )
+    return padded_counts, perm_src, expanded_to_permuted, scale_map, row_expert

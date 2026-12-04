@@ -117,6 +117,7 @@ from sgl_kernel.mxfp4_moe_permutation import (
     mxfp4_moe_padded_rows_bound,
     mxfp4_moe_small_permutation,
     mxfp4_moe_small_permutation_supported,
+    mxfp4_moe_small_permutation_with_expert,
     mxfp4_moe_write_permutation_maps,
 )
 

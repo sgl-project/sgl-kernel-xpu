@@ -1,9 +1,17 @@
+import weakref
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 import torch
 
 from .gemm import sgl_per_token_group_quant_8bit, sgl_per_token_group_quant_fp4
+from .mxfp4_moe_permutation import (
+    mxfp4_moe_padded_rows_bound,
+    mxfp4_moe_small_permutation_supported,
+    mxfp4_moe_small_permutation_with_expert,
+    mxfp4_moe_write_permutation_maps,
+    mxfp4_w4a4_ndense_scale_triton,
+)
 from .utils import is_xe2_arch, is_xe3_arch
 
 _MOE_SCORING_FUNC_MAP = {
@@ -1888,6 +1896,365 @@ def cutlass_fused_experts_fp8(
 
 
 _MXFP4_BLOCK_SIZE = 32
+_MXFP4_W4A4_ROW_ALIGNMENT = (
+    4  # grouped GEMM's scale-block row granularity (K/32 x round_up(M_e, 4))
+)
+
+# Per-weight cache of the N-dense scale relayout _ndense_scale builds (see
+# below): expert weight scales are static after load, but without this
+# cache, the bias-mode path below redid the same transpose + copy on every
+# single forward call. Measured impact (120b, profile_vs_projection_120b_v0_cri.md):
+# ~83% of all recoverable time against projection.
+#
+# Keyed on id(scale) -- a plain int, not the tensor itself: a torch.Tensor's
+# __eq__ returns a tensor, not a bool, which breaks a real
+# weakref.WeakKeyDictionary's internal lookup (confirmed empirically:
+# "Boolean value of Tensor ... is ambiguous"). To avoid leaking (an
+# id()-keyed dict with no eviction would otherwise retain every scale tensor
+# and its relayout forever, e.g. across a model/adapter reload) each entry
+# instead stores a weakref.ref(scale, ...) with a callback that drops the
+# entry once the tensor is garbage collected, so the dict never outlives
+# what it caches.
+#
+# This does not detect an in-place update to the *same* tensor object (it
+# would keep returning the relayout computed before the write): the natural
+# fix, keying on torch's per-tensor version counter (bumped on every
+# in-place write) in addition to id(), does not work here --
+# `scale._version` raises ("Inference tensors do not track version
+# counter.") on every tensor this is actually called on in practice, since
+# every real caller (this module's own tests, and sglang's serving forward
+# pass) runs under torch.inference_mode(). An in-place update of a cached
+# scale tensor is therefore unsupported by contract, not merely unprotected:
+# expert weight-scale parameters are loaded once and must be treated as
+# immutable for the serving process's lifetime; replacing one must use a new
+# tensor object, not a write into the old one.
+_mxfp4_w4a4_ndense_scale_cache: Dict[
+    int, Tuple["weakref.ReferenceType", torch.Tensor]
+] = {}
+
+
+def _mxfp4_w4a4_ndense_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Checkpoints store weight scales row-major ``[E, N, K/32]`` (K/32-dense).
+    ``mxfp4_blockwise_scaled_grouped_mm``'s flat-2D mode transposes that
+    on-device; its ``rows_per_expert`` mode does not, and requires the caller
+    to hand it an N-dense surface instead (``[E, K/32, N]`` contiguous, or the
+    ``[E, N, K/32]`` transposed view of one) -- see that function's own
+    docstring. Builds and caches that layout once per weight tensor object
+    (see the cache's own comment above for why an in-place update of that
+    tensor is unsupported, not merely undetected).
+    """
+    key = id(scale)
+    cached = _mxfp4_w4a4_ndense_scale_cache.get(key)
+    if cached is not None and cached[0]() is scale:
+        return cached[1]
+    ndense = mxfp4_w4a4_ndense_scale_triton(scale)
+
+    # id() can be reused the instant a tensor is freed, so only drop the
+    # entry if it is still the one this callback belongs to -- otherwise a
+    # new, live entry that happens to land on the same id() could be popped
+    # out from under it.
+    def _drop_entry(dead_ref, _key=key):
+        current = _mxfp4_w4a4_ndense_scale_cache.get(_key)
+        if current is not None and current[0] is dead_ref:
+            del _mxfp4_w4a4_ndense_scale_cache[_key]
+
+    _mxfp4_w4a4_ndense_scale_cache[key] = (weakref.ref(scale, _drop_entry), ndense)
+    return ndense
+
+
+def _mxfp4_w4a4_row_layout(topk_ids: torch.Tensor, num_experts: int, alignment: int):
+    """Build the ``rows_per_expert``-mode row layout for one MoE call, with no
+    device-to-host sync -- safe under CUDA/XPU graph capture.
+
+    Returns ``(rows_per_expert, perm_src, scale_map, row_expert, total_rows,
+    expanded_to_permuted)``. ``total_rows`` is the static buffer size
+    (``mxfp4_moe_padded_rows_bound``, an upper bound computed from shapes
+    alone, no device read); ``rows_per_expert`` is the real, device-side
+    padded per-expert row count the GEMM reads.
+
+    Precondition, not validated here (validating it would cost a sync, which
+    would defeat the point of this function): every ``topk_ids`` entry must
+    be non-negative. A negative entry is this codebase's convention for a
+    routing slot dropped because its expert lives on another EP rank -- this
+    function does not support that; callers must ensure EP is not in effect
+    (e.g. ``ep_size == 1``) before calling.
+
+    At decode-sized routing (``mxfp4_moe_small_permutation_supported(num_pairs,
+    num_experts)``: at most 256 routed (token, slot) pairs and a power-of-two
+    expert count up to 1024 -- GPT-OSS-20b/120b at up to 64 tokens, topk 4)
+    this calls ``mxfp4_moe_small_permutation_with_expert``, a single Triton
+    launch that replaces the ~20 generic torch kernels below (argsort,
+    scatter_add, cumsum, indexed writes) with one kernel launch -- this is the
+    same decode-sized permutation kernel ``mxfp4_moe_small_permutation`` uses,
+    extended to also emit ``row_expert`` so a per-expert bias can be expanded
+    to a per-row bias here without a separate ``searchsorted``. Larger
+    routing (e.g. prefill) keeps the general torch path below, which this
+    function also falls back to if the small kernel's shape limits are not
+    met (e.g. a non-power-of-two expert count under expert parallelism).
+
+    Pad rows (the up to ``alignment - 1`` rows at the end of each expert's
+    block, past its real row count) are marked with a loop over
+    ``k in range(1, alignment)`` -- a small, *fixed* Python range (``alignment``
+    is a kernel constant, never derived from a tensor), so this is not a
+    sync, the same trick ``mxfp4_moe_small_permutation``'s Triton kernel uses
+    (``tl.static_range(1, ALIGNMENT)``). Each iteration is a fixed-shape,
+    fixed-index scatter over all ``num_experts`` at once: an expert without a
+    k-th pad row is redirected to a scratch "trash" row (index ``total_rows``,
+    sliced off before returning) instead of being skipped by a boolean mask,
+    because a masked/filtered write has a data-dependent shape and would
+    break graph capture exactly like a host sync would.
+    """
+    device = topk_ids.device
+    topk = topk_ids.shape[1]
+    flat_ids = topk_ids.reshape(-1).to(torch.int64)
+    num_pairs = flat_ids.numel()
+    total_rows = mxfp4_moe_padded_rows_bound(num_pairs, num_experts, alignment)
+    trash = total_rows
+
+    if mxfp4_moe_small_permutation_supported(num_pairs, num_experts):
+        (
+            padded_counts,
+            perm_src,
+            expanded_to_permuted,
+            scale_map,
+            row_expert,
+        ) = mxfp4_moe_small_permutation_with_expert(
+            topk_ids, num_experts, alignment, total_rows
+        )
+        return (
+            padded_counts,
+            perm_src,
+            scale_map,
+            row_expert,
+            total_rows,
+            expanded_to_permuted,
+        )
+
+    order = torch.argsort(flat_ids, stable=True)
+    sorted_ids = flat_ids[order]
+    # torch.bincount is not graph-capture-safe on XPU (confirmed empirically:
+    # UR_RESULT_ERROR_GRAPH_CAPTURE_UNSUPPORTED), even with a static
+    # minlength -- scatter_add_ onto a fixed-size, zero-initialized buffer is
+    # the same histogram, built from ops that are capture-safe.
+    counts = torch.zeros(num_experts, dtype=torch.int32, device=device)
+    counts.scatter_add_(
+        0, sorted_ids, torch.ones(num_pairs, dtype=torch.int32, device=device)
+    )
+    padded_counts = ((counts + (alignment - 1)) // alignment) * alignment
+    unpadded_starts = torch.cumsum(counts, dim=0) - counts
+    padded_starts = torch.cumsum(padded_counts, dim=0) - padded_counts
+
+    rank_in_expert = (
+        torch.arange(num_pairs, device=device, dtype=torch.int64)
+        - unpadded_starts[sorted_ids]
+    )
+    dst_rows = (padded_starts[sorted_ids] + rank_in_expert).to(torch.int64)
+
+    # total_rows + 1: the extra row is the shared trash destination above.
+    perm_src_ext = torch.zeros(total_rows + 1, dtype=torch.int32, device=device)
+    row_expert_ext = torch.zeros(total_rows + 1, dtype=torch.int64, device=device)
+    row_expert_ext[dst_rows] = sorted_ids
+    perm_src = perm_src_ext[:total_rows]
+
+    expanded_to_permuted = torch.empty(num_pairs, dtype=torch.int32, device=device)
+    mxfp4_moe_write_permutation_maps(
+        order, dst_rows, perm_src, expanded_to_permuted, topk
+    )
+
+    scale_map_ext = torch.empty((total_rows + 1, 2), dtype=torch.int32, device=device)
+    scale_map_ext[:, 0] = torch.arange(total_rows + 1, device=device, dtype=torch.int32)
+    scale_map_ext[:, 1] = 0  # default: slack
+    scale_map_ext[dst_rows, 0] = padded_starts[sorted_ids].to(torch.int32)
+    scale_map_ext[dst_rows, 1] = padded_counts[sorted_ids].to(torch.int32)
+
+    expert_ids = torch.arange(num_experts, device=device, dtype=torch.int64)
+    padded_starts_i64 = padded_starts.to(torch.int64)
+    for k in range(1, alignment):
+        pad_dst = padded_starts_i64 + counts.to(torch.int64) + (k - 1)
+        has_kth_pad = (counts + k) <= padded_counts
+        dst = torch.where(has_kth_pad, pad_dst, torch.full_like(pad_dst, trash))
+        scale_map_ext[dst, 0] = padded_starts.to(torch.int32)
+        scale_map_ext[dst, 1] = -padded_counts
+        row_expert_ext[dst] = expert_ids
+
+    return (
+        padded_counts,
+        perm_src,
+        scale_map_ext[:total_rows],
+        row_expert_ext[:total_rows],
+        total_rows,
+        expanded_to_permuted,
+    )
+
+
+def _cutlass_fused_experts_mxfp4_w4a4_bias(
+    a: torch.Tensor,
+    w1_q: torch.Tensor,
+    w2_q: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    bias1: Optional[torch.Tensor] = None,
+    bias2: Optional[torch.Tensor] = None,
+    output: Optional[torch.Tensor] = None,
+    *,
+    activation: str = "silu",
+    gemm1_alpha: Optional[float] = None,
+    gemm1_limit: Optional[float] = None,
+    swiglu_limit: Optional[float] = None,
+    routed_scaling_factor: Optional[float] = None,
+    alignment: int = _MXFP4_W4A4_ROW_ALIGNMENT,
+) -> torch.Tensor:
+    """Private: ``cutlass_fused_experts_mxfp4``'s bias-mode implementation,
+    reached whenever a caller passes ``bias1``/``bias2`` (see that function's
+    docstring). Not expert-parallel-aware (see ``_mxfp4_w4a4_row_layout``) and
+    not yet performance-tuned beyond the weight-scale relayout cache above:
+    always takes the general ``rows_per_expert`` layout construction path
+    rather than specializing ``mxfp4_moe_small_permutation``'s
+    single-Triton-launch path for decode-sized routing (see
+    ``profile_vs_projection_*_v0_cri.md``'s "Kernels that deserve priority
+    now" for the measured breakdown).
+    """
+    assert topk_weights.shape == topk_ids.shape, "topk shape mismatch"
+    assert topk_ids.shape[0] == a.shape[0], (
+        f"topk_ids rows ({topk_ids.shape[0]}) must match input token count "
+        f"({a.shape[0]}): routing built from a different row count than "
+        f"this call's activations can read/write out of bounds through "
+        f"perm_src/row_expert"
+    )
+    assert w1_q.dtype in (torch.uint8, torch.int8), "w1_q must be uint8 (packed MXFP4)"
+    assert w2_q.dtype in (torch.uint8, torch.int8), "w2_q must be uint8 (packed MXFP4)"
+    assert w1_scale.dtype in _E8M0_DTYPES, "w1_scale must be uint8 (UE8M0)"
+    assert w2_scale.dtype in _E8M0_DTYPES, "w2_scale must be uint8 (UE8M0)"
+    assert a.dtype in (torch.half, torch.bfloat16), "Invalid input dtype"
+    _validate_moe_activation(activation, gemm1_alpha, gemm1_limit, swiglu_limit)
+    gate = 1 if activation == "relu2" else 2
+
+    out_dtype = a.dtype
+    gemm_dtype = _gemm_out_dtype(out_dtype)
+    num_experts = w1_q.size(0)
+    k = a.size(1)
+    n = w2_q.size(2) * 2
+    device = a.device
+
+    assert w1_q.size(2) * 2 == k
+    assert w2_q.size(1) == k
+    assert w1_q.size(1) == gate * n
+
+    w1_q_u8, w2_q_u8 = w1_q.view(torch.uint8), w2_q.view(torch.uint8)
+    w1_scale_u8 = _mxfp4_w4a4_ndense_scale(w1_scale)
+    w2_scale_u8 = _mxfp4_w4a4_ndense_scale(w2_scale)
+
+    (
+        rows_per_expert,
+        perm_src,
+        scale_map,
+        row_expert,
+        total_rows,
+        expanded_to_permuted,
+    ) = _mxfp4_w4a4_row_layout(topk_ids, num_experts, alignment)
+
+    rep_a_q, rep_a1_scales = sgl_per_token_group_quant_fp4(
+        a,
+        group_size=_MXFP4_BLOCK_SIZE,
+        scale_map=scale_map,
+        row_map=perm_src.to(torch.int64),
+    )
+
+    empty_ptrs = torch.empty((0,), dtype=torch.int64, device=device)
+    workspace = torch.zeros((64 * 1024 * 1024,), dtype=torch.uint8, device=device)
+
+    bias1_expanded = (
+        bias1.index_select(0, row_expert).to(torch.float32).contiguous()
+        if bias1 is not None
+        else None
+    )
+    bias2_expanded = (
+        bias2.index_select(0, row_expert).to(torch.float32).contiguous()
+        if bias2 is not None
+        else None
+    )
+
+    c1 = torch.empty((total_rows, gate * n), dtype=gemm_dtype, device=device)
+    mxfp4_blockwise_scaled_grouped_mm(
+        c1,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        rep_a_q,
+        w1_q_u8,
+        rep_a1_scales,
+        w1_scale_u8,
+        empty_ptrs,
+        empty_ptrs,
+        workspace,
+        rows_per_expert=rows_per_expert,
+        bias=bias1_expanded,
+    )
+
+    intermediate = _moe_unfused_activation(
+        c1.to(out_dtype), activation, gemm1_alpha, gemm1_limit, swiglu_limit
+    )
+
+    intermediate_q, a2_scale = sgl_per_token_group_quant_fp4(
+        intermediate.contiguous(),
+        group_size=_MXFP4_BLOCK_SIZE,
+        scale_map=scale_map,
+    )
+
+    c2 = torch.empty((total_rows, k), dtype=gemm_dtype, device=device)
+    mxfp4_blockwise_scaled_grouped_mm(
+        c2,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        empty_ptrs,
+        intermediate_q,
+        w2_q_u8,
+        a2_scale,
+        w2_scale_u8,
+        empty_ptrs,
+        empty_ptrs,
+        workspace,
+        rows_per_expert=rows_per_expert,
+        bias=bias2_expanded,
+    )
+
+    expected_output_shape = (a.size(0), k)
+    if output is None:
+        output = torch.empty(expected_output_shape, dtype=out_dtype, device=device)
+    else:
+        # apply_shuffle_mul_sum's C++ side reinterprets output's storage as
+        # out_dtype and uses its dimensions as launch dimensions: a wrong
+        # dtype, shape, device, or a noncontiguous view produces incorrect
+        # byte-level writes or out-of-bounds indexing, not a clean error.
+        if (
+            tuple(output.shape) != expected_output_shape
+            or output.dtype != out_dtype
+            or output.device != device
+            or not output.is_contiguous()
+        ):
+            raise ValueError(
+                f"output must be a contiguous {expected_output_shape} {out_dtype} "
+                f"tensor on {device}, got shape={tuple(output.shape)} "
+                f"dtype={output.dtype} device={output.device} "
+                f"contiguous={output.is_contiguous()}"
+            )
+
+    # expanded_to_permuted[t*topk+kk] is the padded row that pair reads (or -1
+    # if dropped); apply_shuffle_mul_sum's dst2src_map wants exactly that.
+    apply_shuffle_mul_sum(
+        c2.to(out_dtype),
+        output,
+        expanded_to_permuted,
+        topk_weights.to(out_dtype),
+        routed_scaling_factor,
+    )
+    return output
 
 
 def cutlass_fused_experts_mxfp4(
@@ -1905,6 +2272,8 @@ def cutlass_fused_experts_mxfp4(
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
     routed_scaling_factor: Optional[float] = None,
+    bias1: Optional[torch.Tensor] = None,
+    bias2: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fused MoE on XPU using mxfp4_blockwise_scaled_grouped_mm. Slim signature
     mirrors sglang's NVFP4 cutlass_moe_fp4 (no CUDA-only placeholders).
@@ -1915,8 +2284,39 @@ def cutlass_fused_experts_mxfp4(
 
     activation, gemm1_alpha, gemm1_limit and swiglu_limit select the
     activation between the GEMMs as in fused_experts (relu2 takes an n-wide
-    w1); routed_scaling_factor scales the combine.
+    w1); routed_scaling_factor scales the combine. These are supported with
+    or without bias1/bias2 below -- the activation runs after the GEMM in
+    both internal modes, so it does not depend on which one is picked.
+
+    bias1 (fp32 [E, gate*n], gate_up) and bias2 (fp32 [E, k], down) add a
+    per-expert row bias inside each GEMM's epilogue (GPT-OSS's checkpoints
+    always have both nonzero). The flat-2D mode this function otherwise
+    uses has no bias add, so when either is given, this delegates to
+    mxfp4_blockwise_scaled_grouped_mm's bias-capable rows_per_expert mode
+    instead, via _cutlass_fused_experts_mxfp4_w4a4_bias above -- same
+    weight/scale/output contract, just a different internal GEMM calling
+    convention. Not combinable with expert-parallel routing (topk_ids must
+    be non-negative); see that function for the exact constraints.
     """
+    if bias1 is not None or bias2 is not None:
+        return _cutlass_fused_experts_mxfp4_w4a4_bias(
+            a,
+            w1_q,
+            w2_q,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            bias1=bias1,
+            bias2=bias2,
+            output=output,
+            activation=activation,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_limit=gemm1_limit,
+            swiglu_limit=swiglu_limit,
+            routed_scaling_factor=routed_scaling_factor,
+        )
+
     assert topk_weights.shape == topk_ids.shape, "topk shape mismatch"
     assert w1_q.dtype in (torch.uint8, torch.int8), "w1_q must be uint8 (packed MXFP4)"
     assert w2_q.dtype in (torch.uint8, torch.int8), "w2_q must be uint8 (packed MXFP4)"

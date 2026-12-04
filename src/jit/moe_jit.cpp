@@ -271,6 +271,116 @@ bool w4a16_grouped_gemm_launch(
 }
 
 // ---------------------------------------------------------------------------
+// GGUF grouped GEMM (W4A16 kernel with the GGUF weight formats).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using GGUFFn = void (*)(
+    void*,
+    const void*,
+    const void*,
+    const void*,
+    const void*,
+    const void*,
+    void*,
+    int,
+    int,
+    const int*,
+    int,
+    int,
+    int*);
+
+int gguf_format_id(const std::string& format) {
+  static const char* kFormats[] = {"gguf_q8_0", "gguf_q4_k", "gguf_q5_k", "gguf_q6_k"};
+  for (int i = 0; i < 4; ++i) {
+    if (format == kFormats[i]) return i;
+  }
+  return -1;
+}
+
+jit::JitFnCache<GGUFFn> g_gguf_fns("GGUF grouped GEMM");
+
+GGUFFn resolve_gguf(const char* format, int policy_id, bool is_fp16, int arch, std::string* err) {
+  const char* policy = w4a16_policy(policy_id);
+  const int format_id = gguf_format_id(format);
+  if (policy == nullptr || format_id < 0) {
+    if (err != nullptr) *err = "invalid GGUF format or policy id";
+    return nullptr;
+  }
+
+  uint64_t key = static_cast<uint64_t>(arch) & 0xFF;
+  key = (key << 8) | (static_cast<uint64_t>(policy_id) & 0xFF);
+  key = (key << 4) | static_cast<uint64_t>(format_id);
+  key = (key << 1) | (is_fp16 ? 1u : 0u);
+  auto build = [&](std::string* berr) -> void* {
+    const jit::JitConfig& cfg = jit::default_config();
+    if (!cfg.valid) {
+      *berr = "unavailable: " + cfg.error;
+      return nullptr;
+    }
+    if (cfg.src_root.empty()) {
+      *berr = "source template root not resolved";
+      return nullptr;
+    }
+
+    jit::CompileSpec spec;
+    spec.template_path = cfg.src_root + "/sycl/GroupGemmGGUFXe20LauncherInstance.cpp.in";
+    spec.subs["FORMAT"] = format;
+    spec.subs["POLICY"] = policy;
+    spec.subs["ELEMENT_A"] = is_fp16 ? "cutlass::half_t" : "cutlass::bfloat16_t";
+    const jit::ArchSpec as = jit::arch_spec(static_cast<jit::Arch>(arch), "-DSGL_GGUF_JIT_ENTRY");
+    spec.extra_flags = as.extra_flags;
+    spec.target = as.target;
+    spec.entry_symbol = "sgl_moe_gguf_entry";
+    spec.name = std::string("group_gemm_") + format + "_p" + std::to_string(policy_id) + (is_fp16 ? "_fp16" : "_bf16") +
+                "_" + as.suffix;
+
+    return jit::get_or_compile(spec, cfg, berr);
+  };
+  return g_gguf_fns.get(key, build, err);
+}
+
+}  // namespace
+
+bool gguf_grouped_gemm_launch(
+    const char* format,
+    int policy_id,
+    bool is_fp16,
+    void* queue,
+    const void* activations,
+    const void* weights,
+    const void* p0,
+    const void* p1,
+    const void* p2,
+    void* outputs,
+    int gemm_n,
+    int gemm_k,
+    const int* rows_per_expert,
+    int total_rows,
+    int num_experts,
+    int* atomic_buffer,
+    int arch,
+    std::string* err) {
+  GGUFFn fn = resolve_gguf(format, policy_id, is_fp16, arch, err);
+  if (!fn) return false;
+  fn(queue,
+     activations,
+     weights,
+     p0,
+     p1,
+     p2,
+     outputs,
+     gemm_n,
+     gemm_k,
+     rows_per_expert,
+     total_rows,
+     num_experts,
+     atomic_buffer);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // W8A16 grouped GEMM.
 // ---------------------------------------------------------------------------
 

@@ -331,6 +331,35 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "int src_row_stride=0, int dst_row_stride=0) -> ()");
   m.impl("transfer_kv_all_layer_mla_lf_pf", torch::kXPU, &transfer_kv_all_layer_mla_lf_pf);
 
+  // GGUF prepared weights (sgl_kernel_ops.h). Not tied to the optional MoE build;
+  // the grouped GEMMs are registered with the MoE ops below.
+  m.def("gguf_q8_0_prepare(Tensor raw_qweight, Tensor! weights, Tensor! scales) -> ()");
+  m.impl("gguf_q8_0_prepare", torch::kXPU, &gguf_q8_0_prepare);
+  m.def("gguf_q4_k_prepare(Tensor raw_qweight, Tensor! low, Tensor! meta) -> ()");
+  m.impl("gguf_q4_k_prepare", torch::kXPU, &gguf_q4_k_prepare);
+  m.def("gguf_q5_k_prepare(Tensor raw_qweight, Tensor! low, Tensor! meta, Tensor! high) -> ()");
+  m.impl("gguf_q5_k_prepare", torch::kXPU, &gguf_q5_k_prepare);
+  m.def("gguf_q6_k_prepare(Tensor raw_qweight, Tensor! low, Tensor! scales, Tensor! high, Tensor! d) -> ()");
+  m.impl("gguf_q6_k_prepare", torch::kXPU, &gguf_q6_k_prepare);
+  m.def("gguf_q8_0_dequantize(Tensor(a!) output, Tensor weights, Tensor scales) -> ()");
+  m.impl("gguf_q8_0_dequantize", torch::kXPU, &gguf_q8_0_dequantize);
+  m.def("gguf_q4_k_dequantize(Tensor(a!) output, Tensor low, Tensor meta) -> ()");
+  m.impl("gguf_q4_k_dequantize", torch::kXPU, &gguf_q4_k_dequantize);
+  m.def("gguf_q5_k_dequantize(Tensor(a!) output, Tensor low, Tensor meta, Tensor high) -> ()");
+  m.impl("gguf_q5_k_dequantize", torch::kXPU, &gguf_q5_k_dequantize);
+  m.def("gguf_q6_k_dequantize(Tensor(a!) output, Tensor low, Tensor scales, Tensor high, Tensor d) -> ()");
+  m.impl("gguf_q6_k_dequantize", torch::kXPU, &gguf_q6_k_dequantize);
+#if SYCL_INTEL_TARGET == 20
+  m.def("gguf_q8_0_gemv(Tensor(a!) output, Tensor input, Tensor weights, Tensor scales) -> ()");
+  m.impl("gguf_q8_0_gemv", torch::kXPU, &gguf_q8_0_gemv);
+  m.def("gguf_q4_k_gemv(Tensor(a!) output, Tensor input, Tensor low, Tensor meta) -> ()");
+  m.impl("gguf_q4_k_gemv", torch::kXPU, &gguf_q4_k_gemv);
+  m.def("gguf_q5_k_gemv(Tensor(a!) output, Tensor input, Tensor low, Tensor meta, Tensor high) -> ()");
+  m.impl("gguf_q5_k_gemv", torch::kXPU, &gguf_q5_k_gemv);
+  m.def("gguf_q6_k_gemv(Tensor(a!) output, Tensor input, Tensor low, Tensor scales, Tensor high, Tensor d) -> ()");
+  m.impl("gguf_q6_k_gemv", torch::kXPU, &gguf_q6_k_gemv);
+#endif
+
   // Mamba HiCache state transfer (single fused copy per page; no K/V split)
   m.def(
       "transfer_kv_mamba_pf_lf(Tensor src, Tensor(a!) dst, "
@@ -372,6 +401,22 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "moe_grouped_mm_nt_xe20_w4a16(Tensor! output, Tensor activations, Tensor packed_weights, Tensor scales, "
       "Tensor? zeros, Tensor? bias, Tensor rows_per_expert, int n_experts, bool is_int4, int group_size) -> ()");
   m.impl("moe_grouped_mm_nt_xe20_w4a16", torch::kXPU, &moe_grouped_mm_nt_xe20_w4a16);
+  m.def(
+      "gguf_q8_0_grouped_mm(Tensor! output, Tensor activations, Tensor weights, Tensor scales, "
+      "Tensor rows_per_expert, int n_experts) -> ()");
+  m.impl("gguf_q8_0_grouped_mm", torch::kXPU, &gguf_q8_0_grouped_mm);
+  m.def(
+      "gguf_q4_k_grouped_mm(Tensor! output, Tensor activations, Tensor low, Tensor meta, "
+      "Tensor rows_per_expert, int n_experts) -> ()");
+  m.impl("gguf_q4_k_grouped_mm", torch::kXPU, &gguf_q4_k_grouped_mm);
+  m.def(
+      "gguf_q5_k_grouped_mm(Tensor! output, Tensor activations, Tensor low, Tensor meta, Tensor high, "
+      "Tensor rows_per_expert, int n_experts) -> ()");
+  m.impl("gguf_q5_k_grouped_mm", torch::kXPU, &gguf_q5_k_grouped_mm);
+  m.def(
+      "gguf_q6_k_grouped_mm(Tensor! output, Tensor activations, Tensor low, Tensor scales, Tensor high, Tensor d, "
+      "Tensor rows_per_expert, int n_experts) -> ()");
+  m.impl("gguf_q6_k_grouped_mm", torch::kXPU, &gguf_q6_k_grouped_mm);
 
   m.def(
       "moe_grouped_mm_nt_xe20_w8a16(Tensor! output, Tensor activations, Tensor weights, "

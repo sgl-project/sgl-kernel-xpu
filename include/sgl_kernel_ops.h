@@ -860,6 +860,89 @@ void moe_grouped_mm_nt_xe20_w4a16(
     bool is_int4,
     const int64_t group_size);
 
+// GGUF. Raw GGUF blocks [N, blocks * block_bytes] are prepared once on the
+// device into planes that keep every byte of the block (the preparation is
+// lossless and does not grow the weight):
+//   Q8_0: weights int8 [N, K], scales fp16 [N, K/32]
+//   Q4_K: low nibbles [N, K/2], block headers meta [N, K/16]
+//   Q5_K: low nibbles [N, K/2], block headers meta [N, K/16], high bits [N, K/8]
+//   Q6_K: low nibbles [N, K/2], group scales int8 [N, K/16], high bits [N, K/4],
+//         block scales d fp16 [N, K/256]
+// (layouts in src/sycl/kernels/moe/xe20/gguf/gguf_formats.hpp).
+void gguf_q8_0_prepare(const torch::Tensor& raw_qweight, torch::Tensor& weights, torch::Tensor& scales);
+void gguf_q4_k_prepare(const torch::Tensor& raw_qweight, torch::Tensor& low, torch::Tensor& meta);
+void gguf_q5_k_prepare(const torch::Tensor& raw_qweight, torch::Tensor& low, torch::Tensor& meta, torch::Tensor& high);
+void gguf_q6_k_prepare(
+    const torch::Tensor& raw_qweight, torch::Tensor& low, torch::Tensor& scales, torch::Tensor& high, torch::Tensor& d);
+
+// Expand prepared weights into a dense FP16/BF16 output [N, K], for a dense GEMM
+// at large M. Each plane may also be split-K slices [S, N, K/S/..].
+void gguf_q8_0_dequantize(torch::Tensor& output, const torch::Tensor& weights, const torch::Tensor& scales);
+void gguf_q4_k_dequantize(torch::Tensor& output, const torch::Tensor& low, const torch::Tensor& meta);
+void gguf_q5_k_dequantize(
+    torch::Tensor& output, const torch::Tensor& low, const torch::Tensor& meta, const torch::Tensor& high);
+void gguf_q6_k_dequantize(
+    torch::Tensor& output,
+    const torch::Tensor& low,
+    const torch::Tensor& scales,
+    const torch::Tensor& high,
+    const torch::Tensor& d);
+
+// Single-row (M = 1) GEMVs for decode; input [1, K], output [1, N]. Each plane
+// may also be split-K slices [S, N, K/S/..].
+void gguf_q8_0_gemv(
+    torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& weights, const torch::Tensor& scales);
+void gguf_q4_k_gemv(
+    torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& low, const torch::Tensor& meta);
+void gguf_q5_k_gemv(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& low,
+    const torch::Tensor& meta,
+    const torch::Tensor& high);
+void gguf_q6_k_gemv(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& low,
+    const torch::Tensor& scales,
+    const torch::Tensor& high,
+    const torch::Tensor& d);
+
+// Grouped GEMMs: every plane [E, N, ..]; activations [total_m, K] with expert
+// e's rows after those of experts < e; rows_per_expert [E] int32, summing to
+// total_m (not checked). Dense layers use E = 1.
+void gguf_q8_0_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& weights,
+    const torch::Tensor& scales,
+    const torch::Tensor& rows_per_expert,
+    const int64_t n_experts);
+void gguf_q4_k_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& low,
+    const torch::Tensor& meta,
+    const torch::Tensor& rows_per_expert,
+    const int64_t n_experts);
+void gguf_q5_k_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& low,
+    const torch::Tensor& meta,
+    const torch::Tensor& high,
+    const torch::Tensor& rows_per_expert,
+    const int64_t n_experts);
+void gguf_q6_k_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& low,
+    const torch::Tensor& scales,
+    const torch::Tensor& high,
+    const torch::Tensor& d,
+    const torch::Tensor& rows_per_expert,
+    const int64_t n_experts);
+
 // W8A16 grouped GEMM. Activations are BF16, weights are 8-bit (FP8 E4M3),
 // and weight_scales is 1D [E] / 2D [E, 1] / [E, 2] for float32 per-expert scalar scales,
 // 3D [E, ceil(N/128), K/128] for 128x128 float32 block scales, or

@@ -107,11 +107,12 @@ jobs:
           docker exec ci_sglkernel_xpu uv pip install pytest expecttest ray huggingface_hub
 
       - name: Run Sglang Kernel Cases
-        timeout-minutes: 70
+        # A green run takes ~60 min; the margin fits one wedged file's watchdog + retry.
+        timeout-minutes: 90
         run: |
           docker exec -w /root/sglang ci_sglkernel_xpu \
             /bin/bash -c "cd /root/sglang/sgl-kernel-xpu/tests && \
-                          python3 run_suite.py --suite per-commit "
+                          python3 run_suite.py --suite per-commit --timeout-per-file 900 "
 
       - name: Run Sglang Kernel Benchmarks
         # Run the slim per-commit benchmark suite and fail this step if any

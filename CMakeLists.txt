@@ -125,10 +125,10 @@ message(STATUS "Installing architecture binaries into: ${SGL_ARCH_PKG_DIR}")
 # cutlass — repo and commit depend on the target architecture
 if(DPCPP_SYCL_TARGET MATCHES "bmg")
   set(CUTLASS_SYCL_REPO "https://github.com/intel/sycl-tla.git")
-  set(CUTLASS_SYCL_TAG  "7b56b936b87f799f80dde60c2fd8d11c1128cebb")
+  set(CUTLASS_SYCL_TAG  "30a31811c68167a89ddc6cbbcacf89d328005d24")
 elseif(DPCPP_SYCL_TARGET MATCHES "cri")
-  set(CUTLASS_SYCL_REPO "git@github.com:intel-innersource/libraries.ai.cutlass.internal.git")
-  set(CUTLASS_SYCL_TAG  "9c6dbfa0b4844ea077361eeca73f67e542fba952")
+  set(CUTLASS_SYCL_REPO "https://github.com/intel/sycl-tla.git")
+  set(CUTLASS_SYCL_TAG  "30a31811c68167a89ddc6cbbcacf89d328005d24")
 else()
   message(FATAL_ERROR
       "Unsupported DPCPP_SYCL_TARGET: ${DPCPP_SYCL_TARGET}. "

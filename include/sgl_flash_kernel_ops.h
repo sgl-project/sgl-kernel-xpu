@@ -90,6 +90,13 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     // Optional fp32 ALiBi slopes [num_heads]; bias = -slope * |i + s_k - s_q - j|.
     std::optional<const at::Tensor>& alibi_slopes_);
 
+// Return the inclusive max effective KV sequence length at which paged decode
+// stays on the single-stage non-split kernel for the compiled XPU target:
+//   > 0: single-stage non-split for [1, threshold], split-KV above threshold
+//     0: no guaranteed non-split short regime (may split at any length)
+//    -1: never splits at any sequence length
+int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks = false);
+
 void flash_mla_decode(
     torch::Tensor& out,
     const std::optional<torch::Tensor>& lse,

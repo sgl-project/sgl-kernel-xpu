@@ -573,6 +573,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "    Tensor?  bidirectional_block_ids=None,"
       "    Tensor?  alibi_slopes=None) -> (Tensor(a!), Tensor?)");
   m.impl("fwd", torch::kXPU, make_pytorch_shim(&mha_fwd));
+  m.def(
+      "mha_decode_max_nosplit_seqlen_k(int page_size, int head_size_v, bool has_sinks=False) -> int",
+      &mha_decode_max_nosplit_seqlen_k);
 #endif  // USE_FMHA
 
 #ifdef USE_MLA

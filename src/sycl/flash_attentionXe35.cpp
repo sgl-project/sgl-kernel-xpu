@@ -3,6 +3,10 @@
 #include "kernels/flash_attention_v2/xe35/xe_fmha_fwd_prefill_dispatch.hpp"
 #include "sgl_kernel_export.h"
 
+namespace {
+constexpr int kDecodeMinSeqLenToSplit = 1024;
+}  // namespace
+
 SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     const at::Tensor& q,
     const at::Tensor& k,
@@ -156,6 +160,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   if (is_causal) {
     window_size_right = 0;
   }
+  const int orig_window_size_left = window_size_left;
   const bool is_local =
       (window_size_left >= 0 || window_size_right >= 0) && !(window_size_left < 0 && window_size_right == 0);
   const bool effective_causal = window_size_left < 0 && window_size_right == 0;
@@ -228,7 +233,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
           const int gqa_ratio = num_heads_kv > 0 ? (num_heads_q / num_heads_kv) : 1;
 
           // 1. Short sequences (< 1024 tokens) have too little work to amortize split-reduction overhead.
-          if (max_seqlen_k < 1024) {
+          if (max_seqlen_k < kDecodeMinSeqLenToSplit) {
             return 1;
           }
 
@@ -306,9 +311,11 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 
           return 1;
         };
-    int effective_seqlen_k = max_seqlen_k > 0
-                                 ? max_seqlen_k
-                                 : (is_paged ? num_pages_per_seq * page_size : static_cast<int>(k.size(0) / batch));
+    int raw_seqlen_k = max_seqlen_k > 0
+                           ? max_seqlen_k
+                           : (is_paged ? num_pages_per_seq * page_size : static_cast<int>(k.size(0) / batch));
+    int effective_seqlen_k =
+        orig_window_size_left >= 0 ? std::min(raw_seqlen_k, orig_window_size_left + 1) : raw_seqlen_k;
     num_kv_splits = get_num_splits(batch, num_heads_q, num_heads_kv, effective_seqlen_k, is_paged, is_fp8);
   }
   dispatch(
@@ -342,4 +349,15 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     out.copy_(out_dense);
   }
   return {out, c10::nullopt};
+}
+
+SGL_KERNEL_EXPORT int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks) {
+  (void)head_size_v;
+  if (page_size <= 0) {
+    return 0;
+  }
+  if (has_sinks) {
+    return -1;
+  }
+  return kDecodeMinSeqLenToSplit - 1;
 }

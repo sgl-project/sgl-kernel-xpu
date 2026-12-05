@@ -4,6 +4,7 @@
  **************************************************************************************************/
 // Auto-generated from xe_fmha_fwd_prefill_fp8_kernel.cpp.in
 // Template parameters: HEAD_DIM=@HEAD_DIM@, ELEM_TAG=@ELEM_TAG@
+// JIT cache revision: XeFMHAFwdKernel arguments carry seqused; headers are not in the cache key.
 //
 // FP8 KV-cache prefill path, split out of xe_fmha_fwd_prefill_kernel.cpp.in so
 // the e4m3/e5m2 kernel instantiations (which fan out over is_local x is_causal)

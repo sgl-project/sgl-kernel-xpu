@@ -190,6 +190,9 @@ class XeFMHAFwdKernel {
     EpilogueArguments epilogue{};
     KernelHardwareInfo hw_info{};
     int num_kv_splits = -1;
+    // Optional real lengths of each varlen q / k sequence (non-paged prefill only).
+    const int* seqused_q = nullptr;
+    const int* seqused_k = nullptr;
   };
 
   // Kernel entry point API
@@ -198,6 +201,9 @@ class XeFMHAFwdKernel {
     MainloopParams mainloop;
     EpilogueParams epilogue;
     TileSchedulerParams scheduler;
+    // Last, so every other field keeps its offset.
+    const int* seqused_q = nullptr;
+    const int* seqused_k = nullptr;
   };
 
   //
@@ -244,7 +250,9 @@ class XeFMHAFwdKernel {
         kernel_params,
         CollectiveMainloop::to_underlying_arguments(args.mainloop, workspace),
         CollectiveEpilogue::to_underlying_arguments(args.epilogue, workspace),
-        scheduler_params};
+        scheduler_params,
+        args.seqused_q,
+        args.seqused_k};
   }
 
   static bool can_implement(Arguments const& args) {
@@ -290,15 +298,21 @@ class XeFMHAFwdKernel {
   }
 
   CUTLASS_DEVICE
-  Shape<int, int, int> get_sequence_length_shape(ProblemShape const& problem_shape, int const& batch) {
+  Shape<int, int, int> get_sequence_length_shape(
+      ProblemShape const& problem_shape, int const& batch, const int* seqused_q, const int* seqused_k) {
     if constexpr (is_var_len) {
       // return cutlass::fmha::collective::apply_variable_length(
       //     Shape<VariableLength, VariableLength, VariableLength>{
       //         problem_shape.seq_len_qo, problem_shape.seq_len_kv, problem_shape.seq_len_kv_cache},
       //     batch);
 
-      int seq_len_q =
+      int seq_q =
           problem_shape.seq_len_qo.cumulative_length[batch + 1] - problem_shape.seq_len_qo.cumulative_length[batch];
+      int seq_len_q = seq_q;
+      if constexpr (!CollectiveMainloop::PagedKV) {
+        // seqused (non-paged only) is clamped to [0, cu_seqlens length]; a negative one wraps the 2D block extents.
+        if (seqused_q) seq_len_q = cute::max(0, cute::min(seqused_q[batch], seq_q));
+      }
       int seq_len_k_new = 0;
       // Paged KV passes per-batch cache lengths in cu_seqlens_k (cumulative_length[b]
       // already holds this batch's KV length). Non-paged KV passes a cumulative
@@ -307,8 +321,9 @@ class XeFMHAFwdKernel {
       if constexpr (CollectiveMainloop::PagedKV) {
         seq_len_k_cache = problem_shape.seq_len_kv_cache.cumulative_length[batch];
       } else {
-        seq_len_k_cache = problem_shape.seq_len_kv_cache.cumulative_length[batch + 1] -
-                          problem_shape.seq_len_kv_cache.cumulative_length[batch];
+        int seq_k = problem_shape.seq_len_kv_cache.cumulative_length[batch + 1] -
+                    problem_shape.seq_len_kv_cache.cumulative_length[batch];
+        seq_len_k_cache = seqused_k ? cute::max(0, cute::min(seqused_k[batch], seq_k)) : seq_k;
       }
       return cute::make_tuple<int, int, int>(seq_len_q, seq_len_k_new, seq_len_k_cache);
 
@@ -352,7 +367,7 @@ class XeFMHAFwdKernel {
       // head index and the head_group_q query heads are folded into the M tile.
       int head = PackGQA_ ? head_q : head_q / head_group_q;
 
-      auto sequence_length_shape = get_sequence_length_shape(s, idx_b);
+      auto sequence_length_shape = get_sequence_length_shape(s, idx_b, params.seqused_q, params.seqused_k);
       auto [seq_len_qo, seq_len_kv, seq_len_kv_cache] = sequence_length_shape;
       // M extent of the Q/O tile: the packed GQA group for decode, otherwise the
       // query sequence length. Masking below still uses the real seq_len_qo so
@@ -402,13 +417,10 @@ class XeFMHAFwdKernel {
         const int hi_kv_plus_one = q_tile_max_row_kv + params.mainloop.window_size_right + 1;
         blk_k0 = lo_kv / tile_k;
         blk_k1 = cute::min(k_blocks, cute::ceil_div(hi_kv_plus_one, tile_k));
+        // An empty band still runs the epilogue, so the tile's rows get 0 (and the LSE) written.
         if (blk_k0 >= blk_k1) {
-          if constexpr (LSE) {
-            blk_k0 = 0;
-            blk_k1 = 0;
-          } else {
-            continue;
-          }
+          blk_k0 = 0;
+          blk_k1 = 0;
         }
       }
 

@@ -129,8 +129,8 @@ struct Arguments {
   int* __restrict__ leftpad_k;
 
   // If provided, the actual length of each q/k sequence.
-  int* __restrict__ seqused_q;
-  int* __restrict__ seqused_k;
+  int* __restrict__ seqused_q = nullptr;
+  int* __restrict__ seqused_k = nullptr;
 
   // The stride between rows of Oaccum.
   int64_t oaccum_split_stride;
@@ -379,6 +379,12 @@ struct PrefillRunner {
       if (args.kernel.shape.seq_len_kv_cache.cumulative_length != nullptr) {
         args.kernel.shape.seq_len_kv_cache.cumulative_length += batch_lo;
       }
+      if (args.seqused_q != nullptr) {
+        args.seqused_q += batch_lo;
+      }
+      if (args.seqused_k != nullptr) {
+        args.seqused_k += batch_lo;
+      }
     }
     if (args.mainloop.ptr_page_table != nullptr) {
       args.mainloop.ptr_page_table += size_t(batch_lo) * size_t(args.mainloop.max_num_pages_per_seq);
@@ -478,6 +484,8 @@ struct PrefillRunner {
         },
         {},
         hw_info};
+    arguments.seqused_q = params.seqused_q;
+    arguments.seqused_k = params.seqused_k;
 
     const int batch_total = params.b;
     int batch_slice = batch_total;

@@ -578,6 +578,9 @@ def flash_attn_varlen_func(
         sm_margin,
         out,
         return_softmax_lse,
+        # Xe20 non-paged only; Xe35 raises if either is set.
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
     )
 
     return (out, softmax_lse) if return_softmax_lse else out

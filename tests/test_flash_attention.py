@@ -2360,8 +2360,9 @@ def test_flash_attn_varlen_output(
                 max_seqlen_q,
                 max_seqlen_k,
                 qv=qv,
-                seqused_q=seqused_q,
-                seqused_k=seqused_k,
+                # Without unused rows seqused equals the cu_seqlens lengths; Xe35 rejects seqused.
+                seqused_q=seqused_q if add_unused_qkv else None,
+                seqused_k=seqused_k if add_unused_qkv else None,
                 causal=causal,
                 q_descale=q_descale,
                 k_descale=k_descale,
@@ -3339,6 +3340,532 @@ def test_flash_attn_varlen_output_noncontiguous(d, causal, dtype):
     assert (out - out_ref).abs().max().item() <= 2 * (
         out_pt - out_ref
     ).abs().max().item() + fwd_atol, "non-contiguous q/k/v must match golden result"
+
+
+def _assert_within_ref_error(out, out_ref, out_pt, what):
+    """FA bound: at most twice the error of a low-precision reference
+    (upcast=False, reorder_ops=True) against the fp32 reference, plus the fp32
+    rounding of the reference itself."""
+    out, out_ref, out_pt = out.float(), out_ref.float(), out_pt.float()
+    fwd_atol = 2 * (out_ref + 0.3 - 0.3 - out_ref).abs().max().item()
+    err = (out - out_ref).abs().max().item()
+    pt_err = (out_pt - out_ref).abs().max().item()
+    assert err <= 2 * pt_err + fwd_atol, f"{what}: {err} > 2 * {pt_err} + {fwd_atol}"
+
+
+def _seqused_ref(q, k, v, seqlens_q, seqlens_k, causal, window):
+    """Independent fp32 and low-precision references on the padded layout:
+    q (b * max_q, h, d), k / v (b * max_k, h_k, d). Returns (out, lse) pairs
+    with out as (b * max_q, h, d) and lse as (h, b * max_q)."""
+    b, max_q, max_k = (
+        len(seqlens_q),
+        q.shape[0] // len(seqlens_q),
+        k.shape[0] // len(seqlens_k),
+    )
+    qb, kb, vb = (
+        q.view(b, max_q, *q.shape[1:]),
+        k.view(b, max_k, *k.shape[1:]),
+        v.view(b, max_k, *v.shape[1:]),
+    )
+    q_mask = (
+        torch.arange(max_q, device=q.device)[None]
+        < torch.tensor(seqlens_q, device=q.device)[:, None]
+    )
+    k_mask = (
+        torch.arange(max_k, device=q.device)[None]
+        < torch.tensor(seqlens_k, device=q.device)[:, None]
+    )
+    refs = []
+    for upcast, reorder in ((True, False), (False, True)):
+        out, _, lse = attention_ref(
+            qb,
+            kb,
+            vb,
+            q.shape[-1] ** -0.5,
+            query_padding_mask=q_mask,
+            key_padding_mask=k_mask,
+            causal=causal,
+            window_size=window,
+            upcast=upcast,
+            reorder_ops=reorder,
+            return_lse=True,
+        )
+        refs.append(
+            (
+                out.reshape(q.shape[0], q.shape[1], -1),
+                rearrange(lse, "b h s -> h (b s)"),
+            )
+        )
+    return refs
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("window", [(-1, -1), (16, 0)])
+@pytest.mark.parametrize("padded", ["qk", "q", "k"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("d", [72, 128])
+def test_flash_attn_varlen_seqused(d, causal, dtype, padded, window, return_lse):
+    """With seqused_q/seqused_k, cu_seqlens only give each sequence's offset. A
+    batch padded per sequence (NaN in the unused slots) must give exactly the
+    packed result, row for row and in its LSE, also under a sliding window, and
+    stay within the derived bound of an independent fp32 reference. Padding rows
+    and a sequence with no keys come back zero, with the no-key LSE of -inf.
+    `padded` picks the side(s) passed padded with seqused; the other side stays
+    packed."""
+    from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+    if is_cri_device():
+        pytest.skip("Xe35 does not support seqused_q / seqused_k")
+    torch.random.manual_seed(d + int(causal))
+    seqlens_q, seqlens_k = [96, 17, 128, 1, 33], [128, 40, 128, 9, 0]
+    max_q, max_k, nheads, nheads_kv = max(seqlens_q), max(seqlens_k), 8, 2
+    batch_size = len(seqlens_q)
+    pad_q, pad_k = "q" in padded, "k" in padded
+
+    def cu(lens):
+        return torch.tensor(
+            [0, *itertools.accumulate(lens)], dtype=torch.int32, device=device
+        )
+
+    def padded_rows(lens, max_len):
+        return torch.cat(
+            [torch.arange(b * max_len, b * max_len + n) for b, n in enumerate(lens)]
+        ).to(device)
+
+    q = torch.randn(batch_size * max_q, nheads, d, device=device, dtype=dtype)
+    k, v = (
+        torch.randn(batch_size * max_k, nheads_kv, d, device=device, dtype=dtype)
+        for _ in range(2)
+    )
+    rows_q, rows_k = padded_rows(seqlens_q, max_q), padded_rows(seqlens_k, max_k)
+    # The kernel must never read the unused slots of a padded input.
+    q_nan, k_nan, v_nan = (torch.full_like(x, float("nan")) for x in (q, k, v))
+    q_nan[rows_q], k_nan[rows_k], v_nan[rows_k] = q[rows_q], k[rows_k], v[rows_k]
+
+    out = flash_attn_varlen_func(
+        q_nan if pad_q else q[rows_q],
+        k_nan if pad_k else k[rows_k],
+        v_nan if pad_k else v[rows_k],
+        cu_seqlens_q=cu([max_q] * batch_size if pad_q else seqlens_q),
+        cu_seqlens_k=cu([max_k] * batch_size if pad_k else seqlens_k),
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
+        seqused_q=(
+            torch.tensor(seqlens_q, dtype=torch.int32, device=device) if pad_q else None
+        ),
+        seqused_k=(
+            torch.tensor(seqlens_k, dtype=torch.int32, device=device) if pad_k else None
+        ),
+        causal=causal,
+        window_size=window,
+        return_softmax_lse=return_lse,
+    )
+    out_packed = flash_attn_varlen_func(
+        q[rows_q],
+        k[rows_k],
+        v[rows_k],
+        cu_seqlens_q=cu(seqlens_q),
+        cu_seqlens_k=cu(seqlens_k),
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
+        causal=causal,
+        window_size=window,
+        return_softmax_lse=return_lse,
+    )
+    if return_lse:
+        (out, lse), (out_packed, lse_packed) = out, out_packed
+    out_rows = out[rows_q] if pad_q else out
+    # Same tiles and same arithmetic as the packed call: bitwise equal.
+    torch.testing.assert_close(out_rows, out_packed, atol=0, rtol=0)
+
+    (out_ref, lse_ref), (out_pt, lse_pt) = _seqused_ref(
+        q, k, v, seqlens_q, seqlens_k, causal, window
+    )
+    _assert_within_ref_error(out_rows, out_ref[rows_q], out_pt[rows_q], "out")
+    no_keys = slice(sum(seqlens_q[:-1]), sum(seqlens_q))
+    assert (out_rows[no_keys] == 0).all(), "a sequence with seqused_k == 0 must be zero"
+    if return_lse:
+        lse_rows = lse[:, rows_q] if pad_q else lse
+        torch.testing.assert_close(lse_rows, lse_packed, atol=0, rtol=0)
+        with_keys = slice(0, no_keys.start)
+        _assert_within_ref_error(
+            lse_rows[:, with_keys],
+            lse_ref[:, rows_q][:, with_keys],
+            lse_pt[:, rows_q][:, with_keys],
+            "lse",
+        )
+        assert (lse_rows[:, no_keys] == -float("inf")).all(), "no keys: LSE is -inf"
+    if pad_q:
+        padding = torch.ones(out.shape[0], dtype=torch.bool, device=device)
+        padding[rows_q] = False
+        assert (out[padding] == 0).all(), "rows past seqused_q must be zero"
+        if return_lse:
+            assert (lse[:, padding] == -float("inf")).all(), "padding rows: LSE is -inf"
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize("out_buffer", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("d", [72, 128])
+def test_flash_attn_varlen_seqused_decode(d, return_lse, out_buffer):
+    """Padded decode with seqused_q/seqused_k (max_seqlen_q == 1, which runs the
+    non-split prefill kernel): each real row must match a reference over its real
+    keys (and its LSE), and a real query with no keys or a sequence with no query
+    must come back zero with an LSE of -inf, also in a caller-supplied out."""
+    from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+    if is_cri_device():
+        pytest.skip("Xe35 does not support seqused_q / seqused_k")
+    torch.random.manual_seed(d)
+    seqlens_q, seqlens_k = [1, 1, 0, 1, 1], [4500, 40, 2100, 5100, 0]
+    max_k, nheads, nheads_kv = max(seqlens_k), 8, 2
+    batch_size = len(seqlens_q)
+
+    def cu(step):
+        return torch.arange(
+            0, (batch_size + 1) * step, step, dtype=torch.int32, device=device
+        )
+
+    q = torch.randn(batch_size, nheads, d, device=device, dtype=torch.bfloat16)
+    k, v = (
+        torch.randn(
+            batch_size * max_k, nheads_kv, d, device=device, dtype=torch.bfloat16
+        )
+        for _ in range(2)
+    )
+    out = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu(1),
+        cu_seqlens_k=cu(max_k),
+        max_seqlen_q=1,
+        max_seqlen_k=max_k,
+        seqused_q=torch.tensor(seqlens_q, dtype=torch.int32, device=device),
+        seqused_k=torch.tensor(seqlens_k, dtype=torch.int32, device=device),
+        return_softmax_lse=return_lse,
+        out=torch.full_like(q, float("nan")) if out_buffer else None,
+    )
+    out, lse = out if return_lse else (out, None)
+
+    group = nheads // nheads_kv
+    for b, (len_q, len_k) in enumerate(zip(seqlens_q, seqlens_k)):
+        if len_q == 0 or len_k == 0:
+            assert (out[b] == 0).all(), f"sequence {b} has no query or no keys"
+            if return_lse:
+                assert (lse[:, b] == -float("inf")).all(), f"sequence {b}: LSE"
+            continue
+        k_b = k[b * max_k : b * max_k + len_k].float().repeat_interleave(group, 1)
+        v_b = v[b * max_k : b * max_k + len_k].float().repeat_interleave(group, 1)
+        scores = torch.einsum("hd,khd->hk", q[b].float(), k_b) * d**-0.5
+        ref = torch.einsum("hk,khd->hd", torch.softmax(scores, dim=-1), v_b)
+        torch.testing.assert_close(out[b].float(), ref, atol=1e-2, rtol=1e-2)
+        if return_lse:
+            torch.testing.assert_close(
+                lse[:, b], torch.logsumexp(scores, dim=-1), atol=1e-2, rtol=1e-3
+            )
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("padded", ["qk", "k"])
+@pytest.mark.parametrize("window", [(-1, -1), (0, 0), (8, 0)])
+@pytest.mark.parametrize("causal", [False, True])
+def test_flash_attn_varlen_seqused_empty_keys(causal, window, padded, return_lse):
+    """A real query whose sequence has no keys (seqused_k == 0) must come back
+    zero, with an LSE of -inf, also under a local window; the rows of a
+    caller-supplied (NaN-filled) out past seqused_q come back zero too."""
+    from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+    if is_cri_device():
+        pytest.skip("Xe35 does not support seqused_q / seqused_k")
+    torch.random.manual_seed(window[0] + 2 * int(causal))
+    seqlens_q, seqlens_k = [48, 17, 32], [64, 40, 0]
+    max_q, max_k, nheads, nheads_kv, d = max(seqlens_q), max(seqlens_k), 8, 2, 128
+    batch_size = len(seqlens_q)
+    pad_q = padded == "qk"
+
+    def cu(lens):
+        return torch.tensor(
+            [0, *itertools.accumulate(lens)], dtype=torch.int32, device=device
+        )
+
+    def padded_rows(lens, max_len):
+        return torch.cat(
+            [torch.arange(b * max_len, b * max_len + n) for b, n in enumerate(lens)]
+        ).to(device)
+
+    dtype = torch.bfloat16
+    q = torch.randn(batch_size * max_q, nheads, d, device=device, dtype=dtype)
+    k, v = (
+        torch.randn(batch_size * max_k, nheads_kv, d, device=device, dtype=dtype)
+        for _ in range(2)
+    )
+    rows_q, rows_k = padded_rows(seqlens_q, max_q), padded_rows(seqlens_k, max_k)
+    q_in = q if pad_q else q[rows_q]
+
+    out = flash_attn_varlen_func(
+        q_in,
+        k,
+        v,
+        cu_seqlens_q=cu([max_q] * batch_size if pad_q else seqlens_q),
+        cu_seqlens_k=cu([max_k] * batch_size),
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
+        seqused_q=(
+            torch.tensor(seqlens_q, dtype=torch.int32, device=device) if pad_q else None
+        ),
+        seqused_k=torch.tensor(seqlens_k, dtype=torch.int32, device=device),
+        causal=causal,
+        window_size=window,
+        return_softmax_lse=return_lse,
+        out=torch.full_like(q_in, float("nan")),
+    )
+    out_packed = flash_attn_varlen_func(
+        q[rows_q],
+        k[rows_k],
+        v[rows_k],
+        cu_seqlens_q=cu(seqlens_q),
+        cu_seqlens_k=cu(seqlens_k),
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
+        causal=causal,
+        window_size=window,
+        return_softmax_lse=return_lse,
+    )
+    if return_lse:
+        (out, lse), (out_packed, lse_packed) = out, out_packed
+
+    with_keys = sum(seqlens_q[:-1])
+    out_rows = out[rows_q] if pad_q else out
+    torch.testing.assert_close(out_rows, out_packed, atol=0, rtol=0)
+    (out_ref, lse_ref), (out_pt, lse_pt) = _seqused_ref(
+        q, k, v, seqlens_q, seqlens_k, causal, window
+    )
+    ref_rows = rows_q[:with_keys]
+    _assert_within_ref_error(
+        out_rows[:with_keys], out_ref[ref_rows], out_pt[ref_rows], "out"
+    )
+    assert (out_rows[with_keys:] == 0).all(), "a query with no keys must be zero"
+    if return_lse:
+        lse_rows = lse[:, rows_q] if pad_q else lse
+        torch.testing.assert_close(lse_rows, lse_packed, atol=0, rtol=0)
+        _assert_within_ref_error(
+            lse_rows[:, :with_keys], lse_ref[:, ref_rows], lse_pt[:, ref_rows], "lse"
+        )
+        assert (lse_rows[:, with_keys:] == -float("inf")).all(), "no keys: LSE"
+    if pad_q:
+        padding = torch.ones(out.shape[0], dtype=torch.bool, device=device)
+        padding[rows_q] = False
+        assert (out[padding] == 0).all(), "rows past seqused_q of out are zeroed"
+        if return_lse:
+            assert (lse[:, padding] == -float("inf")).all(), "padding rows: LSE"
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+def test_flash_attn_varlen_seqused_xpu_graph():
+    """A captured padded call reads seqused from device memory at replay: new
+    lengths copied into the same tensors change the result without a recapture,
+    and each replay matches an eager call on the same lengths."""
+    from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+    if is_cri_device():
+        pytest.skip("Xe35 does not support seqused_q / seqused_k")
+    torch.random.manual_seed(0)
+    batch_size, max_q, max_k, nheads, nheads_kv, d = 3, 64, 96, 8, 2, 128
+    q = torch.randn(batch_size * max_q, nheads, d, device=device, dtype=torch.bfloat16)
+    k, v = (
+        torch.randn(
+            batch_size * max_k, nheads_kv, d, device=device, dtype=torch.bfloat16
+        )
+        for _ in range(2)
+    )
+
+    def cu(step):
+        return torch.arange(
+            0, (batch_size + 1) * step, step, dtype=torch.int32, device=device
+        )
+
+    cu_q, cu_k = cu(max_q), cu(max_k)
+    seqused_q = torch.zeros(batch_size, dtype=torch.int32, device=device)
+    seqused_k = torch.zeros(batch_size, dtype=torch.int32, device=device)
+
+    def run():
+        return flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            causal=True,
+        )
+
+    lengths = [([64, 10, 33], [96, 0, 50]), ([1, 64, 0], [7, 96, 96])]
+    seqused_q.copy_(torch.tensor(lengths[0][0], dtype=torch.int32))
+    seqused_k.copy_(torch.tensor(lengths[0][1], dtype=torch.int32))
+    run()
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        captured = run()
+    for lens_q, lens_k in lengths:
+        seqused_q.copy_(torch.tensor(lens_q, dtype=torch.int32))
+        seqused_k.copy_(torch.tensor(lens_k, dtype=torch.int32))
+        graph.replay()
+        torch.xpu.synchronize()
+        torch.testing.assert_close(captured, run(), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize("bad", ["dtype", "shape", "device", "noncontiguous"])
+def test_flash_attn_varlen_seqused_rejects_bad_input(bad):
+    """seqused must be a contiguous int32 (batch_size,) tensor on q's device, and
+    a rejected call leaves a caller-supplied out untouched. Xe35 rejects any
+    seqused, so the same calls raise there too."""
+    from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+    batch_size, max_len, nheads, d = 2, 16, 4, 128
+    q = torch.randn(
+        batch_size * max_len, nheads, d, device=device, dtype=torch.bfloat16
+    )
+    cu = torch.arange(
+        0, (batch_size + 1) * max_len, max_len, dtype=torch.int32, device=device
+    )
+    seqused = {
+        "dtype": torch.tensor([3, 5], dtype=torch.int64, device=device),
+        "shape": torch.tensor([3, 5, 7], dtype=torch.int32, device=device),
+        "device": torch.tensor([3, 5], dtype=torch.int32),
+        "noncontiguous": torch.tensor([3, 0, 5, 0], dtype=torch.int32, device=device)[
+            ::2
+        ],
+    }[bad]
+    out = torch.full_like(q, 77.0)
+    with pytest.raises(RuntimeError, match="seqused"):
+        flash_attn_varlen_func(
+            q,
+            q,
+            q,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=max_len,
+            max_seqlen_k=max_len,
+            seqused_q=seqused,
+            out=out,
+        )
+    assert (out == 77.0).all(), "a rejected call must leave out untouched"
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+def test_flash_attn_seqused_rejects_paged_kv():
+    """seqused is a non-paged varlen feature: a page table with it is rejected."""
+    batch_size, page_size, nheads, nheads_kv, d = 2, 64, 4, 2, 128
+    q = torch.randn(batch_size * 2, nheads, d, device=device, dtype=torch.bfloat16)
+    k_cache, v_cache = (
+        torch.randn(
+            batch_size, page_size, nheads_kv, d, device=device, dtype=torch.bfloat16
+        )
+        for _ in range(2)
+    )
+    page_table = torch.arange(batch_size, dtype=torch.int32, device=device)[:, None]
+    cu_seqlens_q = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+    cache_seqlens = torch.tensor([10, 20], dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="seqused"):
+        torch.ops.sgl_kernel.fwd.default(
+            q,
+            k_cache,
+            v_cache,
+            None,
+            cu_seqlens_q,
+            cache_seqlens,
+            2,
+            20,
+            page_table,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            d**-0.5,
+            None,
+            False,
+            -1,
+            -1,
+            0.0,
+            False,
+            None,
+            0,
+            None,
+            0,
+            None,
+            False,
+            seqused_q=torch.tensor([2, 2], dtype=torch.int32, device=device),
+        )
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+def test_flash_attn_varlen_rejects_empty_batch():
+    """cu_seqlens_q == [0] (no sequences) raises instead of dividing by zero on the host."""
+    from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+    q = torch.randn(0, 4, 128, device=device, dtype=torch.bfloat16)
+    cu = torch.zeros(1, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="empty batch"):
+        flash_attn_varlen_func(
+            q, q, q, cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=16, max_seqlen_k=16
+        )
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize("which", ["q", "k"])
+def test_flash_attn_varlen_seqused_negative_is_empty(which):
+    """A negative seqused counts as an empty sequence: its rows come back zero
+    and nothing past out is written (an unclamped negative length wraps the 2D
+    block extents and overruns out)."""
+    from sgl_kernel.flash_attn import flash_attn_varlen_func
+
+    if is_cri_device():
+        pytest.skip("Xe35 does not support seqused_q / seqused_k")
+    batch_size, max_len, nheads, nheads_kv, d = 2, 16, 4, 2, 128
+    q = torch.randn(
+        batch_size * max_len, nheads, d, device=device, dtype=torch.bfloat16
+    )
+    k, v = (
+        torch.randn(
+            batch_size * max_len, nheads_kv, d, device=device, dtype=torch.bfloat16
+        )
+        for _ in range(2)
+    )
+    cu = torch.arange(
+        0, (batch_size + 1) * max_len, max_len, dtype=torch.int32, device=device
+    )
+    storage = torch.full(
+        (batch_size * max_len + 112, nheads, d), 77.0, device=device, dtype=q.dtype
+    )
+    out = storage[: batch_size * max_len]
+    lens = torch.tensor([-5, max_len], dtype=torch.int32, device=device)
+    flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu,
+        cu_seqlens_k=cu,
+        max_seqlen_q=max_len,
+        max_seqlen_k=max_len,
+        out=out,
+        **{f"seqused_{which}": lens},
+    )
+    torch.xpu.synchronize()
+    assert (storage[batch_size * max_len :] == 77.0).all(), "wrote past out"
+    assert (out[:max_len] == 0).all(), "a negative length is an empty sequence"
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")

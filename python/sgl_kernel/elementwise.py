@@ -391,6 +391,39 @@ def fused_sigmoid_mul(
     return out
 
 
+_QKNORM_ROPE_HEAD_DIMS = (64, 96, 128, 256)
+_QKNORM_ROPE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_QKNORM_ROPE_CACHE_DTYPES = (torch.float32, torch.bfloat16)
+
+
+def can_use_fused_inplace_qknorm_rope(
+    head_dim: int,
+    rope_dim: int,
+    is_neox: bool,
+    dtype: torch.dtype,
+    cache_dtype: torch.dtype = torch.float32,
+    round_norm_before_rope: bool = False,
+) -> bool:
+    r"""Whether :func:`fused_inplace_qknorm_rope` accepts this configuration.
+
+    Mirrors the op's shape and dtype checks without launching it, so callers can choose
+    the fused path up front (as sglang's CUDA ``can_use_fused_inplace_qknorm_rope``).
+    """
+    if (
+        head_dim not in _QKNORM_ROPE_HEAD_DIMS
+        or cache_dtype not in _QKNORM_ROPE_CACHE_DTYPES
+    ):
+        return False
+    if not 0 < rope_dim <= head_dim or rope_dim % 2:
+        return False
+    if not round_norm_before_rope:
+        return dtype in _QKNORM_ROPE_DTYPES
+    if dtype != torch.bfloat16 or head_dim not in (64, 128):
+        return False
+    # NeoX: each rotary half must cover whole lanes of head_dim // 16 elements
+    return not is_neox or rope_dim % (head_dim // 8) == 0
+
+
 def fused_inplace_qknorm_rope(
     q: torch.Tensor,
     k: torch.Tensor,

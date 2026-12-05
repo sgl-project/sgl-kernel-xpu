@@ -951,8 +951,8 @@ void launchFusedQKNormRopeCacheCTAImpl(
 // for head_dim 64 and 128: head_dim / 4 "torch lanes" of 4 consecutive elements
 // accumulated left to right, then a pairwise tree (lane i + lane i + half, ...).
 // With 16-lane sub-groups each SYCL lane holds head_dim / 64 such partials.
-// cache_t (float or bf16) is read as float; bit-exact when the cache holds
-// scalar_t values, as eager RoPE uses the cache in the activation dtype.
+// cache_t (float or bf16) is read as float; RoPE then follows eager's type promotion
+// for that cache dtype (see roundRopeProduct).
 template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename cache_t, typename IdType, int64_t kVecSize>
 struct FusedQKNormRopeCacheEagerKernel {
   static constexpr uint32_t kElemsPerThread = static_cast<uint32_t>(kHeadDim / NUM_REDUCE_STAGES);
@@ -1149,7 +1149,13 @@ void launchFusedQKNormRopeCacheEagerImpl(
     int vec_size,
     sycl::queue& queue) {
   constexpr int64_t kElemsPerThread = kHeadDim / NUM_REDUCE_STAGES;
-  TORCH_CHECK(rope_dim > 0 && rope_dim <= kHeadDim, "Invalid rope_dim: ", rope_dim);
+  TORCH_CHECK(
+      rope_dim > 0 && rope_dim <= kHeadDim, "round_norm_before_rope needs 0 < rope_dim <= head_dim, got ", rope_dim);
+  // the kernel indexes (token, head) rows with uint32_t
+  TORCH_CHECK(
+      num_tokens * (num_qo_heads + num_kv_heads) <= static_cast<int64_t>(UINT32_MAX),
+      "round_norm_before_rope supports at most 2^32 - 1 (token, head) rows, got ",
+      num_tokens * (num_qo_heads + num_kv_heads));
   if constexpr (kIsNeox) {
     TORCH_CHECK(
         rope_dim % (2 * kElemsPerThread) == 0,
@@ -1208,8 +1214,10 @@ void launchFusedQKNormRopeCacheImpl(
   // Checked before the warp/CTA choice below: the eager-rounding kernel has its
   // own lane layout, and the CTA fallback doesn't reproduce eager rounding.
   if (round_norm_before_rope) {
-    // the torch-xpu RMSNorm summation order is only reproduced for these head dims
-    if constexpr (kHeadDim == 64 || kHeadDim == 128) {
+    // the torch-xpu RMSNorm summation order is only reproduced for these head dims, and
+    // per-op rounding only for bf16 (the host check rejects other dtypes); no other instances
+    if constexpr (
+        (kHeadDim == 64 || kHeadDim == 128) && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>) {
       launchFusedQKNormRopeCacheEagerImpl<kHeadDim, kIsNeox, scalar_t, cache_t, IdType>(
           q_ptr,
           k_ptr,
@@ -1230,7 +1238,7 @@ void launchFusedQKNormRopeCacheImpl(
           queue);
       return;
     } else {
-      TORCH_CHECK(false, "round_norm_before_rope supports head_dim 64 and 128, got ", kHeadDim);
+      TORCH_CHECK(false, "round_norm_before_rope supports bfloat16 with head_dim 64 and 128, got ", kHeadDim);
     }
   }
   const int64_t totalWork = num_tokens * (num_qo_heads + num_kv_heads);

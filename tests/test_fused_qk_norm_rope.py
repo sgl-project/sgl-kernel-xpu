@@ -1505,6 +1505,8 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
         (128, True, 96, torch.float32),  # fp32 order not verified
         (128, True, 96, torch.float16),  # per-op fp16 rounding not implemented
         (128, True, 40, torch.bfloat16),  # rotary halves split a lane
+        (64, True, 12, torch.bfloat16),  # rotary halves split a lane at head_dim 64
+        (128, True, 0, torch.bfloat16),  # no rotary dims
     ],
 )
 def test_fused_inplace_qknorm_rope_round_norm_before_rope_rejects_unsupported(
@@ -1515,10 +1517,46 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_rejects_unsupported(
     w = torch.ones(head_dim, dtype=dtype, device=device)
     cache = torch.zeros(4, rope_dim, dtype=torch.float32, device=device)
     positions = torch.arange(4, device=device)
+    assert not sgl_kernel.can_use_fused_inplace_qknorm_rope(
+        head_dim, rope_dim, is_neox, dtype, round_norm_before_rope=True
+    )
     with pytest.raises(RuntimeError, match="round_norm_before_rope"):
         sgl_kernel.fused_inplace_qknorm_rope(
             q, k, w, w, cache, positions, is_neox, round_norm_before_rope=True
         )
+
+
+@pytest.mark.parametrize("round_norm_before_rope", [False, True])
+@pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("is_neox", [True, False])
+@pytest.mark.parametrize("head_dim", [48, 64, 96, 128, 256])
+def test_can_use_fused_inplace_qknorm_rope_matches_the_op(
+    head_dim, is_neox, dtype, cache_dtype, round_norm_before_rope
+):
+    for rope_dim in (0, 12, 16, 32, 36, 40, 64, 96, 128, 256, 512):
+        q = torch.randn(3, 2, head_dim, dtype=dtype, device=device)
+        k = torch.randn(3, 2, head_dim, dtype=dtype, device=device)
+        w = torch.ones(head_dim, dtype=dtype, device=device)
+        cache = torch.zeros(3, rope_dim, dtype=cache_dtype, device=device)
+        positions = torch.arange(3, device=device)
+        try:
+            sgl_kernel.fused_inplace_qknorm_rope(
+                q,
+                k,
+                w,
+                w,
+                cache,
+                positions,
+                is_neox,
+                round_norm_before_rope=round_norm_before_rope,
+            )
+            accepted = True
+        except RuntimeError:
+            accepted = False
+        assert accepted == sgl_kernel.can_use_fused_inplace_qknorm_rope(
+            head_dim, rope_dim, is_neox, dtype, cache_dtype, round_norm_before_rope
+        ), f"rope_dim={rope_dim}"
 
 
 if __name__ == "__main__":

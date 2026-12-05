@@ -30,7 +30,7 @@
  **************************************************************************************************/
 // Auto-generated from xe_fmha_fwd_prefill_kernel.cpp.in
 // Template parameters: HEAD_DIM=@HEAD_DIM@, TILED_Q=@TILED_Q@, TILED_KV=@TILED_KV@, NUM_SG=@NUM_SG@, ELEM_TAG=@ELEM_TAG@
-// JIT cache revision: VariableLength carries seqused (fmha_fusion.hpp); headers are not in the cache key.
+// JIT cache revision: XeFMHAFwdKernel arguments carry seqused; headers are not in the cache key.
 #undef SYCL_INTEL_TARGET
 #define SYCL_INTEL_TARGET 20
 

@@ -968,6 +968,10 @@ void mha_fwd_nopage(
           params.d == 256 || params.d == 512,
       "Unsupported head size for non-paged prefill attention: ",
       params.d);
+  if (seqused_q_.has_value()) {
+    // Zeroed after validation: the kernel does not write rows past seqused_q, new or caller-supplied out.
+    out.zero_();
+  }
 
 #ifdef USE_FMHA_JIT
   {
@@ -1623,15 +1627,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   TORCH_CHECK(
       !has_seqused || (!page_table.has_value() && !rel_bias_.has_value()),
       "seqused_q / seqused_k are supported only for non-paged attention without relative bias");
-  at::Tensor out;
-  if (out_.has_value()) {
-    out = *out_;
-  } else if (seqused_q_.has_value()) {
-    // The kernel does not write rows past seqused_q; return them as zeros.
-    out = at::zeros({q.size(0), q.size(1), v.size(-1)}, q.options());
-  } else {
-    out = at::empty({q.size(0), q.size(1), v.size(-1)}, q.options());
-  }
+  at::Tensor out = out_.has_value() ? *out_ : at::empty({q.size(0), q.size(1), v.size(-1)}, q.options());
   // k and v may be 3D (total_k, h_k, d) for non-paged or 4D (num_pages, page_size, h_k, d)
   // for paged KV cache; sub-functions validate their own shapes.
   TORCH_CHECK(out.scalar_type() == q.scalar_type(), "out dtype must match q dtype");
@@ -1640,10 +1636,6 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
       "out shape must be [total_q, num_heads, head_size_v]");
   TORCH_CHECK(out.device() == q.device(), "out must be on the same device as q");
   TORCH_CHECK(out.stride(-1) == 1, "out must have a contiguous last dimension");
-  if (seqused_q_.has_value() && out_.has_value()) {
-    // Same as a new output: rows past seqused_q come back as zeros.
-    out.zero_();
-  }
 
   std::optional<at::Tensor> softmax_lse;
   if (return_softmax_lse) {
@@ -1655,6 +1647,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   }
 
   int64_t batch_size = cu_seqlens_q.size(0) - 1;
+  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   // Mirrors PR#269 flash_attentionXe35_common.hpp accounting:
@@ -1726,7 +1719,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 
   bool const is_uniform_qlen = batch_size > 0 && q.size(0) == batch_size * static_cast<int64_t>(max_seqlen_q);
 
-  // The decode kernel does not read seqused, so those batches take the prefill path.
+  // The decode kernel does not read seqused; those batches take the non-split prefill path (several times slower).
   if (max_seqlen_q == 1 && !has_seqused) {
     // Pure decode path. Decode also supports the pre-sheared relative-bias fast
     // path, so forward both relative-bias tail arguments.

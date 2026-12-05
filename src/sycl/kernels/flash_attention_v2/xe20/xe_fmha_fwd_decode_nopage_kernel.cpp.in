@@ -31,7 +31,7 @@
  **************************************************************************************************/
 // Auto-generated from xe_fmha_fwd_decode_nopage_kernel.cpp.in
 // Template parameters: QG_SZ=@QG_SZ@, HEAD_DIM=@HEAD_DIM@, ELEM_TAG=@ELEM_TAG@ (non-paged / no_page attention)
-// JIT cache revision: VariableLength carries seqused (fmha_fusion.hpp); headers are not in the cache key.
+// JIT cache revision: XeFMHAFwdKernel arguments carry seqused; headers are not in the cache key.
 //
 // The non-paged (contiguous ragged) KV-cache decode path is compiled into its
 // own translation unit / runner type (FmhaDecodeNpRunner, no PAGE_SIZE template

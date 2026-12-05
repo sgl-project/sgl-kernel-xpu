@@ -358,8 +358,6 @@ struct PrefillRunner {
       shape.seq_len_qo.cumulative_length = params.cu_seqlens_q;
       shape.seq_len_kv.cumulative_length = params.cu_seqlens_knew;
       shape.seq_len_kv_cache.cumulative_length = params.cu_seqlens_k;
-      shape.seq_len_qo.seqused = params.seqused_q;
-      shape.seq_len_kv_cache.seqused = params.seqused_k;
     }
 
     return shape;
@@ -381,11 +379,11 @@ struct PrefillRunner {
       if (args.kernel.shape.seq_len_kv_cache.cumulative_length != nullptr) {
         args.kernel.shape.seq_len_kv_cache.cumulative_length += batch_lo;
       }
-      if (args.kernel.shape.seq_len_qo.seqused != nullptr) {
-        args.kernel.shape.seq_len_qo.seqused += batch_lo;
+      if (args.seqused_q != nullptr) {
+        args.seqused_q += batch_lo;
       }
-      if (args.kernel.shape.seq_len_kv_cache.seqused != nullptr) {
-        args.kernel.shape.seq_len_kv_cache.seqused += batch_lo;
+      if (args.seqused_k != nullptr) {
+        args.seqused_k += batch_lo;
       }
     }
     if (args.mainloop.ptr_page_table != nullptr) {
@@ -486,6 +484,8 @@ struct PrefillRunner {
         },
         {},
         hw_info};
+    arguments.seqused_q = params.seqused_q;
+    arguments.seqused_k = params.seqused_k;
 
     const int batch_total = params.b;
     int batch_slice = batch_total;

@@ -211,6 +211,10 @@ def test_decide_rejects_inputs_outside_its_preconditions():
     args[4] = args[4].cpu()
     with pytest.raises(RuntimeError, match="expert_slot must be on XPU"):
         paged_experts_decide(*args)
+    args = _decide_args()
+    args[3] = args[3].view(4, 4)
+    with pytest.raises(RuntimeError, match="slot_expert must be a 1D tensor"):
+        paged_experts_decide(*args)
 
 
 def _store(num_experts, row_bytes, generator):
@@ -303,6 +307,8 @@ def test_gather_rejects_inputs_outside_its_preconditions():
         paged_experts_gather(table, table[:2], table, src, src, count)
     with pytest.raises(RuntimeError, match="src must have dtype"):
         paged_experts_gather(table, table, table, src.long(), src, count)
+    with pytest.raises(RuntimeError, match="hosts must be a 1D tensor"):
+        paged_experts_gather(table.view(1, 3), table, table, src, src, count)
 
 
 def test_decide_and_gather_replayed_in_a_graph():
@@ -359,7 +365,7 @@ def _late(tensor, values, device):
 @pytest.mark.skipif(torch.xpu.device_count() < 2, reason="needs two XPU devices")
 def test_ops_run_on_the_stream_of_their_inputs_device():
     """Inputs on xpu:1 while xpu:0 is current: each op runs on xpu:1's current stream, after the
-    work there that produced its inputs."""
+    work there that produced its inputs. Inputs on both devices are rejected."""
     num_experts, num_slots, num_entries = 64, 16, 8
     generator = torch.Generator().manual_seed(5)
     experts, lastuse = list(range(num_slots)), [0] * num_slots
@@ -390,6 +396,10 @@ def test_ops_run_on_the_stream_of_their_inputs_device():
     rows = table.cpu()
     for e, s in plan:
         assert torch.equal(rows[s], store[e]), (e, s)
+    with pytest.raises(RuntimeError, match="every tensor must be on xpu:1"):
+        state.decide(topk, weights.to("xpu:0"))
+    with pytest.raises(RuntimeError, match="every tensor must be on xpu:1"):
+        paged_experts_gather(*addresses, state.src, state.dst, state.count.to("xpu:0"))
 
 
 if __name__ == "__main__":

@@ -233,7 +233,7 @@ def paged_experts_gather(
     address of its expert store in pinned host memory (``data_ptr()``), the address of its K-slot
     device table, and its size per expert in bytes. ``src``/``dst``/``count`` are int32 device
     tensors, as ``paged_experts_decide`` writes them; the count is read on the device. ``blocks``
-    work-groups of 256 work-items copy (fewer leave the device to a kernel running beside).
+    work-groups of 128 work-items copy (fewer leave the device to a kernel running beside).
     """
     torch.ops.sgl_kernel.paged_experts_gather.default(
         hosts, gpus, row_bytes, src, dst, count, blocks

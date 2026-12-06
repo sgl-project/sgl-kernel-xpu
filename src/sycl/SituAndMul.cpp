@@ -122,9 +122,10 @@ void situ_and_mul_sycl(sycl::queue& q, const at::Tensor& input, at::Tensor& outp
   const auto* in_ptr = reinterpret_cast<const KernelDType*>(input.data_ptr<TensorDType>());
   auto* out_ptr = reinterpret_cast<KernelDType*>(output.data_ptr<TensorDType>());
 
+  // Nothing to compute; also keeps an (M, 0) input from dividing by a zero dim below.
+  if (output.numel() == 0) return;
   const int64_t dim = output.size(-1);
   const int64_t tokens = output.numel() / dim;
-  if (tokens == 0) return;
 
   // 16 B vectors, narrowed when dim is not a multiple of the width or either pointer is not
   // aligned to it (aligned_vector_loop is alignas(sizeof(T) * N); a contiguous view at an odd

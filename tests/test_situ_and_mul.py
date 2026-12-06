@@ -100,9 +100,14 @@ def test_situ_and_mul_misaligned(dim, misaligned, dtype, linear_beta):
     torch.testing.assert_close(out.cpu(), ref, rtol=tol, atol=tol)
 
 
-def test_situ_and_mul_empty():
-    x = torch.empty(0, 2 * 512, dtype=torch.bfloat16, device=device)
-    assert sgl_kernel.situ_and_mul(x, beta=4.0, linear_beta=25.0).shape == (0, 512)
+# No rows, and rows with a zero-width last dim (which once divided by zero on the host).
+@pytest.mark.parametrize("shape", [(0, 2 * 512), (4, 0), (2, 5, 0)])
+def test_situ_and_mul_empty(shape):
+    x = torch.empty(shape, dtype=torch.bfloat16, device=device)
+    expected = shape[:-1] + (shape[-1] // 2,)
+    assert sgl_kernel.situ_and_mul(x, beta=4.0, linear_beta=25.0).shape == expected
+    out = torch.empty(expected, dtype=torch.bfloat16, device=device)
+    sgl_kernel.situ_and_mul(x, out=out, beta=4.0, linear_beta=None)
 
 
 if __name__ == "__main__":

@@ -30,8 +30,8 @@ constexpr int kMark = 1 << 30;
 using SubGroup = sycl::sub_group;
 
 // Work-items share state only through local memory: each global value one reads is staged there
-// before the first barrier, and each global location is written by one work-item (or one value), so
-// barriers fence local memory only.
+// before the first barrier, and each global location is written by one work-item (a stamped slot's
+// last use: by atomic stores of one value), so barriers fence local memory only.
 inline void local_barrier(sycl::nd_item<1> item) {
   item.barrier(sycl::access::fence_space::local_space);
 }
@@ -96,13 +96,17 @@ struct PagedExpertsDecideKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   static int64_t local_ints(int64_t T, int64_t E, int64_t K) {
     return E + 2 * K + round_up(K, kDecideSubGroupSize) + T + ceil_div(T, kDecideSubGroupSize) + 3;
   }
+  static int64_t local_floats(int64_t T) {
+    return T > 0 ? T : 1;  // a local accessor holds at least one element
+  }
   static int64_t local_bytes(int64_t T, int64_t E, int64_t K) {
-    return local_ints(T, E, K) * static_cast<int64_t>(sizeof(int32_t)) + T * static_cast<int64_t>(sizeof(float));
+    return local_ints(T, E, K) * static_cast<int64_t>(sizeof(int32_t)) +
+           local_floats(T) * static_cast<int64_t>(sizeof(float));
   }
 
   void sycl_ker_config_convention(sycl::handler& cgh) {
     state_ = sycl::local_accessor<int32_t, 1>(sycl::range<1>(local_ints(T_, E_, K_)), cgh);
-    weights_local_ = sycl::local_accessor<float, 1>(sycl::range<1>(T_ > 0 ? T_ : 1), cgh);
+    weights_local_ = sycl::local_accessor<float, 1>(sycl::range<1>(local_floats(T_)), cgh);
   }
 
   // s_rank[r]: the candidate slot (unused this step) of rank r by (last use, slot). A slot counts the
@@ -127,10 +131,11 @@ struct PagedExpertsDecideKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
           rank += sycl::select_from_group(sg, theirs, l) < limit ? 1 : 0;
       }
       // Bit l: lane l is before this one (a compare per lane against the lane id runs out of flags).
+      // Ties compare last uses: a stamped lane's is `now`, never a candidate's.
       const uint32_t before = (1u << lane) - 1u;
 #pragma unroll
       for (int l = 0; l < kDecideSubGroupSize; ++l)
-        rank += ((before >> l) & 1u) & (sycl::select_from_group(sg, mine, l) == mine ? 1u : 0u);
+        rank += ((before >> l) & 1u) & (sycl::select_from_group(sg, used, l) == used ? 1u : 0u);
       if (used != now && base + lane < K_) s_rank[rank] = base + lane;
     }
   }
@@ -190,19 +195,26 @@ struct PagedExpertsDecideKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
       s_lastuse[i] = now;
     // Stamp the slots of the resident experts the step uses, which keep them: their entries' outputs
     // are final (padding: slot 0, weight 0), and the entries are dropped. Mark each missing expert.
+    // Entries routed to one expert run this together: they read its slot while others mark it, or all
+    // stamp its slot with `now`, so those accesses are atomic.
     using LocalRef = sycl::atomic_ref<
         int32_t,
         sycl::memory_order::relaxed,
         sycl::memory_scope::work_group,
         sycl::access::address_space::local_space>;
+    using GlobalRef = sycl::atomic_ref<
+        int32_t,
+        sycl::memory_order::relaxed,
+        sycl::memory_scope::work_group,
+        sycl::access::address_space::global_space>;
     for (int i = tid; i < T_; i += threads) {
       const int e = s_topk[i];
-      const int s = (e < 0 || e >= E_) ? 0 : s_expert_slot[e];
+      const int s = (e < 0 || e >= E_) ? 0 : LocalRef(s_expert_slot[e]).load();
       if (s >= 0) {
         const bool routed = e >= 0 && e < E_;
         if (routed) {
-          s_lastuse[s] = now;
-          slot_lastuse_[s] = now;
+          LocalRef(s_lastuse[s]).store(now);
+          GlobalRef(slot_lastuse_[s]).store(now);
         }
         run_ids_[i] = s;
         run_w_[i] = routed ? s_weights[i] : 0.f;
@@ -410,7 +422,7 @@ SGL_KERNEL_EXPORT void paged_experts_decide(
       local_bytes,
       " bytes of local memory, more than the device has");
 
-  auto queue = at::xpu::getCurrentXPUStream().queue();
+  auto queue = at::xpu::getCurrentXPUStream(topk.device().index()).queue();
   PagedExpertsDecideKernel kernel(
       topk.data_ptr<int32_t>(),
       weights.data_ptr<float>(),
@@ -462,7 +474,7 @@ SGL_KERNEL_EXPORT void paged_experts_gather(
   CHECK_SHAPE(count, 1);
   TORCH_CHECK(blocks >= 1 && blocks <= 4096, "paged_experts_gather: blocks out of range: ", blocks);
 
-  auto queue = at::xpu::getCurrentXPUStream().queue();
+  auto queue = at::xpu::getCurrentXPUStream(hosts.device().index()).queue();
   PagedExpertsGatherKernel kernel{
       hosts.data_ptr<int64_t>(),
       gpus.data_ptr<int64_t>(),

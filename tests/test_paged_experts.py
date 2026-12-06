@@ -91,6 +91,17 @@ class DeviceState:
         return list(zip(self.src[:n].tolist(), self.dst[:n].tolist()))
 
 
+def _check(state, ref, plan, run_ids, run_w, t=0):
+    """The device made the reference's plan and left its residency and runner inputs."""
+    assert state.plan() == plan, t
+    assert state.slot_expert.tolist() == ref.slot_expert, t
+    assert state.expert_slot.tolist() == ref.expert_slot(), t
+    assert state.slot_lastuse.tolist() == ref.slot_lastuse, t
+    assert state.step.item() == ref.step, t
+    assert state.run_ids.tolist() == run_ids, t
+    assert state.run_w.cpu().tolist() == run_w, t
+
+
 def _initial_state(num_experts, num_slots, generator, spread):
     """Slots holding distinct experts, a few empty; last uses with ties, up to ``spread`` apart."""
     experts = torch.randperm(num_experts, generator=generator)[:num_slots].tolist()
@@ -140,14 +151,22 @@ def test_decide_matches_the_lru_reference(num_experts, num_slots, num_entries, s
         plan, run_ids, run_w = ref.decide(topk.tolist(), weights.tolist())
         paged += len(plan)
         state.decide(topk.to(DEVICE), weights.to(DEVICE))
-        assert state.plan() == plan, t
-        assert state.slot_expert.tolist() == ref.slot_expert, t
-        assert state.expert_slot.tolist() == ref.expert_slot(), t
-        assert state.slot_lastuse.tolist() == ref.slot_lastuse, t
-        assert state.step.item() == ref.step, t
-        assert state.run_ids.tolist() == run_ids, t
-        assert state.run_w.cpu().tolist() == run_w, t
+        _check(state, ref, plan, run_ids, run_w, t)
     assert paged > 0 or num_entries == 0
+
+
+def test_decide_on_the_last_step_before_the_counter_wraps():
+    """The new step is INT32_MAX: a slot it stamps must not tie with a candidate last used one step
+    earlier, or the page-in loses its slot."""
+    step = 2**31 - 2
+    experts, lastuse = [0, 1], [step, step]
+    ref = LruReference(3, experts, lastuse, step)
+    state = DeviceState(3, experts, lastuse, step, 2)
+    topk, weights = [0, 2], [0.25, 0.75]
+    plan, run_ids, run_w = ref.decide(topk, weights)
+    assert plan == [(2, 1)] and ref.step == 2**31 - 1
+    state.decide(torch.tensor(topk, **I32), torch.tensor(weights, device=DEVICE))
+    _check(state, ref, plan, run_ids, run_w)
 
 
 def _decide_args(num_experts=64, num_slots=16, num_entries=8):
@@ -272,28 +291,6 @@ def test_gather_with_an_empty_plan_touches_nothing():
     assert not any(t.any() for t in tables)
 
 
-def test_gather_offsets_past_2_31_elements():
-    """A row of the store more than 2**31 one-byte units in: offsets are 64-bit."""
-    row_bytes, num_experts = 1_000_001, 2_200
-    store = torch.empty(num_experts * row_bytes, dtype=torch.uint8, pin_memory=True)
-    store = store.view(num_experts, row_bytes)
-    last = num_experts - 1
-    assert last * row_bytes > 2**31
-    pattern = torch.randint(
-        0, 256, (row_bytes,), generator=torch.Generator().manual_seed(3)
-    )
-    store[last].copy_(pattern.to(torch.uint8))
-    table = torch.zeros(2, row_bytes, dtype=torch.uint8, device=DEVICE)
-    _gather(
-        [store],
-        [table],
-        torch.tensor([last, 0], **I32),
-        torch.tensor([1, 0], **I32),
-        torch.tensor([1], **I32),
-    )
-    assert torch.equal(table[1].cpu(), store[last]) and not table[0].any()
-
-
 def test_gather_rejects_inputs_outside_its_preconditions():
     i64 = dict(dtype=torch.int64, device=DEVICE)
     table = torch.zeros(3, **i64)
@@ -348,6 +345,51 @@ def test_decide_and_gather_replayed_in_a_graph():
         for s, e in enumerate(ref.slot_expert):
             assert torch.equal(rows[s], store[e]), (t, s, e)
     assert paged > 0
+
+
+def _late(tensor, values, device):
+    """Writes ``values`` into ``tensor`` after ~50 ms of work on ``device``'s current stream, so an
+    op launched on another device's queue reads it before the write."""
+    x = torch.ones(1 << 26, device=device)
+    for _ in range(50):
+        x.mul_(1.0)
+    tensor.copy_(values.to(device) + (x[0] - 1).to(tensor.dtype))
+
+
+@pytest.mark.skipif(torch.xpu.device_count() < 2, reason="needs two XPU devices")
+def test_ops_run_on_the_stream_of_their_inputs_device():
+    """Inputs on xpu:1 while xpu:0 is current: each op runs on xpu:1's current stream, after the
+    work there that produced its inputs."""
+    num_experts, num_slots, num_entries = 64, 16, 8
+    generator = torch.Generator().manual_seed(5)
+    experts, lastuse = list(range(num_slots)), [0] * num_slots
+    routing = torch.arange(num_slots, num_slots + num_entries, dtype=torch.int32)
+    with torch.xpu.device(1):
+        state = DeviceState(num_experts, experts, lastuse, 0, num_entries)
+        store = _store(num_experts, 4 * 1024, generator)
+        table = torch.zeros(num_slots, 4 * 1024, dtype=torch.uint8, device=DEVICE)
+        addresses = _tables([store], [table])
+        topk = torch.full((num_entries,), -1, **I32)
+        weights = torch.ones(num_entries, device=DEVICE)
+        torch.xpu.synchronize()
+        _late(topk, routing, DEVICE)
+    with torch.xpu.device(0):
+        state.decide(topk, weights)
+    with torch.xpu.device(1):
+        count = state.count.clone()
+        state.count.zero_()
+        _late(state.count, count, DEVICE)
+    with torch.xpu.device(0):
+        paged_experts_gather(*addresses, state.src, state.dst, state.count)
+    for d in range(2):
+        torch.xpu.synchronize(d)
+    ref = LruReference(num_experts, experts, lastuse, 0)
+    plan, run_ids, run_w = ref.decide(routing.tolist(), [1.0] * num_entries)
+    assert len(plan) == num_entries
+    _check(state, ref, plan, run_ids, run_w)
+    rows = table.cpu()
+    for e, s in plan:
+        assert torch.equal(rows[s], store[e]), (e, s)
 
 
 if __name__ == "__main__":

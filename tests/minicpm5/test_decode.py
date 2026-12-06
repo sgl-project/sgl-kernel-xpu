@@ -490,7 +490,7 @@ def test_verify_shared_history(start):
 
 
 def check_independent_long_history(tp, rank, rows):
-    data = Inputs(tp, rank, torch.bfloat16, False, True, rows=rows)
+    data = Inputs(tp, rank, dense=False, channelwise=True, rows=rows)
     # Different causal lengths on either side of the 32K page boundary.
     data.positions = 32764 + 3 * torch.arange(rows, device=data.device)
     data.lengths = (data.positions + 1).int()
@@ -507,11 +507,53 @@ def check_independent_long_history(tp, rank, rows):
     data.values = data.rand(data.keys.shape) * 0.03
     phase = data.rand((context, HEAD // 2)).float() * 0.1
     data.rope = torch.cat((phase.cos(), phase.sin()), dim=-1).to(data.dtype)
+    data.compare(capture=True)
 
 
 @pytest.mark.parametrize("rows", [3, 7])
 def test_decode_independent_long_history(rows):
     check_independent_long_history(1, 0, rows)
+
+
+@pytest.mark.parametrize(
+    "dense,index",
+    [(True, index) for index in (2, 4, 6, 8)]
+    + [(False, index) for index in (2, 4, 8, 10, 12, 14)],
+)
+@pytest.mark.parametrize("encoding", [0x7F, 0xFF])
+def test_layer_desc_rejects_nonfinite_fp8(dense, index, encoding):
+    data = Inputs(1, 0, dense, channelwise=True)
+    if not mono.work_groups(data.device):
+        pytest.skip("requires a supported Xe2 grid")
+    weight = data.weights[index]
+    storage = weight if weight.is_contiguous() else weight.t()
+    storage.view(torch.uint8).view(-1)[-65] = encoding
+    with pytest.raises(RuntimeError, match="cannot bind non-finite E4M3 weights"):
+        mono.LayerTable([data.weights], [dense], 1)
+
+
+@pytest.mark.parametrize(
+    "index,dtype,message",
+    [(0, torch.float32, "invalid input norm"), (2, torch.float8_e4m3fn, "aligned FP8")],
+)
+def test_layer_desc_rejects_invalid_tensor(index, dtype, message):
+    data = Inputs(1, 0, dense=True, channelwise=True)
+    if not mono.work_groups(data.device):
+        pytest.skip("requires a supported Xe2 grid")
+    data.weights[index] = data.weights[index].to(dtype).contiguous()
+    with pytest.raises(RuntimeError, match=message):
+        mono.LayerTable([data.weights], [True], 1)
+
+
+@pytest.mark.parametrize("rows", [0, 9])
+def test_decode_step_rejects_invalid_row_count(rows):
+    data = Inputs(1, 0, dense=True, channelwise=True, rows=9)
+    if not mono.work_groups(data.device):
+        pytest.skip("requires a supported Xe2 grid")
+    table = mono.LayerTable([data.weights], [True], 1)
+    workspace = mono.Workspace(device=data.device, dtype=data.dtype, layers=1, tp=1)
+    with pytest.raises(RuntimeError, match="requires 1–8 rows"):
+        data.step(workspace, table, rows=rows)
 
 
 def test_partial_reduce_bounds():

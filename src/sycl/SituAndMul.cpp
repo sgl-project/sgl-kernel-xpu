@@ -14,6 +14,7 @@
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
+#include <cstdint>
 #include <optional>
 #include <sycl/sycl.hpp>
 
@@ -125,13 +126,18 @@ void situ_and_mul_sycl(sycl::queue& q, const at::Tensor& input, at::Tensor& outp
   const int64_t tokens = output.numel() / dim;
   if (tokens == 0) return;
 
-  // 16 B vectors, narrowed only when dim is not a multiple of the width; then one work-item per
-  // vector of a half-row, rounded up to a multiple of 32 (a sub-group multiple; the i < bound loop
-  // idles the few extras) so each row is a single pass. Rounding down to a power of 2 instead
+  // 16 B vectors, narrowed when dim is not a multiple of the width or either pointer is not
+  // aligned to it (aligned_vector_loop is alignas(sizeof(T) * N); a contiguous view at an odd
+  // storage offset would otherwise get misaligned accesses and wrong output). Then one work-item
+  // per vector of a half-row, rounded up to a multiple of 32 (a sub-group multiple; the i < bound
+  // loop idles the few extras) so each row is a single pass. Rounding down to a power of 2 instead
   // splits non-power-of-2 rows (dim 7168: bound 896 -> 512 + 384) and runs up to 10% slower.
   const int64_t max_wg = dpcppMaxWorkGroupSize(dpcppGetDeviceIdOfCurrentQueue());
+  const auto in_addr = reinterpret_cast<uintptr_t>(in_ptr);
+  const auto out_addr = reinterpret_cast<uintptr_t>(out_ptr);
   int vec_size = sizeof(float) * 4 / sizeof(KernelDType);
-  while (vec_size > 1 && dim % vec_size != 0)
+  while (vec_size > 1 && (dim % vec_size != 0 || in_addr % (vec_size * sizeof(KernelDType)) != 0 ||
+                          out_addr % (vec_size * sizeof(KernelDType)) != 0))
     vec_size >>= 1;
   constexpr int64_t kSgMultiple = 32;
   const int64_t bound = dim / vec_size;

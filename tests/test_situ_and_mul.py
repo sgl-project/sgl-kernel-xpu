@@ -62,6 +62,44 @@ def test_situ_and_mul_3d_with_out():
     torch.testing.assert_close(out.cpu(), ref, rtol=1.6e-2, atol=1.6e-2)
 
 
+def _offset_view(numel: int, shape, dtype: torch.dtype) -> torch.Tensor:
+    # Contiguous view one element into a fresh buffer: its address is 2 bytes past
+    # a 16-byte boundary for 2-byte dtypes, so 16-byte vector accesses would be misaligned.
+    return torch.empty(numel + 1, dtype=dtype, device=device)[1:].view(shape)
+
+
+# 1024 is the Kimi-K3 MoE intermediate size; both dims pick 16-byte vectors when aligned.
+@pytest.mark.parametrize("dim", [1024, 8192])
+@pytest.mark.parametrize("misaligned", ["input", "out", "both"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("linear_beta", [25.0, None])
+def test_situ_and_mul_misaligned(dim, misaligned, dtype, linear_beta):
+    torch.manual_seed(0)
+    num_tokens = 64
+    x_cpu = (torch.randn(num_tokens, 2 * dim, dtype=torch.float32) * 8).to(dtype)
+    ref = situ_and_mul_ref(x_cpu, 4.0, linear_beta)
+
+    if misaligned in ("input", "both"):
+        x = _offset_view(num_tokens * 2 * dim, (num_tokens, 2 * dim), dtype)
+        x.copy_(x_cpu)
+    else:
+        x = x_cpu.to(device)
+    if misaligned in ("out", "both"):
+        out = _offset_view(num_tokens * dim, (num_tokens, dim), dtype)
+    else:
+        out = torch.empty(num_tokens, dim, dtype=dtype, device=device)
+    assert x.is_contiguous() and out.is_contiguous()
+    if misaligned in ("input", "both"):
+        assert x.data_ptr() % 16 != 0
+    if misaligned in ("out", "both"):
+        assert out.data_ptr() % 16 != 0
+
+    sgl_kernel.situ_and_mul(x, out=out, beta=4.0, linear_beta=linear_beta)
+
+    tol = {torch.float16: 2e-3, torch.bfloat16: 1.6e-2}[dtype]
+    torch.testing.assert_close(out.cpu(), ref, rtol=tol, atol=tol)
+
+
 def test_situ_and_mul_empty():
     x = torch.empty(0, 2 * 512, dtype=torch.bfloat16, device=device)
     assert sgl_kernel.situ_and_mul(x, beta=4.0, linear_beta=25.0).shape == (0, 512)

@@ -81,8 +81,6 @@ jobs:
     # 360 min default would cut the JIT job off.
     timeout-minutes: ${{ matrix.variant == 'jit' && 780 || 360 }}
     env:
-      DOCKERHUB_INTEL_USERNAME: ${{ secrets.DOCKERHUB_INTEL_USERNAME }}
-      DOCKERHUB_INTEL_TOKEN: ${{ secrets.DOCKERHUB_INTEL_TOKEN }}
       IMAGE: intel/sgl-kernel-xpu-dev:${{ matrix.variant == 'jit' && 'latest-jit' || 'latest' }}
       CONTAINER: sgl_kernel_nightly_${{ matrix.variant }}
     steps:

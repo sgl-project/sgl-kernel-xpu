@@ -1043,6 +1043,12 @@ def test_topk_among_blocks(
             RuntimeError, match="scores must be float32, float16, or bfloat16"
         ):
             topk_among_blocks(scores.to(torch.int32), lengths, blocks, topk, block_size)
+        with pytest.raises(RuntimeError, match="lengths must be int32 or int64"):
+            topk_among_blocks(scores, lengths.float(), blocks, topk, block_size)
+        with pytest.raises(RuntimeError, match="blocks must be int32 or int64"):
+            topk_among_blocks(scores, lengths, blocks.float(), topk, block_size)
+        with pytest.raises(RuntimeError, match="blocks must be int32 or int64"):
+            topk_among_blocks(scores, lengths, blocks.to(torch.int16), topk, block_size)
         lengths_storage = torch.empty((batch_size, 2), dtype=torch.int32, device="xpu")
         lengths_storage[:, 0] = lengths
         with pytest.raises(RuntimeError, match="lengths must be contiguous"):
@@ -1058,6 +1064,44 @@ def test_topk_among_blocks(
             topk_among_blocks(scores, lengths, blocks, int_max, block_size)
         with pytest.raises(RuntimeError, match="too many candidate positions"):
             topk_among_blocks(scores[:1], lengths[:1], blocks[:1, :1], 1, int_max)
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@torch.inference_mode()
+def test_topk_among_blocks_graph(index_dtype: torch.dtype) -> None:
+    torch.manual_seed(42)
+    batch_size, block_count, block_size, topk = 32, 160, 8, 1024
+    width = block_count * block_size
+    scores = torch.randn(batch_size, width, device="xpu")
+    lengths = torch.full((batch_size,), width, dtype=index_dtype, device="xpu")
+    lengths[::4] = width // 2
+    blocks = torch.stack(
+        [torch.randperm(block_count) for _ in range(batch_size)]
+    ).to(device="xpu", dtype=index_dtype)
+    for _ in range(3):
+        topk_among_blocks(scores, lengths, blocks, topk, block_size)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        output = topk_among_blocks(scores, lengths, blocks, topk, block_size)
+    scores.neg_()
+    lengths[1::4] = width // 4
+    blocks[2::4, block_count // 2 :] = -1
+    graph.replay()
+    torch.xpu.synchronize()
+
+    expected = _topk_among_blocks_reference(scores, lengths, blocks, topk, block_size)
+    for row in range(batch_size):
+        assert (output[row] == -1).sum() == (expected[row] == -1).sum()
+        selected = output[row][output[row] != -1]
+        reference = expected[row][expected[row] != -1]
+        assert selected.unique().numel() == selected.numel()
+        torch.testing.assert_close(
+            torch.sort(scores[row, selected]).values,
+            torch.sort(scores[row, reference]).values,
+            rtol=0,
+            atol=0,
+        )
 
 
 # (bs, length) rows all satisfy length <= topk for every topk in {512, 1024, 2048},

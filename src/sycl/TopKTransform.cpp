@@ -653,11 +653,11 @@ struct TopKTransformPagedKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   }
 };
 
-template <typename score_t>
+template <typename score_t, typename length_t, typename block_t>
 struct TopKAmongBlocksKernel {
   const score_t* scores;
-  const int64_t* lengths;
-  const int64_t* blocks;
+  const length_t* lengths;
+  const block_t* blocks;
   int64_t* output;
   int64_t score_row_stride;
   int64_t score_col_stride;
@@ -667,10 +667,10 @@ struct TopKAmongBlocksKernel {
   int topk;
 
   bool candidate(int64_t row, int index, int64_t& position, uint32_t& key) const {
-    const int64_t block = blocks[row * block_count + index / block_size];
+    const int64_t block = static_cast<int64_t>(blocks[row * block_count + index / block_size]);
     if (block < 0 || block > (width - 1) / block_size) return false;
     position = block * block_size + index % block_size;
-    if (position >= width || position >= lengths[row]) return false;
+    if (position >= width || position >= static_cast<int64_t>(lengths[row])) return false;
     const float score = static_cast<float>(scores[row * score_row_stride + position * score_col_stride]);
     if (score == -std::numeric_limits<float>::infinity()) return false;
     key = sycl::isnan(score) ? 0xffffffffu : convert_to_uint32(score);
@@ -1010,8 +1010,9 @@ SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
   CHECK_INPUT(blocks);
   CHECK_DIM(2, blocks);
   TORCH_CHECK(blocks.size(0) == scores.size(0), "blocks.size(0) must equal scores.size(0)");
-  const auto lengths_i64 = lengths.to(at::kLong);
-  const auto blocks_i64 = blocks.to(at::kLong);
+  const auto is_index_type = [](at::ScalarType t) { return t == at::kInt || t == at::kLong; };
+  TORCH_CHECK(is_index_type(lengths.scalar_type()), "lengths must be int32 or int64");
+  TORCH_CHECK(is_index_type(blocks.scalar_type()), "blocks must be int32 or int64");
   const int64_t max_loop_extent = std::numeric_limits<int>::max() - (kThreadsPerBlock - 1);
   TORCH_CHECK(topk >= 0 && topk <= max_loop_extent, "invalid topk");
   TORCH_CHECK(block_size > 0 && block_size <= std::numeric_limits<int>::max(), "invalid block_size");
@@ -1021,11 +1022,14 @@ SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
   if (scores.size(0) == 0 || topk == 0) return output;
   if (scores.size(1) == 0 || blocks.size(1) == 0) return output.fill_(-1);
   auto& queue = c10::xpu::getCurrentXPUStream().queue();
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, scores.scalar_type(), "topk_among_blocks", [&] {
-    TopKAmongBlocksKernel<scalar_t> kernel{
-        scores.data_ptr<scalar_t>(),
-        lengths_i64.data_ptr<int64_t>(),
-        blocks_i64.data_ptr<int64_t>(),
+  const auto launch = [&](auto score_tag, auto length_tag, auto block_tag) {
+    using score_t = decltype(score_tag);
+    using length_t = decltype(length_tag);
+    using block_t = decltype(block_tag);
+    TopKAmongBlocksKernel<score_t, length_t, block_t> kernel{
+        scores.data_ptr<score_t>(),
+        lengths.data_ptr<length_t>(),
+        blocks.data_ptr<block_t>(),
         output.data_ptr<int64_t>(),
         scores.stride(0),
         scores.stride(1),
@@ -1038,6 +1042,19 @@ SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
         sycl::range<1>(kThreadsPerBlock),
         queue,
         kernel);
+  };
+  const bool lengths_i32 = lengths.scalar_type() == at::kInt;
+  const bool blocks_i32 = blocks.scalar_type() == at::kInt;
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, scores.scalar_type(), "topk_among_blocks", [&] {
+    if (lengths_i32 && blocks_i32) {
+      launch(scalar_t{}, int32_t{}, int32_t{});
+    } else if (lengths_i32) {
+      launch(scalar_t{}, int32_t{}, int64_t{});
+    } else if (blocks_i32) {
+      launch(scalar_t{}, int64_t{}, int32_t{});
+    } else {
+      launch(scalar_t{}, int64_t{}, int64_t{});
+    }
   });
   return output;
 }

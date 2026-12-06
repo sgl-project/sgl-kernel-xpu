@@ -48,6 +48,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps) -> ()");
   m.impl("rmsnorm", torch::kXPU, &at::native::xpu::rmsnorm);
 
+  m.def(
+      "rmsnorm_indexed_scale_shift(Tensor x, Tensor weight, Tensor shift, Tensor scale, Tensor indices, float eps) -> "
+      "Tensor");
+  m.impl("rmsnorm_indexed_scale_shift", torch::kXPU, &at::native::xpu::rmsnorm_indexed_scale_shift);
+
   m.def("fused_add_rmsnorm(Tensor! input, Tensor! residual, Tensor weight, float eps) -> ()");
   m.impl("fused_add_rmsnorm", torch::kXPU, &at::native::xpu::fused_add_rmsnorm);
 
@@ -241,7 +246,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("swiglu_gpt_oss_sigmoid_alpha", torch::kXPU, &swiglu_gpt_oss_sigmoid_alpha);
 
   m.def(
-      "biased_topk(Tensor input, Tensor bias, Tensor! output, Tensor! indices, int topk, int scoring_func, int "
+      "biased_topk(Tensor input, Tensor? bias, Tensor! output, Tensor! indices, int topk, int scoring_func, int "
       "num_fused_shared_experts, bool renormalize, float routed_scaling_factor, bool "
       "apply_routed_scaling_factor_on_output) -> ()");
   m.impl("biased_topk", torch::kXPU, &at::native::xpu::biased_topk);
@@ -433,6 +438,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "factors) -> ()");
   m.impl("apply_shuffle_mul_sum", torch::kXPU, &apply_shuffle_mul_sum);
 #endif  // USE_MOE
+
+#if SYCL_INTEL_TARGET == 20
+  m.def("fp8_w8a16_mm_xe20(Tensor! output, Tensor input, Tensor weight, Tensor weight_scale, Tensor? bias) -> ()");
+  m.impl("fp8_w8a16_mm_xe20", torch::kXPU, &fp8_w8a16_mm_xe20);
+#endif  // SYCL_INTEL_TARGET == 20
 
   m.def("merge_state_v2(Tensor v_a, Tensor s_a, Tensor v_b, Tensor s_b, Tensor! v_merged, Tensor! s_merged) -> ()");
   m.impl("merge_state_v2", torch::kXPU, &merge_state_v2);
@@ -637,6 +647,14 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("index_k_norm_rope_pack_store", torch::kXPU, &index_k_norm_rope_pack_store);
 
   /*
+   * Indexed modulation (per-row gather of shift/scale/gate by index)
+   */
+  m.def("indexed_scale_shift_bf16_(Tensor! x, Tensor shift, Tensor scale, Tensor indices) -> ()");
+  m.impl("indexed_scale_shift_bf16_", torch::kXPU, &indexed_scale_shift_bf16_);
+  m.def("indexed_gate_bf16_(Tensor! x, Tensor gate, Tensor other, Tensor indices) -> ()");
+  m.impl("indexed_gate_bf16_", torch::kXPU, &indexed_gate_bf16_);
+
+  /*
    * From fused qk norm rope
    */
   m.def(
@@ -810,6 +828,51 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor? token_indx, Tensor? retrieve_parent_token) -> ()");
   m.impl("gated_delta_rule_verify", torch::kXPU, &gated_delta_rule_verify);
 #endif  // USE_GDN
+
+#if SYCL_INTEL_TARGET == 20 && defined(USE_MONO_DECODE)
+  /* Qwen3.5 / Qwen3.6 MoE decode (sgl_kernel.qwen35_decode, TP2) */
+  m.def("qwen35_supported(int device) -> bool");
+  m.impl("qwen35_supported", c10::DispatchKey::BackendSelect, &qwen35_supported);
+  m.def("qwen35_max_context() -> int");
+  m.impl("qwen35_max_context", c10::DispatchKey::BackendSelect, &qwen35_max_context);
+  m.def("qwen35_work_groups(int device) -> int");
+  m.impl("qwen35_work_groups", c10::DispatchKey::BackendSelect, &qwen35_work_groups);
+  m.def("qwen35_force_work_groups(int n) -> ()");
+  m.impl("qwen35_force_work_groups", c10::DispatchKey::BackendSelect, &qwen35_force_work_groups);
+  m.def("qwen35_sizes() -> int[]");
+  m.impl("qwen35_sizes", c10::DispatchKey::BackendSelect, &qwen35_sizes);
+  m.def("qwen35_mailbox_never() -> int");
+  m.impl("qwen35_mailbox_never", c10::DispatchKey::BackendSelect, &qwen35_mailbox_never);
+  m.def("qwen35_prepare_layer(bool attn, Tensor[] tensors) -> Tensor[]");
+  m.impl("qwen35_prepare_layer", torch::kXPU, &qwen35_prepare_layer);
+  m.def("qwen35_layer_desc(bool attn, Tensor[] tensors, Tensor mailbox, Tensor peer_mailbox) -> Tensor");
+  m.impl("qwen35_layer_desc", torch::kXPU, &qwen35_layer_desc);
+  m.def("qwen35_mtp_desc(Tensor[] tensors, Tensor mailbox, Tensor peer_mailbox, int rank) -> Tensor");
+  m.impl("qwen35_mtp_desc", torch::kXPU, &qwen35_mtp_desc);
+  m.def(
+      "qwen35_bind_gdn_caches(Tensor(a!) desc, Tensor conv, Tensor ssm, Tensor? inter_ssm, Tensor? inter_conv) -> ()");
+  m.impl("qwen35_bind_gdn_caches", torch::kXPU, &qwen35_bind_gdn_caches);
+  m.def("qwen35_bind_attn_caches(Tensor(a!) desc, Tensor k, Tensor v, int page_size) -> ()");
+  m.impl("qwen35_bind_attn_caches", torch::kXPU, &qwen35_bind_attn_caches);
+  m.def(
+      "qwen35_init_counters(Tensor(a!) counters, Tensor(b!) health, Tensor(c!) health_host, float deadline_s, "
+      "Tensor? peer_health=None) -> ()");
+  m.impl("qwen35_init_counters", torch::kXPU, &qwen35_init_counters);
+  m.def(
+      "qwen35_decode_step(int mode, int i0, int i1, Tensor(e!)? ar, Tensor layers, int l0, int l1, Tensor hidden, "
+      "Tensor residual, Tensor(a!) hid_out, "
+      "Tensor(b!) res_out, Tensor positions, Tensor(c!) workspace, Tensor(d!) counters, int tokens=1, "
+      "Tensor? state_idx=None, Tensor? page_table=None, Tensor? seq_lens=None, Tensor? out_loc=None) -> bool");
+  m.impl("qwen35_decode_step", torch::kXPU, &qwen35_decode_step);
+  m.def(
+      "qwen35_mtp_prologue(Tensor desc, Tensor embed, Tensor hidden, Tensor(a!) out, Tensor(b!) workspace, "
+      "Tensor(c!) counters) -> bool");
+  m.impl("qwen35_mtp_prologue", torch::kXPU, &qwen35_mtp_prologue);
+  m.def("qwen35_split_ar_slots(Tensor layers, int l0, int l1) -> int[]");
+  m.impl("qwen35_split_ar_slots", torch::kCPU, &qwen35_split_ar_slots);
+  m.def("qwen35_fault_inject(Tensor(a!) counters, int delta, bool arrivals=False) -> ()");
+  m.impl("qwen35_fault_inject", torch::kXPU, &qwen35_fault_inject);
+#endif  // Xe20 only Qwen3.5 decode (USE_MONO_DECODE)
 
   /*
    * Mamba causal conv1d (XPU)

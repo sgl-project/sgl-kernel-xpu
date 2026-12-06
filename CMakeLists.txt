@@ -122,14 +122,11 @@ elseif(DPCPP_SYCL_TARGET MATCHES "cri")
 endif()
 message(STATUS "Installing architecture binaries into: ${SGL_ARCH_PKG_DIR}")
 
-# cutlass — repo and commit depend on the target architecture
-if(DPCPP_SYCL_TARGET MATCHES "bmg")
-  set(CUTLASS_SYCL_REPO "https://github.com/intel/sycl-tla.git")
-  set(CUTLASS_SYCL_TAG  "7b56b936b87f799f80dde60c2fd8d11c1128cebb")
-elseif(DPCPP_SYCL_TARGET MATCHES "cri")
-  set(CUTLASS_SYCL_REPO "https://github.com/intel/sycl-tla.git")
-  set(CUTLASS_SYCL_TAG  "7b56b936b87f799f80dde60c2fd8d11c1128cebb")
-else()
+# cutlass — the pinned sycl-tla commit is no longer on any branch, so a git clone
+# cannot check it out; fetch its source archive by SHA instead.
+set(CUTLASS_SYCL_COMMIT "7b56b936b87f799f80dde60c2fd8d11c1128cebb")
+set(CUTLASS_SYCL_SHA256 "820b1953977156f12c48d5555a951f3dde2adaaf499612a1f9fe61b91e73fd22")
+if(NOT DPCPP_SYCL_TARGET MATCHES "bmg|cri")
   message(FATAL_ERROR
       "Unsupported DPCPP_SYCL_TARGET: ${DPCPP_SYCL_TARGET}. "
       "Must be one of: bmg, cri.")
@@ -137,9 +134,8 @@ endif()
 
 FetchContent_Declare(
     repo-cutlass-sycl
-    GIT_REPOSITORY ${CUTLASS_SYCL_REPO}
-    GIT_TAG        ${CUTLASS_SYCL_TAG}
-    GIT_SHALLOW    OFF
+    URL      "https://codeload.github.com/intel/sycl-tla/tar.gz/${CUTLASS_SYCL_COMMIT}"
+    URL_HASH SHA256=${CUTLASS_SYCL_SHA256}
 )
 FetchContent_MakeAvailable(repo-cutlass-sycl)
 
@@ -174,6 +170,10 @@ add_subdirectory(${SGL_OPS_XPU_ROOT}/src)
 
 # Install JIT kernel headers for sglang JIT compilation
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/sgl_kernel/jit_kernel
+        DESTINATION sgl_kernel/include/sgl_kernel
+        FILES_MATCHING PATTERN "*.hpp")
+# The decode stage library, for JIT kernels that fuse stages
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/sgl_kernel/stage
         DESTINATION sgl_kernel/include/sgl_kernel
         FILES_MATCHING PATTERN "*.hpp")
 

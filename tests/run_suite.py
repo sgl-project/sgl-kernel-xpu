@@ -38,6 +38,7 @@ suites = {
         TestFile("test_mrope.py"),
         TestFile("test_per_tensor_quant_fp8.py"),
         TestFile("test_per_token_quant_fp8.py"),
+        TestFile("test_fp8_linear.py"),
         TestFile("test_fused_qk_norm_rope.py"),
         TestFile("test_fused_qk_rope_with_cache.py"),
         TestFile("test_merge_state.py"),
@@ -69,6 +70,7 @@ suites = {
         TestFile("test_fused_norm_rope_v2.py"),
         TestFile("test_hc_post.py"),
         TestFile("test_diffusion_scale_residual_norm.py"),
+        TestFile("test_rmsnorm_indexed_scale_shift.py"),
         TestFile("test_jit_kernels.py"),
         TestFile("test_transfer_mamba.py"),
         TestFile("test_embedding_lora_a_fwd.py"),
@@ -84,6 +86,7 @@ suites = {
         TestFile("test_sconv_update_sconv_cache.py"),
         TestFile("test_topk_transform.py"),
         TestFile("test_inkling_attn_prologue.py"),
+        TestFile("test_indexed_modulation.py"),
         TestFile("test_hisparse.py"),
         TestFile("test_kvcacheio.py"),
         TestFile("speculative/test_build_eagle_tree.py"),
@@ -102,6 +105,10 @@ suites = {
         TestFile("test_qwen4_hyperconnection.py"),
         TestFile("test_sigmoid_mul.py"),
         TestFile("test_convrot_int8.py"),
+        # mono decode (Xe2 with at least 20 Xe cores; the TP2 file needs two such cards)
+        TestFile("test_mono_decode.py", 240),
+        TestFile("test_mono_decode_tp2.py", 240),
+        TestFile("test_monokernel_frontend.py", 10),
     ],
     # Nightly suite: exercises the wheel installed in the intel/sgl-kernel-xpu-dev
     # nightly image. Populate with longer-running or full-shape tests that are

@@ -228,6 +228,8 @@ from sgl_kernel.moe import (
     moe_sum,
     moe_sum_reduce,
     mxfp4_blockwise_scaled_grouped_mm,
+    paged_experts_decide,
+    paged_experts_gather,
     prepare_moe_input,
     scatter_tokens_to_experts,
     swiglu_gpt_oss_sigmoid_alpha,

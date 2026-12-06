@@ -762,6 +762,28 @@ void moe_sum(torch::Tensor& input, torch::Tensor& output);
 
 void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling_factor);
 
+void paged_experts_decide(
+    const at::Tensor& topk,
+    const at::Tensor& weights,
+    at::Tensor& step,
+    at::Tensor& slot_expert,
+    at::Tensor& expert_slot,
+    at::Tensor& slot_lastuse,
+    at::Tensor& src,
+    at::Tensor& dst,
+    at::Tensor& count,
+    at::Tensor& run_ids,
+    at::Tensor& run_w);
+
+void paged_experts_gather(
+    const at::Tensor& hosts,
+    at::Tensor& gpus,
+    const at::Tensor& row_bytes,
+    const at::Tensor& src,
+    const at::Tensor& dst,
+    const at::Tensor& count,
+    int64_t blocks);
+
 void topk_softmax(
     torch::Tensor& topk_weights,
     torch::Tensor& topk_indices,

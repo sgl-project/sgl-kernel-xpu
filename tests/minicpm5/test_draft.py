@@ -34,6 +34,34 @@ def draft_device():
 
 
 @pytest.mark.parametrize(
+    "projection,encoding", [(0, 0x7F), (1, 0xFF), (2, 0x7F), (3, 0xFF)]
+)
+def test_draft_layer_desc_rejects_nonfinite_fp8(draft_device, projection, encoding):
+    device, tp, _ = draft_device
+    hidden_size, head = 2048, 128
+    q_size, kv_size = (32 // tp) * head, (2 // tp) * head
+    intermediate = 8192 // tp
+    weights = [
+        torch.ones(size, device=device, dtype=torch.bfloat16)
+        for size in (hidden_size, hidden_size, head, head)
+    ]
+    shapes = [
+        (q_size + 2 * kv_size, hidden_size),
+        (hidden_size, q_size),
+        (2 * intermediate, hidden_size),
+        (hidden_size, intermediate),
+    ]
+    scale = torch.ones(1, device=device, dtype=torch.float32)
+    for index, shape in enumerate(shapes):
+        codes = torch.zeros(shape, device=device, dtype=torch.uint8)
+        if index == projection:
+            codes.view(-1)[-65] = encoding
+        weights.extend((codes.view(torch.float8_e4m3fn).t(), scale))
+    with pytest.raises(RuntimeError, match="cannot bind non-finite E4M3 weights"):
+        mono.LayerTable([weights], [True], tp, draft=True)
+
+
+@pytest.mark.parametrize(
     "prefix,page,scale_layout",
     [
         (62, 64, None),

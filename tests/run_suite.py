@@ -72,6 +72,7 @@ suites = {
         TestFile("test_mxfp4_w4a4_bias.py"),
         TestFile("test_mxfp8_act_quant.py"),
         TestFile("test_silu_and_mul_clamp.py"),
+        TestFile("test_situ_and_mul.py"),
         TestFile("test_hadamard.py"),
         TestFile("test_fp4_paged_mqa_logits.py"),
         TestFile("test_fp8_paged_mqa_logits.py"),

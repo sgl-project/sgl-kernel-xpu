@@ -7,6 +7,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -124,10 +125,10 @@ struct Fp8Span {
 
 class CheckFiniteFp8;
 
-void check_finite_fp8(const std::vector<Tensor>& t, int device, bool dense) {
-  const std::array<int, 5> indices = {4, 8, 10, 12, 14};
-  std::array<Fp8Span, 5> spans{};
-  const size_t span_count = dense ? 1 : spans.size();
+void check_finite_fp8(const std::vector<Tensor>& t, int device, std::span<const int> indices) {
+  std::array<Fp8Span, 6> spans{};
+  const size_t span_count = indices.size();
+  TORCH_INTERNAL_ASSERT(span_count <= spans.size());
   for (size_t index = 0; index < span_count; ++index) {
     const auto& weight = t[indices[index]];
     // Binding has already checked the exact shape and contiguous storage,
@@ -184,6 +185,8 @@ Tensor layer_desc(const std::vector<Tensor>& t, int64_t tp, bool dense) {
     w.dense13_scale = projection_scale(t[7], 2 * inter, device);
     w.w2 = nk(t[8], H, inter, device);
     w.dense2_scale = projection_scale(t[9], H, device);
+    constexpr std::array fp8_indices{2, 4, 6, 8};
+    check_finite_fp8(t, device, fp8_indices);
   } else {
     const int inter = Shape::expert_intermediate / tp;
     check(t[6], device, dtype, {E, H}, "router");
@@ -204,8 +207,9 @@ Tensor layer_desc(const std::vector<Tensor>& t, int64_t tp, bool dense) {
     w.shared13_scale = projection_scale(t[13], 2 * inter, device);
     w.shared2 = nk(t[14], H, inter, device);
     w.shared2_scale = projection_scale(t[15], H, device);
+    constexpr std::array fp8_indices{2, 4, 8, 10, 12, 14};
+    check_finite_fp8(t, device, fp8_indices);
   }
-  check_finite_fp8(t, device, dense);
   return serialize_layer({w, device, int(tp), dense});
 }
 
@@ -235,20 +239,25 @@ Tensor draft_layer_desc(const std::vector<Tensor>& tensors, int64_t tp) {
     TORCH_CHECK(reinterpret_cast<uintptr_t>(data) % 64 == 0, "Draft BF16 projections must be aligned");
     return {data, {}};
   };
-  return serialize_layer(
-      {{},
-       device,
-       int(tp),
-       true,
-       true,
-       {ptr(tensors[0]),
-        ptr(tensors[1]),
-        ptr(tensors[2]),
-        ptr(tensors[3]),
-        projection(0, qkv, H, "draft QKV projection"),
-        projection(1, H, qdim, "draft output projection"),
-        projection(2, 2 * intermediate, H, "draft gate-up projection"),
-        projection(3, H, intermediate, "draft down projection")}});
+  const Layer layer{
+      {},
+      device,
+      int(tp),
+      true,
+      true,
+      {ptr(tensors[0]),
+       ptr(tensors[1]),
+       ptr(tensors[2]),
+       ptr(tensors[3]),
+       projection(0, qkv, H, "draft QKV projection"),
+       projection(1, H, qdim, "draft output projection"),
+       projection(2, 2 * intermediate, H, "draft gate-up projection"),
+       projection(3, H, intermediate, "draft down projection")}};
+  if (fp8) {
+    constexpr std::array fp8_indices{4, 6, 8, 10};
+    check_finite_fp8(tensors, device, fp8_indices);
+  }
+  return serialize_layer(layer);
 }
 
 Workspace workspace_of(const std::vector<Tensor>& w, int device, at::ScalarType dtype, int tp) {

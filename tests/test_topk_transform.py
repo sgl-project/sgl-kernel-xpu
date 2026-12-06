@@ -962,6 +962,7 @@ def _topk_among_blocks_reference(
         (8, 64, 512, 132),
         (8, 128, 512, 132),
         (8, 128, 1024, 132),
+        (8, 160, 1024, 132),
     ],
 )
 @torch.inference_mode()

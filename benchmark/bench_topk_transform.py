@@ -34,6 +34,8 @@ among_block_count_range = [64, 128]
 among_block_size_range = [8]
 among_topk_range = [128, 512]
 among_dtype_range = ["float32"]
+AMONG_INDEX_DTYPES = {"int32": torch.int32, "int64": torch.int64}
+among_index_dtype_range = ["int32", "int64"]
 
 
 def _torch_topk_among_blocks(
@@ -65,6 +67,7 @@ def build_configs(
     among_block_size_range=among_block_size_range,
     among_topk_range=among_topk_range,
     among_dtype_range=among_dtype_range,
+    among_index_dtype_range=among_index_dtype_range,
 ):
     topk_configs = [
         (bs, topk, seq_len, has_row_starts)
@@ -106,14 +109,15 @@ def build_configs(
         )
     ]
     topk_among_blocks_configs = [
-        (bs, width, block_count, block_size, topk, dtype)
-        for bs, width, block_count, block_size, topk, dtype in product(
+        (bs, width, block_count, block_size, topk, dtype, index_dtype)
+        for bs, width, block_count, block_size, topk, dtype, index_dtype in product(
             among_batch_size_range,
             among_width_range,
             among_block_count_range,
             among_block_size_range,
             among_topk_range,
             among_dtype_range,
+            among_index_dtype_range,
         )
         if width % block_size == 0
         and block_count <= width // block_size
@@ -144,7 +148,15 @@ all_results = []
 
 @triton.testing.perf_report(
     triton.testing.Benchmark(
-        x_names=["bs", "width", "block_count", "block_size", "topk", "dtype"],
+        x_names=[
+            "bs",
+            "width",
+            "block_count",
+            "block_size",
+            "topk",
+            "dtype",
+            "index_dtype",
+        ],
         x_vals=topk_among_blocks_configs,
         line_arg="provider",
         line_vals=["sgl_kernel", "torch"],
@@ -156,16 +168,17 @@ all_results = []
     )
 )
 def benchmark_topk_among_blocks(
-    bs, width, block_count, block_size, topk, dtype, provider
+    bs, width, block_count, block_size, topk, dtype, index_dtype, provider
 ):
     torch.manual_seed(42)
     torch.xpu.manual_seed_all(42)
     total_blocks = width // block_size
+    meta_dtype = AMONG_INDEX_DTYPES[index_dtype]
     scores = torch.randn(bs, width, dtype=AMONG_BLOCK_DTYPES[dtype], device="xpu")
     blocks = torch.stack(
         [torch.randperm(total_blocks)[:block_count] for _ in range(bs)]
-    ).to(device="xpu", dtype=torch.int64)
-    lengths = torch.full((bs,), width, dtype=torch.int64, device="xpu")
+    ).to(device="xpu", dtype=meta_dtype)
+    lengths = torch.full((bs,), width, dtype=meta_dtype, device="xpu")
 
     if provider == "sgl_kernel":
         fn = lambda: topk_among_blocks(scores, lengths, blocks, topk, block_size)
@@ -210,6 +223,7 @@ def benchmark_topk_among_blocks(
             "block_size": block_size,
             "topk": topk,
             "dtype": dtype,
+            "index_dtype": index_dtype,
             "provider": provider,
             "ms": ms,
         }
@@ -685,6 +699,13 @@ if __name__ == "__main__":
         choices=AMONG_BLOCK_DTYPES,
         default=among_dtype_range,
     )
+    parser.add_argument(
+        "--among-index-dtypes",
+        nargs="+",
+        choices=AMONG_INDEX_DTYPES,
+        default=among_index_dtype_range,
+        help="dtype of lengths/blocks for topk_among_blocks",
+    )
     args = parser.parse_args()
     (
         cfgs,
@@ -708,6 +729,7 @@ if __name__ == "__main__":
         args.among_block_sizes,
         args.among_topks,
         args.among_dtypes,
+        args.among_index_dtypes,
     )
     benchmark_fast_topk_v2.benchmarks.x_vals = cfgs
     benchmark_fast_topk_transform_fused.benchmarks.x_vals = fused_cfgs
@@ -728,8 +750,17 @@ if __name__ == "__main__":
     benchmark_topk_among_blocks.run(print_data=False)
     print("Benchmark finished!")
 
+    print(f"Device: {torch.xpu.get_device_name()}")
     df = pd.DataFrame(all_results)
     for op, sub in df.groupby("op", sort=False):
         sub = sub.dropna(axis=1, how="all").reset_index(drop=True)
         print(f"\n### {op}\n")
+        if op == "topk_among_blocks":
+            keys = [c for c in sub.columns if c not in ("op", "provider", "ms")]
+            sub = sub.pivot_table(
+                index=keys, columns="provider", values="ms"
+            ).reset_index()
+            sub.columns.name = None
+            sub = sub.rename(columns={"torch": "torch_ms", "sgl_kernel": "sycl_ms"})
+            sub["speedup"] = sub["torch_ms"] / sub["sycl_ms"]
         print(sub.to_markdown(index=False))

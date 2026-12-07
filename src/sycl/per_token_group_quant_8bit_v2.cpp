@@ -54,6 +54,11 @@
 #include <cute/tensor.hpp>
 #include <cute/arch/quantize_xe.hpp>
 // clang-format on
+// In DPC++ 2026.2 and later; with older ones the op keeps the general kernel.
+#if __has_include(<sycl/ext/oneapi/experimental/float_8bit/types.hpp>)
+#include <sycl/ext/oneapi/experimental/float_8bit/types.hpp>
+#define SGL_V2_GROUP_PER_ITEM 1
+#endif
 #endif
 
 namespace at::native::xpu {
@@ -624,6 +629,126 @@ struct MaskedKernel : MainKernel<
   const int32_t* masked_m;
 };
 
+#if defined(SGL_V2_GROUP_PER_ITEM)
+// Xe35 plain row-major UE8M0 path for bf16 -> fp8 e4m3 (group_size 32).
+// One work-item owns one quant group: the group is loaded with 16-byte
+// accesses and reduced in registers (no cross-lane shuffle), then written as
+// one UE8M0 byte and GROUP_SIZE fp8 bytes. The scale math matches MainKernel
+// (correctly rounded divide, ceil(log2)); the inverse scale 2^-e is built
+// from its exponent bits. FP8 conversion uses the native FP16 -> E4M3
+// clamp-convert: q = bf16 * 2^-e is exact in fp16 wherever E4M3 does not
+// round it to zero, so the result is bit-identical to the scalar path.
+// input and output_q must be 16-byte aligned: the dispatch checks this and
+// uses MainKernel otherwise.
+// Packs the E4M3 bytes of (a, b) as a | b << 8, each rounded to fp16 first and
+// then clamp-converted. This is the only place that touches the SYCL-internal
+// sycl::detail::{float16_vec2,uint8_vec2} types and the raw
+// __builtin_spirv_ClampConvertFP16ToE4M3INTEL builtin (checked with oneAPI
+// DPC++ 2026.4.0; these are not public API). cute::Xe_Quantize_Optimized is not
+// used here because it fuses the scale multiply and works on 4 lanes at a time.
+inline uint32_t clamp_convert_fp16x2_to_e4m3(float a, float b) {
+#ifdef __SYCL_DEVICE_ONLY__
+  sycl::detail::float16_vec2 h = {static_cast<_Float16>(a), static_cast<_Float16>(b)};
+  sycl::detail::uint8_vec2 r = __builtin_spirv_ClampConvertFP16ToE4M3INTEL(h);
+  return static_cast<uint32_t>(r[0]) | (static_cast<uint32_t>(r[1]) << 8);
+#else
+  // Host-compilation placeholder only: never executed (the kernel runs on the
+  // device), so it does not reproduce the fp16 rounding of the device path.
+  return sycl::bit_cast<uint8_t>(c10::Float8_e4m3fn(a)) |
+         (static_cast<uint32_t>(sycl::bit_cast<uint8_t>(c10::Float8_e4m3fn(b))) << 8);
+#endif
+}
+
+template <int GROUP_SIZE, int SUB_GROUP_SIZE, typename T>
+struct GroupPerItemKernel {
+  static_assert(std::is_same_v<T, sycl::ext::oneapi::bfloat16>, "bf16 input only");
+  using int4 = sycl::vec<int, 4>;
+  static_assert(GROUP_SIZE % 16 == 0, "GROUP_SIZE must be a multiple of 16");
+
+  GroupPerItemKernel(
+      const T* input, uint8_t* output_q, uint8_t* output_s, int64_t num_groups, float min_8bit, float max_8bit)
+      : input(input),
+        output_q(output_q),
+        output_s(output_s),
+        num_groups(num_groups),
+        min_8bit(min_8bit),
+        max_8bit(max_8bit) {}
+
+  [[sycl::reqd_sub_group_size(SUB_GROUP_SIZE)]] void operator()(sycl::nd_item<1> item) const {
+    const int64_t g = item.get_global_linear_id();
+    if (g >= num_groups) return;
+
+    constexpr int NUM_INT4 = GROUP_SIZE * sizeof(T) / sizeof(int4);
+    int4 buf[NUM_INT4];
+    const int4* src = reinterpret_cast<const int4*>(input + g * GROUP_SIZE);
+#pragma unroll
+    for (int j = 0; j < NUM_INT4; ++j) {
+      buf[j] = src[j];
+    }
+    const T* v = reinterpret_cast<const T*>(buf);
+
+    float absmax = LOCAL_ABSMAX_ABS;
+#pragma unroll
+    for (int j = 0; j < GROUP_SIZE; ++j) {
+      absmax = sycl::fmax(absmax, sycl::fabs(static_cast<float>(v[j])));
+    }
+
+    const float y_s = absmax / max_8bit;
+    const float exp_s = sycl::ceil(sycl::log2(sycl::fmax(y_s, 1e-10f)));
+    const int e = static_cast<int>(exp_s);
+    output_s[g] = static_cast<uint8_t>(e + 127);
+    // 1 / 2^e, exact (e in [-33, 120] for finite bf16 input).
+    const float inv_y_s = sycl::bit_cast<float>(static_cast<uint32_t>(127 - e) << 23);
+
+    uint32_t packed[GROUP_SIZE / 4];
+#pragma unroll
+    for (int j = 0; j < GROUP_SIZE; j += 2) {
+      const float a = sycl::fmin(sycl::fmax(static_cast<float>(v[j]) * inv_y_s, min_8bit), max_8bit);
+      const float b = sycl::fmin(sycl::fmax(static_cast<float>(v[j + 1]) * inv_y_s, min_8bit), max_8bit);
+      const uint32_t pair = clamp_convert_fp16x2_to_e4m3(a, b);
+      if ((j & 2) == 0) {
+        packed[j / 4] = pair;
+      } else {
+        packed[j / 4] |= pair << 16;
+      }
+    }
+    int4* dst = reinterpret_cast<int4*>(output_q + g * GROUP_SIZE);
+#pragma unroll
+    for (int j = 0; j < GROUP_SIZE / 16; ++j) {
+      dst[j] = int4(packed[4 * j], packed[4 * j + 1], packed[4 * j + 2], packed[4 * j + 3]);
+    }
+  }
+
+  const T* input;
+  uint8_t* output_q;
+  uint8_t* output_s;
+  int64_t num_groups;
+  float min_8bit;
+  float max_8bit;
+};
+#endif
+
+// Launches GroupPerItemKernel. ENABLED is V2_USE_XE35_GROUP_PER_ITEM for the
+// dispatched types; the kernel is only instantiated where it holds.
+template <bool ENABLED, int GROUP_SIZE, typename T>
+void per_token_group_quant_8bit_group_per_item_impl(
+    const T* input, uint8_t* output_q, uint8_t* output_s, int64_t num_groups, float min_8bit, float max_8bit) {
+#if defined(SGL_V2_GROUP_PER_ITEM)
+  if constexpr (ENABLED) {
+    constexpr int SUB_GROUP_SIZE = 32;
+    constexpr int64_t WORK_GROUP_SIZE = 256;
+    using Kernel = GroupPerItemKernel<GROUP_SIZE, SUB_GROUP_SIZE, T>;
+
+    auto queue = at::xpu::getCurrentXPUStream().queue();
+    const int64_t num_work_groups = (num_groups + WORK_GROUP_SIZE - 1) / WORK_GROUP_SIZE;
+    Kernel task(input, output_q, output_s, num_groups, min_8bit, max_8bit);
+    sycl_kernel_submit(num_work_groups * WORK_GROUP_SIZE, WORK_GROUP_SIZE, queue, task);
+    return;
+  }
+#endif
+  TORCH_CHECK(false, "per_token_group_quant_8bit_v2: group-per-item path is not available for this configuration");
+}
+
 struct NaiveScheduler {
   static void compute_exec_config(
       int threads_per_subwarp,
@@ -859,6 +984,16 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit_v2(
 #define V2_USE_XE35_FP8(GROUP_SIZE, T, DST_DTYPE) false
 #endif
 
+// Xe35 one-group-per-work-item path for plain row-major UE8M0 bf16 -> fp8 e4m3
+// with group_size 32 (see GroupPerItemKernel).
+#if defined(SGL_V2_GROUP_PER_ITEM)
+#define V2_USE_XE35_GROUP_PER_ITEM(GROUP_SIZE, T, DST_DTYPE)                                          \
+  (std::is_same_v<T, sycl::ext::oneapi::bfloat16> && std::is_same_v<DST_DTYPE, c10::Float8_e4m3fn> && \
+   (GROUP_SIZE) == 32)
+#else
+#define V2_USE_XE35_GROUP_PER_ITEM(GROUP_SIZE, T, DST_DTYPE) false
+#endif
+
 #define LAUNCH_KERNEL(GROUP_SIZE, T, DST_DTYPE)                                                            \
   do {                                                                                                     \
     /* Default SIMD-32 layout. Each subgroup carries 32/THREADS_PER_SUBWARP quant groups. */               \
@@ -874,6 +1009,7 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit_v2(
     constexpr int THREADS_PER_SUBWARP = use_fast ? THREADS_PER_SUBWARP_FAST : THREADS_PER_SUBWARP_DEFAULT; \
     constexpr int SUB_GROUP_SIZE_SEL = use_fast ? SUB_GROUP_SIZE_FAST : SUB_GROUP_SIZE_DEFAULT;            \
     constexpr uint32_t VEC_NUM_BYTES_SEL = use_fast ? VEC_NUM_BYTES_FAST : VEC_NUM_BYTES_DEFAULT;          \
+    constexpr bool use_group_per_item = V2_USE_XE35_GROUP_PER_ITEM(GROUP_SIZE, T, DST_DTYPE);              \
     TORCH_CHECK(THREADS_PER_SUBWARP* VEC_NUM_BYTES_SEL == group_size * sizeof(T));                         \
                                                                                                            \
     CHECK_EQ(static_cast<float>(std::numeric_limits<DST_DTYPE>::lowest()), min_8bit);                      \
@@ -931,19 +1067,34 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit_v2(
     } else if (scale_ue8m0) {                                                                              \
       /* Plain row-major UE8M0: output_s is uint8 [tokens, K/group]; override */                           \
       /* scale_packed_t=uint8_t so storage type matches the tensor. */                                     \
-      LAUNCH_KERNEL_INNER(                                                                                 \
-          NaiveScheduler,                                                                                  \
-          GROUP_SIZE,                                                                                      \
-          THREADS_PER_SUBWARP,                                                                             \
-          T,                                                                                               \
-          DST_DTYPE,                                                                                       \
-          uint8_t,                                                                                         \
-          false,                                                                                           \
-          true,                                                                                            \
-          false,                                                                                           \
-          uint8_t,                                                                                         \
-          SUB_GROUP_SIZE_SEL,                                                                              \
-          VEC_NUM_BYTES_SEL);                                                                              \
+      /* The group-per-item kernel loads input and stores output_q 16 bytes at a */                        \
+      /* time: use it only when both start 16-byte aligned (a contiguous view   */                         \
+      /* with a storage offset need not be), else the general kernel below.     */                         \
+      const bool group_per_item_aligned = reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&       \
+                                          reinterpret_cast<uintptr_t>(output_q.data_ptr()) % 16 == 0;      \
+      if (use_group_per_item && !fuse_silu_and_mul && !masked_layout && group_per_item_aligned) {          \
+        per_token_group_quant_8bit_group_per_item_impl<use_group_per_item, GROUP_SIZE, T>(                 \
+            static_cast<T*>(input.data_ptr()),                                                             \
+            static_cast<uint8_t*>(output_q.data_ptr()),                                                    \
+            static_cast<uint8_t*>(output_s.data_ptr()),                                                    \
+            input.numel() / (GROUP_SIZE),                                                                  \
+            static_cast<float>(min_8bit),                                                                  \
+            static_cast<float>(max_8bit));                                                                 \
+      } else {                                                                                             \
+        LAUNCH_KERNEL_INNER(                                                                               \
+            NaiveScheduler,                                                                                \
+            GROUP_SIZE,                                                                                    \
+            THREADS_PER_SUBWARP,                                                                           \
+            T,                                                                                             \
+            DST_DTYPE,                                                                                     \
+            uint8_t,                                                                                       \
+            false,                                                                                         \
+            true,                                                                                          \
+            false,                                                                                         \
+            uint8_t,                                                                                       \
+            SUB_GROUP_SIZE_SEL,                                                                            \
+            VEC_NUM_BYTES_SEL);                                                                            \
+      }                                                                                                    \
     } else {                                                                                               \
       LAUNCH_KERNEL_INNER(                                                                                 \
           NaiveScheduler,                                                                                  \

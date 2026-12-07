@@ -878,6 +878,10 @@ def test_per_token_group_quant_with_column_major(
         (32, 512, 64),
         (5, 2048, 128),
         (256, 2048, 128),
+        (128, 1024, 32),
+        (5, 2048, 32),
+        (3, 160, 32),
+        (256, 5120, 32),
     ],
 )
 def test_plain_row_major_ue8m0_v2(num_tokens, hidden_dim, group_size):
@@ -931,6 +935,153 @@ def test_plain_row_major_ue8m0_v2(num_tokens, hidden_dim, group_size):
     ).view(num_tokens, hidden_dim)
     cos = F.cosine_similarity(x_dq.flatten(), x.cpu().float().flatten(), dim=0).item()
     assert cos >= 0.99, f"dequant cosine too low: {cos}"
+
+    # Exact FP8 bytes: q = x * 2^-exp (exact for a power of two), clamped, rounded to e4m3.
+    q_ref = (xv * torch.pow(2.0, -exp_s).unsqueeze(2)).clamp(-fp8_max_, fp8_max_)
+    q_ref = q_ref.to(fp8_dtype).view(num_tokens, hidden_dim)
+    torch.testing.assert_close(
+        x_q.cpu().view(torch.uint8), q_ref.view(torch.uint8), rtol=0, atol=0
+    )
+
+
+def _quant_plain_ue8m0(x, x_q, group_size):
+    fp8_max_ = torch.finfo(fp8_dtype).max
+    x_s = torch.empty(
+        (x.shape[0], x.shape[1] // group_size), device=x.device, dtype=torch.uint8
+    )
+    torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+        x, x_q, x_s, group_size, 1e-10, -fp8_max_, fp8_max_, True, False, None
+    )
+    return x_s
+
+
+@pytest.mark.parametrize(
+    "num_tokens, hidden_dim, group_size",
+    [(3, 160, 32), (64, 7168, 32), (16, 1024, 128)],
+)
+# in_off 4 (8 bytes) keeps the input off the 16-byte grid; smaller input offsets are left out: the
+# general kernel itself (before this change too) needs the input at least 8-byte aligned.
+@pytest.mark.parametrize(
+    "in_off, out_off", [(0, 1), (0, 2), (0, 4), (0, 15), (4, 0), (4, 7)]
+)
+def test_plain_row_major_ue8m0_v2_unaligned(
+    num_tokens, hidden_dim, group_size, in_off, out_off
+):
+    """Contiguous input / output_q views with a storage offset (not 16-byte aligned) pass the
+    input checks: the result must be byte-identical to the aligned call. in_off counts bf16
+    elements (2 bytes), out_off fp8 bytes."""
+    device = torch.device("xpu")
+    torch.manual_seed(0)
+    n = num_tokens * hidden_dim
+    x = torch.randn(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+    x_q = torch.empty((num_tokens, hidden_dim), device=device, dtype=fp8_dtype)
+    x_s = _quant_plain_ue8m0(x, x_q, group_size)
+
+    x_buf = torch.empty(n + 16, device=device, dtype=torch.bfloat16)
+    x_u = x_buf[in_off : in_off + n].view(num_tokens, hidden_dim)
+    x_u.copy_(x)
+    q_buf = torch.zeros(n + 64, device=device, dtype=torch.uint8)
+    q_u = q_buf[out_off : out_off + n].view(fp8_dtype).view(num_tokens, hidden_dim)
+    assert x_u.is_contiguous() and q_u.is_contiguous()
+    s_u = _quant_plain_ue8m0(x_u, q_u, group_size)
+
+    torch.testing.assert_close(s_u.cpu(), x_s.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        q_u.view(torch.uint8).cpu(), x_q.view(torch.uint8).cpu(), rtol=0, atol=0
+    )
+    # nothing written outside the view
+    assert (
+        int(q_buf[:out_off].count_nonzero()) == 0
+        and int(q_buf[out_off + n :].count_nonzero()) == 0
+    )
+
+
+def _ref_plain_ue8m0(x, group_size=32):
+    """FP32 reference: UE8M0 scale bytes [M, K/group] and FP8 bytes [M, K] for a bf16 [M, K] input."""
+    fp8_max_ = torch.finfo(fp8_dtype).max
+    xf = x.cpu().float().view(x.shape[0], -1, group_size)
+    exp_s = torch.ceil(
+        torch.log2(
+            (xf.abs().amax(dim=2, keepdim=True).clamp(min=1e-10) / fp8_max_).clamp(
+                min=1e-10
+            )
+        )
+    )
+    q = (
+        (xf * torch.pow(2.0, -exp_s))
+        .clamp(-fp8_max_, fp8_max_)
+        .to(fp8_dtype)
+        .view(x.shape)
+    )
+    return (exp_s.squeeze(2).to(torch.int32) + 127).to(torch.uint8), q.view(torch.uint8)
+
+
+def test_plain_row_major_ue8m0_v2_boundaries():
+    """Deterministic group-32 rows: zero / tiny / max-bf16 groups, scale at and next to a power of two,
+    E4M3 rounding ties and underflow. Scales and FP8 bytes must equal the FP32 reference exactly.
+    """
+    t = [
+        448.0,
+        1.0625,
+        1.1875,
+        -1.0625,
+        2**-9,
+        2**-10,
+        3 * 2**-10,
+        2**-11,
+        432.0,
+        -432.0,
+    ]
+    rows = [
+        [0.0],
+        [9.2e-41, -1e-38],
+        [3.3895e38, -3.3895e38, 1.0],
+        t,
+        [v * 2**-20 for v in t],
+        [450.0, 1.0625],
+    ]
+    x = torch.zeros(len(rows), 32)
+    for i, r in enumerate(rows):
+        x[i, : len(r)] = torch.tensor(r)
+    x = x.to(torch.bfloat16).to("xpu")
+    x_q = torch.empty(x.shape, device="xpu", dtype=fp8_dtype)
+    x_s = _quant_plain_ue8m0(x, x_q, 32)
+    s_ref, q_ref = _ref_plain_ue8m0(x)
+    torch.testing.assert_close(x_s.cpu(), s_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x_q.cpu().view(torch.uint8), q_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "out_off", [0, 1]
+)  # 0: group-per-item path, 1: unaligned output -> general kernel
+def test_plain_row_major_ue8m0_v2_graph(out_off):
+    """XPU graph capture/replay, new input values on every replay; bytes checked against the FP32 reference."""
+    m, k = 64, 7168
+    fp8_max_ = torch.finfo(fp8_dtype).max
+    x = torch.randn(m, k, device="xpu", dtype=torch.bfloat16)
+    q_buf = torch.zeros(m * k + 64, device="xpu", dtype=torch.uint8)
+    x_q = q_buf[out_off : out_off + m * k].view(fp8_dtype).view(m, k)
+    x_s = torch.empty((m, k // 32), device="xpu", dtype=torch.uint8)
+    op = torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default
+
+    def run():
+        op(x, x_q, x_s, 32, 1e-10, -fp8_max_, fp8_max_, True, False, None)
+
+    run()
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        run()
+    for seed in (1, 2):
+        torch.manual_seed(seed)
+        x.copy_(torch.randn(m, k, device="xpu", dtype=torch.bfloat16) * 10.0**seed)
+        q_buf.zero_()
+        x_s.zero_()
+        graph.replay()
+        torch.xpu.synchronize()
+        s_ref, q_ref = _ref_plain_ue8m0(x)
+        torch.testing.assert_close(x_s.cpu(), s_ref, rtol=0, atol=0)
+        torch.testing.assert_close(x_q.cpu().view(torch.uint8), q_ref, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

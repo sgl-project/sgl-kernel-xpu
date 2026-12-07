@@ -318,6 +318,7 @@ def flash_attn_with_kvcache(
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k_new=cu_seqlens_k_new,
             max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
@@ -426,6 +427,7 @@ def _flash_attn_with_kvcache_page_size_1(
     cu_seqlens_q,
     cu_seqlens_k_new,
     max_seqlen_q,
+    max_seqlen_k,
     q_descale,
     k_descale,
     v_descale,
@@ -465,6 +467,11 @@ def _flash_attn_with_kvcache_page_size_1(
         page_table = page_table.index_select(0, cache_batch_idx.long())
 
     num_blocks, _, nheads_k, head_dim = k_cache.shape
+    assert num_blocks > 0, "k_cache must contain at least one block"
+    assert page_table.shape[0] == cache_seqlens.numel(), (
+        "page_table must have one row per request in cache_seqlens "
+        f"(got {page_table.shape[0]} rows for {cache_seqlens.numel()} requests)"
+    )
     head_dim_v = v_cache.shape[-1]
     k_flat = k_cache.reshape(num_blocks, nheads_k, head_dim)
     v_flat = v_cache.reshape(num_blocks, nheads_k, head_dim_v)
@@ -478,6 +485,17 @@ def _flash_attn_with_kvcache_page_size_1(
 
     num_slots = page_table.shape[1]
     if page_table.shape[0] == 1:
+        # The single-request branch indexes cache_seqlens and cu_seqlens_q
+        # as scalars; reject anything else here instead of reading the
+        # page table out of bounds in the kernel.
+        assert cache_seqlens.numel() == 1, (
+            "single-row page_table requires exactly one cache_seqlen "
+            f"(got {cache_seqlens.numel()})"
+        )
+        assert cu_seqlens_q.numel() == 2, (
+            "single-request page_size=1 path requires cu_seqlens_q with "
+            f"2 entries (got {cu_seqlens_q.numel()})"
+        )
         # One request: the row is a valid prefix plus -1 padding. Gathering a
         # fixed-width row keeps the index count static, so an XPU graph can
         # capture it. Boolean masking cannot (Level Zero error 44).
@@ -488,15 +506,29 @@ def _flash_attn_with_kvcache_page_size_1(
         # land in the tail past cache_seqlens, which the kernel never
         # attends to, so the result is unchanged.
         #
-        # Outside graph capture the row is sliced to the live length first,
-        # so the gather costs the real sequence length instead of the full
-        # table width. During capture the width stays at num_slots, the
-        # static shape the graph was captured with.
-        capturing = getattr(torch.xpu, "is_current_stream_capturing", None)
-        if capturing is not None and capturing():
-            width = num_slots
+        # The gather width comes from the caller-provided max_seqlen_k when
+        # one is given: that avoids a host-device sync on every call and
+        # lets callers bound the capture width. During capture without a
+        # provided bound the width stays at num_slots, the static shape the
+        # graph was captured with. Otherwise the row is sliced to the live
+        # length, so the gather costs the real sequence length instead of
+        # the full table width.
+        if max_seqlen_k is not None and max_seqlen_k > 0:
+            assert max_seqlen_k <= num_slots, (
+                f"max_seqlen_k ({max_seqlen_k}) must not exceed the "
+                f"page_table width ({num_slots})"
+            )
+            width = max_seqlen_k
         else:
-            width = max(int(cache_seqlens.max().item()), 1)
+            capturing = getattr(torch.xpu, "is_current_stream_capturing", None)
+            if capturing is not None and capturing():
+                width = num_slots
+            else:
+                width = max(int(cache_seqlens.max().item()), 1)
+                assert width <= num_slots, (
+                    f"cache_seqlens ({width}) must not exceed the "
+                    f"page_table width ({num_slots})"
+                )
         flat_slots = (
             page_table.reshape(-1)[:width]
             .to(torch.int64)
@@ -511,7 +543,10 @@ def _flash_attn_with_kvcache_page_size_1(
             0
         ) < seqlens.unsqueeze(1)
         flat_slots = page_table.long()[valid]
-        max_seqlen_k = int(seqlens.max().item()) if seqlens.numel() > 0 else 0
+        if not max_seqlen_k:
+            # No caller-provided bound: fall back to the live maximum,
+            # which costs a host-device sync.
+            max_seqlen_k = int(seqlens.max().item()) if seqlens.numel() > 0 else 0
     k_ragged = k_flat.index_select(0, flat_slots).contiguous()
     v_ragged = v_flat.index_select(0, flat_slots).contiguous()
 

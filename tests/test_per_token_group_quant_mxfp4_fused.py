@@ -336,5 +336,218 @@ class TestMXFP4FusedSiLU:
         print(f"    Mode 2 vs 4 (unfused/fused col): max diff = {diff_24}")
 
 
+# ---------------------------------------------------------------------------
+# fuse_silu_and_mul: quantize silu(gate) * up from a merged [gate | up] input
+# ---------------------------------------------------------------------------
+
+SENTINEL_BYTE = 0xA5
+EXACT_GATE = 32.0  # silu(32) == 32 in fp32, so the product is exactly gate * up
+
+
+@pytest.mark.skipif(not HAS_SGL_KERNEL, reason="sgl_kernel not available")
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="XPU not available")
+class TestMXFP4FuseSiluAndMulOption:
+    """``fuse_silu_and_mul=True`` on the merged gate/up layout ``[rows, 2 * N]``."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        torch.manual_seed(3)
+
+    @staticmethod
+    def separate(x, dtype=None):
+        """silu_and_mul on the merged tensor, rounded once to its dtype."""
+        n = x.shape[-1] // 2
+        g, u = x[..., :n].float(), x[..., n:].float()
+        return (g / (1.0 + torch.exp(-g)) * u).to(x.dtype)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("shape", [(1, 64), (8, 2048), (67, 128), (300, 2048)])
+    def test_exact_when_gate_saturates_silu(self, shape, dtype):
+        """With gate = 32 the activation is exactly gate * up, so the fused result
+        must equal the quantization of the once-rounded product bit for bit."""
+        x = torch.randn(*shape, dtype=dtype)
+        n = shape[-1] // 2
+        x[:, :n] = EXACT_GATE
+        q, s = sgl_kernel.sgl_per_token_group_quant_fp4(
+            x.to("xpu"), fuse_silu_and_mul=True
+        )
+        act = (EXACT_GATE * x[:, n:].float()).to(dtype)
+        q_ref, s_ref = sgl_kernel.sgl_per_token_group_quant_fp4(act.to("xpu"))
+        assert q.shape == (shape[0], n // 2) and s.shape == (shape[0], n // 32)
+        assert torch.equal(s.cpu(), s_ref.cpu())
+        assert torch.equal(
+            normalize_packed_fp4_signed_zero(q.cpu()),
+            normalize_packed_fp4_signed_zero(q_ref.cpu()),
+        )
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_close_to_separate_silu_and_mul(self, dtype):
+        x = torch.randn(256, 2048, dtype=dtype) * 2
+        q, s = sgl_kernel.sgl_per_token_group_quant_fp4(
+            x.to("xpu"), fuse_silu_and_mul=True
+        )
+        q_ref, s_ref = sgl_kernel.sgl_per_token_group_quant_fp4(
+            self.separate(x).to("xpu")
+        )
+        # exp() may differ in the last ulp between implementations: a few nibbles
+        # next to a rounding boundary, and rarely a scale at a power of two.
+        diff = normalize_packed_fp4_signed_zero(
+            q.cpu()
+        ) != normalize_packed_fp4_signed_zero(q_ref.cpu())
+        assert diff.float().mean() < 0.01
+        assert (s.cpu().int() - s_ref.cpu().int()).abs().max() <= 1
+
+    def test_product_is_rounded_once_to_input_dtype(self):
+        """Gate/up chosen so the fp32 product differs from its bf16 rounding in
+        which E2M1 code it quantizes to: 32 * 1.0234375 (bf16-representable) times
+        a value with low mantissa bits."""
+        n = 32
+        x = torch.zeros(2, 2 * n, dtype=torch.bfloat16)
+        x[:, :n] = EXACT_GATE
+        up = torch.full((n,), 0.03125, dtype=torch.float32)  # product 1.0
+        up[0] = 1.0 / 32 * (1.0 + 2.0**-9)  # not bf16: product rounds to 1.0
+        up[1] = 1.0 / 32 * (1.0 + 2.0**-8 + 2.0**-9)  # rounds up in bf16
+        x[0, n:] = up.to(torch.bfloat16)
+        x[1, n:] = x[0, n:]
+        q, s = sgl_kernel.sgl_per_token_group_quant_fp4(
+            x.to("xpu"), fuse_silu_and_mul=True
+        )
+        act = (EXACT_GATE * x[:, n:].float()).to(torch.bfloat16)
+        q_ref, s_ref = sgl_kernel.sgl_per_token_group_quant_fp4(act.to("xpu"))
+        assert torch.equal(s.cpu(), s_ref.cpu())
+        assert torch.equal(q.cpu(), q_ref.cpu())
+
+    def test_silu_is_not_rounded_before_the_product(self):
+        """The product is rounded once. Rounding silu(gate) to bf16 first, as an
+        activation op that computes in bf16 does, gives a different group here."""
+        up = torch.tensor(
+            [0.55859375, 0.79296875, -0.1845703125, -0.73046875, -0.08056640625,
+             -0.98046875, 0.060546875, -0.48828125, -0.8125, 0.8203125, -0.6328125,
+             1.296875, 1.4609375, -0.62109375, 0.98828125, -0.431640625, -0.625,
+             -0.2158203125, -0.48828125, 0.78515625, 0.107421875, -1.0703125,
+             -0.11669921875, -1.015625, -1.1953125, 0.478515625, -1.2265625,
+             -1.3671875, 1.546875, -0.033203125, -0.41796875, -0.255859375],
+            dtype=torch.bfloat16,
+        )  # fmt: skip
+        silu_gate = torch.tensor(1.0) / (1.0 + torch.exp(torch.tensor(-1.0)))
+        once = (silu_gate * up.float()).to(torch.bfloat16)
+        twice = (silu_gate.to(torch.bfloat16).float() * up.float()).to(torch.bfloat16)
+        x = torch.cat([torch.ones(32, dtype=torch.bfloat16), up])[None].to("xpu")
+        q, s = sgl_kernel.sgl_per_token_group_quant_fp4(x, fuse_silu_and_mul=True)
+        q_once, s_once = sgl_kernel.sgl_per_token_group_quant_fp4(once[None].to("xpu"))
+        q_twice, _ = sgl_kernel.sgl_per_token_group_quant_fp4(twice[None].to("xpu"))
+        assert torch.equal(q.cpu(), q_once.cpu()) and torch.equal(s.cpu(), s_once.cpu())
+        assert not torch.equal(q.cpu(), q_twice.cpu())
+
+    def test_matches_x_secondary_for_float32(self):
+        """fp32 has no rounding step, so both fusion forms agree exactly."""
+        x = torch.randn(64, 256, dtype=torch.float32, device="xpu")
+        q0, s0 = sgl_kernel.sgl_per_token_group_quant_fp4(x, fuse_silu_and_mul=True)
+        q1, s1 = sgl_kernel.sgl_per_token_group_quant_fp4(
+            x[:, :128].contiguous(), x_secondary=x[:, 128:].contiguous()
+        )
+        assert torch.equal(q0, q1) and torch.equal(s0, s1)
+
+    def test_3d_input_matches_2d(self):
+        x = torch.randn(2, 5, 128, dtype=torch.bfloat16, device="xpu")
+        q3, s3 = sgl_kernel.sgl_per_token_group_quant_fp4(x, fuse_silu_and_mul=True)
+        q2, s2 = sgl_kernel.sgl_per_token_group_quant_fp4(
+            x.reshape(10, 128), fuse_silu_and_mul=True
+        )
+        assert q3.shape == (2, 5, 32) and s3.shape == (2, 5, 2)
+        assert torch.equal(q3.reshape(10, 32), q2) and torch.equal(
+            s3.reshape(10, 2), s2
+        )
+
+    @pytest.mark.parametrize("rows", [1, 2, 3, 255, 256, 257, 4096])
+    def test_lane_split_row_counts(self, rows):
+        x = torch.randn(rows, 512, dtype=torch.bfloat16)
+        x[:, :256] = EXACT_GATE
+        q, s = sgl_kernel.sgl_per_token_group_quant_fp4(
+            x.to("xpu"), fuse_silu_and_mul=True
+        )
+        act = (EXACT_GATE * x[:, 256:].float()).to(torch.bfloat16)
+        q_ref, s_ref = sgl_kernel.sgl_per_token_group_quant_fp4(act.to("xpu"))
+        assert torch.equal(s.cpu(), s_ref.cpu())
+        assert torch.equal(q.cpu(), q_ref.cpu())
+
+    def test_column_major_scales(self):
+        x = torch.randn(40, 256, dtype=torch.bfloat16, device="xpu")
+        q0, s0 = sgl_kernel.sgl_per_token_group_quant_fp4(x, fuse_silu_and_mul=True)
+        q1, s1 = sgl_kernel.sgl_per_token_group_quant_fp4(
+            x, fuse_silu_and_mul=True, column_major_scales=True
+        )
+        assert torch.equal(q0, q1)
+        assert s1.stride(0) < s1.stride(1)
+        # (token, group) -> storage: flat = token + group * M, then reshaped to G
+        m, g = s0.shape
+        flat = torch.arange(m)[:, None] + torch.arange(g)[None, :] * m
+        pos = flat // g + (flat % g) * m
+        expect = torch.empty(m * g, dtype=torch.uint8)
+        expect[pos.flatten()] = s0.cpu().flatten()
+        assert torch.equal(s1.permute(1, 0).contiguous().flatten().cpu(), expect)
+
+    @pytest.mark.parametrize("align", [4, 64])
+    def test_scale_map_pad_and_slack_rows(self, align):
+        counts = [5, 0, 9]
+        padded = [((c + align - 1) // align) * align for c in counts]
+        table, real, start = [], [], 0
+        for c, p in zip(counts, padded):
+            for r in range(p):
+                table.append((start, p if r < c else -p))
+                real.append(r < c)
+            start += p
+        table += [(0, 0)] * 3
+        real += [False] * 3
+        rows = len(table)
+        x = torch.randn(rows, 512, dtype=torch.bfloat16)
+        x[:, :256] = EXACT_GATE
+        x[torch.tensor(real).logical_not()] = 77.0
+        table = torch.tensor(table, dtype=torch.int32)
+        real = torch.tensor(real)
+        q = torch.full((rows, 128), SENTINEL_BYTE, dtype=torch.uint8, device="xpu")
+        s = torch.full((rows, 8), SENTINEL_BYTE, dtype=torch.uint8, device="xpu")
+        torch.ops.sgl_kernel.sgl_per_token_group_quant_fp4.default(
+            x.to("xpu"), q, s, 32, 1e-10, None, table.to("xpu"), None, True
+        )
+        act = (EXACT_GATE * x[:, 256:].float()).to(torch.bfloat16)
+        q_ref, s_ref = sgl_kernel.sgl_per_token_group_quant_fp4(act.to("xpu"))
+        q, s, q_ref, s_ref = q.cpu(), s.cpu(), q_ref.cpu(), s_ref.cpu()
+        g = 8
+        expect = torch.full((rows * g,), SENTINEL_BYTE, dtype=torch.uint8)
+        for r in range(rows):
+            st, n = table[r].tolist()
+            if n == 0:
+                continue
+            for j in range(g):
+                expect[st * g + j * abs(n) + (r - st)] = s_ref[r, j] if n > 0 else 0
+        assert torch.equal(s.flatten(), expect)
+        assert torch.equal(q[real], q_ref[real])
+        assert (q[table[:, 1] < 0] == SENTINEL_BYTE).all()
+        assert (q[table[:, 1] == 0] == SENTINEL_BYTE).all()
+
+    def test_invalid_arguments_rejected(self):
+        x = torch.randn(4, 128, dtype=torch.bfloat16, device="xpu")
+        with pytest.raises(AssertionError):
+            sgl_kernel.sgl_per_token_group_quant_fp4(
+                x, x_secondary=x, fuse_silu_and_mul=True
+            )
+        with pytest.raises(AssertionError):
+            sgl_kernel.sgl_per_token_group_quant_fp4(
+                x,
+                row_map=torch.arange(4, device="xpu"),
+                fuse_silu_and_mul=True,
+            )
+        with pytest.raises(AssertionError):  # width not a multiple of 64
+            sgl_kernel.sgl_per_token_group_quant_fp4(
+                x[:, :96].contiguous(), fuse_silu_and_mul=True
+            )
+
+    def test_empty_input(self):
+        x = torch.empty(0, 128, dtype=torch.bfloat16, device="xpu")
+        q, s = sgl_kernel.sgl_per_token_group_quant_fp4(x, fuse_silu_and_mul=True)
+        assert q.shape == (0, 32) and s.shape == (0, 2)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

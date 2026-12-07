@@ -85,6 +85,9 @@ suites = {
         BenchFile("bench_moe_fused_gate.py", tee_log="moe_fused_gate.py.log"),
         BenchFile("bench_moe_wna16_grouped_gemm.py"),
         BenchFile(
+            "bench_mxfp4_moe_permutation.py", tee_log="mxfp4_moe_permutation.log"
+        ),
+        BenchFile(
             "bench_fp8_linear.py",
             # One model's shapes keep the per-commit run short.
             args=["--models", "Qwen3.6-35B-A3B-TP2"],
@@ -136,8 +139,44 @@ suites = {
         BenchFile("bench_min_p_sampling_from_probs.py"),
         BenchFile("bench_biased_topk.py"),
         BenchFile(
+            "bench_topk_transform.py",
+            args=[
+                "--batch-sizes",
+                "132",
+                "--topks",
+                "512",
+                "--fused-topks",
+                "2048",
+                "--seq-lens",
+                "4096",
+                "--transform-topks",
+                "512",
+                "--transform-seq-lens",
+                "4096",
+                "--page-sizes",
+                "64",
+                "--ragged-topks",
+                "512",
+                "--among-batch-sizes",
+                "32",
+                "--among-widths",
+                "4096",
+                "--among-block-counts",
+                "64",
+                "128",
+                "--among-block-sizes",
+                "8",
+                "--among-topks",
+                "128",
+                "512",
+            ],
+            tee_log="topk_transform.log",
+            estimated_time=60,
+        ),
+        BenchFile(
             "bench_silu_and_mul_clamp.py", tee_log="bench_silu_and_mul_clamp.log"
         ),
+        BenchFile("bench_situ_and_mul.py", tee_log="bench_situ_and_mul.log"),
         # --- hc / mhc ---
         BenchFile("bench_hc_split_sinkhorn.py"),
         BenchFile("bench_hc_pre_fuse.py"),

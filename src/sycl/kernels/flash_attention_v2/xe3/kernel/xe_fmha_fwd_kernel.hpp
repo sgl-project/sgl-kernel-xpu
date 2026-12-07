@@ -170,6 +170,13 @@ class XeFMHAFwdKernel {
     StrideO dExp_sums{};
     float* max_logits = nullptr;
     StrideO dMax_logits{};
+    // Softmax LSE output laid out as [num_heads_q, total_q]; nullptr disables it.
+    float* lse = nullptr;
+    int lse_head_stride = 0;
+    // Optional device-resident per-tensor scales; override scale_q/k/v when non-null.
+    const float* scale_q_ptr = nullptr;
+    const float* scale_k_ptr = nullptr;
+    const float* scale_v_ptr = nullptr;
   };
   using KernelParams = KernelArguments;
 
@@ -264,9 +271,9 @@ class XeFMHAFwdKernel {
     using namespace sycl::ext::oneapi::this_work_item;
     auto& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
     auto& p = params.kernel;
-    const float scale_q = p.scaleQ ? p.scaleQ[0] : p.scale_q;
-    const float scale_k = p.scaleK ? p.scaleK[0] : p.scale_k;
-    const float scale_v = p.scaleV ? p.scaleV[0] : p.scale_v;
+    const float rt_scale_q = p.scale_q_ptr ? *p.scale_q_ptr : p.scale_q;
+    const float rt_scale_k = p.scale_k_ptr ? *p.scale_k_ptr : p.scale_k;
+    const float rt_scale_v = p.scale_v_ptr ? *p.scale_v_ptr : p.scale_v;
     const int head_group_q = p.shape.num_heads_q / p.shape.num_heads_kv;
     const int num_kv_splits = params.scheduler.num_kv_splits;
     const int thr_id = int(ThreadIdxX());
@@ -278,12 +285,14 @@ class XeFMHAFwdKernel {
       auto sequence_lengths = get_sequence_length_shape(p.shape, idx_b);
       const int seq_len_qo = get<0>(sequence_lengths);
       const int seq_len_kv = CollectiveMainloop::CachedKV ? get<2>(sequence_lengths) : get<1>(sequence_lengths);
-      if (seq_len_qo <= 0 || seq_len_kv <= 0) continue;
+      // An empty KV (seq_len_kv == 0) still reaches the epilogue below, which writes zeros.
+      if (seq_len_qo <= 0) continue;
 
       const int tile_k = get<1>(TileShapeQK{});
       const int k_blocks = cute::ceil_div(seq_len_kv, tile_k);
-      const int k_block0 =
-          CollectiveMainloop::LocalMask ? cute::max(seq_len_kv - 1 - params.mainloop.window_size_left, 0) / tile_k : 0;
+      const int k_block0 = (CollectiveMainloop::LocalMask && params.mainloop.window_size_left >= 0)
+                               ? cute::max(seq_len_kv - 1 - params.mainloop.window_size_left, 0) / tile_k
+                               : 0;
       const int windowed_k_blocks = k_blocks - k_block0;
       constexpr int kMinBlocksForSplit = 16;
       const bool is_single_split = num_kv_splits > 1 && windowed_k_blocks < kMinBlocksForSplit;
@@ -294,22 +303,23 @@ class XeFMHAFwdKernel {
                                    ? windowed_k_blocks
                                    : cute::min(windowed_k_blocks - idx_kv_split * blocks_per_split, blocks_per_split);
 
-      int q_offset = 0;
+      int64_t q_offset = 0;
       int output_offset = 0;
       int lse_offset = 0;
-      int k_offset = 0;
-      int v_offset = 0;
+      int64_t k_offset = 0;
+      int64_t v_offset = 0;
       if constexpr (is_var_len) {
         auto q_offsets = p.shape.seq_len_qo.cumulative_length;
-        q_offset =
-            p.shape.num_heads_q * p.shape.head_size_qk * q_offsets[idx_b] + head * head_group_q * p.shape.head_size_qk;
+        // q/k/v row starts use their own row strides (see the prefill path), in 64-bit: a fused-qkv
+        // row stride overflows int32 at far fewer rows than the packed one. Oaccum stays packed.
+        q_offset = static_cast<int64_t>(q_offsets[idx_b]) * get<0>(p.dQ) + head * head_group_q * p.shape.head_size_qk;
         output_offset = p.shape.num_heads_q * p.shape.head_size_vo * num_kv_splits * q_offsets[idx_b];
         lse_offset = p.shape.num_heads_q * num_kv_splits * q_offsets[idx_b];
         if constexpr (!CollectiveMainloop::PagedKV) {
           auto kv_offsets = p.shape.seq_len_kv.cumulative_length;
           if (kv_offsets != nullptr) {
-            k_offset = p.shape.num_heads_kv * p.shape.head_size_qk * kv_offsets[idx_b];
-            v_offset = p.shape.num_heads_kv * p.shape.head_size_vo * kv_offsets[idx_b];
+            k_offset = static_cast<int64_t>(kv_offsets[idx_b]) * get<0>(p.dK);
+            v_offset = static_cast<int64_t>(kv_offsets[idx_b]) * get<1>(p.dV);
           }
         }
       }
@@ -343,7 +353,9 @@ class XeFMHAFwdKernel {
       Tensor exp_sums = make_tensor(make_gmem_ptr(p.exp_sums + lse_offset), layout_lse);
       Tensor max_logits = make_tensor(make_gmem_ptr(p.max_logits + lse_offset), layout_lse);
 
-      if (split_blocks <= 0) {
+      // An empty split only reports a zero sum to the reduce kernel.  A lone split has no
+      // reduce kernel behind it, so it runs the empty range and the epilogue writes zeros.
+      if (split_blocks <= 0 && num_kv_splits > 1) {
         if (thr_id < head_group_q) {
           exp_sums(thr_id, idx_kv_split, head, l_coord) = 0.0f;
         }
@@ -381,13 +393,21 @@ class XeFMHAFwdKernel {
           gqa_fusion_q_per_head,
           K_cache(_, _, head, l_coord),
           V_cache(_, _, head, l_coord),
-          scale_q,
-          scale_k,
-          scale_v);
+          rt_scale_q,
+          rt_scale_k,
+          rt_scale_v);
       if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
         sycl::group_barrier(get_work_group<3>());
       }
       CollectiveEpilogue epilogue(params.epilogue, shared_storage.epilogue);
+      float* lse_group = nullptr;
+      if (p.lse != nullptr) {
+        int q_start = idx_b;
+        if constexpr (is_var_len) {
+          q_start = p.shape.seq_len_qo.cumulative_length[idx_b];
+        }
+        lse_group = p.lse + int64_t(head) * head_group_q * p.lse_head_stride + q_start;
+      }
       epilogue(
           O(_, _, head, idx_kv_split, l_coord),
           tArA,
@@ -400,7 +420,10 @@ class XeFMHAFwdKernel {
           idx_kv_split,
           head_group_q,
           num_kv_splits,
-          is_single_split);
+          is_single_split,
+          rt_scale_v,
+          lse_group,
+          p.lse_head_stride);
     }
   }
 
@@ -416,10 +439,9 @@ class XeFMHAFwdKernel {
 
     auto& p = params.kernel;
     ProblemShape const& s = p.shape;
-    const float per_tensor_scale_q = p.scaleQ ? p.scaleQ[0] : p.scale_q;
-    const float per_tensor_scale_k = p.scaleK ? p.scaleK[0] : p.scale_k;
-    const float per_tensor_scale_v = p.scaleV ? p.scaleV[0] : p.scale_v;
-    int head_group_q = s.num_heads_q / s.num_heads_kv;
+    const float rt_scale_q = p.scale_q_ptr ? *p.scale_q_ptr : p.scale_q;
+    const float rt_scale_k = p.scale_k_ptr ? *p.scale_k_ptr : p.scale_k;
+    const float rt_scale_v = p.scale_v_ptr ? *p.scale_v_ptr : p.scale_v;
 
     int thr_id = int(ThreadIdxX());
 
@@ -486,12 +508,13 @@ class XeFMHAFwdKernel {
         k_blocks = cute::ceil_div(seq_len, get<1>(TileShapeQK{}));
       }
       int causal_k_block_start = 0;
-      if constexpr (CollectiveMainloop::CausalMask && CollectiveMainloop::CachedKV) {
-        causal_k_block_start = (seq_coord + full_tile_offset) / get<1>(TileShapeQK{});
+      if constexpr (CollectiveMainloop::CausalMask) {
+        causal_k_block_start = cute::max(0, seq_coord + full_tile_offset - discard_seq_coord) / get<1>(TileShapeQK{});
       }
 
       int blk_k0 = 0;
       int blk_k1 = k_blocks;
+      int prefetch_k1 = k_blocks;
       if constexpr (CollectiveMainloop::LocalMask) {
         const int tile_q = get<0>(TileShapeQK{});
         const int tile_k = get<1>(TileShapeQK{});
@@ -506,19 +529,23 @@ class XeFMHAFwdKernel {
         const int lo_kv = (wsl < 0) ? 0 : cute::max(0, q_tile_min_row_kv - wsl);
         blk_k0 = lo_kv / tile_k;
         blk_k1 = (wsr < 0) ? k_blocks : cute::min(k_blocks, cute::ceil_div(q_tile_max_row_kv + wsr + 1, tile_k));
+        prefetch_k1 = blk_k1;
         if (blk_k0 >= blk_k1) continue;
       }
       if constexpr (CollectiveMainloop::CausalMask) {
         const int tile_q = get<0>(TileShapeQK{});
         const int tile_k = get<1>(TileShapeQK{});
+        const int q_sg_tile = get<0>(shape_div(TileShapeQK{}, shape(SubgroupLayoutQK{})));
         const int q_tile_max_row_kv = blk_q * tile_q + full_tile_offset + tile_q - 1 - discard_seq_coord;
-        const int hi_kv_plus_one = cute::max(0, q_tile_max_row_kv + 1);
-        blk_k1 = cute::min(blk_k1, cute::ceil_div(hi_kv_plus_one, tile_k));
+        const int wg_hi_kv_plus_one = cute::max(0, q_tile_max_row_kv + 1);
+        prefetch_k1 = cute::min(blk_k1, cute::ceil_div(wg_hi_kv_plus_one, tile_k));
+        const int sg_hi_kv_plus_one = cute::max(0, seq_coord + full_tile_offset + q_sg_tile - discard_seq_coord);
+        blk_k1 = cute::min(blk_k1, cute::ceil_div(sg_hi_kv_plus_one, tile_k));
         if (blk_k0 >= blk_k1) continue;
       }
 
-      int offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
-      int offset_k_cache = 0, offset_v_cache = 0;
+      int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
+      int64_t offset_k_cache = 0, offset_v_cache = 0;
       int batch_dim = s.batch;
       int l_coord = idx_b;
       if constexpr (is_var_len) {
@@ -526,7 +553,10 @@ class XeFMHAFwdKernel {
         l_coord = 0;
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
         auto kv_cumulative = s.seq_len_kv.cumulative_length;
-        offset_q = s.num_heads_q * s.head_size_qk * qo_cumulative[idx_b];
+        // Row starts use each tensor's own row stride: a q/k/v view of a fused qkv
+        // output has row stride > heads * head_size, so the packed product is wrong for batch > 0.
+        // 64-bit: that larger stride overflows int32 at far fewer rows than the packed product.
+        offset_q = static_cast<int64_t>(qo_cumulative[idx_b]) * get<0>(p.dQ);
         if constexpr (CollectiveMainloop::PagedKV) {
           // In paged-KV mode, all K/V pointers are indexed via page_table.
           // Keep base pointers at pool start for both new and cache tensors.
@@ -538,16 +568,16 @@ class XeFMHAFwdKernel {
           // "New" K/V may be absent (cache-only non-paged, e.g. varlen prefill):
           // its cumulative pointer is then null, so keep the base offset at 0.
           if (kv_cumulative) {
-            offset_k = s.num_heads_kv * s.head_size_qk * kv_cumulative[idx_b];
-            offset_v = s.num_heads_kv * s.head_size_vo * kv_cumulative[idx_b];
+            offset_k = static_cast<int64_t>(kv_cumulative[idx_b]) * get<0>(p.dK);
+            offset_v = static_cast<int64_t>(kv_cumulative[idx_b]) * get<1>(p.dV);
           }
           if (s.seq_len_kv_cache.cumulative_length) {
             auto kv_cumulative_cache = s.seq_len_kv_cache.cumulative_length;
-            offset_k_cache = s.num_heads_kv * s.head_size_qk * kv_cumulative_cache[idx_b];
-            offset_v_cache = s.num_heads_kv * s.head_size_vo * kv_cumulative_cache[idx_b];
+            offset_k_cache = static_cast<int64_t>(kv_cumulative_cache[idx_b]) * get<0>(p.dK_cache);
+            offset_v_cache = static_cast<int64_t>(kv_cumulative_cache[idx_b]) * get<1>(p.dV_cache);
           }
         }
-        offset_o = s.num_heads_q * s.head_size_vo * qo_cumulative[idx_b];
+        offset_o = static_cast<int64_t>(qo_cumulative[idx_b]) * get<0>(p.dO);
       }
 
       auto shape_Q = make_shape(seq_len_qo, s.head_size_qk, s.num_heads_q, batch_dim);
@@ -580,8 +610,8 @@ class XeFMHAFwdKernel {
       // whereas the host passes standard [total_seq, num_heads, dim] tensors and
       // supplies matching strides in p.dQ/dK/dV/dO. The two only coincide when
       // num_heads == 1; overriding them corrupts multi-head results. The var-len
-      // per-batch base offsets (offset_q = num_heads * head_size * cumulative)
-      // are already computed for the [total_seq, num_heads, dim] layout, so the
+      // per-batch base offsets (offset_q = cumulative * row stride) are already
+      // computed for the [total_seq, num_heads, dim] layout, so the
       // host strides are the correct choice for both the new and cache tensors.
 
       Tensor Q = make_tensor(make_gmem_ptr(dcQ), make_layout(shape_Q, stride_q));
@@ -681,9 +711,9 @@ class XeFMHAFwdKernel {
               gqa_fusion_q_per_head,
               slice_2d_wide(K_cache, head, l_coord),
               slice_2d_wide(V_cache, head, l_coord),
-              per_tensor_scale_q,
-              per_tensor_scale_k,
-              per_tensor_scale_v);
+              rt_scale_q,
+              rt_scale_k,
+              rt_scale_v);
 
           if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
             sycl::group_barrier(get_work_group<3>());
@@ -696,7 +726,7 @@ class XeFMHAFwdKernel {
               tA_sum,
               blk_qv,
               thr_id,
-              per_tensor_scale_v,
+              rt_scale_v,
               p.sm_sink == nullptr ? ElementQ{} : p.sm_sink[head_q]);
         }
         return;
@@ -761,12 +791,13 @@ class XeFMHAFwdKernel {
             0,
             slice_2d_wide(K_cache, head, l_coord),
             slice_2d_wide(V_cache, head, l_coord),
-            per_tensor_scale_q,
-            per_tensor_scale_k,
-            per_tensor_scale_v,
+            rt_scale_q,
+            rt_scale_k,
+            rt_scale_v,
             ScaleQ_head,
             ScaleK_head,
-            ScaleV_head);
+            ScaleV_head,
+            prefetch_k1);
       } else {
         mainloop(
             Q(_, _, head_q, l_coord),
@@ -790,15 +821,27 @@ class XeFMHAFwdKernel {
             0,
             slice_2d_wide(K_cache, head, l_coord),
             slice_2d_wide(V_cache, head, l_coord),
-            per_tensor_scale_q,
-            per_tensor_scale_k,
-            per_tensor_scale_v);
+            rt_scale_q,
+            rt_scale_k,
+            rt_scale_v,
+            typename CollectiveMainloop::TensorScaleQ2D{},
+            typename CollectiveMainloop::TensorScaleK2D{},
+            typename CollectiveMainloop::TensorScaleV2D{},
+            prefetch_k1);
       }
       if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
         sycl::group_barrier(get_work_group<3>());
       }
 
       // Epilogue
+      float* lse_head = nullptr;
+      if (p.lse != nullptr) {
+        int q_start = idx_b * seq_len_qo;
+        if constexpr (is_var_len) {
+          q_start = s.seq_len_qo.cumulative_length[idx_b];
+        }
+        lse_head = p.lse + int64_t(head_q) * p.lse_head_stride + q_start;
+      }
       epilogue(
           O(_, _, head_q, l_coord),
           tArA,
@@ -806,8 +849,10 @@ class XeFMHAFwdKernel {
           tA_sum,
           blk_qv,
           thr_id,
-          per_tensor_scale_v,
-          p.sm_sink == nullptr ? ElementQ{} : p.sm_sink[head_q]);
+          rt_scale_v,
+          p.sm_sink == nullptr ? ElementQ{} : p.sm_sink[head_q],
+          lse_head,
+          seq_len_qo);
     }
   }
 };

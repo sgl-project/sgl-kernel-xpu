@@ -269,6 +269,48 @@ def benchmark_xe35_shapes():
         print(f"  {shape:<22} {group_size:>6} {us:>12.2f} {gb_s:>10.1f}")
 
 
+# Plain row-major UE8M0 mode (no silu_and_mul fusion, no masking, bf16 input,
+# uint8 [tokens, K/group] scales). (num_tokens, hidden_dim, group_size).
+plain_ue8m0_shapes = [
+    (128, 7168, 32),
+    (256, 5120, 32),
+]
+
+
+def benchmark_plain_ue8m0_shapes():
+    """Run the plain row-major UE8M0 mode and report us + GB/s."""
+    print()
+    print("Plain row-major UE8M0 per-token-group FP8 quant (no fusion):")
+    print(f"  {'shape':<22} {'group':>6} {'time (us)':>12} {'eff GB/s':>10}")
+    for num_tokens, hidden_dim, group_size in plain_ue8m0_shapes:
+        device = torch.device("xpu")
+        gen = torch.Generator(device="xpu")
+        gen.manual_seed(num_tokens * 10000 + hidden_dim)
+        x = torch.randn(
+            num_tokens,
+            hidden_dim,
+            device=device,
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        x_q = torch.empty(x.shape, device=device, dtype=fp8_type_)
+        x_s = torch.empty(
+            (num_tokens, hidden_dim // group_size), device=device, dtype=torch.uint8
+        )
+        fn = lambda x=x, x_q=x_q, x_s=x_s, g=group_size: (
+            torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+                x, x_q, x_s, g, 1e-10, fp8_min, fp8_max, True, False, None
+            )
+        )
+        ms = triton.testing.do_bench(fn, quantiles=[0.5])
+        us = ms * 1000.0
+        # Reads bf16 input, writes fp8 output + one UE8M0 byte per group.
+        bytes_moved = num_tokens * hidden_dim * (2 + 1) + x_s.numel()
+        gb_s = bytes_moved / (ms * 1e-3) / 1e9
+        shape = f"{num_tokens}x{hidden_dim}"
+        print(f"  {shape:<22} {group_size:>6} {us:>12.2f} {gb_s:>10.1f}")
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -288,3 +330,4 @@ if __name__ == "__main__":
 
     benchmark.run(print_data=True, hidden_dim=args.hidden_dim)
     benchmark_xe35_shapes()
+    benchmark_plain_ue8m0_shapes()

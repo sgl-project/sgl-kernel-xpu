@@ -1,6 +1,14 @@
 from typing import Optional
 
 import torch
+import triton
+import triton.language as tl
+
+# topk_transform / topk_transform_ragged go through fast_topk, whose DSA kernels
+# (narrow, medium capture, register, streaming) replace the radix select for the
+# top-k sizes below; False keeps the radix kernels (the tests compare both).
+_dsa_topk_transform = True
+_FAST_TOPK_SIZES = (512, 2048)
 
 
 def fast_topk_v2(
@@ -96,8 +104,33 @@ def topk_transform(
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
+    if _use_fast_topk(scores, out_page_indices.shape[1]):
+        _write_selection(
+            positions=_fast_topk_positions(scores, seq_lens, out_page_indices.shape[1]),
+            page_tables=page_tables,
+            page_size=page_size,
+            out_pages=out_page_indices,
+            out_raw=out_raw_indices,
+        )
+        return
     torch.ops.sgl_kernel.topk_transform(
         scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
+    )
+
+
+def topk_among_blocks(
+    scores: torch.Tensor,
+    lengths: torch.Tensor,
+    blocks: torch.Tensor,
+    topk: int,
+    block_size: int,
+) -> torch.Tensor:
+    return torch.ops.sgl_kernel.topk_among_blocks(
+        scores,
+        lengths,
+        blocks,
+        topk,
+        block_size,
     )
 
 
@@ -133,6 +166,100 @@ def topk_transform_ragged(
         row_starts: The start column of each row's window of shape (B).
             Defaults to 0 for every row when omitted.
     """
+    if _use_fast_topk(scores, out_indices.shape[1]):
+        _write_selection(
+            positions=_fast_topk_positions(
+                scores, seq_lens, out_indices.shape[1], row_starts
+            ),
+            offsets=out_offsets,
+            out_raw=out_indices,
+        )
+        return
     torch.ops.sgl_kernel.topk_transform_ragged(
         scores, seq_lens, out_indices, out_offsets, row_starts
+    )
+
+
+def _use_fast_topk(scores: torch.Tensor, topk: int) -> bool:
+    return (
+        _dsa_topk_transform
+        and topk in _FAST_TOPK_SIZES
+        and scores.shape[0] > 0
+        and scores.dtype == torch.float32
+        and scores.is_contiguous()
+    )
+
+
+def _fast_topk_positions(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    topk: int,
+    row_starts: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """[rows, topk] int32 positions of each row's top-k relative to its start,
+    unordered, -1 padded past a row shorter than topk."""
+    lengths = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    return torch.ops.sgl_kernel.fast_topk(scores, lengths, topk, row_starts)
+
+
+@triton.jit
+def _write_selection_kernel(
+    POSITIONS,
+    PAGE_TABLE,
+    OFFSETS,
+    OUT_PAGES,
+    OUT_RAW,
+    PAGE_STRIDE,
+    TOPK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    WRITE_PAGES: tl.constexpr,
+    HAS_OFFSETS: tl.constexpr,
+    WRITE_RAW: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    in_row = cols < TOPK
+    position = tl.load(POSITIONS + row * TOPK + cols, in_row, -1)
+    live = in_row & (position >= 0)
+    if WRITE_PAGES:
+        page = tl.load(PAGE_TABLE + row * PAGE_STRIDE + position // PAGE_SIZE, live, 0)
+        slot = tl.where(live, page * PAGE_SIZE + position % PAGE_SIZE, -1)
+        tl.store(OUT_PAGES + row * TOPK + cols, slot, in_row)
+    if WRITE_RAW:
+        raw = position
+        if HAS_OFFSETS:
+            raw = tl.where(live, position + tl.load(OFFSETS + row), -1)
+        tl.store(OUT_RAW + row * TOPK + cols, raw, in_row)
+
+
+def _write_selection(
+    *,
+    positions: torch.Tensor,
+    page_tables: Optional[torch.Tensor] = None,
+    page_size: int = 1,
+    offsets: Optional[torch.Tensor] = None,
+    out_pages: Optional[torch.Tensor] = None,
+    out_raw: Optional[torch.Tensor] = None,
+) -> None:
+    """Writes fast_topk positions as topk_transform* do: pool slots through the
+    row's page table into out_pages, and the positions (plus offsets) into out_raw;
+    -1 stays -1."""
+    rows, topk = positions.shape
+    for out in (out_pages, out_raw):
+        assert out is None or (out.is_contiguous() and out.shape == positions.shape)
+    assert page_tables is None or page_tables.stride(1) == 1
+    _write_selection_kernel[(rows, triton.cdiv(topk, 256))](
+        positions,
+        page_tables,
+        offsets,
+        out_pages,
+        out_raw,
+        page_tables.stride(0) if page_tables is not None else 0,
+        topk,
+        page_size,
+        out_pages is not None,
+        offsets is not None,
+        out_raw is not None,
+        256,
     )

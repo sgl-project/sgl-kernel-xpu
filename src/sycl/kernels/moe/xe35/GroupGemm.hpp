@@ -24,8 +24,30 @@
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/group_array_problem_shape.hpp"
 
+// Defined in src/sycl/xe35/moe_grouped_mm_prefill.cpp (a separate 512-GRF
+// library). include/sgl_kernel_ops.h pulls in Python headers that clash with
+// cute's printf macro, so the prototype is repeated here.
+SGL_KERNEL_EXPORT bool moe_grouped_mm_prefill_xe35(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& weights,
+    const torch::Tensor& rows_per_expert,
+    int64_t min_avg_rows,
+    bool gate_up_interleaved,
+    const std::optional<at::Tensor>& row_dest);
+
 using namespace cute;
 using namespace MoE;
+
+// Average rows per expert from which the 256x256-tile prefill kernel replaces
+// the persistent kernels for plain K-major GEMMs. Measured on CRI with the
+// Muse-Spark TP4 shapes (E=256, GEMM1 N=2048 K=4096, GEMM2 N=4096 K=1024,
+// random top-8 routing, flushed caches): the persistent kernels are faster
+// up to 192 rows per expert, the prefill kernel from 384 (GEMM1 -26%, GEMM2
+// -25% at 384; -22% / -26% at 1024); at 256 GEMM1 still favours the
+// persistent kernel. Fused modes and N-major weights always use the prefill
+// kernel, the persistent kernels have neither.
+constexpr int64_t kPrefillMinAvgRowsPerExpert = 384;
 
 using ElementAccumulator = float;
 
@@ -187,7 +209,9 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe35(
     const int64_t activation_type,
     bool fuse_act,
     double gemm1_alpha,
-    double gemm1_limit) {
+    double gemm1_limit,
+    bool gate_up_interleaved,
+    const std::optional<at::Tensor>& row_dest) {
   int total_m = activations.sizes()[0];
   int gemm_k = activations.sizes()[1];
   auto weights_shape = weights.sizes().vec();
@@ -201,7 +225,8 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe35(
   TORCH_CHECK(
       weights_shape[0] == total_rows_for_experts.size(0),
       "rows_for_experts must have the same size as the first dimension of weights");
-  TORCH_CHECK(output.sizes()[0] == total_m, "output must have the same number of rows as activations");
+  TORCH_CHECK(
+      row_dest.has_value() || output.sizes()[0] == total_m, "output must have the same number of rows as activations");
   bool is_fused_non_gated_relu2 = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::RELU2));
   if (fuse_act && !is_fused_non_gated_relu2) {
     TORCH_CHECK(output.sizes()[1] == gemm_n / 2, "output must have half the number of columns as activations");
@@ -231,6 +256,36 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe35(
       "Unsupported activation_type: ",
       activation_type,
       ". Supported values are 0 (silu), 1 (gelu), 2 (swiglu_gpt_oss), 3 (relu2)");
+
+  // 256x256-tile prefill kernel: the fused modes, N-major weights (a packed
+  // [E, K, N] bank viewed as [E, N, K]) and plain prefill row counts.
+  const bool fused_mode = gate_up_interleaved || row_dest.has_value();
+  const bool n_major = !weights.is_contiguous();
+  if (fused_mode || n_major || (!fuse_act && !bias.has_value())) {
+    if (fused_mode || n_major) {
+      TORCH_CHECK(!bias.has_value(), "bias needs K-major weights and no gate_up_interleaved or row_dest");
+      TORCH_CHECK(
+          fuse_act == gate_up_interleaved && !(row_dest.has_value() && gate_up_interleaved),
+          "fuse_act is only supported with gate_up_interleaved here, and row_dest excludes both");
+      TORCH_CHECK(
+          !fuse_act || activation_type == static_cast<int64_t>(ActivationType::SILU),
+          "gate_up_interleaved needs activation_type 0 (silu)");
+    }
+    if (total_m == 0 && (fused_mode || n_major)) return;
+    const bool done = moe_grouped_mm_prefill_xe35(
+        output,
+        activations,
+        weights,
+        total_rows_for_experts,
+        fused_mode || n_major ? 0 : kPrefillMinAvgRowsPerExpert,
+        gate_up_interleaved,
+        row_dest);
+    if (done) return;
+    TORCH_CHECK(
+        !fused_mode && !n_major,
+        "moe_grouped_mm_nt_xe35: gate_up_interleaved, row_dest and N-major weights need a bf16 prefill-kernel shape "
+        "(K and N multiples of 32, N a multiple of 64 for the fused modes)");
+  }
 
   auto stream = at::xpu::getCurrentXPUStream();
   auto queue = stream.queue();

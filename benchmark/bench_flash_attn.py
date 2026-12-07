@@ -3,13 +3,16 @@ from itertools import product
 import torch
 import triton
 from sgl_kernel.flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
-from sgl_kernel.utils import is_xe3_arch
+from sgl_kernel.utils import is_xe3_arch, quantize_per_tensor_fp8
 
 
 def flash_attn_baseline(
     q,
     k_cache,
     v_cache,
+    q_descale,
+    k_descale,
+    v_descale,
     causal,
     window_size,
     softmax_scale,
@@ -20,21 +23,10 @@ def flash_attn_baseline(
     cu_seqlens_k,
     max_seqlen_q,
     max_seqlen_k,
-    q_descale=None,
-    k_descale=None,
-    v_descale=None,
-    rel_bias=None,
 ):
     """Baseline Flash Attention implementation"""
-    # LSE is supported alongside causal / local masking, but not with sink logits,
-    # an fp8 KV cache, or the relative-attention path (no LSE kernel instantiation
-    # exists for those).
-    return_lse = (
-        not is_xe3_arch() and sinks is None and k_descale is None and rel_bias is None
-    )
-
     if page_table is not None:
-        result = flash_attn_with_kvcache(
+        out, lse, *rest = flash_attn_with_kvcache(
             q,
             k_cache,
             v_cache,
@@ -50,11 +42,12 @@ def flash_attn_baseline(
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
-            rel_bias=rel_bias,
-            return_softmax_lse=return_lse,
+            num_splits=0,
+            return_softmax_lse=True,
         )
+        return out, lse
     else:
-        result = flash_attn_varlen_func(
+        out, lse, *rest = flash_attn_varlen_func(
             q,
             k_cache,
             v_cache,
@@ -66,14 +59,33 @@ def flash_attn_baseline(
             cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
-            return_softmax_lse=return_lse,
+            num_splits=0,
+            return_softmax_lse=True,
         )
+        return out, lse
 
-    if return_lse:
-        out, lse, *_ = result
-    else:
-        out, lse = result, None
-    return out, lse
+
+def do_bench_xpu(fn, warmup=10, rep=20, quantiles=None, trials=5):
+    """Batched XPU-event timing: each trial times `rep` back-to-back calls, hiding the
+    per-event floor and host submit gaps. Returns per-call ms statistics over trials."""
+    for _ in range(warmup):
+        fn()
+    torch.xpu.synchronize()
+
+    start_events = [torch.xpu.Event(enable_timing=True) for _ in range(trials)]
+    end_events = [torch.xpu.Event(enable_timing=True) for _ in range(trials)]
+
+    for i in range(trials):
+        start_events[i].record()
+        for _ in range(rep):
+            fn()
+        end_events[i].record()
+    torch.xpu.synchronize()
+
+    times = sorted(s.elapsed_time(e) / rep for s, e in zip(start_events, end_events))
+    if quantiles is not None:
+        return [times[int(len(times) * q)] for q in quantiles]
+    return times[len(times) // 2], times[0], times[-1]
 
 
 def get_effective_attention_pairs(
@@ -101,124 +113,69 @@ def get_effective_attention_pairs(
     return effective_pairs
 
 
-def make_relative_bias(batch_size, q_seq_length, kv_seq_length, num_heads, extent):
-    return torch.randn(
-        batch_size * q_seq_length,
-        num_heads,
-        extent,
-        device="xpu",
-        dtype=torch.bfloat16,
-    )
-
-
 # Benchmark configurations
+# Testing both no-page (page_size=0) and paged KV (page_size=128):
+#   - prefill: q_seq_length > 1, causal and non-causal
+#   - decode:  q_seq_length == 1, causal=False
 causal = [True, False]
 local = [True, False]
 use_sinks = [True, False]
-batch_size = [1, 8, 16]
-q_seq_length_range = [1, 128]
-head_dim_no_page = [72, 128, 192, 256, 512]
-head_dim_paged = [64, 128, 256, 512]
+batch_size = [1, 4, 8, 16, 32, 64]
+# prefill: q_seq_length in [1024, 2048, 4096]; decode: q_seq_length == 1
+q_seq_length_range = [1, 1024, 2048, 4096]
+head_dim = [128, 256]
 num_heads_q = [16]
-num_heads_kv = [4, 8]
-kv_seq_length_range = [4096]
-# page_size=0 -> non-paged varlen path; page_size=1 -> paged kernel has no
-# page_size==1 variant, so this exercises the gather-and-varlen workaround;
-# page_size=128 -> native paged kernel path.
-page_size_range = [0, 1, 128]
-# "fp8_*" uses BF16 Q with FP8 KV; "qkv_fp8_*" uses FP8 Q, K, and V.
-# Both FP8 modes run only on the paged path.
-kv_dtype_range = ["bf16", "fp8_e4m3", "fp8_e5m2", "qkv_fp8_e4m3", "qkv_fp8_e5m2"]
-attention_mode_range = ["standard", "relative"]
-
-
-def build_configs(
-    batch_size=batch_size,
-    q_seq_length_range=q_seq_length_range,
-    head_dim_no_page=head_dim_no_page,
-    head_dim_paged=head_dim_paged,
-    num_heads_q=num_heads_q,
-    num_heads_kv=num_heads_kv,
-    kv_seq_length_range=kv_seq_length_range,
-    page_size_range=page_size_range,
-    kv_dtype_range=kv_dtype_range,
-    attention_mode_range=attention_mode_range,
-    xe3=None,
-):
-    if xe3 is None:
-        xe3 = torch.xpu.is_available() and is_xe3_arch()
-    return list(
-        filter(
-            lambda cfg: (
-                # Condition 1: causal and local cannot both be True
-                not (cfg[0] and cfg[1])
-                # Condition 2: when q_seq_length=1, causal must be False
-                and (cfg[4] != 1 or not cfg[0])
-                # Condition 3: num_heads_q must be a multiple of num_heads_kv (GQA requirement)
-                and (cfg[6] % cfg[7] == 0)
-                # Condition 4: kv_seq_length >= page_size
-                and (cfg[8] >= cfg[9])
-                # Condition 5: no_page mode (page_size=0) and the page_size=1
-                # workaround both dispatch to the non-paged kernel, which does
-                # not support sink logits
-                and (cfg[9] not in (0, 1) or not cfg[2])
-                # Condition 6: sink is only supported for head_size == 64
-                and (not cfg[2] or cfg[5] == 64)
-                # Condition 7: fp8 KV cache requires the native paged kernel and is
-                # exercised without sinks / local masking (matches the supported
-                # fp8 path); page_size=1 falls back to the non-paged kernel so it
-                # is excluded like page_size=0
-                and (
-                    cfg[10] == "bf16"
-                    or (cfg[9] not in (0, 1) and not cfg[2] and not cfg[1])
-                )
-                and (
-                    cfg[11] == "standard"
-                    or (
-                        cfg[9] != 0
-                        and cfg[10] == "bf16"
-                        and cfg[5] == 128
-                        and cfg[4] > 1
-                        and not cfg[1]
-                        and not cfg[2]
-                    )
-                )
-                and (
-                    not xe3
-                    or cfg[5] in ((64, 128) if cfg[9] in (0, 1) else (64, 128, 256))
-                )
-                and (not xe3 or cfg[9] not in (0, 1) or not cfg[0])
-                and (xe3 or not cfg[10].startswith("qkv_fp8"))
-                and (not xe3 or cfg[10] == "bf16" or cfg[10].startswith("qkv_fp8"))
-                and (not xe3 or cfg[11] == "standard")
-                and (
-                    not cfg[10].startswith("qkv_fp8")
-                    or (cfg[9] in (64, 128) and cfg[11] == "standard")
-                )
-            ),
-            [
-                cfg
-                for page_size in page_size_range
-                for cfg in product(
-                    causal,
-                    local,
-                    use_sinks,
-                    batch_size,
-                    q_seq_length_range,
-                    head_dim_no_page if page_size == 0 else head_dim_paged,
-                    num_heads_q,
-                    num_heads_kv,
-                    kv_seq_length_range,
-                    [page_size],
-                    kv_dtype_range,
-                    attention_mode_range,
-                )
-            ],
-        )
+num_heads_kv = [2, 8]
+kv_seq_length_range = [1024, 2048, 4096, 8192]
+# Test both no-page (0) and paged (128)
+page_size_range = [0, 128]
+precision_range = ["bf16"]
+if is_xe3_arch():
+    precision_range.extend(["fp8_e4m3", "fp8_e5m2"])
+configs = list(
+    filter(
+        lambda cfg: (
+            # Condition 1: causal and local cannot both be True
+            not (cfg[0] and cfg[1])
+            # Condition 2: when q_seq_length=1, causal must be False
+            and (cfg[4] != 1 or not cfg[0])
+            # Condition 3: num_heads_q must be a multiple of num_heads_kv (GQA requirement)
+            and (cfg[6] % cfg[7] == 0)
+            # Condition 4: kv_seq_length >= page_size
+            and (cfg[8] >= cfg[9])
+            # Condition 5: no_page mode (page_size=0) does not support sink logits
+            and (cfg[9] != 0 or not cfg[2])
+            # Condition 6: sink is only supported for head_size == 64
+            and (not cfg[2] or cfg[5] == 64)
+            # Condition 7: Xe35 full-QKV FP8 supports paged attention without sinks, with head dims 64/128/256
+            and (
+                cfg[10] == "bf16"
+                or (cfg[9] > 0 and not cfg[2] and cfg[5] in (64, 128, 256))
+            )
+            # Condition 8: for prefill (q_seq_length > 1), test matching q and kv seqlen and limit batch size <= 16
+            and (cfg[4] == 1 or (cfg[4] == cfg[8] and cfg[3] <= 16))
+            # Condition 9: head_dim=256 is only supported in paged mode (page_size > 0)
+            and (cfg[5] != 256 or cfg[9] > 0)
+        ),
+        [
+            cfg
+            for page_size in page_size_range
+            for cfg in product(
+                causal,
+                local,
+                use_sinks,
+                batch_size,
+                q_seq_length_range,
+                head_dim,
+                num_heads_q,
+                num_heads_kv,
+                kv_seq_length_range,
+                [page_size],
+                precision_range,
+            )
+        ],
     )
-
-
-configs = build_configs()
+)
 all_results = []
 
 
@@ -235,8 +192,7 @@ all_results = []
             "num_heads_kv",
             "kv_seq_length",
             "page_size",
-            "kv_dtype",
-            "attention_mode",
+            "precision",
         ],
         x_vals=[list(c) for c in configs],
         line_arg="provider",
@@ -259,59 +215,36 @@ def benchmark(
     q_seq_length,
     kv_seq_length,
     page_size,
-    kv_dtype,
-    attention_mode,
+    precision,
     provider,
 ):
-    dtype = torch.bfloat16
+    input_dtype = torch.bfloat16
+    precision_dtypes = {
+        "bf16": (input_dtype, input_dtype),
+        "fp8_e4m3": (torch.float8_e4m3fn, input_dtype),
+        "fp8_e5m2": (torch.float8_e5m2, input_dtype),
+    }
+    kernel_dtype, output_dtype = precision_dtypes[precision]
+    output_element_size = torch.empty((), dtype=output_dtype).element_size()
     device = torch.device("xpu")
-    # fp8 KV cache: store K/V as e4m3 or e5m2 and dequantize in-kernel via
-    # per-tensor k_descale / v_descale. Q/O stay bf16. Only valid on the paged
-    # path.
-    is_qkv_fp8 = kv_dtype.startswith("qkv_fp8")
-    is_fp8 = kv_dtype != "bf16"
-    fp8_dtype = torch.float8_e5m2 if kv_dtype.endswith("e5m2") else torch.float8_e4m3fn
-    fp8_max = torch.finfo(fp8_dtype).max
-    q_descale = None
-    k_descale = None
-    v_descale = None
     # Create input tensors
     q = torch.randn(
-        (batch_size * q_seq_length, num_heads_q, head_dim), device=device, dtype=dtype
+        (batch_size * q_seq_length, num_heads_q, head_dim),
+        device=device,
+        dtype=input_dtype,
     )
-    if is_qkv_fp8:
-        q_descale = (q.abs().amax().float() / fp8_max).clamp_min(
-            torch.finfo(torch.float32).tiny
-        )
-        q = (q.float() / q_descale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
-        q_descale = q_descale.cpu()
     if page_size > 0:
         num_pages = (batch_size * kv_seq_length + page_size - 1) // page_size
         k_cache = torch.randn(
-            (num_pages, page_size, num_heads_kv, head_dim), device=device, dtype=dtype
+            (num_pages, page_size, num_heads_kv, head_dim),
+            device=device,
+            dtype=input_dtype,
         )
         v_cache = torch.randn(
-            (num_pages, page_size, num_heads_kv, head_dim), device=device, dtype=dtype
+            (num_pages, page_size, num_heads_kv, head_dim),
+            device=device,
+            dtype=input_dtype,
         )
-        if is_fp8:
-            k_descale_val = max(
-                k_cache.abs().max().item() / fp8_max, torch.finfo(torch.float32).tiny
-            )
-            v_descale_val = max(
-                v_cache.abs().max().item() / fp8_max, torch.finfo(torch.float32).tiny
-            )
-            k_cache = (k_cache / k_descale_val).to(fp8_dtype)
-            v_cache = (v_cache / v_descale_val).to(fp8_dtype)
-            if is_qkv_fp8:
-                k_descale = torch.tensor(k_descale_val, dtype=torch.float32)
-                v_descale = torch.tensor(v_descale_val, dtype=torch.float32)
-            else:
-                k_descale = torch.tensor(
-                    k_descale_val, dtype=torch.float32, device=device
-                ).expand(batch_size, num_heads_kv)
-                v_descale = torch.tensor(
-                    v_descale_val, dtype=torch.float32, device=device
-                ).expand(batch_size, num_heads_kv)
         page_table = (
             torch.randperm(num_pages, device=device, dtype=torch.int32)
             .reshape(batch_size, -1)
@@ -321,15 +254,23 @@ def benchmark(
         k_cache = torch.randn(
             (batch_size * kv_seq_length, num_heads_kv, head_dim),
             device=device,
-            dtype=dtype,
+            dtype=input_dtype,
         )
         v_cache = torch.randn(
             (batch_size * kv_seq_length, num_heads_kv, head_dim),
             device=device,
-            dtype=dtype,
+            dtype=input_dtype,
         )
         num_pages = 0
         page_table = None
+
+    q_descale = None
+    k_descale = None
+    v_descale = None
+    if kernel_dtype != input_dtype:
+        q, q_descale = quantize_per_tensor_fp8(q, kernel_dtype)
+        k_cache, k_descale = quantize_per_tensor_fp8(k_cache, kernel_dtype)
+        v_cache, v_descale = quantize_per_tensor_fp8(v_cache, kernel_dtype)
 
     cache_seqlens = (
         torch.ones(batch_size, device=device, dtype=torch.int32) * kv_seq_length
@@ -357,23 +298,25 @@ def benchmark(
             int(value) for value in torch.randint(0, kv_seq_length, (2,)).tolist()
         )
 
-    sinks = torch.randn(num_heads_q, device=device, dtype=dtype) if use_sinks else None
-
-    softmax_scale = 1.0 / (head_dim**0.5)
-    rel_bias = (
-        make_relative_bias(batch_size, q_seq_length, kv_seq_length, num_heads_q, 1024)
-        if attention_mode == "relative"
+    sinks = (
+        torch.randn(num_heads_q, device=device, dtype=input_dtype)
+        if use_sinks
         else None
     )
+
+    softmax_scale = 1.0 / (head_dim**0.5)
 
     quantiles = [0.5, 0.2, 0.8]
 
     if provider == "flash_attn":
-        ms, min_ms, max_ms = triton.testing.do_bench(
+        ms, min_ms, max_ms = do_bench_xpu(
             lambda: flash_attn_baseline(
                 q,
                 k_cache,
                 v_cache,
+                q_descale=q_descale,
+                k_descale=k_descale,
+                v_descale=v_descale,
                 causal=causal,
                 window_size=window_size,
                 softmax_scale=softmax_scale,
@@ -384,10 +327,6 @@ def benchmark(
                 cu_seqlens_k=cu_seqlens_k,
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_k=max_seqlen_k,
-                q_descale=q_descale,
-                k_descale=k_descale,
-                v_descale=v_descale,
-                rel_bias=rel_bias,
             ),
             quantiles=quantiles,
         )
@@ -423,7 +362,7 @@ def benchmark(
         * kv_seq_length
         * head_dim
         * effective_attention_ratio
-        + dtype.itemsize * batch_size * num_heads_q * q_seq_length * head_dim
+        + output_element_size * batch_size * num_heads_q * q_seq_length * head_dim
     )
     bandwidth = (memory_qk + memory_pv) * 1e-9 / (ms * 1e-3)
     all_results.append(
@@ -441,8 +380,7 @@ def benchmark(
             "effective_attention_ratio": effective_attention_ratio,
             "use_sinks": use_sinks,
             "page_size": page_size,
-            "kv_dtype": kv_dtype,
-            "attention_mode": attention_mode,
+            "precision": precision,
             "provider": provider,
             "tflops": tflops,
             "bandwidth": bandwidth,
@@ -453,71 +391,6 @@ def benchmark(
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--batch-sizes", nargs="+", type=int, default=batch_size)
-    parser.add_argument(
-        "--q-seq-lengths", nargs="+", type=int, default=q_seq_length_range
-    )
-    parser.add_argument(
-        "--kv-seq-lengths", nargs="+", type=int, default=kv_seq_length_range
-    )
-    parser.add_argument(
-        "--head-dims-no-page",
-        nargs="+",
-        type=int,
-        default=head_dim_no_page,
-        help="Head dims for page_size=0",
-    )
-    parser.add_argument(
-        "--head-dims-paged",
-        nargs="+",
-        type=int,
-        default=head_dim_paged,
-        help="Head dims for page_size>0",
-    )
-    parser.add_argument("--num-heads-q", nargs="+", type=int, default=num_heads_q)
-    parser.add_argument("--num-heads-kv", nargs="+", type=int, default=num_heads_kv)
-    parser.add_argument(
-        "--page-sizes",
-        nargs="+",
-        type=int,
-        default=page_size_range,
-        help="0 = non-paged varlen path",
-    )
-    parser.add_argument(
-        "--kv-dtypes",
-        nargs="+",
-        choices=["bf16", "fp8_e4m3", "fp8_e5m2", "qkv_fp8_e4m3", "qkv_fp8_e5m2"],
-        default=kv_dtype_range,
-    )
-    parser.add_argument(
-        "--attention-modes",
-        nargs="+",
-        choices=["standard", "relative"],
-        default=attention_mode_range,
-    )
-    args = parser.parse_args()
-    benchmark.benchmarks.x_vals = [
-        list(c)
-        for c in build_configs(
-            batch_size=args.batch_sizes,
-            q_seq_length_range=args.q_seq_lengths,
-            head_dim_no_page=args.head_dims_no_page,
-            head_dim_paged=args.head_dims_paged,
-            num_heads_q=args.num_heads_q,
-            num_heads_kv=args.num_heads_kv,
-            kv_seq_length_range=args.kv_seq_lengths,
-            page_size_range=args.page_sizes,
-            kv_dtype_range=args.kv_dtypes,
-            attention_mode_range=args.attention_modes,
-        )
-    ]
-
-    torch.manual_seed(42)
-    if hasattr(torch.xpu, "manual_seed_all"):
-        torch.xpu.manual_seed_all(42)
     benchmark.run(print_data=False)
     print("Benchmark finished!")
 

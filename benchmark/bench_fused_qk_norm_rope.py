@@ -261,7 +261,34 @@ def build_configs(
     return configs
 
 
-configs = build_configs()
+# Muse-Spark TP4 rank layout (B=8 serving only): Q32 + K4 + a V-slot of 36 heads
+# (V4 + 32 o-gate heads), head_dim 64, bf16, interleaved RoPE (theta 5e5) on the
+# sliding layers and rotary_dim=0 (plain QK norm) on the NoPE layers.
+# Decode is 8 tokens (B8 x 1); prefill is 8 x 4096 tokens.
+MUSE_BATCH_SIZE = 8
+MUSE_SEQ_LENS = [1, 4096]
+MUSE_HEAD_CONFIG = (32, 4, 36, 64)
+
+
+def build_production_configs():
+    nq, nk, nv, hd = MUSE_HEAD_CONFIG
+    return [
+        (MUSE_BATCH_SIZE, sl, nq, nk, nv, hd, False, "bf16") for sl in MUSE_SEQ_LENS
+    ]
+
+
+def _is_production_run() -> bool:
+    return os.environ.get("MUSE_PRODUCTION_SHAPE", "0") == "1"
+
+
+# MUSE_PRODUCTION_SHAPE=1 selects the Muse sweep; MUSE_ROTARY_DIM picks the rotary
+# dim (64 = sliding/rotating layers, 0 = NoPE norm-only layers).
+production_shape = _is_production_run()
+production_rotary_dim = int(os.environ.get("MUSE_ROTARY_DIM", "64"))
+if production_shape and production_rotary_dim not in (0, 64):
+    raise RuntimeError("MUSE_ROTARY_DIM must be 0 or 64")
+
+configs = build_production_configs() if production_shape else build_configs()
 all_results = []
 
 
@@ -632,6 +659,22 @@ def benchmark(
     base = 10000.0
     rotary_dim = head_dim
 
+    if production_shape:
+        if (
+            batch_size != MUSE_BATCH_SIZE
+            or is_neox
+            or dtype != "bf16"
+            or head_dim != 64
+        ):
+            raise RuntimeError(
+                "production shape requires B=8, bf16, head_dim=64, is_neox=False"
+            )
+        eps = 1e-5
+        base = 500000.0
+        rotary_dim = production_rotary_dim
+        q_weight.fill_(1.0)  # Muse QK norm is weightless
+        k_weight.fill_(1.0)
+
     quantiles = [0.5, 0.2, 0.8]
 
     if provider == "torch":
@@ -678,8 +721,11 @@ def benchmark(
                 rotary_dim=rotary_dim,
             )
     elif provider == "sglang":
+        # production_shape passes qkv without a clone, so it is rewritten in
+        # place across do_bench iterations. It stays bounded only because
+        # q_weight = k_weight = 1.0 and attention_factor = 1.0.
         fn = lambda: sgl_kernel.fused_qk_norm_rope(
-            qkv.clone(),
+            qkv if production_shape else qkv.clone(),
             num_heads_q,
             num_heads_k,
             num_heads_v,
@@ -1245,8 +1291,16 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    sweep = build_configs(
-        args.batch_sizes, args.seq_lens, args.head_configs, args.is_neox, args.dtypes
+    sweep = (
+        build_production_configs()
+        if production_shape
+        else build_configs(
+            args.batch_sizes,
+            args.seq_lens,
+            args.head_configs,
+            args.is_neox,
+            args.dtypes,
+        )
     )
     k_configs = [(n, f"dsv4_k_bz{n}") for n in args.k_num_tokens]
 
@@ -1254,11 +1308,12 @@ if __name__ == "__main__":
     triton.testing.perf_report(_benchmark_config(sweep))(benchmark.fn).run(
         print_data=True
     )
-    benchmark_cache.run(print_data=True)
+    if not production_shape:
+        benchmark_cache.run(print_data=True)
 
-    dtype_name = args.dsv4_dtype
-    run_qnorm_rope_benchmarks(dtype_name)
-    run_flashmla_k_benchmarks(dtype_name, k_configs)
+        dtype_name = args.dsv4_dtype
+        run_qnorm_rope_benchmarks(dtype_name)
+        run_flashmla_k_benchmarks(dtype_name, k_configs)
 
     # Ensure results dir exists and write per-chunk CSV
     os.makedirs("benchmark/results", exist_ok=True)

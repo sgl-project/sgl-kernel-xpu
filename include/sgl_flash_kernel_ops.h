@@ -1,4 +1,4 @@
-/* Copyright 2025-2026 SGLang Team. All Rights Reserved.
+/* Copyright 2025 SGLang Team. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -43,9 +43,10 @@ limitations under the License.
 /*
  * From flash-attention
  */
-// Defined in the FMHA/MLA SYCL shared libraries (built with -fvisibility=hidden)
-// and called from common_ops; keep them exported with default visibility.
-#pragma GCC visibility push(default)
+#if SYCL_INTEL_TARGET == 20 || SYCL_INTEL_TARGET == 35
+/*
+ * From flash-attention
+ */
 std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     const at::Tensor& q,  // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
     const at::Tensor& k,  // (b_k, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k or (num_pages, page_size,
@@ -79,8 +80,6 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     int const sm_margin,
     std::optional<at::Tensor>& out_,
     bool return_softmax_lse,
-    // Device-resident Inkling logits [total_q, num_heads, extent], matching Q's dtype.
-    // The XPU FMHA path shears this source on the current stream.
     std::optional<const at::Tensor>& rel_bias_,
     bool rel_bias_is_sheared,
     // Optional per-token block id (-1 = none) enabling the bidirectional-block
@@ -89,6 +88,7 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     std::optional<const at::Tensor>& bidirectional_block_ids_,
     // Optional fp32 ALiBi slopes [num_heads]; bias = -slope * |i + s_k - s_q - j|.
     std::optional<const at::Tensor>& alibi_slopes_);
+#endif
 
 void flash_mla_decode(
     torch::Tensor& out,
@@ -128,7 +128,7 @@ void flash_mla_sparse_decode(
 
 void flash_mla_prefill(
     torch::Tensor& out,
-    const std::optional<torch::Tensor>& lse,  // (total_q, num_heads) fp32; nullopt = skip
+    const std::optional<torch::Tensor>& lse,
     const torch::Tensor& q_nope,
     const torch::Tensor& q_pe,
     const torch::Tensor& kv_c_and_k_pe_cache,
@@ -155,4 +155,3 @@ void flash_mla_sparse_prefill(
     int64_t head_dim_v,
     const std::optional<torch::Tensor>& attn_sink = std::nullopt,
     const std::optional<torch::Tensor>& topk_length = std::nullopt);
-#pragma GCC visibility pop

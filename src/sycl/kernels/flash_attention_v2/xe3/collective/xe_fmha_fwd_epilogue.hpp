@@ -93,11 +93,35 @@ class FMHAFwdEpilogue {
       decltype(make_subgroup_tensor<ElementA>(make_layout(select<1, 0>(SGTileShapeO{}), Stride<E<1>, E<0>>{})));
   using ReduceFragARow = decltype(reduce<1>(ReduceFragA{}, sycl::plus<void>{}));
 
-  static auto default_tiled_copy_O_helper() {
+  static auto make_default_tiled_copy_O_base() {
     if constexpr (ReduceK{} == _1{})
-      return make_block_2d_copy_D(TiledMMAPV{}, TensorO2D{});
+      return make_block_2d_copy_D<XeStoreCachePolicy::kWT_WB_WB>(TiledMMAPV{}, TensorO2D{});
     else
-      return make_block_2d_copy_D_subtiled(TiledMMAPV{}, ReduceFragA{}.tv_layout(), ReduceSGLayout{}, TensorO2D{});
+      return make_block_2d_copy_D_subtiled<XeStoreCachePolicy::kWT_WB_WB>(
+          TiledMMAPV{}, ReduceFragA{}.tv_layout(), ReduceSGLayout{}, TensorO2D{});
+  }
+
+  static auto default_tiled_copy_O_helper() {
+    auto default_copy = make_default_tiled_copy_O_base();
+    using DefaultStoreOp = typename decltype(default_copy)::CopyOp;
+    if constexpr (sizeof_bits_v<ElementO> == 16 && DefaultStoreOp::AtomWidth <= 16) {
+      static_assert(DefaultStoreOp::CopyBits == 16 && DefaultStoreOp::AtomWidth % 2 == 0);
+      using D32StoreOp =
+          XE_STORE_2D<32, DefaultStoreOp::AtomHeight, DefaultStoreOp::AtomWidth, DefaultStoreOp::StoreCachePolicy>;
+      if constexpr (ReduceK{} == _1{}) {
+        return make_block_2d_copy_CD(D32StoreOp{}, TiledMMAPV{}, TensorO2D{});
+      } else {
+        return make_block_2d_copy_CD_subtiled<ElementO>(
+                   D32StoreOp{},
+                   TiledMMAPV{},
+                   atuple_coshape(ReduceFragA{}.tv_layout()),
+                   ReduceSGLayout{},
+                   TensorO2D{}.stride())
+            .with(TensorO2D{});
+      }
+    } else {
+      return default_copy;
+    }
   }
 
   using DefaultTiledCopyO = decltype(default_tiled_copy_O_helper());
@@ -134,6 +158,12 @@ class FMHAFwdEpilogue {
   CUTLASS_HOST_DEVICE
   FMHAFwdEpilogue(Params const&, SharedStorage& shared_) : shared(shared_) {}
 
+  // max is in log2 units (softmax scale already folded with log2(e)); returns natural-log LSE.
+  CUTLASS_DEVICE static float make_lse(float max_log2, float sum) {
+    constexpr float kLn2 = 0.69314718055994530942f;
+    return sum > 0.0f ? (max_log2 + sycl::log2(sum)) * kLn2 : INFINITY;
+  }
+
   template <bool SumIsReduced = false, typename QVCoord, typename FragSPRow>
   CUTLASS_DEVICE void operator()(
       TensorO2D const& O,    // Global O tensor: (q,v)
@@ -143,7 +173,9 @@ class FMHAFwdEpilogue {
       QVCoord blk_qv,        // WG tile indices: (q,v)
       int thr_id,            // Work-item ID
       float v_scale = 1.0f,  // Per-tensor V dequant scale (fp8 path)
-      ElementSink sink_val = ElementSink{}) {
+      ElementSink sink_val = ElementSink{},
+      float* lse = nullptr,  // LSE row base for this (head, sequence); indexed by q row
+      int lse_rows = 0) {
     using namespace cute;
     using ElementA = typename FragA::element_type;
     auto tA_sum_full = [&]() -> decltype(auto) {
@@ -169,9 +201,26 @@ class FMHAFwdEpilogue {
       }
     }
 
+    if constexpr (ReduceK{} == _1{}) {
+      if (lse != nullptr && get<1>(blk_qv) == 0) {
+        auto cA = TiledMMAPV{}.get_slice(thr_id).partition_C(make_identity_tensor(select<0, 1>(TileShapePV{})));
+        const int q_base = get<0>(blk_qv) * int(get<0>(TileShapeO{}));
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size(cA); i++) {
+          const int row = q_base + int(get<0>(cA(i)));
+          if (get<1>(cA(i)) == 0 && row < lse_rows) {
+            lse[row] = make_lse(broadcast<0>(rA_max, rA, i), broadcast<0>(rA_sum, rA, i));
+          }
+        }
+      }
+    }
+
     /* Complete softmax, dividing out sums. */
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA_sum.size(); i++) {
+      if (rA_sum(i) == ElementA(0)) {
+        continue;
+      }
       if constexpr (CollectiveMainloop::PerTensorScale)
         rA_sum(i) = ElementA(v_scale) / rA_sum(i);
       else
@@ -189,15 +238,14 @@ class FMHAFwdEpilogue {
     auto tOrO = thr_copy_o.partition_sg_fragment_S(gO);
     auto tOgO = thr_copy_o.partition_D(gO);
 
-    /* Fused rescale + reorder*/
+    /* Rescale + reorder*/
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA.size(); i++) {
-      ElementA scaled = rA(i) * broadcast<0>(rA_sum, rA, i);
-      // Fully-masked rows (no valid key, e.g. sliding-window or q>kv causal)
-      // yield 0/0 = NaN; emit 0 for them to match flash-attention semantics.
-      tOrO(i) = static_cast<ElementO>(scaled == scaled ? scaled : ElementA(0));
+      rA(i) *= broadcast<0>(rA_sum, rA, i);
     }
-    copy(copy_o, tOrO, tOgO);
+    cute::reorder(rA, tOrO);
+    auto prepared_o = prepare_payloads(copy_o, tOgO);
+    copy(copy_o, prepared_o, tOrO);
   }
 
   template <typename QVCoord, typename FragSPRow, typename TensorLSE2D>
@@ -214,28 +262,50 @@ class FMHAFwdEpilogue {
       int head_group_q,
       int num_kv_splits,
       bool is_single_split,
-      float v_scale = 1.0f) {
+      float v_scale = 1.0f,
+      float* lse = nullptr,  // LSE base for the first q head of this group (no-reduce path only)
+      int lse_head_stride = 0) {
     using namespace cute;
     using ElementA = typename FragA::element_type;
     auto tA_sum_full = reduce<0, ReduceMode::Horizontal>(tA_sum, sycl::plus<void>{});
     auto [rA, rA_max, rA_sum, active] = reduce_A(tArA, tA_max, tA_sum_full, thr_id);
-    if (thr_id < head_group_q) {
+    auto write_row_stats = [&](int row, ElementA row_max, ElementA row_sum) {
       if (is_single_split) {
-        exp_sums(thr_id, idx_kv_split) = ElementA(1);
-        max_logits(thr_id, idx_kv_split) = ElementA(0);
+        // O is already normalized here; sum=1 keeps the reduce a pass-through while
+        // max carries the full log2-domain LSE so the reduce kernel can recover it.
+        const bool has_sum = row_sum > ElementA(0);
+        exp_sums(row, idx_kv_split) = ElementA(1);
+        max_logits(row, idx_kv_split) = has_sum ? row_max + sycl::log2(row_sum) : ElementA(0);
         for (int s = 1; s < num_kv_splits; ++s) {
-          exp_sums(thr_id, s) = ElementA(0);
+          exp_sums(row, s) = ElementA(0);
         }
       } else if (num_kv_splits > 1) {
-        exp_sums(thr_id, idx_kv_split) = rA_sum(0);
-        max_logits(thr_id, idx_kv_split) = rA_max(0);
+        exp_sums(row, idx_kv_split) = row_sum;
+        max_logits(row, idx_kv_split) = row_max;
+      } else if (lse != nullptr) {
+        lse[row * lse_head_stride] = make_lse(row_max, row_sum);
       }
+    };
+    if constexpr (ReduceK{} == _1{}) {
+      // Map fragment elements to tile rows; thr_id == row only holds for 16 rows per subgroup.
+      auto cA = TiledMMAPV{}.get_slice(thr_id).partition_C(make_identity_tensor(select<0, 1>(TileShapePV{})));
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < size(cA); i++) {
+        const int row = int(get<0>(cA(i)));
+        if (get<1>(cA(i)) == 0 && row < head_group_q) {
+          write_row_stats(row, broadcast<0>(rA_max, rA, i), broadcast<0>(rA_sum, rA, i));
+        }
+      }
+    } else if (thr_id < head_group_q) {
+      write_row_stats(thr_id, rA_max(0), rA_sum(0));
     }
     if (!active) return;
     if (is_single_split || num_kv_splits <= 1) {
+      // The split-K reduce kernel applies v_scale itself whenever it runs (num_kv_splits > 1).
+      const ElementA o_scale = is_single_split ? ElementA(1) : ElementA(v_scale);
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < rA_sum.size(); ++i) {
-        rA_sum(i) = ElementA(v_scale) / rA_sum(i);
+        rA_sum(i) = o_scale / rA_sum(i);
       }
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < rA.size(); ++i) {
@@ -252,9 +322,11 @@ class FMHAFwdEpilogue {
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA.size(); ++i) {
       ElementA value = rA(i);
-      tOrO(i) = static_cast<ElementO>(value == value ? value : ElementA(0));
+      rA(i) = value == value ? value : ElementA(0);
     }
-    copy(copy_o, tOrO, tOgO);
+    cute::reorder(rA, tOrO);
+    auto prepared_o = prepare_payloads(copy_o, tOgO);
+    copy(copy_o, prepared_o, tOrO);
   }
 
   // Reduce k-blocks of A and A_sum across WG, if needed.

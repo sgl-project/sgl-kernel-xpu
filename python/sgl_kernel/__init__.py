@@ -79,6 +79,7 @@ from sgl_kernel.elementwise import (
     fused_qk_rope,
     fused_qk_rope_with_cos_sin_cache_inplace,
     fused_sigmoid_mul,
+    fused_store_cache_flashmla,
     gelu_and_mul,
     gelu_tanh_and_mul,
     gemma_fused_add_rmsnorm,
@@ -94,6 +95,7 @@ from sgl_kernel.elementwise import (
     rmsnorm_indexed_scale_shift,
     silu_and_mul,
     silu_and_mul_clamp,
+    situ_and_mul,
     store_cache_xpu,
 )
 from sgl_kernel.flash_compress_4 import flash_compress4_decode, flash_compress4_prefill
@@ -101,6 +103,7 @@ from sgl_kernel.flash_compress_128 import (
     flash_compress128_decode,
     flash_compress128_prefill,
 )
+from sgl_kernel.fused_norm_residual import fused_norm_residual
 from sgl_kernel.hc import hc_combine, hc_combine_norm, hc_gate_mix, hc_silu
 
 try:
@@ -111,6 +114,13 @@ except ImportError:
     fp8_paged_mqa_logits_triton = None
 from sgl_kernel.fused_norm_rope_v2 import compress_norm_rope_store
 from sgl_kernel.gdn_attn import gated_delta_rule, gated_delta_rule_verify, gdn_attention
+from sgl_kernel.mxfp4_moe_permutation import (
+    mxfp4_moe_padded_rows_bound,
+    mxfp4_moe_small_permutation,
+    mxfp4_moe_small_permutation_supported,
+    mxfp4_moe_small_permutation_with_expert,
+    mxfp4_moe_write_permutation_maps,
+)
 
 hadamard_transform = torch.ops.sgl_kernel.hadamard_transform
 fused_q_indexer_rope_hadamard_quant = (
@@ -120,6 +130,7 @@ from sgl_kernel.elementwise import fused_q_indexer_rope_hadamard_fp4_quant
 from sgl_kernel.gdn_attn import gdn_attention
 from sgl_kernel.gemm import (
     awq_dequantize,
+    bf16_gemm_nt,
     bmm_fp8,
     cutlass_scaled_fp4_mm,
     dsv3_fused_a_gemm,
@@ -129,6 +140,7 @@ from sgl_kernel.gemm import (
     fp8_linear_supported,
     fp8_scaled_mm,
     int8_scaled_mm,
+    pack_bf16_gemm_weight,
     qserve_w4a8_per_chn_gemm,
     qserve_w4a8_per_group_gemm,
     scaled_fp4_experts_quant,
@@ -215,6 +227,7 @@ fused_hc_head = torch.ops.sgl_kernel.fused_hc_head.default
 mhc_fused_post_pre = torch.ops.sgl_kernel.mhc_fused_post_pre.default
 from sgl_kernel.minimax import minimax_decode_topk, minimax_decode_topk_page_table
 from sgl_kernel.moe import (
+    MuseRoutingOptions,
     apply_shuffle_mul_sum,
     biased_topk,
     cutlass_fp4_group_mm,
@@ -224,15 +237,20 @@ from sgl_kernel.moe import (
     fused_experts,
     hash_topk,
     moe_align_block_size,
+    moe_finalize_with_rmsnorm,
     moe_fused_gate,
     moe_sum,
     moe_sum_reduce,
     mxfp4_blockwise_scaled_grouped_mm,
     prepare_moe_input,
+    remap_hidden_states,
+    restore_gemm_column_permutation,
     scatter_tokens_to_experts,
+    shuffle_rows_with_scales,
     swiglu_gpt_oss_sigmoid_alpha,
     topk_sigmoid,
     topk_softmax,
+    zero_unrouted_moe_rows,
 )
 from sgl_kernel.nsa import fp4_paged_mqa_logits, fp8_mqa_logits, fp8_paged_mqa_logits
 from sgl_kernel.qsa_prepare import (
@@ -269,6 +287,7 @@ from sgl_kernel.top_k import (
     fast_topk_transform_fused,
     fast_topk_transform_ragged_fused,
     fast_topk_v2,
+    topk_among_blocks,
     topk_transform,
     topk_transform_paged,
     topk_transform_ragged,

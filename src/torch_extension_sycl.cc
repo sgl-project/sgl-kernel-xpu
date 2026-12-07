@@ -39,6 +39,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("silu_and_mul_clamp(Tensor! out, Tensor input, float swiglu_limit) -> ()");
   m.impl("silu_and_mul_clamp", torch::kXPU, &silu_and_mul_clamp);
 
+  m.def("situ_and_mul(Tensor! out, Tensor input, float beta, float? linear_beta) -> ()");
+  m.impl("situ_and_mul", torch::kXPU, &situ_and_mul);
+
   m.def("gelu_tanh_and_mul(Tensor! out, Tensor input) -> ()");
   m.impl("gelu_tanh_and_mul", torch::kXPU, &gelu_tanh_and_mul);
 
@@ -55,6 +58,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 
   m.def("fused_add_rmsnorm(Tensor! input, Tensor! residual, Tensor weight, float eps) -> ()");
   m.impl("fused_add_rmsnorm", torch::kXPU, &at::native::xpu::fused_add_rmsnorm);
+
+  m.def(
+      "fused_norm_residual(Tensor branch, Tensor stream, Tensor pre_weight, Tensor alpha, Tensor beta, "
+      "Tensor(a!) output, Tensor(b!) new_stream_out, float post_eps, float pre_eps, Tensor? post_weight=None, "
+      "bool post_norm_is_input_scale=False, bool pre_norm_bf16=False, Tensor(c!)? router_out=None) -> ()");
+  m.impl("fused_norm_residual", torch::kXPU, &at::native::xpu::fused_norm_residual);
 
   m.def("gemma_rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps) -> ()");
   m.impl("gemma_rmsnorm", torch::kXPU, &at::native::xpu::gemma_rmsnorm);
@@ -109,6 +118,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "topk_sigmoid(Tensor! topk_weights, Tensor! topk_indices, Tensor gating_output, bool renormalize, Tensor? "
       "correction_bias, float routed_scaling_factor=1.0, int num_fused_shared_experts=0) -> ()");
   m.impl("topk_sigmoid", torch::kXPU, &at::native::xpu::topk_sigmoid);
+
+  m.def(
+      "topk_sigmoid.muse_routing(Tensor! topk_weights, Tensor! topk_indices, Tensor gating_output, bool renormalize, "
+      "Tensor? correction_bias, float routed_scaling_factor, float router_output_multiplier, float division_eps, "
+      "Tensor? local_expert_mapping, Tensor? num_valid_tokens) -> ()");
+  m.impl("topk_sigmoid.muse_routing", torch::kXPU, &at::native::xpu::topk_sigmoid_muse_routing);
 
   m.def(
       "hash_topk(Tensor router_logits, Tensor input_ids, Tensor tid2eid, Tensor! topk_weights, Tensor! topk_ids, "
@@ -229,6 +244,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "int page_size, Tensor? out_raw_indices) -> ()");
   m.impl("topk_transform", torch::kXPU, &topk_transform);
 
+  m.def("topk_among_blocks(Tensor scores, Tensor lengths, Tensor blocks, int topk, int block_size) -> Tensor");
+  m.impl("topk_among_blocks", torch::kXPU, &topk_among_blocks);
+
   m.def(
       "topk_transform_paged(Tensor scores, Tensor seq_lens, Tensor? page_tables, "
       "Tensor! out_page_indices, int page_size, Tensor metadata) -> ()");
@@ -257,6 +275,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "store_cache(Tensor k, Tensor v, Tensor(a!) k_cache, Tensor(b!) v_cache, "
       "Tensor indices) -> ()");
   m.impl("store_cache", torch::kXPU, &at::native::xpu::store_cache);
+
+  m.def(
+      "fused_store_cache_flashmla(Tensor input, Tensor(a!) cache, Tensor indices, int page_size, "
+      "str layout) -> ()");
+  m.impl("fused_store_cache_flashmla", torch::kXPU, &at::native::xpu::fused_store_cache_flashmla);
 
   // KV cache transfer ops
   m.def(
@@ -384,7 +407,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "moe_grouped_mm_nt_xe35(Tensor! output, Tensor activations, Tensor weights, Tensor? bias, Tensor "
       "total_rows_for_experts, int n_experts, int activation_type, bool fuse_act, "
-      "float gemm1_alpha=1.702, float gemm1_limit=7.0) -> ()");
+      "float gemm1_alpha=1.702, float gemm1_limit=7.0, bool gate_up_interleaved=False, Tensor? row_dest=None) "
+      "-> ()");
   m.impl("moe_grouped_mm_nt_xe35", torch::kXPU, &moe_grouped_mm_nt_xe35);
   m.def(
       "moe_grouped_mm_nt_xe35_mxfp4_w4a16(Tensor! output, Tensor activations, Tensor packed_weights, Tensor scales, "
@@ -408,7 +432,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "mxfp4_blockwise_scaled_grouped_mm(Tensor! output, Tensor! a_ptrs, Tensor! b_ptrs, Tensor! out_ptrs, "
       "Tensor! a_scales_ptrs, Tensor! b_scales_ptrs, Tensor a, Tensor b, Tensor scales_a, Tensor scales_b, "
-      "Tensor problem_sizes, Tensor expert_offsets, Tensor workspace) -> ()");
+      "Tensor problem_sizes, Tensor expert_offsets, Tensor workspace, Tensor? rows_per_expert=None, "
+      "Tensor? bias=None) -> ()");
   m.impl("mxfp4_blockwise_scaled_grouped_mm", torch::kXPU, &mxfp4_blockwise_scaled_grouped_mm);
 
   m.def(
@@ -430,16 +455,37 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("prepare_moe_input_small", torch::kXPU, &prepare_moe_input_small);
   m.def("scatter_tokens_to_experts(Tensor input, Tensor src2dst_map, Tensor! output) -> ()");
   m.impl("scatter_tokens_to_experts", torch::kXPU, &scatter_tokens_to_experts);
+  m.def("shuffle_rows_with_scales(Tensor q, Tensor scales, Tensor dst2src_map, int num_dst_rows) -> (Tensor, Tensor)");
+  m.impl("shuffle_rows_with_scales", torch::kXPU, &shuffle_rows_with_scales);
+  m.def(
+      "remap_hidden_states(Tensor hidden_states, Tensor? hidden_states_scales, "
+      "Tensor! remapped_hidden_states, Tensor(a!)? remapped_hidden_states_scales, "
+      "Tensor? expert_map, Tensor! rows_per_expert, Tensor! unpermuted_row_to_permuted_row, "
+      "Tensor topk_ids, int total_experts_num, int local_experts_num, "
+      "Tensor(b!)? expert_scale_desc=None, Tensor(c!)? expert_plan=None, int local_expert_start=0, "
+      "Tensor(d!)? permuted_row_to_route=None) -> ()");
+  m.impl("remap_hidden_states", torch::kXPU, &remap_hidden_states);
   m.def(
       "apply_shuffle_mul_sum(Tensor input, Tensor! output, Tensor permutation, float routed_scaling_factor, Tensor? "
       "factors) -> ()");
   m.impl("apply_shuffle_mul_sum", torch::kXPU, &apply_shuffle_mul_sum);
+  m.def("zero_unrouted_moe_rows(Tensor row_map, Tensor! output) -> ()");
+  m.impl("zero_unrouted_moe_rows", torch::kXPU, &zero_unrouted_moe_rows);
+  m.def(
+      "moe_finalize_with_rmsnorm(Tensor gemm2_output, Tensor expert_weights, Tensor expanded_idx_to_permuted_idx, "
+      "Tensor rms_norm_weight, Tensor! output, int topk, int hidden_dim, float eps, bool weight_first) -> ()");
+  m.impl("moe_finalize_with_rmsnorm", torch::kXPU, &at::native::xpu::moe_finalize_with_rmsnorm);
 #endif  // USE_MOE
 
 #if SYCL_INTEL_TARGET == 20
   m.def("fp8_w8a16_mm_xe20(Tensor! output, Tensor input, Tensor weight, Tensor weight_scale, Tensor? bias) -> ()");
   m.impl("fp8_w8a16_mm_xe20", torch::kXPU, &fp8_w8a16_mm_xe20);
 #endif  // SYCL_INTEL_TARGET == 20
+
+#if SYCL_INTEL_TARGET == 35
+  m.def("bf16_gemm_nt(Tensor! output, Tensor mat_a, Tensor mat_b) -> ()");
+  m.impl("bf16_gemm_nt", torch::kXPU, &bf16_gemm_nt_xpu);
+#endif  // Xe35 only dense kernels
 
   m.def("merge_state_v2(Tensor v_a, Tensor s_a, Tensor v_b, Tensor s_b, Tensor! v_merged, Tensor! s_merged) -> ()");
   m.impl("merge_state_v2", torch::kXPU, &merge_state_v2);
@@ -619,7 +665,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("sgl_per_token_group_quant_8bit_v2", torch::kXPU, &at::native::xpu::sgl_per_token_group_quant_8bit_v2);
   m.def(
       "sgl_per_token_group_quant_fp4(Tensor input, Tensor output_q, Tensor output_s, int group_size,"
-      " float eps, Tensor? input_secondary=None) -> ()");
+      " float eps, Tensor? input_secondary=None, Tensor? scale_map=None, Tensor? row_map=None,"
+      " bool fuse_silu_and_mul=False) -> ()");
   m.impl("sgl_per_token_group_quant_fp4", torch::kXPU, &at::native::xpu::sgl_per_token_group_quant_fp4);
   m.def("sgl_per_tensor_quant_fp8(Tensor input, Tensor output_q, Tensor output_s, bool is_static) -> ()");
   m.impl("sgl_per_tensor_quant_fp8", torch::kXPU, &sgl_per_tensor_quant_fp8);
@@ -665,11 +712,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("fused_inplace_qknorm_rope", torch::kXPU, &at::native::xpu::fused_inplace_qknorm_rope);
   m.def(
       "fused_q_norm_rope(Tensor q_input, Tensor! q_output, Tensor freqs_cis, Tensor positions, "
-      "float eps) -> ()");
+      "float eps, bool apply_norm=True) -> ()");
   m.impl("fused_q_norm_rope", torch::kXPU, &at::native::xpu::fused_q_norm_rope);
   m.def(
       "fused_k_norm_rope_flashmla(Tensor kv, Tensor kv_weight, Tensor freqs_cis, Tensor positions, "
-      "Tensor out_loc, Tensor! kvcache, float eps, int page_size) -> ()");
+      "Tensor out_loc, Tensor! kvcache, float eps, int page_size, str layout=\"v4\") -> ()");
   m.impl("fused_k_norm_rope_flashmla", torch::kXPU, &at::native::xpu::fused_k_norm_rope_flashmla);
   /*
    * Fused QK RoPE (no RMS_Norm)
@@ -783,12 +830,14 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor seq_lens, Tensor block_tables, Tensor? schedule_metadata, "
       "int max_seq_len, bool clean_logits) -> Tensor");
   m.impl("fp8_paged_mqa_logits", torch::kXPU, &fp8_paged_mqa_logits);
+#endif  // SYCL_INTEL_TARGET == 20
+#if SYCL_INTEL_TARGET == 20 || SYCL_INTEL_TARGET == 35
   m.def(
       "fp4_paged_mqa_logits(Tensor q_fp4, Tensor q_scale, Tensor kv_cache, Tensor weights, "
       "Tensor seq_lens, Tensor block_tables, Tensor? schedule_metadata, int max_seq_len, "
       "bool clean_logits) -> Tensor");
   m.impl("fp4_paged_mqa_logits", torch::kXPU, &fp4_paged_mqa_logits);
-#endif  // SYCL_INTEL_TARGET == 20
+#endif  // SYCL_INTEL_TARGET == 20 || SYCL_INTEL_TARGET == 35
 
   /*
    * From GDN (Gated DeltaNet) attention (Intel Xe2)

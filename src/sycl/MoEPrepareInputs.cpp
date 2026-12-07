@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <limits>
 #include <sycl/sycl.hpp>
+#include <tuple>
 #include <unordered_map>
 
 #include "SGLKernelPerf.h"
@@ -786,6 +787,146 @@ SGL_KERNEL_EXPORT void prepare_moe_input_small(
 #endif
 }
 
+template <typename map_t, bool QVectorized, bool ScalesVectorized>
+struct ShuffleRowsWithScalesKernel {
+  static constexpr uint32_t WGSize = (QVectorized || ScalesVectorized) ? 64 : 256;
+  static constexpr int64_t VectorBytes = 16;
+
+  ShuffleRowsWithScalesKernel(
+      const uint8_t* q,
+      const uint8_t* scales,
+      uint8_t* q_out,
+      uint8_t* scales_out,
+      const map_t* dst2src,
+      int64_t num_src_rows,
+      int64_t q_row_bytes,
+      int64_t scale_row_bytes)
+      : q_(q),
+        scales_(scales),
+        q_out_(q_out),
+        scales_out_(scales_out),
+        dst2src_(dst2src),
+        num_src_rows_(num_src_rows),
+        q_row_bytes_(q_row_bytes),
+        scale_row_bytes_(scale_row_bytes) {}
+
+  template <bool Vectorized>
+  void copy_row(const uint8_t* input, uint8_t* output, int64_t row_bytes, int64_t lid, bool valid_src) const {
+    if constexpr (Vectorized) {
+      using Vector = sycl::vec<uint32_t, 4>;
+      const auto* input_vectors = reinterpret_cast<const Vector*>(input);
+      auto* output_vectors = reinterpret_cast<Vector*>(output);
+      for (int64_t vector_id = lid; vector_id < row_bytes / VectorBytes; vector_id += WGSize) {
+        output_vectors[vector_id] = valid_src ? input_vectors[vector_id] : Vector(0);
+      }
+    } else {
+      for (int64_t byte_id = lid; byte_id < row_bytes; byte_id += WGSize) {
+        output[byte_id] = valid_src ? input[byte_id] : static_cast<uint8_t>(0);
+      }
+    }
+  }
+
+  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+    const int64_t dst_row = static_cast<int64_t>(item.get_group(0));
+    const int64_t lid = static_cast<int64_t>(item.get_local_linear_id());
+
+    const int64_t src_row = static_cast<int64_t>(dst2src_[dst_row]);
+    const bool valid_src = (src_row >= 0) && (src_row < num_src_rows_);
+
+    const int64_t dst_q_base = dst_row * q_row_bytes_;
+    const int64_t dst_scale_base = dst_row * scale_row_bytes_;
+    const int64_t safe_src_row = valid_src ? src_row : 0;
+    copy_row<QVectorized>(q_ + safe_src_row * q_row_bytes_, q_out_ + dst_q_base, q_row_bytes_, lid, valid_src);
+    copy_row<ScalesVectorized>(
+        scales_ + safe_src_row * scale_row_bytes_, scales_out_ + dst_scale_base, scale_row_bytes_, lid, valid_src);
+  }
+
+  const uint8_t* q_;
+  const uint8_t* scales_;
+  uint8_t* q_out_;
+  uint8_t* scales_out_;
+  const map_t* dst2src_;
+  int64_t num_src_rows_;
+  int64_t q_row_bytes_;
+  int64_t scale_row_bytes_;
+};
+
+template <typename map_t>
+std::tuple<torch::Tensor, torch::Tensor> shuffle_rows_with_scales_impl(
+    const torch::Tensor& q, const torch::Tensor& scales, const torch::Tensor& dst2src, int64_t num_dst_rows) {
+  auto q_out = torch::empty({num_dst_rows, q.size(1)}, q.options());
+  auto scales_out = torch::empty({num_dst_rows, scales.size(1)}, scales.options());
+
+  if (num_dst_rows == 0) {
+    return {q_out, scales_out};
+  }
+
+  const auto* q_ptr = static_cast<const uint8_t*>(q.data_ptr());
+  const auto* scales_ptr = static_cast<const uint8_t*>(scales.data_ptr());
+  auto* q_out_ptr = static_cast<uint8_t*>(q_out.data_ptr());
+  auto* scales_out_ptr = static_cast<uint8_t*>(scales_out.data_ptr());
+  const auto* map_ptr = static_cast<const map_t*>(dst2src.data_ptr());
+
+  const int64_t q_row_bytes = q.size(1) * q.element_size();
+  const int64_t scale_row_bytes = scales.size(1) * scales.element_size();
+
+  auto stream = at::xpu::getCurrentXPUStream();
+  auto queue = stream.queue();
+
+  const auto launch = [&]<bool QVectorized, bool ScalesVectorized>() {
+    using Kernel = ShuffleRowsWithScalesKernel<map_t, QVectorized, ScalesVectorized>;
+    sycl::range<1> global_range{static_cast<size_t>(num_dst_rows) * Kernel::WGSize};
+    sycl::range<1> local_range{Kernel::WGSize};
+    Kernel task(q_ptr, scales_ptr, q_out_ptr, scales_out_ptr, map_ptr, q.size(0), q_row_bytes, scale_row_bytes);
+    sycl_kernel_submit(global_range, local_range, queue, task);
+  };
+  constexpr int64_t VectorBytes = ShuffleRowsWithScalesKernel<map_t, true, true>::VectorBytes;
+  const auto can_vectorize = [](const void* input, const void* output, int64_t row_bytes) {
+    return row_bytes % VectorBytes == 0 && reinterpret_cast<uintptr_t>(input) % VectorBytes == 0 &&
+           reinterpret_cast<uintptr_t>(output) % VectorBytes == 0;
+  };
+  const bool q_vectorized = can_vectorize(q_ptr, q_out_ptr, q_row_bytes);
+  const bool scales_vectorized = can_vectorize(scales_ptr, scales_out_ptr, scale_row_bytes);
+  if (q_vectorized) {
+    if (scales_vectorized)
+      launch.template operator()<true, true>();
+    else
+      launch.template operator()<true, false>();
+  } else {
+    if (scales_vectorized)
+      launch.template operator()<false, true>();
+    else
+      launch.template operator()<false, false>();
+  }
+  return {q_out, scales_out};
+}
+
+SGL_KERNEL_EXPORT std::tuple<torch::Tensor, torch::Tensor> shuffle_rows_with_scales(
+    const torch::Tensor& q, const torch::Tensor& scales, const torch::Tensor& dst2src_map, int64_t num_dst_rows) {
+  TORCH_CHECK(q.dim() == 2, "q must be 2D");
+  TORCH_CHECK(scales.dim() == 2, "scales must be 2D");
+  TORCH_CHECK(q.is_contiguous(), "q must be contiguous");
+  TORCH_CHECK(scales.is_contiguous(), "scales must be contiguous");
+  TORCH_CHECK(q.element_size() == 1, "q must be a 1-byte dtype");
+  TORCH_CHECK(q.size(0) == scales.size(0), "q/scales row count mismatch");
+  TORCH_CHECK(dst2src_map.dim() == 1, "dst2src_map must be 1D");
+  TORCH_CHECK(dst2src_map.is_contiguous(), "dst2src_map must be contiguous");
+  TORCH_CHECK(
+      dst2src_map.scalar_type() == at::kInt || dst2src_map.scalar_type() == at::kLong,
+      "dst2src_map must be int32 or int64");
+  TORCH_CHECK(num_dst_rows >= 0, "num_dst_rows must be non-negative");
+  TORCH_CHECK(
+      dst2src_map.numel() >= num_dst_rows, "dst2src_map holds ", dst2src_map.numel(), " rows, need ", num_dst_rows);
+  TORCH_CHECK(
+      q.device() == scales.device() && q.device() == dst2src_map.device(),
+      "q, scales, and dst2src_map must share the same device");
+
+  if (dst2src_map.scalar_type() == at::kInt) {
+    return shuffle_rows_with_scales_impl<int32_t>(q, scales, dst2src_map, num_dst_rows);
+  }
+  return shuffle_rows_with_scales_impl<int64_t>(q, scales, dst2src_map, num_dst_rows);
+}
+
 // Scatter kernel: 1 WG per source token, reads token once, scatters to topk destinations.
 // Equivalent to IPEX MoEScatter but uses precomputed src2dst_map (c_map / output_permutation).
 template <typename T, bool SingleVector>
@@ -962,7 +1103,8 @@ struct ApplyShuffleMulSum {
       }
     }
 
-    T* dst_base = output_ + out_tkn_id * hidden_dim_ + local_id * ElemsPerItem;
+    // Row offsets in int64: rows * hidden_dim exceeds int32 for large prefill chunks.
+    T* dst_base = output_ + static_cast<int64_t>(out_tkn_id) * hidden_dim_ + local_id * ElemsPerItem;
     const int loop_count = (hidden_dim_ + Stride - 1) / Stride;
 
     for (int loop = 0; loop < loop_count; ++loop) {
@@ -977,7 +1119,8 @@ struct ApplyShuffleMulSum {
           if constexpr (!CompactRoutes) {
             if (src_indices[k] < 0) continue;
           }
-          const T* src = input_ + src_indices[k] * hidden_dim_ + local_id * ElemsPerItem + loop * Stride;
+          const T* src =
+              input_ + static_cast<int64_t>(src_indices[k]) * hidden_dim_ + local_id * ElemsPerItem + loop * Stride;
           using vec_t = sycl::vec<T, ElemsPerItem>;
           vec_t reg = *(reinterpret_cast<const vec_t*>(src));
           for (int j = 0; j < ElemsPerItem; ++j) {
@@ -1044,7 +1187,10 @@ SGL_KERNEL_EXPORT void apply_shuffle_mul_sum(
     double routed_scaling_factor,
     const std::optional<torch::Tensor>& factors) {
   int m = output.size(0);
+  if (m == 0) return;
+  TORCH_CHECK(permutation.size(0) % m == 0, "apply_shuffle_mul_sum: permutation must have output rows * topk entries");
   int topk = int(permutation.size(0) / m);
+  TORCH_CHECK(topk >= 1 && topk <= 16, "apply_shuffle_mul_sum supports topk in [1, 16], got ", topk);
   bool use_routed_scaling = routed_scaling_factor != 1.0f;
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)

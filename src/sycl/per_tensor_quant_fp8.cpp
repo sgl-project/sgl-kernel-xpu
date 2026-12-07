@@ -43,10 +43,21 @@
 
 // TODO: Remove this when sycl float8 is supported
 using cutlass::float_e4m3_t;
+using cutlass::float_e5m2_t;
 
 static constexpr int sub_group_size = 32;
-constexpr float FP8_E4M3_MAX = 448.0f;
 constexpr float eps = 1e-8f;
+
+template <typename DST_DTYPE>
+struct Fp8Max;
+template <>
+struct Fp8Max<float_e4m3_t> {
+  static constexpr float value = 448.0f;
+};
+template <>
+struct Fp8Max<float_e5m2_t> {
+  static constexpr float value = 57344.0f;
+};
 
 template <typename T, typename DST_DTYPE, int VEC_SIZE>
 class PerTensorQuantFP8Kernel {
@@ -61,6 +72,7 @@ class PerTensorQuantFP8Kernel {
       : input_(input), output_(output), scale_(scale), num_elements_(num_elements) {}
 
   [[sycl::reqd_sub_group_size(sub_group_size)]] void operator()(sycl::nd_item<1> item) const {
+    constexpr float FP8_MAX = Fp8Max<DST_DTYPE>::value;
     const int64_t gid = item.get_global_id(0);
     const int64_t grid_size = item.get_global_range(0);
     const int64_t num_vec_elems = num_elements_ / VEC_SIZE;
@@ -83,7 +95,7 @@ class PerTensorQuantFP8Kernel {
       for (int j = 0; j < VEC_SIZE; ++j) {
         // TODO: optimize the scalar multiplication ops
         float val = static_cast<float>(input_vec[j]) * scale_val;
-        val = sycl::fmax(-FP8_E4M3_MAX, sycl::fmin(val, FP8_E4M3_MAX));
+        val = sycl::fmax(-FP8_MAX, sycl::fmin(val, FP8_MAX));
         DST_DTYPE fp8_val = static_cast<DST_DTYPE>(val);
         output_vec[j] = sycl::bit_cast<output_storage_t>(fp8_val);
       }
@@ -97,13 +109,13 @@ class PerTensorQuantFP8Kernel {
     const int64_t remaining_start = num_vec_elems * VEC_SIZE;
     for (int64_t idx = remaining_start + gid; idx < num_elements_; idx += grid_size) {
       float val = static_cast<float>(input_[idx]) * scale_val;
-      val = sycl::fmax(-FP8_E4M3_MAX, sycl::fmin(val, FP8_E4M3_MAX));
+      val = sycl::fmax(-FP8_MAX, sycl::fmin(val, FP8_MAX));
       output_[idx] = static_cast<DST_DTYPE>(val);
     }
   }
 };
 
-template <typename T, int VEC_SIZE>
+template <typename T, typename DST_DTYPE, int VEC_SIZE>
 class PerTensorAbsMaxKernel {
  private:
   const T* input_;
@@ -145,7 +157,7 @@ class PerTensorAbsMaxKernel {
 
     // Single thread updates global scale
     if (item.get_local_id(0) == 0) {
-      const float local_scale = max_value / FP8_E4M3_MAX;
+      const float local_scale = max_value / Fp8Max<DST_DTYPE>::value;
       sycl::atomic_ref<
           float,
           sycl::memory_order::acq_rel,
@@ -166,7 +178,7 @@ sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor outpu
   CHECK_INPUT(output_q);
   CHECK_INPUT(output_s);
   CHECK_DTYPES(input, at::kHalf, at::kBFloat16);
-  CHECK_DTYPE(at::kFloat8_e4m3fn, output_q);
+  CHECK_DTYPES(output_q, at::kFloat8_e4m3fn, at::kFloat8_e5m2);
   CHECK_DTYPE(at::kFloat, output_s);
 
   const int block_size = 256;
@@ -188,13 +200,14 @@ sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor outpu
   SGL_KERNEL_PERF_SCOPE("per_tensor_quant_fp8", profiling_queue, bytes, flops);
 #endif
 
+  // The stream queue is in-order, so the quant kernel observes the absmax result
+  // without a host sync (keeps the dynamic path XPU-graph capturable).
 #define LAUNCH_KERNEL(T, DST_DTYPE, VEC_SIZE)                                           \
   do {                                                                                  \
     if (!is_static) {                                                                   \
-      auto kernel = PerTensorAbsMaxKernel<T, VEC_SIZE>(                                 \
+      auto kernel = PerTensorAbsMaxKernel<T, DST_DTYPE, VEC_SIZE>(                      \
           static_cast<T*>(input.data_ptr()), output_s.data_ptr<float>(), num_elements); \
       sycl_kernel_submit(global_range, local_range, Q, kernel);                         \
-      Q.wait_and_throw();                                                               \
     }                                                                                   \
     auto kernel = PerTensorQuantFP8Kernel<T, DST_DTYPE, VEC_SIZE>(                      \
         static_cast<T*>(input.data_ptr()),                                              \
@@ -204,11 +217,16 @@ sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor outpu
     sycl_kernel_submit(global_range, local_range, Q, kernel);                           \
   } while (0)
 
+  const bool is_e5m2 = output_q.scalar_type() == at::ScalarType::Float8_e5m2;
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "sgl_per_tensor_quant_fp8", [&] {
     using sycl_scalar_t = sycl_type_t<scalar_t>;
 
     int vec_size = preferred_vector_width(dpcppGetDeviceIdOfCurrentQueue(), sizeof(sycl_scalar_t));
-    SGL_DISPATCH_VEC_SIZE(vec_size, [&] { LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, VEC_SIZE); });
+    if (is_e5m2) {
+      SGL_DISPATCH_VEC_SIZE(vec_size, [&] { LAUNCH_KERNEL(sycl_scalar_t, float_e5m2_t, VEC_SIZE); });
+    } else {
+      SGL_DISPATCH_VEC_SIZE(vec_size, [&] { LAUNCH_KERNEL(sycl_scalar_t, float_e4m3_t, VEC_SIZE); });
+    }
   });
 
 #undef LAUNCH_KERNEL

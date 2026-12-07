@@ -1,6 +1,6 @@
 #include "flash_attentionXe35_common.hpp"
-#include "kernels/flash_attention_v2/xe35/xe_fmha_fwd_decode_dispatch.hpp"
-#include "kernels/flash_attention_v2/xe35/xe_fmha_fwd_prefill_dispatch.hpp"
+#include "kernels/flash_attention_v2/xe3/xe_fmha_fwd_decode_dispatch.hpp"
+#include "kernels/flash_attention_v2/xe3/xe_fmha_fwd_prefill_dispatch.hpp"
 #include "sgl_kernel_export.h"
 
 SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
@@ -38,7 +38,6 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     bool rel_bias_is_sheared,
     std::optional<const at::Tensor>& bidirectional_block_ids_,
     std::optional<const at::Tensor>& alibi_slopes_) {
-  TORCH_CHECK(!return_softmax_lse, "flash_attentionXe35: softmax LSE is not supported");
   TORCH_CHECK(!rel_bias_.has_value() && !rel_bias_is_sheared, "flash_attentionXe35: relative bias is not supported");
   TORCH_CHECK(!bidirectional_block_ids_.has_value(), "flash_attentionXe35: bidirectional blocks are not supported");
   TORCH_CHECK(!alibi_slopes_.has_value(), "flash_attentionXe35: ALiBi is not supported");
@@ -66,23 +65,26 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
       is_fp8 ? has_all_descales : !has_any_descale,
       "flash_attentionXe35: FP8 requires q/k/v descale; bf16 does not accept descale");
 
-  at::Tensor q_descale;
-  at::Tensor k_descale;
-  at::Tensor v_descale;
+  float q_descale = 1.0f;
+  float k_descale = 1.0f;
+  float v_descale = 1.0f;
+  Xe35DescalePtrs descale_ptrs;
   if (is_fp8) {
-    auto prepare_descale = [&](const at::Tensor& descale, const char* name) {
+    // CPU scalars are read on the host; XPU scalars are read by the kernel to avoid a D2H sync.
+    auto read_descale = [&](const at::Tensor& descale, const char* name, float& host_val, const float*& dev_ptr) {
       TORCH_CHECK(descale.scalar_type() == at::ScalarType::Float, "flash_attentionXe35: ", name, " must be float32");
       TORCH_CHECK(descale.numel() == 1, "flash_attentionXe35: ", name, " must contain one per-tensor scale");
-      TORCH_CHECK(
-          descale.device().is_cpu() || descale.device() == q.device(),
-          "flash_attentionXe35: ",
-          name,
-          " must be on CPU or q's xpu device");
-      return descale.device().is_cpu() ? descale.to(q.device()) : descale;
+      if (descale.device().is_cpu()) {
+        host_val = descale.item<float>();
+      } else {
+        TORCH_CHECK(
+            descale.device() == q.device(), "flash_attentionXe35: ", name, " must be a CPU scalar or on q's device");
+        dev_ptr = descale.data_ptr<float>();
+      }
     };
-    q_descale = prepare_descale(q_descale_.value(), "q_descale");
-    k_descale = prepare_descale(k_descale_.value(), "k_descale");
-    v_descale = prepare_descale(v_descale_.value(), "v_descale");
+    read_descale(q_descale_.value(), "q_descale", q_descale, descale_ptrs.q);
+    read_descale(k_descale_.value(), "k_descale", k_descale, descale_ptrs.k);
+    read_descale(v_descale_.value(), "v_descale", v_descale, descale_ptrs.v);
   }
   TORCH_CHECK(q.is_xpu() && k.is_xpu() && v.is_xpu(), "flash_attentionXe35: q/k/v must be xpu tensors");
   TORCH_CHECK(cu_seqlens_q.is_xpu() && cu_seqlens_k.is_xpu(), "flash_attentionXe35: cu_seqlens must be xpu tensors");
@@ -184,18 +186,27 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
       "128, and 256");
 
   c10::DeviceGuard device_guard(q.device());
-  at::Tensor out = out_.has_value() ? *out_ : at::empty({total_q, num_heads_q, head_dim}, q.options());
-  TORCH_CHECK(
-      out.dim() == 3 && out.size(0) == total_q && out.size(1) == num_heads_q && out.size(2) == head_dim,
-      "flash_attentionXe35: output shape must be [total_q, num_heads_q, head_dim]");
-  TORCH_CHECK(out.device() == q.device(), "flash_attentionXe35: output must be on the same device as q");
-  TORCH_CHECK(out.stride(-1) == 1, "flash_attentionXe35: output must have a contiguous last dimension");
-  TORCH_CHECK(out.scalar_type() == q_dtype, "flash_attentionXe35: output dtype must match q");
+  auto opts = is_fp8 ? q.options().dtype(at::kBFloat16) : q.options();
+  if (out_.has_value()) {
+    const auto& out = out_.value();
+    TORCH_CHECK(
+        out.scalar_type() == opts.dtype().toScalarType(),
+        "flash_attentionXe35: output dtype must match the kernel output dtype");
+    TORCH_CHECK(
+        out.dim() == 3 && out.size(0) == total_q && out.size(1) == num_heads_q && out.size(2) == head_dim,
+        "flash_attentionXe35: output shape must be [total_q, num_heads_q, head_dim]");
+    TORCH_CHECK(out.device() == q.device(), "flash_attentionXe35: output must be on the same device as q");
+    TORCH_CHECK(out.stride(-1) == 1, "flash_attentionXe35: output must have a contiguous last dimension");
+  }
   // Zero the non-paged output: the split-decode path can leave parts unwritten
   // and read stale memory from a prior launch, giving NaN/non-deterministic output.
-  at::Tensor out_dense = is_fp8 ? at::empty(out.sizes(), q.options().dtype(at::kBFloat16)) : out;
-  if (!is_paged) {
-    out_dense.zero_();
+  at::Tensor out_dense;
+  if (out_.has_value()) {
+    out_dense = out_.value();
+  } else if (is_paged) {
+    out_dense = at::empty({total_q, num_heads_q, head_dim}, opts);
+  } else {
+    out_dense = at::zeros({total_q, num_heads_q, head_dim}, opts);
   }
 
   Xe35DispatchFn* dispatch;
@@ -218,98 +229,69 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   }
 
   // num_kv_splits semantics (host-side scalar, no D2H sync):
-  //   -1 or 1 -> split-KV disabled, use the non-split FMHAKernel
+  //   -1 or 1 -> split-KV disabled, use the non-split FMHAKernel / single-split decode
   //         0 -> auto: pick a split count from the device-occupancy heuristic
   //        >1 -> use the caller-provided split count with SplitKernel + ReduceKernel
+  if (num_kv_splits == -1) {
+    num_kv_splits = 1;
+  }
   if (num_kv_splits == 0 && max_seqlen_q == 1 && !sinks_.has_value()) {
-    auto get_num_splits =
-        [](int batch_size, int num_heads_q, int num_heads_kv, int max_seqlen_k, bool is_paged, bool is_fp8) {
-          const int cur_parallel_d = batch_size * num_heads_kv;
-          const int gqa_ratio = num_heads_kv > 0 ? (num_heads_q / num_heads_kv) : 1;
+    // The KV-split decode tile saturates DRAM with far fewer work-groups (bf16 ~16, fp8 ~64).
+    const bool kv_split_tile = xe35_fmha::use_kv_split_decode_tile(
+        head_dim, page_size, num_heads_q / num_heads_kv * max_seqlen_q, is_local, batch, num_heads_kv);
+    const int target_wgs = kv_split_tile ? (is_fp8 ? 64 : 16) : 128;
+    auto get_num_splits = [target_wgs](int batch_size, int num_heads_kv, int max_seqlen_k) {
+      const int cur_parallel_d = batch_size * num_heads_kv;
+      const int total_blocks = (max_seqlen_k + 63) / 64;
 
-          // 1. Short sequences (< 1024 tokens) have too little work to amortize split-reduction overhead.
-          if (max_seqlen_k < 1024) {
-            return 1;
-          }
+      // 1. Very short sequences: keep in a single kernel
+      if (max_seqlen_k < 1024) {
+        return 1;
+      }
 
-          const int total_blocks = (max_seqlen_k + 63) / 64;
+      // 2. Already enough parallelism (>= min(64, target_wgs) workgroups):
+      //    extra splits only add reduce traffic, so keep a single kernel.
+      if (cur_parallel_d >= std::min(64, target_wgs)) {
+        return 1;
+      }
 
-          // 2. High GQA ratio (>= 4, e.g. Qwen 8:1) with long KV cache:
-          // With high GQA, multiple Q heads independently stream the same KV head.
-          // Splitting KV into chunks fills the GPU memory prefetch pipeline and
-          // drastically reduces execution stalls, boosting effective bandwidth to 850+ GB/s.
-          if (gqa_ratio >= 4 && is_paged) {
-            if (max_seqlen_k >= 8192) {
-              return is_fp8 ? std::min(4, total_blocks) : std::min(8, total_blocks);
-            } else if (max_seqlen_k >= 4096) {
-              return std::min(4, total_blocks);
-            } else {
-              return std::min(2, total_blocks);
-            }
-          }
-
-          // 3. When hardware concurrency is already saturated (BS * Hkv >= 64, e.g. BS>=8, Hkv>=8),
-          // and GQA ratio is small (1:1 or 2:1), do NOT split. Running a single kernel avoids reduction
-          // and redundant memory traffic, hitting peak bandwidth (850 GB/s ~ 1.05+ TB/s).
-          if (cur_parallel_d >= 64) {
-            return 1;
-          }
-
-          // 4. For small batch (BS == 1):
-          // Concurrency is starved (only Hkv workgroups). Launch splits to utilize Xe-cores.
-          if (batch_size == 1) {
-            if (max_seqlen_k >= 8192) {
-              return std::min(16, total_blocks);
-            } else if (max_seqlen_k >= 4096) {
-              return std::min(8, total_blocks);
-            } else if (max_seqlen_k >= 2048) {
-              return std::min(4, total_blocks);
-            } else {
-              return is_paged ? std::min(2, total_blocks) : std::min(4, total_blocks);
-            }
-          }
-
-          // 5. For BS * Hkv <= 16 (e.g. BS=2 with Hkv=8):
-          if (cur_parallel_d <= 16) {
-            if (max_seqlen_k >= 8192) {
-              return is_paged ? std::min(4, total_blocks) : 1;
-            } else if (max_seqlen_k >= 4096) {
-              return std::min(8, total_blocks);
-            } else if (max_seqlen_k >= 2048) {
-              return is_paged ? std::min(4, total_blocks) : std::min(8, total_blocks);
-            } else {
-              return is_paged ? std::min(2, total_blocks) : std::min(4, total_blocks);
-            }
-          }
-
-          // 6. For 16 < BS * Hkv < 64 (e.g. BS=4 with Hkv=8, cur_parallel_d=32):
-          if (cur_parallel_d < 64) {
-            if (is_paged) {
-              if (max_seqlen_k >= 4096) {
-                return std::min(2, total_blocks);
-              } else if (max_seqlen_k >= 2048) {
-                return std::min(4, total_blocks);
-              } else {
-                return std::min(2, total_blocks);
-              }
-            } else {
-              // For non-paged mode, long sequences (>= 4096) have high contiguous streaming bandwidth;
-              // reduction buffer write+read reduces effective bandwidth.
-              // Short sequences (< 4096) benefit from splitting to improve compute/occupancy.
-              if (max_seqlen_k >= 4096) {
-                return 1;
-              } else {
-                return std::min(4, total_blocks);
-              }
-            }
-          }
-
-          return 1;
-        };
+      // 3. Otherwise scale splits up toward target_wgs. Capped at 8
+      //    (more splits cost reduce traffic) and by >= 16 KV blocks per split.
+      const int want = (target_wgs + cur_parallel_d - 1) / cur_parallel_d;
+      return std::max(1, std::min({want, 8, total_blocks / 16}));
+    };
     int effective_seqlen_k = max_seqlen_k > 0
                                  ? max_seqlen_k
                                  : (is_paged ? num_pages_per_seq * page_size : static_cast<int>(k.size(0) / batch));
-    num_kv_splits = get_num_splits(batch, num_heads_q, num_heads_kv, effective_seqlen_k, is_paged, is_fp8);
+    num_kv_splits = get_num_splits(batch, num_heads_kv, effective_seqlen_k);
+    // Bf16 paged decode on the GQA decode tile uses its own heuristic (choose_decode_kv_splits).
+    if (xe35_fmha::use_gqa_decode_tile(
+            q_dtype == at::ScalarType::BFloat16,
+            is_paged,
+            head_dim,
+            page_size,
+            batch,
+            total_q,
+            num_heads_q,
+            num_heads_kv,
+            max_seqlen_q,
+            is_local,
+            sinks_.has_value(),
+            return_softmax_lse,
+            num_kv_splits)) {
+      // Upper bound on the 64-token tiles a request can touch: the cache length, and the
+      // window for the local layers.
+      constexpr int kBlkK = 64;
+      int max_tiles = (effective_seqlen_k + kBlkK - 1) / kBlkK;
+      if (is_local && window_size_left >= 0) {
+        max_tiles = std::min(max_tiles, (window_size_left + 1 + kBlkK - 1) / kBlkK + 1);
+      }
+      num_kv_splits = xe35_fmha::choose_decode_kv_splits(batch * num_heads_kv, std::max(1, max_tiles));
+    }
+  }
+  at::Tensor lse;
+  if (return_softmax_lse) {
+    lse = at::empty({num_heads_q, total_q}, opts.dtype(at::kFloat));
   }
   dispatch(
       q,
@@ -326,9 +308,9 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
       max_seqlen_q,
       max_seqlen_k,
       page_size,
-      is_fp8 ? q_descale.data_ptr<float>() : nullptr,
-      is_fp8 ? k_descale.data_ptr<float>() : nullptr,
-      is_fp8 ? v_descale.data_ptr<float>() : nullptr,
+      q_descale,
+      k_descale,
+      v_descale,
       softmax_scale_,
       effective_causal,
       is_local,
@@ -336,10 +318,9 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
       window_size_right,
       sm_sink,
       sinks_.has_value(),
-      num_kv_splits);
+      num_kv_splits,
+      return_softmax_lse ? lse.data_ptr<float>() : nullptr,
+      descale_ptrs);
 
-  if (is_fp8) {
-    out.copy_(out_dense);
-  }
-  return {out, c10::nullopt};
+  return {out_dense, lse};
 }

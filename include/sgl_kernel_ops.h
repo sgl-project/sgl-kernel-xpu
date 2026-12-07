@@ -22,6 +22,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <optional>
+#include <string_view>
 #include <sycl/sycl.hpp>
 #include <tuple>
 #include <vector>
@@ -129,6 +130,20 @@ namespace at::native::xpu {
 void rmsnorm(torch::Tensor& output, torch::Tensor& input, torch::Tensor& weight, double eps);
 Tensor rmsnorm_indexed_scale_shift(const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, double);
 void fused_add_rmsnorm(torch::Tensor input, torch::Tensor residual, torch::Tensor weight, double eps);
+void fused_norm_residual(
+    const torch::Tensor& branch,
+    const torch::Tensor& stream,
+    const torch::Tensor& pre_weight,
+    const torch::Tensor& alpha,
+    const torch::Tensor& beta,
+    const torch::Tensor& output,
+    const torch::Tensor& new_stream_out,
+    double post_eps,
+    double pre_eps,
+    const std::optional<torch::Tensor>& post_weight,
+    bool post_norm_is_input_scale,
+    bool pre_norm_bf16,
+    const std::optional<torch::Tensor>& router_out);
 void gemma_rmsnorm(torch::Tensor& output, torch::Tensor& input, torch::Tensor& weight, double eps);
 void gemma_fused_add_rmsnorm(torch::Tensor& input, torch::Tensor& residual, torch::Tensor& weight, double eps);
 void grouped_gemma_rmsnorm(
@@ -177,7 +192,12 @@ std::tuple<torch::Tensor, torch::Tensor> fused_scale_residual_norm_scale_shift(
     double eps);
 at::Tensor hadamard_transform(const at::Tensor& input, double scale);
 void fused_q_norm_rope(
-    torch::Tensor& q_input, torch::Tensor& q_output, torch::Tensor& freqs_cis, torch::Tensor& positions, double eps);
+    torch::Tensor& q_input,
+    torch::Tensor& q_output,
+    torch::Tensor& freqs_cis,
+    torch::Tensor& positions,
+    double eps,
+    bool apply_norm);
 void fused_k_norm_rope_flashmla(
     torch::Tensor& kv,
     torch::Tensor& kv_weight,
@@ -186,7 +206,8 @@ void fused_k_norm_rope_flashmla(
     torch::Tensor& out_loc,
     torch::Tensor& kvcache,
     double eps,
-    int64_t page_size);
+    int64_t page_size,
+    std::string_view layout);
 void fused_inplace_qknorm_rope(
     torch::Tensor& q,
     torch::Tensor& k,
@@ -207,6 +228,17 @@ void topk_sigmoid(
     const c10::optional<at::Tensor>& correction_bias,
     double routed_scaling_factor = 1.0,
     int64_t num_fused_shared_experts = 0);
+void topk_sigmoid_muse_routing(
+    at::Tensor& topk_weights,
+    at::Tensor& topk_indices,
+    at::Tensor& gating_output,
+    bool renormalize,
+    const c10::optional<at::Tensor>& correction_bias,
+    double routed_scaling_factor,
+    double router_output_multiplier,
+    double division_eps,
+    const c10::optional<at::Tensor>& local_expert_mapping,
+    const c10::optional<at::Tensor>& num_valid_tokens);
 void hash_topk(
     const at::Tensor& router_logits,
     const at::Tensor& input_ids,
@@ -300,8 +332,14 @@ void sgl_per_token_group_quant_fp4(
     at::Tensor output_s,
     int64_t group_size,
     double eps,
-    std::optional<at::Tensor> input_secondary = std::nullopt);
+    std::optional<at::Tensor> input_secondary = std::nullopt,
+    const std::optional<at::Tensor>& scale_map = std::nullopt,
+    const std::optional<at::Tensor>& row_map = std::nullopt,
+    bool fuse_silu_and_mul = false);
 void store_cache(at::Tensor& k, at::Tensor& v, at::Tensor& k_cache, at::Tensor& v_cache, at::Tensor& indices);
+// DeepSeek-V4 FlashMLA paged K cache store; layout is "v4" (584 B/token) or "v41" (528 B/token).
+void fused_store_cache_flashmla(
+    const at::Tensor& input, at::Tensor& cache, const at::Tensor& indices, int64_t page_size, std::string_view layout);
 void biased_topk(
     const at::Tensor& input,
     const std::optional<at::Tensor>& bias,
@@ -313,6 +351,18 @@ void biased_topk(
     bool renormalize,
     double routed_scaling_factor,
     bool apply_routed_scaling_factor_on_output);
+// Muse Spark MoE finalize: gather the top-k rows of the permuted GEMM2 output,
+// RMSNorm each (weight-first) and sum them by route weight into `output`.
+void moe_finalize_with_rmsnorm(
+    const torch::Tensor& gemm2_output,
+    const torch::Tensor& expert_weights,
+    const torch::Tensor& expanded_idx_to_permuted_idx,
+    const torch::Tensor& rms_norm_weight,
+    torch::Tensor& output,
+    int64_t topk,
+    int64_t hidden_dim,
+    double eps,
+    bool weight_first);
 }  // namespace at::native::xpu
 
 /*
@@ -466,6 +516,7 @@ void transfer_kv_mamba_lf_pf(
     int64_t num_layers);
 void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void silu_and_mul_clamp(torch::Tensor& out, torch::Tensor& input, double swiglu_limit);
+void situ_and_mul(torch::Tensor& out, torch::Tensor& input, double beta, std::optional<double> linear_beta);
 void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
 void gelu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void apply_rope_pos_ids_cos_sin_cache(
@@ -759,6 +810,9 @@ void moe_align_block_size(
     bool pad_sorted_token_ids);
 
 void moe_sum(torch::Tensor& input, torch::Tensor& output);
+// Zero the rows of `output` whose route has no local expert (row_map < 0);
+// a fused GEMM2 + restore epilogue leaves those rows untouched.
+void zero_unrouted_moe_rows(const torch::Tensor& row_map, torch::Tensor& output);
 
 void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling_factor);
 
@@ -775,6 +829,17 @@ void topk_sigmoid(
     const std::optional<torch::Tensor>& correction_bias,
     double routed_scaling_factor = 1.0,
     int64_t num_fused_shared_experts = 0);
+void topk_sigmoid_muse_routing(
+    torch::Tensor& topk_weights,
+    torch::Tensor& topk_indices,
+    torch::Tensor& gating_output,
+    bool renormalize,
+    const std::optional<torch::Tensor>& correction_bias,
+    double routed_scaling_factor,
+    double router_output_multiplier,
+    double division_eps,
+    const std::optional<torch::Tensor>& local_expert_mapping,
+    const std::optional<torch::Tensor>& num_valid_tokens);
 torch::Tensor swiglu_gpt_oss_sigmoid_alpha(torch::Tensor x, double alpha, double limit);
 
 std::vector<at::Tensor> moe_fused_gate(
@@ -823,7 +888,9 @@ void mxfp4_blockwise_scaled_grouped_mm(
     const torch::Tensor& scales_b,
     const torch::Tensor& problem_sizes,
     const torch::Tensor& expert_offsets,
-    const torch::Tensor& workspace);
+    const torch::Tensor& workspace,
+    const std::optional<at::Tensor>& rows_per_expert = std::nullopt,
+    const std::optional<at::Tensor>& bias = std::nullopt);
 
 void moe_grouped_mm_nt_xe20(
     torch::Tensor& output,
@@ -874,6 +941,17 @@ void moe_grouped_mm_nt_xe20_w8a16(
     const int64_t n_experts);
 
 // Xe3 (CRI) plain bf16 grouped GEMM, tile heuristics tuned for Xe3.
+//   gate_up_interleaved: with fuse_act and activation_type 0 (silu), the weights
+//     carry gate/up rows interleaved in 32-row blocks and output is
+//     [rows, N / 2] = silu(gate) * up (no bias).
+//   row_dest: GEMM fused with restore_moe_rows (no bias, no fuse_act). `output`
+//     is [routes, N] and sorted row r is written to row row_dest[r] (negative:
+//     skipped; the caller zero-fills routes without a local expert). The
+//     weights' N rows must be permuted within 64-row blocks so that position
+//     16 i + l holds column 4 l + i (sgl_kernel.moe.restore_gemm_column_permutation).
+// Both modes and N-major weights (the transposed view of a packed [E, K, N]
+// bank) run the 256x256-tile prefill kernel at any row count; they need bf16,
+// no bias, and K and N multiples of 32 (N a multiple of 64 with a mode).
 void moe_grouped_mm_nt_xe35(
     torch::Tensor& output,
     const torch::Tensor& activations,
@@ -884,7 +962,9 @@ void moe_grouped_mm_nt_xe35(
     const int64_t activation_type = 0,  // 0=silu, 1=gelu, 2=swiglu
     bool fuse_act = false,
     double gemm1_alpha = 1.702,
-    double gemm1_limit = 7.0);
+    double gemm1_limit = 7.0,
+    bool gate_up_interleaved = false,
+    const std::optional<at::Tensor>& row_dest = std::nullopt);
 
 // Xe3 (CRI) tile-fused MXFP4-B x BF16-A W4A16 grouped GEMM.
 void moe_grouped_mm_nt_xe35_mxfp4_w4a16(
@@ -919,6 +999,22 @@ void prepare_moe_input_small(
     torch::Tensor& output_permutation,
     torch::Tensor& output);
 
+void remap_hidden_states(
+    torch::Tensor& hidden_states,
+    const std::optional<torch::Tensor>& hidden_states_scales,
+    torch::Tensor& remapped_hidden_states,
+    const std::optional<torch::Tensor>& remapped_hidden_states_scales,
+    const std::optional<torch::Tensor>& expert_map,
+    torch::Tensor& rows_per_expert,
+    torch::Tensor& unpermuted_row_to_permuted_row,
+    torch::Tensor& topk_ids,
+    int64_t total_experts_num,
+    int64_t local_experts_num,
+    const std::optional<torch::Tensor>& expert_scale_desc,
+    const std::optional<torch::Tensor>& expert_plan,
+    int64_t local_expert_start,
+    const std::optional<torch::Tensor>& permuted_row_to_route);
+
 void ep_moe_pre_reorder(
     torch::Tensor input,
     torch::Tensor gateup_input,
@@ -950,6 +1046,9 @@ void ep_moe_post_reorder(
 
 void scatter_tokens_to_experts(
     const torch::Tensor& input_tensor, const torch::Tensor& src2dst_map, torch::Tensor& output_tensor);
+
+std::tuple<torch::Tensor, torch::Tensor> shuffle_rows_with_scales(
+    const torch::Tensor& q, const torch::Tensor& scales, const torch::Tensor& dst2src_map, int64_t num_dst_rows);
 
 void apply_shuffle_mul_sum(
     const torch::Tensor& input,
@@ -1267,6 +1366,9 @@ void topk_transform(
     at::Tensor& out_page_indices,
     int64_t page_size,
     std::optional<at::Tensor> out_raw_indices_opt);
+
+at::Tensor topk_among_blocks(
+    const at::Tensor& scores, const at::Tensor& lengths, const at::Tensor& blocks, int64_t topk, int64_t block_size);
 
 void topk_transform_paged(
     const at::Tensor& scores,
@@ -1701,6 +1803,7 @@ void qwen4_verify_conv(
 #if SYCL_INTEL_TARGET == 35
 void dsv3_router_gemm_xpu(torch::Tensor& output, const torch::Tensor& mat_a, const torch::Tensor& mat_b);
 void dsv3_fused_a_gemm_xpu(torch::Tensor& output, const torch::Tensor& mat_a, const torch::Tensor& mat_b);
+void bf16_gemm_nt_xpu(torch::Tensor& output, const torch::Tensor& mat_a, const torch::Tensor& mat_b);
 torch::Tensor fp8_scaled_mm_xpu(
     const torch::Tensor& mat_a,
     const torch::Tensor& mat_b,
@@ -1721,7 +1824,9 @@ void mxfp4_blockwise_scaled_grouped_mm(
     const torch::Tensor& scales_b,
     const torch::Tensor& problem_sizes,
     const torch::Tensor& expert_offsets,
-    const torch::Tensor& workspace);
+    const torch::Tensor& workspace,
+    const std::optional<at::Tensor>& rows_per_expert,
+    const std::optional<at::Tensor>& bias);
 #endif
 
 /*

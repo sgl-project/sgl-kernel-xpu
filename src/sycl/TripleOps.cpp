@@ -4,6 +4,7 @@
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -33,7 +34,7 @@
 template <typename scalar_t, typename accscalar_t>
 struct silu_mul_dpcpp_functor {
   scalar_t operator()(scalar_t a, scalar_t b) const {
-    return (accscalar_t(a)) / (1.0f + expf(accscalar_t(-a))) * accscalar_t(b);
+    return (accscalar_t(a)) / (1.0f + sycl::native::exp(accscalar_t(-a))) * accscalar_t(b);
   }
 };
 
@@ -60,12 +61,13 @@ template <typename scalar_t, typename func_t, int N>
 struct op_and_mul_functor {
   void operator()(sycl::nd_item<1> item) const {
     using accscalar_t [[maybe_unused]] = at::opmath_type<scalar_t>;
-    int64_t offset = item.get_local_linear_id();
-    int64_t step = item.get_local_range(0);
-    int64_t token_id = item.get_group(0);
+    int64_t local_id = item.get_local_linear_id();
+    int64_t offset = local_id % threads_per_row;
+    int64_t token_id = item.get_group(0) * rows_per_group + local_id / threads_per_row;
+    if (token_id >= tokens) return;
     func_t fn;
     int64_t bound = dim / N;
-    for (int64_t i = offset; i < bound; i += step) {
+    for (int64_t i = offset; i < bound; i += threads_per_row) {
       auto unary_val = reinterpret_cast<aligned_vector_loop<scalar_t, N>*>(input_ptr)[token_id * bound * 2 + i];
       auto mul_val = reinterpret_cast<aligned_vector_loop<scalar_t, N>*>(input_ptr)[token_id * bound * 2 + i + bound];
 #pragma unroll
@@ -81,30 +83,45 @@ struct op_and_mul_functor {
   scalar_t* output_ptr;
   int64_t num_;
   int64_t dim;
+  int64_t tokens;
+  int64_t threads_per_row;
+  int64_t rows_per_group;
 };
 
 template <typename T = float>
 void get_config(
-    [[maybe_unused]] const at::Tensor& input,
+    const at::Tensor& input,
     const at::Tensor& out,
     int64_t& numel,
     int64_t& dim,
+    int64_t& tokens,
+    int64_t& threads_per_row,
+    int64_t& rows_per_group,
     int64_t& wg_size,
     int64_t& num_group,
     int& vec_size) {
+  constexpr int64_t kTargetWgSize = 256;
   auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
   int64_t max_wg_size = dpcppMaxWorkGroupSize(dev_id);
   numel = out.numel();
   dim = out.size(-1);
-  int64_t tokens = numel / dim;
-  wg_size = std::min(dim, max_wg_size);
-  num_group = tokens;
+  tokens = dim > 0 ? numel / dim : 0;
 
-  vec_size = sizeof(float) * 4 / sizeof(T);
-  while ((vec_size >> 1) * wg_size >= dim) {
-    vec_size = vec_size >> 1;
+  // 16-byte accesses; fall back to narrower vectors on misaligned shapes or pointers.
+  vec_size = 16 / sizeof(T);
+  auto in_addr = reinterpret_cast<uintptr_t>(input.data_ptr());
+  auto out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());
+  while (vec_size > 1 &&
+         (dim % vec_size != 0 || in_addr % (vec_size * sizeof(T)) != 0 || out_addr % (vec_size * sizeof(T)) != 0)) {
+    vec_size >>= 1;
   }
-  if (dim % vec_size != 0) vec_size = 1;
+
+  int64_t bound = std::max<int64_t>(dim / vec_size, 1);
+  threads_per_row = std::min(bound, max_wg_size);
+  rows_per_group = std::max<int64_t>(1, std::min(kTargetWgSize, max_wg_size) / threads_per_row);
+  rows_per_group = std::max<int64_t>(1, std::min(rows_per_group, tokens));
+  wg_size = threads_per_row * rows_per_group;
+  num_group = (tokens + rows_per_group - 1) / rows_per_group;
 }
 
 template <typename T_to = float, typename T_from = float>
@@ -112,17 +129,21 @@ void silu_and_mul_sycl(sycl::queue& q, at::Tensor& input, at::Tensor& out) {
   auto _input = reinterpret_cast<T_to*>(input.data_ptr<T_from>());
   auto _out = reinterpret_cast<T_to*>(out.data_ptr<T_from>());
 
-  int64_t numel;
-  int64_t dim;
-  int64_t wg_size;
-  int64_t num_group;
+  int64_t numel, dim, tokens, threads_per_row, rows_per_group, wg_size, num_group;
   int vec_size;
-  get_config<T_to>(input, out, numel, dim, wg_size, num_group, vec_size);
+  get_config<T_to>(input, out, numel, dim, tokens, threads_per_row, rows_per_group, wg_size, num_group, vec_size);
+  if (num_group == 0) return;
 
   using accscalar_t = at::opmath_type<T_to>;
   SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
     op_and_mul_functor<T_to, silu_mul_dpcpp_functor<T_to, accscalar_t>, VEC_SIZE> kfn = {
-        .input_ptr = _input, .output_ptr = _out, .num_ = numel, .dim = dim};
+        .input_ptr = _input,
+        .output_ptr = _out,
+        .num_ = numel,
+        .dim = dim,
+        .tokens = tokens,
+        .threads_per_row = threads_per_row,
+        .rows_per_group = rows_per_group};
     sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);
   });
 
@@ -177,17 +198,21 @@ void gelu_tanh_and_mul_sycl(sycl::queue& q, at::Tensor& input, at::Tensor& out) 
   auto _input = reinterpret_cast<T_to*>(input.data_ptr<T_from>());
   auto _out = reinterpret_cast<T_to*>(out.data_ptr<T_from>());
 
-  int64_t numel;
-  int64_t dim;
-  int64_t wg_size;
-  int64_t num_group;
+  int64_t numel, dim, tokens, threads_per_row, rows_per_group, wg_size, num_group;
   int vec_size;
-  get_config<T_to>(input, out, numel, dim, wg_size, num_group, vec_size);
+  get_config<T_to>(input, out, numel, dim, tokens, threads_per_row, rows_per_group, wg_size, num_group, vec_size);
+  if (num_group == 0) return;
 
   using accscalar_t = at::opmath_type<T_to>;
   SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
     op_and_mul_functor<T_to, gelu_tanh_mul_dpcpp_functor<T_to, accscalar_t>, VEC_SIZE> kfn = {
-        .input_ptr = _input, .output_ptr = _out, .num_ = numel, .dim = dim};
+        .input_ptr = _input,
+        .output_ptr = _out,
+        .num_ = numel,
+        .dim = dim,
+        .tokens = tokens,
+        .threads_per_row = threads_per_row,
+        .rows_per_group = rows_per_group};
     sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);
   });
 
@@ -242,17 +267,21 @@ void gelu_and_mul_sycl(sycl::queue& q, at::Tensor& input, at::Tensor& out) {
   auto _input = reinterpret_cast<T_to*>(input.data_ptr<T_from>());
   auto _out = reinterpret_cast<T_to*>(out.data_ptr<T_from>());
 
-  int64_t numel;
-  int64_t dim;
-  int64_t wg_size;
-  int64_t num_group;
+  int64_t numel, dim, tokens, threads_per_row, rows_per_group, wg_size, num_group;
   int vec_size;
-  get_config<T_to>(input, out, numel, dim, wg_size, num_group, vec_size);
+  get_config<T_to>(input, out, numel, dim, tokens, threads_per_row, rows_per_group, wg_size, num_group, vec_size);
+  if (num_group == 0) return;
 
   using accscalar_t = at::opmath_type<T_to>;
   SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
     op_and_mul_functor<T_to, gelu_erf_mul_dpcpp_functor<T_to, accscalar_t>, VEC_SIZE> kfn = {
-        .input_ptr = _input, .output_ptr = _out, .num_ = numel, .dim = dim};
+        .input_ptr = _input,
+        .output_ptr = _out,
+        .num_ = numel,
+        .dim = dim,
+        .tokens = tokens,
+        .threads_per_row = threads_per_row,
+        .rows_per_group = rows_per_group};
     sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);
   });
 

@@ -1,6 +1,7 @@
 #include <ATen/ATen.h>
 #include <ATen/OpMathType.h>
 #include <ATen/Parallel.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/util/Float8_e4m3fn.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
@@ -10,10 +11,14 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iostream>
+#include <numeric>
 #include <sycl/sycl.hpp>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
+#include "FlashMLAKVCache.h"
+#include "FusedQKNormRopeXe35.h"
 #include "MemoryAccess.h"
 #include "Norm.h"
 #include "QuantUtils.h"
@@ -550,6 +555,13 @@ SGL_KERNEL_EXPORT void fused_qk_norm_rope(
   TORCH_CHECK(k_weight.dim() == 1, "Key weights must be 1D: [head_dim]");
   TORCH_CHECK(q_weight.size(0) == head_dim, "Query weights size must match head dimension");
   TORCH_CHECK(k_weight.size(0) == head_dim, "Key weights size must match head dimension");
+  TORCH_CHECK(
+      head_dim >= NUM_REDUCE_STAGES && head_dim % NUM_REDUCE_STAGES == 0,
+      "head_dim must be a positive multiple of ",
+      NUM_REDUCE_STAGES,
+      ", got ",
+      head_dim);
+  TORCH_CHECK(rotary_dim >= 0 && rotary_dim <= head_dim, "rotary_dim must be in [0, head_dim], got ", rotary_dim);
   TORCH_CHECK(rotary_dim % (head_dim / NUM_REDUCE_STAGES) == 0, "rotary_dim must be divisible by numElemsPerThread");
 
   if (is_neox) {
@@ -587,10 +599,55 @@ SGL_KERNEL_EXPORT void fused_qk_norm_rope(
   SGL_KERNEL_PERF_BEGIN(perf, "fused_qk_norm_rope", queue);
 #endif
 
+  // The wide-access kernel (exact host-side frequency tables, 32-byte vector
+  // accesses) handles every 16-bit layout whose head_dim it supports (64, 128 and
+  // 256, not 96; see supports_head_dim) with the same or lower error than the
+  // kernels below, but it only wins on speed once the Q/K work is large enough
+  // to fill the device: it is ~2% slower in the launch-bound regime. Measured
+  // crossovers (Q/K elements = tokens * (heads_q + heads_k) * head_dim) are
+  // ~0.6M for NeoX and ~1.2-2M for interleaved rotation, so the thresholds
+  // below sit at 1M and 2M elements. Smaller layouts keep the kernels below. The
+  // 32-byte vector accesses need 32-byte aligned base pointers.
+  const auto wide_aligned = [](const at::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()) % 32 == 0; };
+  const int64_t qk_elements = num_tokens * (num_heads_q + num_heads_k) * head_dim;
+  const bool wide_size = qk_elements >= (interleave ? (int64_t{1} << 21) : (int64_t{1} << 20));
+  // Plain interleaved head_dim-256 rotation only ties with the kernels below.
+  const bool wide_tie = interleave && head_dim == 256 && factor == 1.0;
+  const bool use_wide = qkv.element_size() == 2 && (wide_size && !wide_tie) && wide_aligned(qkv) &&
+                        wide_aligned(q_weight) && wide_aligned(k_weight);
+
   dispatchFusedQKNormRopeScalarType<true>(qkv.scalar_type(), "fused_qk_norm_rope", [&](auto scalar_tag) {
     using scalar_t = typename decltype(scalar_tag)::type;
     dispatchFusedQKNormRopeHeadDim(head_dim, "fusedQKNormRope", [&](auto head_dim_tag) {
       constexpr int64_t kHeadDimConst = decltype(head_dim_tag)::value;
+      if constexpr (sizeof(scalar_t) == 2 && fused_qk_norm_rope_xe35::supports_head_dim<scalar_t, kHeadDimConst>) {
+        if (use_wide) {
+          auto launch_wide = [&]<bool kInterleave>() {
+            fused_qk_norm_rope_xe35::launch<scalar_t, kHeadDimConst, kInterleave>(
+                static_cast<scalar_t*>(qkv.data_ptr()),
+                static_cast<int>(num_tokens),
+                static_cast<int>(num_heads_q),
+                static_cast<int>(num_heads_k),
+                static_cast<int>(num_heads_v),
+                static_cast<float>(eps),
+                static_cast<const scalar_t*>(q_weight.data_ptr()),
+                static_cast<const scalar_t*>(k_weight.data_ptr()),
+                static_cast<float>(base),
+                position_ids.data_ptr<int>(),
+                static_cast<float>(factor),
+                static_cast<float>(low),
+                static_cast<float>(high),
+                static_cast<float>(attention_factor),
+                static_cast<int>(rotary_dim),
+                queue);
+          };
+          if (interleave)
+            launch_wide.template operator()<true>();
+          else
+            launch_wide.template operator()<false>();
+          return;
+        }
+      }
       if (interleave) {
         launchFusedQKNormRopeImpl<kHeadDimConst, true, scalar_t>(
             qkv.data_ptr(),
@@ -1457,8 +1514,167 @@ void launchFusedQNormRopeCTA(
   });
 }
 
+// ============================================================================
+// `fused_q_norm_rope` with apply_norm=false: copy the NoPE dims and rotate the last
+// rope_dim (GPT-J pairs, fp32 math, one rounding) into q_output. One 16-lane
+// sub-group per (token, head) row moving kVec-element chunks, so each load / store
+// is one contiguous sub-group access; kVec divides both regions, so a chunk is
+// either all NoPE or whole (real, imag) pairs. q_output may alias q_input, in which
+// case only the RoPE dims are written.
+// ============================================================================
+
+constexpr uint32_t kQRopeRowsPerWorkGroup = 16;
+
+template <typename scalar_t, typename IdType, int kVec>
+struct FusedQRopeKernel {
+  using VecT = aligned_vector_loop<scalar_t, kVec>;
+  static_assert(kVec % 2 == 0, "a chunk must hold whole (real, imag) pairs");
+
+  const scalar_t* q_ptr;
+  scalar_t* out_ptr;
+  const float* freqs_cis_ptr;
+  const IdType* positions;
+  int64_t q_token_stride;
+  int64_t q_head_stride;
+  int64_t out_token_stride;
+  int64_t out_head_stride;
+  int64_t num_heads;
+  int64_t num_rows;
+  int64_t head_dim;
+  int64_t rope_dim;
+  bool in_place;
+
+  [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
+    const auto sg = item.get_sub_group();
+    const int64_t lane = sg.get_local_linear_id();
+    const int64_t row = static_cast<int64_t>(item.get_group(0)) * kQRopeRowsPerWorkGroup + sg.get_group_linear_id();
+    if (row >= num_rows) return;  // uniform across the sub-group
+    const int64_t token = row / num_heads;
+    const int64_t head = row - token * num_heads;
+    const scalar_t* src = q_ptr + token * q_token_stride + head * q_head_stride;
+    scalar_t* dst = out_ptr + token * out_token_stride + head * out_head_stride;
+    const int64_t nope_dim = head_dim - rope_dim;
+    const float* freq = freqs_cis_ptr + static_cast<int64_t>(positions[token]) * rope_dim;
+
+    // In place, the NoPE dims are already in place: start at the first RoPE chunk.
+    const int64_t first = in_place ? nope_dim / kVec : 0;
+    for (int64_t chunk = first + lane; chunk < head_dim / kVec; chunk += NUM_REDUCE_STAGES) {
+      VecT v = *reinterpret_cast<const VecT*>(src + chunk * kVec);
+      const int64_t offset = chunk * kVec - nope_dim;
+      if (offset >= 0) {
+#pragma unroll
+        for (int p = 0; p < kVec; p += 2) {
+          const float x_real = static_cast<float>(v[p]);
+          const float x_imag = static_cast<float>(v[p + 1]);
+          const float cos_v = freq[offset + p];
+          const float sin_v = freq[offset + p + 1];
+          v[p] = static_cast<scalar_t>(x_real * cos_v - x_imag * sin_v);
+          v[p + 1] = static_cast<scalar_t>(x_real * sin_v + x_imag * cos_v);
+        }
+      }
+      *reinterpret_cast<VecT*>(dst + chunk * kVec) = v;
+    }
+  }
+};
+
+template <typename scalar_t, typename IdType>
+void launchFusedQRope(
+    const scalar_t* q_ptr,
+    scalar_t* out_ptr,
+    const float* freqs_cis_ptr,
+    const IdType* positions,
+    int64_t q_token_stride,
+    int64_t q_head_stride,
+    int64_t out_token_stride,
+    int64_t out_head_stride,
+    int64_t num_tokens,
+    int64_t num_heads,
+    int64_t head_dim,
+    int64_t rope_dim,
+    sycl::queue& queue) {
+  const bool in_place = q_ptr == out_ptr;
+  const int64_t vec_size = pickAlignedVecSize(
+      16 / static_cast<int64_t>(sizeof(scalar_t)),
+      sizeof(scalar_t),
+      {q_ptr, out_ptr},
+      std::gcd(head_dim, rope_dim),
+      {q_token_stride, q_head_stride, out_token_stride, out_head_stride});
+  TORCH_CHECK(
+      vec_size >= 2, "fused_q_norm_rope(apply_norm=False): q rows must be aligned to two elements (one RoPE pair)");
+
+  const int64_t num_rows = num_tokens * num_heads;
+  const int64_t num_wgs = (num_rows + kQRopeRowsPerWorkGroup - 1) / kQRopeRowsPerWorkGroup;
+  const int64_t wg_size = kQRopeRowsPerWorkGroup * NUM_REDUCE_STAGES;
+  auto launch = [&](auto vec_tag) {
+    constexpr int kVec = decltype(vec_tag)::value;
+    FusedQRopeKernel<scalar_t, IdType, kVec> kernel{
+        q_ptr,
+        out_ptr,
+        freqs_cis_ptr,
+        positions,
+        q_token_stride,
+        q_head_stride,
+        out_token_stride,
+        out_head_stride,
+        num_heads,
+        num_rows,
+        head_dim,
+        rope_dim,
+        in_place};
+    queue.submit([&](sycl::handler& cgh) {
+      cgh.parallel_for(
+          sycl::nd_range<1>(
+              sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
+          kernel);
+    });
+  };
+  switch (vec_size) {
+    case 8:
+      launch(std::integral_constant<int, 8>{});
+      break;
+    case 4:
+      launch(std::integral_constant<int, 4>{});
+      break;
+    default:
+      launch(std::integral_constant<int, 2>{});
+      break;
+  }
+}
+
+// [first, last] byte addresses a strided tensor spans (numel > 0, non-negative strides).
+static std::pair<uintptr_t, uintptr_t> byteSpan(const at::Tensor& t) {
+  int64_t last_offset = 0;
+  for (int64_t d = 0; d < t.dim(); ++d) {
+    last_offset += (t.size(d) - 1) * t.stride(d);
+  }
+  const auto first = reinterpret_cast<uintptr_t>(t.data_ptr());
+  return {first, first + static_cast<uintptr_t>((last_offset + 1) * t.element_size()) - 1};
+}
+
+// Whether no two indices of `t` share an element: every dimension's stride (size-1
+// dims aside, in increasing stride order) must step past the extent of the smaller
+// ones. Holds for dense and padded rows; conservatively rejects interleaved layouts.
+static bool hasNoInternalOverlap(const at::Tensor& t) {
+  std::vector<std::pair<int64_t, int64_t>> dims;  // (stride, size)
+  for (int64_t d = 0; d < t.dim(); ++d) {
+    if (t.size(d) > 1) dims.emplace_back(t.stride(d), t.size(d));
+  }
+  std::sort(dims.begin(), dims.end());
+  int64_t extent = 0;  // largest offset reachable through the smaller dims
+  for (const auto& [stride, size] : dims) {
+    if (stride <= extent) return false;
+    extent += (size - 1) * stride;
+  }
+  return true;
+}
+
 SGL_KERNEL_EXPORT void fused_q_norm_rope(
-    torch::Tensor& q_input, torch::Tensor& q_output, torch::Tensor& freqs_cis, torch::Tensor& positions, double eps) {
+    torch::Tensor& q_input,
+    torch::Tensor& q_output,
+    torch::Tensor& freqs_cis,
+    torch::Tensor& positions,
+    double eps,
+    bool apply_norm) {
   TORCH_CHECK(q_input.dim() == 3, "q_input must be 3D: [num_tokens, num_heads, head_dim]");
   TORCH_CHECK(q_output.dim() == 3, "q_output must be 3D: [num_tokens, num_heads, head_dim]");
   TORCH_CHECK(q_input.scalar_type() == q_output.scalar_type(), "q_input and q_output must have the same dtype");
@@ -1473,6 +1689,12 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
   CHECK_CONTIGUOUS(freqs_cis);
   CHECK_DEVICE(positions);
   CHECK_CONTIGUOUS(positions);
+  TORCH_CHECK(
+      q_output.device() == q_input.device() && freqs_cis.device() == q_input.device() &&
+          positions.device() == q_input.device(),
+      "q_input, q_output, freqs_cis and positions must be on the same device");
+  // The kernels are submitted to the current device's queue.
+  const c10::DeviceGuard device_guard(q_input.device());
 
   const int64_t num_tokens = q_input.size(0);
   const int64_t num_heads = q_input.size(1);
@@ -1487,7 +1709,10 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
   TORCH_CHECK(rope_dim % 2 == 0, "rope_dim must be even (interleaved re/im)");
   TORCH_CHECK(rope_dim > 0 && rope_dim <= head_dim, "rope_dim must be in (0, head_dim]");
 
-  if (num_tokens == 0) return;
+  if (q_input.numel() == 0) return;
+  // Overlapping output rows (expanded, or strided closer than a row) would have
+  // several subgroups write, and in place also read, the same elements.
+  TORCH_CHECK(hasNoInternalOverlap(q_output), "q_output must not have overlapping rows or heads");
 
   const int64_t q_token_stride = q_input.stride(0);
   const int64_t q_head_stride = q_input.stride(1);
@@ -1495,6 +1720,42 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
   const int64_t out_head_stride = q_output.stride(1);
 
   auto queue = dpcppGetCurrentQueue();
+
+  if (!apply_norm) {
+    TORCH_CHECK(
+        q_input.data_ptr() != q_output.data_ptr() ||
+            (q_token_stride == out_token_stride && q_head_stride == out_head_stride),
+        "an in-place q_output must be q_input itself");
+    // Any other aliasing lets a lane overwrite elements another lane has yet to read.
+    // Comparing the spanned byte ranges is exact for dense views and conservative for
+    // padded ones.
+    if (q_input.data_ptr() != q_output.data_ptr() && q_input.storage().is_alias_of(q_output.storage())) {
+      const auto [in_first, in_last] = byteSpan(q_input);
+      const auto [out_first, out_last] = byteSpan(q_output);
+      TORCH_CHECK(in_last < out_first || out_last < in_first, "q_output must be q_input itself or not overlap it");
+    }
+    dispatchFusedQKNormRopeScalarType<false>(q_input.scalar_type(), "fused_q_norm_rope", [&](auto scalar_tag) {
+      using scalar_t = typename decltype(scalar_tag)::type;
+      dispatchFusedQKNormRopePositionsType(positions.scalar_type(), "fused_q_norm_rope", [&](auto id_tag) {
+        using IdType = typename decltype(id_tag)::type;
+        launchFusedQRope<scalar_t, IdType>(
+            static_cast<const scalar_t*>(q_input.data_ptr()),
+            static_cast<scalar_t*>(q_output.data_ptr()),
+            static_cast<const float*>(freqs_cis.data_ptr()),
+            static_cast<const IdType*>(positions.data_ptr()),
+            q_token_stride,
+            q_head_stride,
+            out_token_stride,
+            out_head_stride,
+            num_tokens,
+            num_heads,
+            head_dim,
+            rope_dim,
+            queue);
+      });
+    });
+    return;
+  }
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   SGL_KERNEL_PERF_BEGIN(perf, "fused_q_norm_rope", queue);
@@ -1859,6 +2120,118 @@ void launchFusedKNormRopeFlashMLA(
   });
 }
 
+// ============================================================================
+// V41 (528 B/token) variant of `fused_k_norm_rope_flashmla`. Mirrors the
+// non-V4 branch of sglang's `fused_k_norm_rope_flashmla` CUDA kernel
+// (deepseek_v4/main_norm_rope.cuh): rmsnorm with kv_weight in fp32, round to the
+// input dtype, rotate the 64-dim tail (GPT-J pairs) and round again, then
+// quantize all 512 dims with one ue8m0 scale per 32 values.
+// One 16-lane sub-group per token, lane `l` owning elements [32 l, 32 l + 32).
+// ============================================================================
+
+constexpr uint32_t kV41TokensPerWorkGroup = 16;
+
+template <typename scalar_t>
+inline float roundToScalar(float x) {
+  return static_cast<float>(static_cast<scalar_t>(x));
+}
+
+template <typename scalar_t, typename IdType>
+struct FusedKNormRopeFlashMLAV41Kernel {
+  const scalar_t* kv_ptr;
+  const scalar_t* kv_weight_ptr;
+  const float* freqs_cis_ptr;
+  const IdType* positions;
+  const int32_t* out_loc;
+  uint8_t* kvcache_ptr;
+  int64_t kv_stride_batch;
+  int64_t page_bytes;
+  int64_t page_size;
+  int32_t page_bits;
+  int64_t num_tokens;
+  float eps;
+
+  [[sycl::reqd_sub_group_size(flashmla::kSubGroupSize)]] void operator()(sycl::nd_item<1> item) const {
+    using namespace flashmla;
+    const auto sg = item.get_sub_group();
+    const uint32_t lane = sg.get_local_linear_id();
+    const int64_t token = static_cast<int64_t>(item.get_group(0)) * kV41TokensPerWorkGroup + sg.get_group_linear_id();
+    if (token >= num_tokens) return;  // uniform across the sub-group
+    const int64_t loc = out_loc[token];
+    if (loc < 0) return;  // uniform across the sub-group
+
+    const scalar_t* row = kv_ptr + token * kv_stride_batch + lane * kElemsPerLane;
+    const scalar_t* weight = kv_weight_ptr + lane * kElemsPerLane;
+    float v[kElemsPerLane];
+    float sum_of_squares = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < kElemsPerLane; ++i) {
+      v[i] = static_cast<float>(row[i]);
+      sum_of_squares += v[i] * v[i];
+    }
+    sum_of_squares = sycl::reduce_over_group(sg, sum_of_squares, sycl::plus<float>());
+    const float norm_factor = sycl::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + eps);
+#pragma unroll
+    for (uint32_t i = 0; i < kElemsPerLane; ++i) {
+      v[i] = roundToScalar<scalar_t>(v[i] * norm_factor * static_cast<float>(weight[i]));
+    }
+
+    if (lane >= kRopeLaneBegin) {
+      const int64_t position = static_cast<int64_t>(positions[token]);
+      const float* freq = freqs_cis_ptr + position * kRopeDim + (lane - kRopeLaneBegin) * kElemsPerLane;
+#pragma unroll
+      for (uint32_t j = 0; j < kElemsPerLane; j += 2) {
+        const float x_real = v[j];
+        const float x_imag = v[j + 1];
+        const float freq_real = freq[j];
+        const float freq_imag = freq[j + 1];
+        v[j] = roundToScalar<scalar_t>(x_real * freq_real - x_imag * freq_imag);
+        v[j + 1] = roundToScalar<scalar_t>(x_real * freq_imag + x_imag * freq_real);
+      }
+    }
+
+    store_lane_v41(kvcache_ptr + (loc >> page_bits) * page_bytes, page_size, loc & (page_size - 1), lane, v);
+  }
+};
+
+template <typename scalar_t, typename IdType>
+void launchFusedKNormRopeFlashMLAV41(
+    const scalar_t* kv_ptr,
+    const scalar_t* kv_weight_ptr,
+    const float* freqs_cis_ptr,
+    const IdType* positions,
+    const int32_t* out_loc,
+    uint8_t* kvcache_ptr,
+    int64_t kv_stride_batch,
+    int64_t page_bytes,
+    int64_t page_size,
+    int32_t page_bits,
+    int64_t num_tokens,
+    float eps,
+    sycl::queue& queue) {
+  const int64_t num_wgs = (num_tokens + kV41TokensPerWorkGroup - 1) / kV41TokensPerWorkGroup;
+  const int64_t wg_size = kV41TokensPerWorkGroup * flashmla::kSubGroupSize;
+  FusedKNormRopeFlashMLAV41Kernel<scalar_t, IdType> kernel{
+      kv_ptr,
+      kv_weight_ptr,
+      freqs_cis_ptr,
+      positions,
+      out_loc,
+      kvcache_ptr,
+      kv_stride_batch,
+      page_bytes,
+      page_size,
+      page_bits,
+      num_tokens,
+      eps};
+  queue.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for(
+        sycl::nd_range<1>(
+            sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
+        kernel);
+  });
+}
+
 SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
     torch::Tensor& kv,
     torch::Tensor& kv_weight,
@@ -1867,7 +2240,14 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
     torch::Tensor& out_loc,
     torch::Tensor& kvcache,
     double eps,
-    int64_t page_size) {
+    int64_t page_size,
+    std::string_view layout) {
+  const bool is_v41 = layout == "v41";
+  TORCH_CHECK(
+      is_v41 || layout == "v4",
+      "fused_k_norm_rope_flashmla: layout must be 'v4' or 'v41', got '",
+      std::string(layout),
+      "' (the fp4 and interleaved V4.1 layouts are not supported on XPU)");
   TORCH_CHECK(kv.dim() == 2, "kv must be 2D [num_tokens, head_dim]");
   const int64_t head_dim = kv.size(1);
   TORCH_CHECK(kv_weight.dim() == 1, "kv_weight must be 1D [head_dim]");
@@ -1897,6 +2277,11 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
   CHECK_CONTIGUOUS(out_loc);
   CHECK_DEVICE(kvcache);
   TORCH_CHECK(kvcache.stride(-1) == 1, "kvcache must be contiguous in its last dimension");
+  for (const at::Tensor* t : {&kv_weight, &freqs_cis, &positions, &out_loc, &kvcache}) {
+    TORCH_CHECK(t->device() == kv.device(), "all fused_k_norm_rope_flashmla tensors must be on the same device");
+  }
+  // The kernels are submitted to the current device's queue.
+  const c10::DeviceGuard device_guard(kv.device());
 
   const int64_t num_tokens = kv.size(0);
   TORCH_CHECK(positions.size(0) == num_tokens, "positions size must match kv token count");
@@ -1907,6 +2292,56 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
   int32_t page_bits = 0;
   while ((1LL << page_bits) < page_size) {
     page_bits++;
+  }
+
+  if (is_v41) {
+    TORCH_CHECK(
+        head_dim == flashmla::kHeadDim && rope_dim == flashmla::kRopeDim,
+        "the v41 layout needs head_dim 512 and rope_dim 64, got ",
+        head_dim,
+        " and ",
+        rope_dim);
+    const int64_t page_bytes = kvcache.stride(0);
+    TORCH_CHECK(
+        page_bytes == flashmla::page_bytes(true, page_size),
+        "kvcache stride(0) must be ",
+        flashmla::page_bytes(true, page_size),
+        " bytes for the v41 layout and page_size ",
+        page_size,
+        ", got ",
+        page_bytes);
+    TORCH_CHECK(
+        kvcache.size(1) >= page_bytes,
+        "kvcache rows must hold a ",
+        page_bytes,
+        "-byte page, got ",
+        kvcache.size(1),
+        " bytes");
+    // The data rows are written in 32-byte packs.
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(kvcache.data_ptr()) % 32 == 0, "kvcache must be 32-byte aligned");
+    if (num_tokens == 0) return;
+    auto queue = dpcppGetCurrentQueue();
+    dispatchFusedQKNormRopeScalarType<false>(kv.scalar_type(), "fused_k_norm_rope_flashmla", [&](auto scalar_tag) {
+      using scalar_t = typename decltype(scalar_tag)::type;
+      dispatchFusedQKNormRopePositionsType(positions.scalar_type(), "fused_k_norm_rope_flashmla", [&](auto id_tag) {
+        using IdType = typename decltype(id_tag)::type;
+        launchFusedKNormRopeFlashMLAV41<scalar_t, IdType>(
+            static_cast<const scalar_t*>(kv.data_ptr()),
+            static_cast<const scalar_t*>(kv_weight.data_ptr()),
+            static_cast<const float*>(freqs_cis.data_ptr()),
+            static_cast<const IdType*>(positions.data_ptr()),
+            static_cast<const int32_t*>(out_loc.data_ptr()),
+            static_cast<uint8_t*>(kvcache.data_ptr()),
+            kv.stride(0),
+            page_bytes,
+            page_size,
+            page_bits,
+            num_tokens,
+            static_cast<float>(eps),
+            queue);
+      });
+    });
+    return;
   }
 
   const int64_t kPageBytes = kvcache.stride(0);

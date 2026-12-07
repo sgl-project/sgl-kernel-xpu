@@ -43,7 +43,10 @@
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
+#include <cstdint>
 #include <cute/tensor.hpp>
+#include <mutex>
+#include <unordered_map>
 
 #include "cutlass/epilogue/collective/xe_epilogue.hpp"
 #include "cutlass/epilogue/fusion/xe_callbacks.hpp"
@@ -69,8 +72,14 @@ namespace {
 // A is (M, K) RowMajor and B is (N, K) ColumnMajor: both K-contiguous, which is
 // what torch hands us for packed (M, K/2) and (N, K/2) uint8 buffers, so neither
 // operand needs a transpose. Only the scales do (the mainloop wants MN-major).
-template <class TileShape_, class WarpLayout_, typename OutputT>
+//
+// The tile is (WG_M, WG_N, WG_K) per work-group with (SG_M, SG_N, WG_K) per
+// subgroup, laid out (WG_M / SG_M) x (WG_N / SG_N) row-major over the work-group
+// -- the same spelling as sycl-tla's GemmMxE2M1_RCR, whose tuned tile list the
+// tiles below come from.
+template <int WG_M, int WG_N, int WG_K, int SG_M, int SG_N, typename OutputT>
 struct MXFP4ScaledGemmConfigT {
+  static_assert(WG_M % SG_M == 0 && WG_N % SG_N == 0, "WG tile must be a multiple of the SG tile");
   using MxType = cutlass::mx_float4_t<cutlass::float_e2m1_t>;
   using ElementInput = typename MxType::DataType;         // float_e2m1_t
   using ElementScale = typename MxType::ScaleFactorType;  // float_ue8m0_t
@@ -85,12 +94,13 @@ struct MXFP4ScaledGemmConfigT {
   using LayoutD = cutlass::layout::RowMajor;
   using StrideScale = cute::Stride<_1, int64_t, int64_t>;
 
-  using TileShape = TileShape_;
+  using TileShape = Shape<Int<WG_M>, Int<WG_N>, Int<WG_K>>;
+  using WarpLayout = Layout<Shape<Int<WG_M / SG_M>, Int<WG_N / SG_N>, _1>, Stride<Int<WG_N / SG_N>, _1, _0>>;
 
   using TiledMma = typename TiledMMAHelper<
       MMA_Atom<XE_BDPAS_TT<8, ElementAccumulator, ElementInput>>,
       cute::Layout<TileShape>,
-      WarpLayout_>::TiledMMA;
+      WarpLayout>::TiledMMA;
 
   // Block-scaled mainloop: XE_BDPAS applies one UE8M0 scale per 32-element K
   // block, the only scale block size it accepts for E2M1.
@@ -110,8 +120,8 @@ struct MXFP4ScaledGemmConfigT {
   using CollectiveEpilogue = cutlass::epilogue::collective::CollectiveEpilogue<
       EpilogueDispatchPolicy,
       TileShape,
-      void,  // EpilogueTile: derived from the WG tile
-      void,  // ElementC: no source operand
+      Shape<_8, Int<64 / sizeof(ElementOutput)>>,  // EpilogueTile: one 64-byte row block per store
+      void,                                        // ElementC: no source operand
       cutlass::gemm::TagToStrideC_t<LayoutC>,
       ElementOutput,
       cutlass::gemm::TagToStrideC_t<LayoutD>,
@@ -230,11 +240,78 @@ struct MXFP4ScaledGemmRunner {
   }
 };
 
-using WarpLayoutLarge = Layout<Shape<_8, _4, _1>, Stride<_4, _1, _0>>;
-using WarpLayoutSmall = Layout<Shape<_4, _4, _1>, Stride<_4, _1, _0>>;
+// Compiled tiles: X(WG_M, WG_N, WG_K, SG_M, SG_N), taken from sycl-tla's
+// GemmMxE2M1_RCR tile list (applications/gemm/runner/gemm_tile_list.hpp). Its
+// rule: the K step must move >= 64 bytes per operand row (WG_K >= 128 for E2M1).
+#define SGL_MXFP4_MM_TILES(X) \
+  X(4, 128, 1024, 4, 16)      \
+  X(4, 32, 1024, 4, 16)       \
+  X(16, 128, 1024, 8, 16)     \
+  X(16, 32, 1024, 8, 16)      \
+  X(32, 128, 256, 8, 32)      \
+  X(64, 64, 512, 32, 16)      \
+  X(128, 128, 256, 16, 64)    \
+  X(128, 256, 256, 32, 32)    \
+  X(256, 256, 128, 64, 64)    \
+  X(512, 256, 128, 64, 64)
 
-// K_TILE=64 throughout: SG_K must be >= 32 and the mainloop wants two 32-wide
-// scale groups per K step.
+struct MXFP4Tile {
+  int wg_m, wg_n, wg_k, sg_m, sg_n;
+  bool operator==(const MXFP4Tile& o) const {
+    return wg_m == o.wg_m && wg_n == o.wg_n && wg_k == o.wg_k && sg_m == o.sg_m && sg_n == o.sg_n;
+  }
+  int64_t work_groups(int64_t M, int64_t N) const {
+    return ((M + wg_m - 1) / wg_m) * ((N + wg_n - 1) / wg_n);
+  }
+};
+
+// Xe-core count of the CRI (Xe3p) part the tile pick was measured on. Only a
+// fallback: the pick uses the device's own count (`xe_core_count`), and this
+// applies when the device query reports none.
+constexpr int64_t kXe35CriXeCoreCount = 32;
+
+// Tile pick: the compiled tile whose busiest Xe-core streams the fewest operand
+// bytes, i.e. the smallest ceil(work_groups / xe_cores) * (WG_M + WG_N) (K
+// cancels out); ties go to the smaller tile. Small M is bound by the weight
+// stream, so this favours narrow work-groups spread over every core, and large
+// M by how often A and B are re-read, so it favours large tiles. Scored against
+// CRI measurements of every compiled tile (N = 1024 / 2048 / 4096 / 4608,
+// K = 4096, M = 1 .. 4096, bf16 out, cold L2), the pick is within 0.4% of the
+// fastest tile on geomean and 4.7% in the worst cell; a fixed per-M table
+// scored 4.4% / 1.48x and sycl-tla's cost-model solver 2.6% / 1.30x.
+//
+// One exception, for short K loops: the 512x256 tile writes twice the output of a
+// 256x256 one per work-group, and with few K steps there is little mainloop for
+// that epilogue to overlap with. Measured on CRI (N = 4096, K = 128 / 256 / 512,
+// M = 1024 .. 8192), 256x256x128 is 2-6% faster whenever K <= 512 and the 512x256
+// grid needs more than one wave, or K <= 128; at K = 4096 the 512x256 tile stays
+// 2-4% ahead for M >= 2048. So it is skipped for those short-K shapes.
+constexpr int64_t kShortKMax = 512;
+constexpr int64_t kSingleStepKMax = 128;
+
+MXFP4Tile pick_mxfp4_tile(int64_t M, int64_t N, int64_t K, int64_t xe_cores) {
+  static constexpr MXFP4Tile kTiles[] = {
+#define SGL_MXFP4_MM_TILE_ENTRY(wm, wn, wk, sm, sn) {wm, wn, wk, sm, sn},
+      SGL_MXFP4_MM_TILES(SGL_MXFP4_MM_TILE_ENTRY)
+#undef SGL_MXFP4_MM_TILE_ENTRY
+  };
+  const int64_t cores = xe_cores > 0 ? xe_cores : kXe35CriXeCoreCount;
+  const MXFP4Tile* best = nullptr;
+  int64_t best_score = 0;
+  for (const MXFP4Tile& t : kTiles) {
+    const int64_t waves = (t.work_groups(M, N) + cores - 1) / cores;
+    if (t.wg_m == 512 && K <= kShortKMax && (waves > 1 || K <= kSingleStepKMax)) {
+      continue;
+    }
+    const int64_t score = waves * (t.wg_m + t.wg_n);
+    if (best == nullptr || score < best_score || (score == best_score && t.wg_m * t.wg_n < best->wg_m * best->wg_n)) {
+      best = &t;
+      best_score = score;
+    }
+  }
+  return *best;
+}
+
 template <typename OutputT>
 cutlass::Status run_mxfp4_scaled_gemm_dispatch(
     const at::Tensor& A,
@@ -248,24 +325,66 @@ cutlass::Status run_mxfp4_scaled_gemm_dispatch(
   const int64_t M = A.size(0);
   const int64_t N = B.size(0);
 
-  if (M <= 128 && N <= 128) {
-    using Config = MXFP4ScaledGemmConfigT<Shape<_128, _128, _64>, WarpLayoutSmall, OutputT>;
-    return MXFP4ScaledGemmRunner<typename Config::Gemm>{}.run(A, B, SA, SB, alpha_ptr, out, hw_info, queue);
-  } else if (N <= 128) {
-    using Config = MXFP4ScaledGemmConfigT<Shape<_256, _128, _64>, WarpLayoutLarge, OutputT>;
-    return MXFP4ScaledGemmRunner<typename Config::Gemm>{}.run(A, B, SA, SB, alpha_ptr, out, hw_info, queue);
-  } else {
-    using Config = MXFP4ScaledGemmConfigT<Shape<_256, _256, _64>, WarpLayoutLarge, OutputT>;
-    return MXFP4ScaledGemmRunner<typename Config::Gemm>{}.run(A, B, SA, SB, alpha_ptr, out, hw_info, queue);
+  const MXFP4Tile tile = pick_mxfp4_tile(M, N, A.size(1) * 2, hw_info.sm_count);
+
+#define SGL_MXFP4_MM_RUN_TILE(wm, wn, wk, sm, sn)                                                            \
+  if (tile == MXFP4Tile{wm, wn, wk, sm, sn}) {                                                               \
+    using Config = MXFP4ScaledGemmConfigT<wm, wn, wk, sm, sn, OutputT>;                                      \
+    return MXFP4ScaledGemmRunner<typename Config::Gemm>{}.run(A, B, SA, SB, alpha_ptr, out, hw_info, queue); \
   }
+  SGL_MXFP4_MM_TILES(SGL_MXFP4_MM_RUN_TILE)
+#undef SGL_MXFP4_MM_RUN_TILE
+
+  TORCH_CHECK(
+      false,
+      "cutlass_scaled_fp4_mm: tile ",
+      tile.wg_m,
+      "x",
+      tile.wg_n,
+      "x",
+      tile.wg_k,
+      "x",
+      tile.sg_m,
+      "x",
+      tile.sg_n,
+      " is not compiled");
+  return cutlass::Status::kErrorNotSupported;
 }
 
-// Scales arrive row-major (MN, K/32) straight from the quantizer; the mainloop
-// needs them MN-major. The block-2D scale load rounds its surface width (MN
-// bytes) up to a DWord, so pad the transpose target and zero the pad: the MMA
-// reads those lanes before the epilogue discards them.
+// Xe-core count of a device, queried once: the tile pick needs it on every call.
+int xe_core_count(int device_id) {
+  static std::mutex mu;
+  static std::unordered_map<int, int> cache;
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = cache.find(device_id);
+  if (it == cache.end()) {
+    it = cache.emplace(device_id, cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device_id)).first;
+  }
+  return it->second;
+}
+
+// The mainloop reads the scales MN-major: a (K/32, pitch) surface, pitch >= MN and
+// a multiple of 4, with a 64-byte-aligned base -- the block-2D scale load needs a
+// DWord-aligned surface width and an aligned base address. Scales that are
+// already laid out so -- an (MN, K/32) view with strides (1, pitch) of a
+// (K/32, pitch) buffer -- are used in place. Row-major (MN, K/32) scales, and
+// MN-major views that miss the alignment, are transposed into a padded copy; the
+// pad is zeroed, though only rows (columns) the epilogue discards ever read it.
+constexpr int64_t kScaleAlign = 4;
+constexpr uintptr_t kScaleBaseAlign = 64;
+
+bool in_place_mn_major(const at::Tensor& sf, int64_t mn, int64_t scale_k) {
+  const int64_t pitch = sf.stride(1);
+  return (sf.stride(0) == 1 || mn == 1) && pitch >= mn && pitch % kScaleAlign == 0 &&
+         reinterpret_cast<uintptr_t>(sf.data_ptr()) % kScaleBaseAlign == 0 &&
+         sf.storage_offset() + scale_k * pitch <= static_cast<int64_t>(sf.storage().nbytes());
+}
+
 at::Tensor to_mn_major_scales(const at::Tensor& sf, int64_t mn, int64_t scale_k) {
-  constexpr int64_t kScaleAlign = 4;
+  if (in_place_mn_major(sf, mn, scale_k)) {
+    const int64_t pitch = sf.stride(1);
+    return sf.as_strided({scale_k, pitch}, {pitch, 1});
+  }
   const int64_t padded_mn = (mn + kScaleAlign - 1) / kScaleAlign * kScaleAlign;
   at::Tensor out =
       (padded_mn == mn) ? at::empty({scale_k, padded_mn}, sf.options()) : at::zeros({scale_k, padded_mn}, sf.options());
@@ -278,8 +397,9 @@ at::Tensor to_mn_major_scales(const at::Tensor& sf, int64_t mn, int64_t scale_k)
 // D = alpha * (A @ B^T) in MXFP4.
 //   A:     (M, K/2) uint8, two E2M1 nibbles per byte (low nibble first)
 //   B:     (N, K/2) uint8, same packing
-//   A_sf:  (M, K/32) uint8 UE8M0, row-major (stored_byte = exponent + 127)
-//   B_sf:  (N, K/32) uint8 UE8M0, row-major
+//   A_sf:  (M, K/32) uint8 UE8M0 (stored_byte = exponent + 127), row-major or an
+//          MN-major view (strides (1, pitch), see in_place_mn_major)
+//   B_sf:  (N, K/32) uint8 UE8M0, same
 //   alpha: optional 1-element fp32 device tensor; read on device, so passing it
 //          never forces a sync
 //   D:     (M, N) in float32, bfloat16, or float16
@@ -317,8 +437,8 @@ SGL_KERNEL_EXPORT void cutlass_scaled_fp4_mm(
   // A 128-bit block-2D load of E2M1 covers 32 elements, which is also the scale
   // block, so one check covers both.
   TORCH_CHECK(K % kBlockSize == 0, "K (", K, ") must be a multiple of ", kBlockSize);
-  TORCH_CHECK(A_sf.dim() == 2 && A_sf.size(0) == M && A_sf.size(1) == scale_k, "A_sf must be (M, K/32) row-major");
-  TORCH_CHECK(B_sf.dim() == 2 && B_sf.size(0) == N && B_sf.size(1) == scale_k, "B_sf must be (N, K/32) row-major");
+  TORCH_CHECK(A_sf.dim() == 2 && A_sf.size(0) == M && A_sf.size(1) == scale_k, "A_sf must be (M, K/32)");
+  TORCH_CHECK(B_sf.dim() == 2 && B_sf.size(0) == N && B_sf.size(1) == scale_k, "B_sf must be (N, K/32)");
 
   const float* alpha_ptr = nullptr;
   if (alpha.has_value()) {
@@ -337,7 +457,7 @@ SGL_KERNEL_EXPORT void cutlass_scaled_fp4_mm(
 
   cutlass::KernelHardwareInfo hw_info;
   hw_info.device_id = A.device().index();
-  hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(hw_info.device_id);
+  hw_info.sm_count = xe_core_count(hw_info.device_id);
 
   cutlass::Status status;
   if (D.scalar_type() == at::kFloat) {

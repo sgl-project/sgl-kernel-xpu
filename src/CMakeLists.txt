@@ -158,8 +158,8 @@ if(NOT USE_MONO_DECODE OR NOT DPCPP_SYCL_TARGET MATCHES "bmg")
     list(FILTER device_cpp EXCLUDE REGEX "/models/qwen35/")
 endif()
 if(NOT USE_MOE)
-    list(FILTER device_cpp EXCLUDE REGEX "/(GroupGemm(Xe20|W4A16Xe20|W8A16Xe20)|MoE(Align|PrepareInputs|Sum|_fused_gate|_sum_reduce))\\.cpp$")
-    list(FILTER device_cpp EXCLUDE REGEX "/xe35/(GroupGemm|GroupGemmMxfp4W4A16|blockwise_moe_mxfp4|blockwise_moe_mxfp8)\\.cpp$")
+    list(FILTER device_cpp EXCLUDE REGEX "/(GroupGemm(Xe20|W4A16Xe20|W8A16Xe20)|MoE(Align|PrepareInputs|RemapHiddenStates|Sum|_fused_gate|_sum_reduce|FinalizeRMSNorm|ZeroUnroutedRows))\\.cpp$")
+    list(FILTER device_cpp EXCLUDE REGEX "/xe35/(GroupGemm|GroupGemmMxfp4W4A16|blockwise_moe_mxfp4|mxfp4_w4a4_collective|blockwise_moe_mxfp8|moe_grouped_mm_prefill)\\.cpp$")
 endif()
 
 # BMG only

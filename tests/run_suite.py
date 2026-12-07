@@ -23,6 +23,7 @@ suites = {
         TestFile("test_topk_gate.py", 27),
         TestFile("test_hash_topk.py", 4),
         TestFile("test_flash_attention.py", 283),
+        TestFile("test_lm_head_gemv.py", 5),
         TestFile("test_flash_attn_bidirectional.py", 4),
         TestFile("test_flash_attn_sparse.py", 21),
         TestFile("test_flash_mla_decode.py", 25),

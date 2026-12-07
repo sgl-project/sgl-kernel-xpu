@@ -1216,8 +1216,7 @@ void launchFusedQKNormRopeCacheImpl(
   if (round_norm_before_rope) {
     // the torch-xpu RMSNorm summation order is only reproduced for these head dims, and
     // per-op rounding only for bf16 (the host check rejects other dtypes); no other instances
-    if constexpr (
-        (kHeadDim == 64 || kHeadDim == 128) && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>) {
+    if constexpr ((kHeadDim == 64 || kHeadDim == 128) && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>) {
       launchFusedQKNormRopeCacheEagerImpl<kHeadDim, kIsNeox, scalar_t, cache_t, IdType>(
           q_ptr,
           k_ptr,

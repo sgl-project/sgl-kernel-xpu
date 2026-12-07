@@ -26,18 +26,27 @@ HEADS_K = 2
 HEAD_DIM = 64
 
 
-def build_case(seqlen_k, sentinel=-1, seed=0):
+def build_case(seqlen_k, sentinel=-1, seed=0, head_dim=HEAD_DIM):
     """One request whose tokens live in scattered slots, row padded."""
     gen = torch.Generator().manual_seed(seed)
     slots = torch.randperm(NUM_SLOTS, generator=gen)[:seqlen_k]
     page_table = torch.full((1, TABLE_WIDTH), sentinel, dtype=torch.int32)
     page_table[0, :seqlen_k] = slots.to(torch.int32)
-    k_cache = torch.randn(NUM_SLOTS, 1, HEADS_K, HEAD_DIM, generator=gen)
-    v_cache = torch.randn(NUM_SLOTS, 1, HEADS_K, HEAD_DIM, generator=gen)
+    k_cache = torch.randn(NUM_SLOTS, 1, HEADS_K, head_dim, generator=gen)
+    v_cache = torch.randn(NUM_SLOTS, 1, HEADS_K, head_dim, generator=gen)
     return slots, page_table, k_cache, v_cache
 
 
-def reference(q, k_cache, v_cache, slots, causal):
+def reference(
+    q,
+    k_cache,
+    v_cache,
+    slots,
+    causal,
+    window_size=(-1, -1),
+    softcap=0.0,
+    return_lse=False,
+):
     """fp32 attention of q over the valid slots only, GQA-expanded."""
     k = k_cache[slots, 0].float()  # [seqlen_k, HEADS_K, HEAD_DIM]
     v = v_cache[slots, 0].float()
@@ -45,22 +54,52 @@ def reference(q, k_cache, v_cache, slots, causal):
     k = k.repeat_interleave(repeat, dim=1)
     v = v.repeat_interleave(repeat, dim=1)
     qf = q[0].float()  # [seqlen_q, HEADS_Q, HEAD_DIM]
-    scale = 1.0 / (HEAD_DIM**0.5)
+    scale = 1.0 / (qf.shape[-1] ** 0.5)
     scores = torch.einsum("qhd,khd->hqk", qf, k) * scale
+    if softcap > 0:
+        scores = softcap * torch.tanh(scores / softcap)
+    seqlen_q, seqlen_k = qf.shape[0], k.shape[0]
+    rows = torch.arange(seqlen_q).unsqueeze(1)
+    cols = torch.arange(seqlen_k).unsqueeze(0)
+    pos = (seqlen_k - seqlen_q) + rows  # query position in the full sequence
     if causal:
-        seqlen_q, seqlen_k = qf.shape[0], k.shape[0]
-        rows = torch.arange(seqlen_q).unsqueeze(1)
-        cols = torch.arange(seqlen_k).unsqueeze(0)
-        scores = scores.masked_fill(cols > (seqlen_k - seqlen_q) + rows, float("-inf"))
+        scores = scores.masked_fill(cols > pos, float("-inf"))
+    left, right = window_size
+    if left >= 0:
+        scores = scores.masked_fill(cols < pos - left, float("-inf"))
+    if right >= 0:
+        scores = scores.masked_fill(cols > pos + right, float("-inf"))
     out = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v)
-    return out.unsqueeze(0)
+    out = out.unsqueeze(0)
+    if return_lse:
+        return out, torch.logsumexp(scores, dim=-1)
+    return out
 
 
-def run_and_check(seqlen_q, seqlen_k, dtype, causal, seed=0):
-    slots, page_table, k_cache, v_cache = build_case(seqlen_k, seed=seed)
+def run_and_check(
+    seqlen_q,
+    seqlen_k,
+    dtype,
+    causal,
+    seed=0,
+    window_size=(-1, -1),
+    softcap=0.0,
+    head_dim=HEAD_DIM,
+):
+    slots, page_table, k_cache, v_cache = build_case(
+        seqlen_k, seed=seed, head_dim=head_dim
+    )
     gen = torch.Generator().manual_seed(seed + 1)
-    q = torch.randn(1, seqlen_q, HEADS_Q, HEAD_DIM, generator=gen)
-    ref = reference(q, k_cache, v_cache, slots, causal)
+    q = torch.randn(1, seqlen_q, HEADS_Q, head_dim, generator=gen)
+    ref = reference(
+        q,
+        k_cache,
+        v_cache,
+        slots,
+        causal,
+        window_size=window_size,
+        softcap=softcap,
+    )
     out = flash_attn_with_kvcache(
         q.to(device=DEVICE, dtype=dtype),
         k_cache.to(device=DEVICE, dtype=dtype),
@@ -68,6 +107,8 @@ def run_and_check(seqlen_q, seqlen_k, dtype, causal, seed=0):
         cache_seqlens=torch.tensor([seqlen_k], dtype=torch.int32, device=DEVICE),
         page_table=page_table.to(DEVICE),
         causal=causal,
+        window_size=window_size,
+        softcap=softcap,
     )
     torch.xpu.synchronize()
     tol = (
@@ -75,7 +116,9 @@ def run_and_check(seqlen_q, seqlen_k, dtype, causal, seed=0):
         if dtype == torch.float16
         else dict(atol=5e-2, rtol=5e-2)
     )
-    assert torch.allclose(out.float().cpu(), ref.to(dtype).float(), **tol)
+    # Compare against the fp32 reference directly (no pre-rounding of the
+    # reference to the input dtype).
+    assert torch.allclose(out.float().cpu(), ref, **tol)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -111,9 +154,7 @@ def test_page_size_1_capture_width_clamps_padding(monkeypatch, sentinel):
         causal=True,
     )
     torch.xpu.synchronize()
-    assert torch.allclose(
-        out.float().cpu(), ref.to(torch.float16).float(), atol=2e-2, rtol=2e-2
-    )
+    assert torch.allclose(out.float().cpu(), ref, atol=2e-2, rtol=2e-2)
 
 
 def test_page_size_1_real_xpu_graph_capture_replay():
@@ -166,9 +207,7 @@ def test_page_size_1_real_xpu_graph_capture_replay():
 
     ref = reference(q2, k_cache, v_cache, slots, causal=True)
     tol = dict(atol=2e-2, rtol=2e-2)
-    assert torch.allclose(
-        static_out.float().cpu(), ref.to(torch.float16).float(), **tol
-    )
+    assert torch.allclose(static_out.float().cpu(), ref, **tol)
     eager = call(
         q2.to(device=DEVICE, dtype=torch.float16),
         static_k,
@@ -194,9 +233,7 @@ def test_page_size_1_real_xpu_graph_capture_replay():
     graph.replay()
     torch.xpu.synchronize()
     ref2 = reference(q3, k_cache, v_cache, slots2, causal=True)
-    assert torch.allclose(
-        static_out.float().cpu(), ref2.to(torch.float16).float(), **tol
-    )
+    assert torch.allclose(static_out.float().cpu(), ref2, **tol)
 
 
 def test_page_size_1_multi_request_masked_path():
@@ -228,7 +265,151 @@ def test_page_size_1_multi_request_masked_path():
         ref = reference(q[row : row + 1], k_cache, v_cache, row_slots, causal=True)
         assert torch.allclose(
             out[row : row + 1].float().cpu(),
-            ref.to(torch.float16).float(),
+            ref,
             atol=2e-2,
             rtol=2e-2,
         )
+
+
+def test_page_size_1_window_size():
+    # Sliding window: decode attends only to the last left+1 keys.
+    run_and_check(
+        seqlen_q=1,
+        seqlen_k=37,
+        dtype=torch.float16,
+        causal=True,
+        window_size=(8, 0),
+    )
+
+
+def test_page_size_1_softcap():
+    # The kernel only compiles logit soft-capping for head_dim 128/256.
+    run_and_check(
+        seqlen_q=1,
+        seqlen_k=37,
+        dtype=torch.float16,
+        causal=True,
+        softcap=10.0,
+        head_dim=128,
+    )
+
+
+def test_page_size_1_return_softmax_lse():
+    seqlen_k = 37
+    slots, page_table, k_cache, v_cache = build_case(seqlen_k, seed=0)
+    gen = torch.Generator().manual_seed(5)
+    q = torch.randn(1, 1, HEADS_Q, HEAD_DIM, generator=gen)
+    ref, ref_lse = reference(q, k_cache, v_cache, slots, causal=True, return_lse=True)
+    out, lse = flash_attn_with_kvcache(
+        q.to(device=DEVICE, dtype=torch.float16),
+        k_cache.to(device=DEVICE, dtype=torch.float16),
+        v_cache.to(device=DEVICE, dtype=torch.float16),
+        cache_seqlens=torch.tensor([seqlen_k], dtype=torch.int32, device=DEVICE),
+        page_table=page_table.to(DEVICE),
+        causal=True,
+        return_softmax_lse=True,
+    )
+    torch.xpu.synchronize()
+    assert torch.allclose(out.float().cpu(), ref, atol=2e-2, rtol=2e-2)
+    assert lse.shape == ref_lse.shape
+    assert torch.allclose(lse.float().cpu(), ref_lse, atol=2e-2, rtol=2e-2)
+
+
+def test_page_size_1_max_seqlen_k_provided():
+    # A caller-provided max_seqlen_k bounds the gather width without a
+    # host-device sync: both an exact bound and a wider bucket bound must
+    # give the same result as the live-length path.
+    seqlen_k = 37
+    slots, page_table, k_cache, v_cache = build_case(seqlen_k, seed=0)
+    gen = torch.Generator().manual_seed(11)
+    q = torch.randn(1, 1, HEADS_Q, HEAD_DIM, generator=gen)
+    ref = reference(q, k_cache, v_cache, slots, causal=True)
+    for bound in (seqlen_k, 64):
+        out = flash_attn_with_kvcache(
+            q.to(device=DEVICE, dtype=torch.float16),
+            k_cache.to(device=DEVICE, dtype=torch.float16),
+            v_cache.to(device=DEVICE, dtype=torch.float16),
+            cache_seqlens=torch.tensor([seqlen_k], dtype=torch.int32, device=DEVICE),
+            page_table=page_table.to(DEVICE),
+            causal=True,
+            max_seqlen_k=bound,
+        )
+        torch.xpu.synchronize()
+        assert torch.allclose(out.float().cpu(), ref, atol=2e-2, rtol=2e-2)
+
+
+def _tiny_inputs(page_table, cache_seqlens, num_slots=NUM_SLOTS, **kwargs):
+    gen = torch.Generator().manual_seed(0)
+    q = torch.randn(1, 1, HEADS_Q, HEAD_DIM, generator=gen)
+    k_cache = torch.randn(num_slots, 1, HEADS_K, HEAD_DIM, generator=gen)
+    v_cache = torch.randn(num_slots, 1, HEADS_K, HEAD_DIM, generator=gen)
+    return dict(
+        q=q.to(device=DEVICE, dtype=torch.float16),
+        k_cache=k_cache.to(device=DEVICE, dtype=torch.float16),
+        v_cache=v_cache.to(device=DEVICE, dtype=torch.float16),
+        cache_seqlens=cache_seqlens,
+        page_table=page_table,
+        causal=True,
+        **kwargs,
+    )
+
+
+def test_page_size_1_rejects_mismatched_page_table_rows():
+    # Two requests of cache_seqlens but a single page_table row: the
+    # single-request branch must not index the second request's length
+    # against the first request's row.
+    page_table = torch.full((1, TABLE_WIDTH), -1, dtype=torch.int32, device=DEVICE)
+    inputs = _tiny_inputs(
+        page_table,
+        torch.tensor([37, 50], dtype=torch.int32, device=DEVICE),
+    )
+    inputs["q"] = torch.randn(
+        2, 1, HEADS_Q, HEAD_DIM, generator=torch.Generator().manual_seed(0)
+    ).to(device=DEVICE, dtype=torch.float16)
+    with pytest.raises(AssertionError):
+        flash_attn_with_kvcache(**inputs)
+
+
+def test_page_size_1_rejects_seqlen_beyond_table_width():
+    # cache_seqlens wider than the page_table row would slice-truncate
+    # the row and read out of bounds; it must be rejected eagerly.
+    page_table = torch.full((1, 32), -1, dtype=torch.int32, device=DEVICE)
+    inputs = _tiny_inputs(
+        page_table,
+        torch.tensor([64], dtype=torch.int32, device=DEVICE),
+    )
+    with pytest.raises(AssertionError):
+        flash_attn_with_kvcache(**inputs)
+
+
+def test_page_size_1_rejects_max_seqlen_k_beyond_table_width():
+    page_table = torch.full((1, 32), -1, dtype=torch.int32, device=DEVICE)
+    inputs = _tiny_inputs(
+        page_table,
+        torch.tensor([16], dtype=torch.int32, device=DEVICE),
+        max_seqlen_k=64,
+    )
+    with pytest.raises(AssertionError):
+        flash_attn_with_kvcache(**inputs)
+
+
+def test_page_size_1_rejects_empty_cache():
+    page_table = torch.full((1, TABLE_WIDTH), -1, dtype=torch.int32, device=DEVICE)
+    inputs = _tiny_inputs(
+        page_table,
+        torch.tensor([37], dtype=torch.int32, device=DEVICE),
+        num_slots=0,
+    )
+    with pytest.raises(AssertionError):
+        flash_attn_with_kvcache(**inputs)
+
+
+def test_page_size_1_rejects_bad_cu_seqlens_q():
+    page_table = torch.full((1, TABLE_WIDTH), -1, dtype=torch.int32, device=DEVICE)
+    inputs = _tiny_inputs(
+        page_table,
+        torch.tensor([37], dtype=torch.int32, device=DEVICE),
+        cu_seqlens_q=torch.tensor([0, 37, 74], dtype=torch.int32, device=DEVICE),
+    )
+    with pytest.raises(AssertionError):
+        flash_attn_with_kvcache(**inputs)

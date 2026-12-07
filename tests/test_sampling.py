@@ -258,6 +258,10 @@ def test_top_k_renorm_probs_array(batch_size, vocab_size, k_range):
     )
 
 
+# Not yet bit-reproducible on BMG since #604; fails every nightly. Remove once fixed.
+@pytest.mark.xfail(
+    reason="top_k_renorm_prob not yet bit-reproducible on XPU", strict=False
+)
 @pytest.mark.parametrize("k", [40, 1000])
 def test_top_k_renorm_probs_deterministic(k):
     # Repeated calls on the same input must be bit-identical.

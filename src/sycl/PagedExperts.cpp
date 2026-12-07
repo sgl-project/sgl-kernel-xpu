@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <sycl/sycl.hpp>
+#include <unordered_map>
 
 #include "SYCLHelpers.h"
 #include "Utils.h"
@@ -364,6 +365,15 @@ struct PagedExpertsGatherKernel {
   const int32_t* count_;
 };
 
+// The most work-items a decide work-group can hold: the kernel's own limit, which its register
+// allocation sets (1024 on a B60), not the device's. Cached: the query builds a kernel bundle.
+int64_t decide_max_threads(at::DeviceIndex device) {
+  static thread_local std::unordered_map<at::DeviceIndex, int64_t> limits;
+  auto it = limits.find(device);
+  if (it == limits.end()) it = limits.emplace(device, dpcppMaxWorkGroupSize<PagedExpertsDecideKernel>(device)).first;
+  return it->second;
+}
+
 }  // namespace
 
 // Makes every expert in topk [T] (int32 routed ids, outside [0, E) = padding, T <= K) resident in
@@ -438,11 +448,12 @@ SGL_KERNEL_EXPORT void paged_experts_decide(
       count.data_ptr<int32_t>(),
       run_ids.data_ptr<int32_t>(),
       run_w.data_ptr<float>());
-  // Each slot ranks against every slot, so more slots take more work-items: 512 past 256 slots, the
-  // most a work-group of 16-wide sub-groups holds on BMG though the runtime reports 1024 (Norm.h).
-  const int64_t threads = K > kDecideThreads
-                              ? std::min<int64_t>(2 * kDecideThreads, dpcppMaxWorkGroupSize(topk.device().index()))
-                              : kDecideThreads;
+  // Each slot ranks against every slot, so more slots take more work-items: from 256, doubled until
+  // they cover K or reach the kernel's own limit.
+  const int64_t limit = decide_max_threads(topk.device().index());
+  int64_t threads = std::min<int64_t>(kDecideThreads, limit);
+  while (threads < K && 2 * threads <= limit)
+    threads *= 2;
   sycl_kernel_submit(threads, threads, queue, kernel);
 }
 

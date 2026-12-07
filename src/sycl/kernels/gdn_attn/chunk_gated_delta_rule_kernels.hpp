@@ -379,6 +379,12 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
     StateT* ssm_state_ptr = ssm_state + static_cast<int64_t>(cache_indices[batch_id]) * ssm_state_stride_0 +
                             v_head_id * head_v_dim * head_k_dim;
 
+    if (seq_len == 0 && !initial_state) {
+      for (int state_offset = local_id; state_offset < head_v_dim * head_k_dim; state_offset += local_range) {
+        ssm_state_ptr[state_offset] = static_cast<StateT>(0.0f);
+      }
+    }
+
     for (int chunk_id = 0; chunk_id < current_chunks; ++chunk_id) {
       const bool has_prev_state = (chunk_id != 0) || initial_state;
       const int out_chunk_offset = seq_start_offset + chunk_id * chunk_size;

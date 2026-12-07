@@ -57,6 +57,11 @@ SGL_KERNEL_EXPORT void gdn_attention(
     const int64_t tp_size,
     const bool reorder_input,
     const std::optional<torch::Tensor>& workspace) {  // Optional pre-allocated scratch buffer. See below for details.
+  TORCH_CHECK(
+      num_prefills >= 0 && num_prefills <= std::numeric_limits<int>::max() && num_decodes >= 0 &&
+          num_decodes <= std::numeric_limits<int>::max() && num_spec_decodes >= 0 &&
+          num_spec_decodes <= std::numeric_limits<int>::max(),
+      "num_prefills, num_decodes and num_spec_decodes must be in [0, INT32_MAX]");
   TORCH_CHECK(core_attn_out.is_contiguous(), "core_attn_out must be contiguous");
   TORCH_CHECK(z.is_contiguous(), "z must be contiguous");
   TORCH_CHECK(projected_states_qkvz.is_contiguous(), "projected_states_qkvz must be contiguous");
@@ -542,6 +547,10 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
     const int64_t num_prefills,
     const int64_t num_decodes) {
   c10::DeviceGuard guard(q.device());
+  TORCH_CHECK(
+      num_prefills >= 0 && num_prefills <= std::numeric_limits<int>::max() && num_decodes >= 0 &&
+          num_decodes <= std::numeric_limits<int>::max(),
+      "num_prefills and num_decodes must be in [0, INT32_MAX]");
   TORCH_CHECK(q.is_xpu(), "q must be on XPU");
   TORCH_CHECK(
       k.device() == q.device() && v.device() == q.device() && b.device() == q.device() && a.device() == q.device() &&
@@ -594,8 +603,22 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
   }
   TORCH_CHECK(A_log.dim() == 1 && A_log.size(0) == v.size(1), "A_log must be 1D of shape [num_v_heads]");
   TORCH_CHECK(dt_bias.dim() == 1 && dt_bias.size(0) == v.size(1), "dt_bias must be 1D of shape [num_v_heads]");
+  TORCH_CHECK(A_log.scalar_type() == at::kFloat, "A_log dtype must be float32");
+  TORCH_CHECK(
+      q.size(1) > 0 && v.size(1) > 0 && v.size(1) % q.size(1) == 0,
+      "num_v_heads must be a positive multiple of num_k_heads");
+  TORCH_CHECK(q.size(2) > 0 && q.size(2) % 32 == 0, "head_k_dim must be positive and divisible by 32");
 
-  if ((num_prefills == 0 && num_decodes == 0) || q.size(0) == 0) {
+  const int64_t batch_size = num_prefills == 0 && num_decodes > 0 ? num_decodes : query_start_loc.size(0) - 1;
+  TORCH_CHECK(query_start_loc.size(0) >= batch_size + 1, "query_start_loc must cover every sequence");
+  TORCH_CHECK(cache_indices.size(0) >= batch_size, "cache_indices must cover every sequence");
+  TORCH_CHECK(
+      !has_initial_state.has_value() || has_initial_state->size(0) >= batch_size,
+      "has_initial_state must cover every sequence");
+  TORCH_CHECK(v.size(2) > 0 && v.size(2) % 4 == 0, "head_v_dim must be positive and divisible by 4");
+
+  // Zero-token batches still run so that empty unseeded sequences clear their state.
+  if ((num_prefills == 0 && num_decodes == 0) || batch_size == 0) {
     return;
   }
 
@@ -616,8 +639,8 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
                                      qsl_c.size(0) == num_prefills + 1 && cache_idx_c.size(0) == num_prefills &&
                                      (!init_state_c.has_value() || init_state_c->size(0) == num_prefills);
   bool use_chunk = pure_prefill_contract && q.size(0) >= gdn::kChunkMinTokens && q.size(2) == 128 && v.size(2) == 128 &&
-                   act_dtype == at::kBFloat16 && ssm_state.scalar_type() == at::kFloat &&
-                   ssm_state.stride(0) <= std::numeric_limits<int>::max();
+                   q.stride(2) == 1 && k.stride(2) == 1 && v.stride(2) == 1 && act_dtype == at::kBFloat16 &&
+                   ssm_state.scalar_type() == at::kFloat && ssm_state.stride(0) <= std::numeric_limits<int>::max();
 #ifdef USE_GDN_JIT
   use_chunk = use_chunk && is_bmg();
 #endif
@@ -698,6 +721,7 @@ SGL_KERNEL_EXPORT void gated_delta_rule_verify(
     const int64_t cache_steps,
     const std::optional<torch::Tensor>& token_indx,
     const std::optional<torch::Tensor>& retrieve_parent_token) {
+  c10::DeviceGuard guard(q.device());
   auto& queue = dpcppGetCurrentQueue();
   gdn::gated_delta_rule_verify(
       queue,

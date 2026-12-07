@@ -37,6 +37,21 @@ HEAD_V_DIM = 128
 L2NORM_EPS = 1e-6
 
 
+def _tolerances(dtype, state_dtype, *, chunk_output=False):
+    """Budget BF16/FP16 quantization of products and recurrent state separately.
+
+    BF16 unit roundoff is 2**-8; the FP32-state path budgets about five
+    roundoffs relatively and 2.5 absolutely. Quantized state needs eight
+    roundoffs relatively and thirteen absolutely. FP16 retains the existing
+    twenty-roundoff budget. Chunk/sequential output comparison halves atol.
+    """
+    if dtype == torch.float16:
+        return dict(rtol=1e-2, atol=1e-2)
+    if dtype == torch.bfloat16 and state_dtype == torch.float32:
+        return dict(rtol=2e-2, atol=5e-3 if chunk_output else 1e-2)
+    return dict(rtol=3e-2, atol=5e-2)
+
+
 def _reference(
     q,
     k,
@@ -168,7 +183,7 @@ def _make_inputs(
     )
 
 
-def _run_op(i, token_indx=None):
+def _run_op(i, token_indx=None, *, num_prefills=None, num_decodes=0, synchronize=True):
     torch.ops.sgl_kernel.gated_delta_rule(
         i["core_attn_out"],
         i["q"],
@@ -187,10 +202,139 @@ def _run_op(i, token_indx=None):
         # with total tokens >= gdn::kChunkMinTokens dispatch to the chunk path
         # (single- or multi-sequence), while shorter batches use the sequential
         # kernel.
-        i["query_start_loc"].numel() - 1,
-        0,
+        i["query_start_loc"].numel() - 1 if num_prefills is None else num_prefills,
+        num_decodes,
     )
-    torch.xpu.synchronize()
+    if synchronize:
+        torch.xpu.synchronize()
+
+
+@pytest.mark.parametrize("length", [0, 64, 1024])
+@pytest.mark.parametrize("metadata", ["cache_indices", "has_initial_state"])
+@pytest.mark.parametrize("caller_num_prefills", [1, 2])
+def test_undersized_metadata_rejected(length, metadata, caller_num_prefills):
+    inputs = _make_inputs(
+        [length, length],
+        torch.bfloat16,
+        torch.device("xpu"),
+        nk=4,
+        nv=12,
+        has_initial_state=[True, True],
+    )
+    inputs["ssm_state"] = inputs["ssm_state"].float()
+    inputs[metadata] = inputs[metadata][:1]
+    with pytest.raises(RuntimeError, match=metadata):
+        _run_op(inputs, num_prefills=caller_num_prefills)
+
+
+@pytest.mark.parametrize(
+    "metadata", ["query_start_loc", "cache_indices", "has_initial_state"]
+)
+def test_decode_metadata_rejected(metadata):
+    inputs = _make_inputs(
+        [1, 1],
+        torch.bfloat16,
+        torch.device("xpu"),
+        nk=4,
+        nv=12,
+        has_initial_state=[True, True],
+    )
+    inputs[metadata] = inputs[metadata][:-1]
+    with pytest.raises(RuntimeError, match=metadata):
+        _run_op(inputs, num_prefills=0, num_decodes=2)
+
+
+@pytest.mark.parametrize("count", [-1, 2**31, 2**63 - 1])
+@pytest.mark.parametrize("field", ["num_prefills", "num_decodes"])
+def test_invalid_counts_rejected(count, field):
+    inputs = _make_inputs([1], torch.bfloat16, torch.device("xpu"), nk=4, nv=12)
+    with pytest.raises(RuntimeError, match="num_prefills and num_decodes"):
+        _run_op(inputs, **{field: count})
+
+
+@pytest.mark.parametrize("head_v_dim", [0, 6])
+def test_invalid_head_v_dim_rejected(head_v_dim):
+    inputs = _make_inputs([64], torch.bfloat16, torch.device("xpu"), nk=4, nv=12)
+    inputs["v"] = inputs["v"][:, :, :head_v_dim].contiguous()
+    inputs["core_attn_out"] = inputs["core_attn_out"][:, :, :head_v_dim].contiguous()
+    inputs["ssm_state"] = inputs["ssm_state"][:, :, :head_v_dim].contiguous()
+    with pytest.raises(RuntimeError, match="head_v_dim"):
+        _run_op(inputs)
+
+
+@pytest.mark.parametrize(
+    "seq_lens", [[0, 512], [512, 0], [256, 0, 256], [0, 64], [0, 0]]
+)
+@pytest.mark.parametrize("seeded", [False, True, None])
+def test_empty_sequence_state_matches_reference(seq_lens, seeded):
+    inputs = _make_inputs(
+        seq_lens,
+        torch.bfloat16,
+        torch.device("xpu"),
+        nk=4,
+        nv=12,
+        has_initial_state=None if seeded is None else [seeded] * len(seq_lens),
+    )
+    inputs["ssm_state"] = inputs["ssm_state"].float()
+    before = inputs["ssm_state"].clone()
+    ref_out, ref_state = _reference(
+        inputs["q"],
+        inputs["k"],
+        inputs["v"],
+        inputs["b"],
+        inputs["a"],
+        inputs["A_log"],
+        inputs["dt_bias"],
+        before,
+        inputs["query_start_loc"],
+        inputs["cache_indices"],
+        inputs["has_initial_state"],
+    )
+    _run_op(inputs)
+    tolerance = _tolerances(inputs["q"].dtype, inputs["ssm_state"].dtype)
+    torch.testing.assert_close(inputs["core_attn_out"].float(), ref_out, **tolerance)
+    for sequence, length in enumerate(seq_lens):
+        row = int(inputs["cache_indices"][sequence])
+        if length == 0:
+            torch.testing.assert_close(
+                inputs["ssm_state"][row], ref_state[row], rtol=0, atol=0
+            )
+        else:
+            torch.testing.assert_close(
+                inputs["ssm_state"][row], ref_state[row], **tolerance
+            )
+
+
+@pytest.mark.parametrize("length", [64, 512, 517])
+def test_graph_capture_replay(length):
+    inputs = _make_inputs(
+        [length],
+        torch.bfloat16,
+        torch.device("xpu"),
+        nk=4,
+        nv=12,
+        has_initial_state=[False],
+    )
+    inputs["ssm_state"] = inputs["ssm_state"].float()
+    _run_op(inputs)
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        _run_op(inputs, synchronize=False)
+    for scale in (0.5, 1.5):
+        inputs["v"].mul_(scale)
+        expected = {
+            key: value.clone() if isinstance(value, torch.Tensor) else value
+            for key, value in inputs.items()
+        }
+        _run_op(expected)
+        graph.replay()
+        torch.xpu.synchronize()
+        torch.testing.assert_close(
+            inputs["core_attn_out"], expected["core_attn_out"], rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            inputs["ssm_state"], expected["ssm_state"], rtol=0, atol=0
+        )
 
 
 @pytest.mark.parametrize(
@@ -226,10 +370,14 @@ def test_long_prefill_matches_sequential_without_mutating_inputs(
     ssm_state_before = inputs["ssm_state"].clone()
     _run_op(inputs)
     torch.testing.assert_close(
-        inputs["core_attn_out"], expected["core_attn_out"], rtol=2e-2, atol=5e-3
+        inputs["core_attn_out"],
+        expected["core_attn_out"],
+        **_tolerances(inputs["q"].dtype, inputs["ssm_state"].dtype, chunk_output=True),
     )
     torch.testing.assert_close(
-        inputs["ssm_state"], expected["ssm_state"], rtol=2e-2, atol=1e-2
+        inputs["ssm_state"],
+        expected["ssm_state"],
+        **_tolerances(inputs["q"].dtype, inputs["ssm_state"].dtype),
     )
     ref_out, ref_state = _reference(
         inputs["q"],
@@ -245,13 +393,19 @@ def test_long_prefill_matches_sequential_without_mutating_inputs(
         has_initial_state=inputs["has_initial_state"],
     )
     torch.testing.assert_close(
-        inputs["core_attn_out"].float(), ref_out, rtol=2e-2, atol=1e-2
+        inputs["core_attn_out"].float(),
+        ref_out,
+        **_tolerances(inputs["q"].dtype, inputs["ssm_state"].dtype),
     )
     got_state = torch.stack(
         [inputs["ssm_state"][int(row)].float() for row in inputs["cache_indices"]]
     )
     exp_state = torch.stack([ref_state[int(row)] for row in inputs["cache_indices"]])
-    torch.testing.assert_close(got_state, exp_state, rtol=2e-2, atol=1e-2)
+    torch.testing.assert_close(
+        got_state,
+        exp_state,
+        **_tolerances(inputs["q"].dtype, inputs["ssm_state"].dtype),
+    )
     for key, value in original.items():
         torch.testing.assert_close(inputs[key], value, rtol=0, atol=0)
 
@@ -414,20 +568,13 @@ def test_non_selected_dispatch_stays_correct(dtype, state_dtype, strided_qkv, le
     )
     # fp32 activations: ~bf16-equivalent precision; fp16/bf16-state: the
     # pre-existing loose pair for reduced-precision head products.
-    if dtype == torch.bfloat16 and state_dtype == torch.float32:
-        rtol, atol = 2e-2, 1e-2
-    elif dtype == torch.float16:
-        rtol, atol = 1e-2, 1e-2
-    else:
-        rtol, atol = 3e-2, 5e-2
-    torch.testing.assert_close(
-        i["core_attn_out"].float(), ref_out, rtol=rtol, atol=atol
-    )
+    tolerance = _tolerances(dtype, state_dtype)
+    torch.testing.assert_close(i["core_attn_out"].float(), ref_out, **tolerance)
     got_state = torch.stack(
         [i["ssm_state"][int(row)].float() for row in i["cache_indices"]]
     )
     exp_state = torch.stack([ref_state[int(row)] for row in i["cache_indices"]])
-    torch.testing.assert_close(got_state, exp_state, rtol=rtol, atol=atol)
+    torch.testing.assert_close(got_state, exp_state, **tolerance)
 
 
 def test_sequential_strided_qkv_bit_exact():
@@ -453,7 +600,7 @@ def test_sequential_strided_qkv_bit_exact():
     torch.testing.assert_close(i["ssm_state"], expected["ssm_state"], rtol=0, atol=0)
 
 
-def test_long_prefill_matches_fp32_reference():
+def test_long_prefill_matches_fp32_reference(record_property):
     """Verify chunk-selected bf16 output and final state against the fp32 reference."""
     device = torch.device("xpu")
     i = _make_inputs([2048], torch.bfloat16, device, nk=4, nv=12)
@@ -475,13 +622,58 @@ def test_long_prefill_matches_fp32_reference():
         has_initial_state=i["has_initial_state"],
     )
     torch.testing.assert_close(
-        i["core_attn_out"].float(), ref_out, rtol=2e-2, atol=1e-2
+        i["core_attn_out"].float(),
+        ref_out,
+        **_tolerances(i["q"].dtype, i["ssm_state"].dtype),
     )
     got_state = torch.stack(
         [i["ssm_state"][int(row)].float() for row in i["cache_indices"]]
     )
     exp_state = torch.stack([ref_state[int(row)] for row in i["cache_indices"]])
-    torch.testing.assert_close(got_state, exp_state, rtol=2e-2, atol=1e-2)
+    torch.testing.assert_close(
+        got_state, exp_state, **_tolerances(i["q"].dtype, i["ssm_state"].dtype)
+    )
+    record_property(
+        "max_abs_output", (i["core_attn_out"].float() - ref_out).abs().max().item()
+    )
+    record_property("max_abs_state", (got_state - exp_state).abs().max().item())
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(
+            i["core_attn_out"].float() + 0.1,
+            ref_out,
+            **_tolerances(i["q"].dtype, i["ssm_state"].dtype),
+        )
+
+
+@pytest.mark.parametrize("length", [64, 517])
+def test_inner_strided_qkv_matches_contiguous(length):
+    inputs = _make_inputs([length], torch.bfloat16, torch.device("xpu"), nk=4, nv=12)
+    inputs["ssm_state"] = inputs["ssm_state"].float()
+    for name in ("q", "k", "v"):
+        value = inputs[name]
+        backing = torch.empty(
+            (*value.shape[:-1], value.size(-1) * 2),
+            dtype=value.dtype,
+            device=value.device,
+        )
+        inputs[name] = backing[..., ::2]
+        inputs[name].copy_(value)
+    expected = {
+        key: value.clone() if isinstance(value, torch.Tensor) else value
+        for key, value in inputs.items()
+    }
+    _run_op(inputs)
+    _run_op(expected)
+    torch.testing.assert_close(
+        inputs["core_attn_out"],
+        expected["core_attn_out"],
+        **_tolerances(inputs["q"].dtype, inputs["ssm_state"].dtype),
+    )
+    torch.testing.assert_close(
+        inputs["ssm_state"],
+        expected["ssm_state"],
+        **_tolerances(inputs["q"].dtype, inputs["ssm_state"].dtype),
+    )
 
 
 @pytest.mark.parametrize(
@@ -514,13 +706,17 @@ def test_multiseq_long_total_stays_correct(seq_lens):
         i["cache_indices"],
     )
     torch.testing.assert_close(
-        i["core_attn_out"].float(), ref_out, rtol=2e-2, atol=1e-2
+        i["core_attn_out"].float(),
+        ref_out,
+        **_tolerances(i["q"].dtype, i["ssm_state"].dtype),
     )
     got_state = torch.stack(
         [i["ssm_state"][int(row)].float() for row in i["cache_indices"]]
     )
     exp_state = torch.stack([ref_state[int(row)] for row in i["cache_indices"]])
-    torch.testing.assert_close(got_state, exp_state, rtol=2e-2, atol=1e-2)
+    torch.testing.assert_close(
+        got_state, exp_state, **_tolerances(i["q"].dtype, i["ssm_state"].dtype)
+    )
 
 
 @pytest.mark.parametrize(
@@ -562,13 +758,17 @@ def test_multiseq_chunk_seeded_state_matches_fp32_reference(
         has_initial_state=i["has_initial_state"],
     )
     torch.testing.assert_close(
-        i["core_attn_out"].float(), ref_out, rtol=2e-2, atol=1e-2
+        i["core_attn_out"].float(),
+        ref_out,
+        **_tolerances(i["q"].dtype, i["ssm_state"].dtype),
     )
     got_state = torch.stack(
         [i["ssm_state"][int(row)].float() for row in i["cache_indices"]]
     )
     exp_state = torch.stack([ref_state[int(row)] for row in i["cache_indices"]])
-    torch.testing.assert_close(got_state, exp_state, rtol=2e-2, atol=1e-2)
+    torch.testing.assert_close(
+        got_state, exp_state, **_tolerances(i["q"].dtype, i["ssm_state"].dtype)
+    )
 
 
 @pytest.mark.parametrize(
@@ -630,8 +830,12 @@ def test_sequential_strided_gates_match_contiguous(length, remap):
     )
     _run_op(expected, token_indx=token_indx)
     _run_op(inputs, token_indx=token_indx)
-    torch.testing.assert_close(inputs["core_attn_out"], expected["core_attn_out"])
-    torch.testing.assert_close(inputs["ssm_state"], expected["ssm_state"])
+    torch.testing.assert_close(
+        inputs["core_attn_out"], expected["core_attn_out"], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        inputs["ssm_state"], expected["ssm_state"], rtol=0, atol=0
+    )
     torch.testing.assert_close(packed_gates, original_gates, rtol=0, atol=0)
 
 
@@ -662,10 +866,8 @@ def test_gated_delta_rule_variable_length(seq_lens, dtype):
         i["cache_indices"],
     )
 
-    rtol, atol = (3e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
-    torch.testing.assert_close(
-        i["core_attn_out"].float(), ref_out, rtol=rtol, atol=atol
-    )
+    tolerance = _tolerances(dtype, i["ssm_state"].dtype)
+    torch.testing.assert_close(i["core_attn_out"].float(), ref_out, **tolerance)
 
     # ssm_state is the COMMITTED pool here (unlike gated_delta_rule_verify):
     # it must be updated in place at cache_indices rows to the new state.
@@ -673,7 +875,7 @@ def test_gated_delta_rule_variable_length(seq_lens, dtype):
         [i["ssm_state"][int(row)].float() for row in i["cache_indices"]]
     )
     exp_state = torch.stack([ref_state[int(row)] for row in i["cache_indices"]])
-    torch.testing.assert_close(got_state, exp_state, rtol=rtol, atol=atol)
+    torch.testing.assert_close(got_state, exp_state, **tolerance)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -704,16 +906,14 @@ def test_gated_delta_rule_has_initial_state_false(dtype):
         has_initial_state=i["has_initial_state"],
     )
 
-    rtol, atol = (3e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
-    torch.testing.assert_close(
-        i["core_attn_out"].float(), ref_out, rtol=rtol, atol=atol
-    )
+    tolerance = _tolerances(dtype, i["ssm_state"].dtype)
+    torch.testing.assert_close(i["core_attn_out"].float(), ref_out, **tolerance)
 
     got_state = torch.stack(
         [i["ssm_state"][int(row)].float() for row in i["cache_indices"]]
     )
     exp_state = torch.stack([ref_state[int(row)] for row in i["cache_indices"]])
-    torch.testing.assert_close(got_state, exp_state, rtol=rtol, atol=atol)
+    torch.testing.assert_close(got_state, exp_state, **tolerance)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
@@ -744,10 +944,8 @@ def test_gated_delta_rule_token_indx_remap(dtype):
         i["query_start_loc"],
         i["cache_indices"],
     )
-    rtol, atol = 3e-2, 5e-2
-    torch.testing.assert_close(
-        core_attn_out.float(), ref_out.flip(0), rtol=rtol, atol=atol
-    )
+    tolerance = _tolerances(dtype, i["ssm_state"].dtype)
+    torch.testing.assert_close(core_attn_out.float(), ref_out.flip(0), **tolerance)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
@@ -799,9 +997,9 @@ def test_gated_delta_rule_decode_matches_verify(dtype):
     )
     torch.xpu.synchronize()
 
-    rtol, atol = 3e-2, 5e-2
+    tolerance = _tolerances(dtype, i["ssm_state"].dtype)
     torch.testing.assert_close(
-        i["core_attn_out"].float(), verify_out.float(), rtol=rtol, atol=atol
+        i["core_attn_out"].float(), verify_out.float(), **tolerance
     )
     got_state = torch.stack(
         [i["ssm_state"][int(row)].float() for row in i["cache_indices"]]
@@ -812,7 +1010,7 @@ def test_gated_delta_rule_decode_matches_verify(dtype):
             for row in intermediate_state_indices
         ]
     )
-    torch.testing.assert_close(got_state, got_snapshot, rtol=rtol, atol=atol)
+    torch.testing.assert_close(got_state, got_snapshot, **tolerance)
 
 
 @pytest.mark.parametrize("length", [200, 600], ids=["seq", "chunk"])
@@ -899,11 +1097,15 @@ def test_row_strided_ssm_state_uses_chunk_path(tmp_path):
         i["cache_indices"],
     )
     torch.testing.assert_close(
-        i["core_attn_out"].float(), ref_out, rtol=2e-2, atol=1e-2
+        i["core_attn_out"].float(),
+        ref_out,
+        **_tolerances(i["q"].dtype, i["ssm_state"].dtype),
     )
     row = int(i["cache_indices"][0])
     torch.testing.assert_close(
-        i["ssm_state"][row], ref_state[row], rtol=2e-2, atol=1e-2
+        i["ssm_state"][row],
+        ref_state[row],
+        **_tolerances(i["q"].dtype, i["ssm_state"].dtype),
     )
 
     with torch.profiler.profile(
@@ -1018,9 +1220,13 @@ def test_chunk_pack_unaligned_strided_qkv():
         i["cache_indices"],
     )
     torch.testing.assert_close(
-        i["core_attn_out"].float(), ref_out, rtol=2e-2, atol=1e-2
+        i["core_attn_out"].float(),
+        ref_out,
+        **_tolerances(i["q"].dtype, i["ssm_state"].dtype),
     )
     row = int(i["cache_indices"][0])
     torch.testing.assert_close(
-        i["ssm_state"][row], ref_state[row], rtol=2e-2, atol=1e-2
+        i["ssm_state"][row],
+        ref_state[row],
+        **_tolerances(i["q"].dtype, i["ssm_state"].dtype),
     )

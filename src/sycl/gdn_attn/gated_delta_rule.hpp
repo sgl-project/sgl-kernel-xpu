@@ -616,11 +616,11 @@ struct gated_delta_rule_verify_kernel {
       const float* A_log,
       const T* dt_bias,
       const StateT* ssm_state,
-      const int ssm_state_stride_0,
+      const int64_t ssm_state_stride_0,
       const int* token_indx,
       const int* cache_indices,
       StateT* intermediate_states_buffer,
-      const int intermediate_states_stride_0,
+      const int64_t intermediate_states_stride_0,
       const int* intermediate_state_indices,
       const index_t* retrieve_parent_token,
       const int num_spec_decodes,
@@ -848,11 +848,11 @@ struct gated_delta_rule_verify_kernel {
   const float* A_log;
   const T* dt_bias;
   const StateT* ssm_state;
-  const int ssm_state_stride_0;
+  const int64_t ssm_state_stride_0;
   const int* token_indx;
   const int* cache_indices;
   StateT* intermediate_states_buffer;
-  const int intermediate_states_stride_0;
+  const int64_t intermediate_states_stride_0;
   const int* intermediate_state_indices;
   const index_t* retrieve_parent_token;
   const int num_spec_decodes;
@@ -875,11 +875,11 @@ void kernel_launcher_verify(
     const float* A_log,
     const T* dt_bias,
     const StateT* ssm_state,
-    const int ssm_state_stride_0,
+    const int64_t ssm_state_stride_0,
     const int* token_indx,
     const int* cache_indices,
     StateT* intermediate_states_buffer,
-    const int intermediate_states_stride_0,
+    const int64_t intermediate_states_stride_0,
     const int* intermediate_state_indices,
     const index_t* retrieve_parent_token,
     const int num_spec_decodes,
@@ -964,6 +964,42 @@ void gated_delta_rule_verify(
   TORCH_CHECK(
       intermediate_states_buffer.size(1) == cache_steps, "intermediate_states_buffer.size(1) must equal cache_steps");
 
+  TORCH_CHECK(
+      q.is_xpu() && k.device() == q.device() && v.device() == q.device() && b.device() == q.device() &&
+          a.device() == q.device() && A_log.device() == q.device() && dt_bias.device() == q.device() &&
+          ssm_state.device() == q.device() && core_attn_out.device() == q.device() &&
+          cache_indices.device() == q.device() && intermediate_states_buffer.device() == q.device() &&
+          intermediate_state_indices.device() == q.device(),
+      "all tensors must be on the same XPU device");
+  TORCH_CHECK(q.dim() == 3 && k.sizes() == q.sizes() && v.dim() == 3, "q, k, v must be 3D and k must match q");
+  TORCH_CHECK(
+      v.size(0) == q.size(0) && b.dim() == 2 && a.dim() == 2 && b.size(0) == q.size(0) && a.size(0) == q.size(0) &&
+          b.size(1) == v.size(1) && a.size(1) == v.size(1),
+      "v, b, a must match q's token count; b and a must be [tokens, num_v_heads]");
+  TORCH_CHECK(
+      core_attn_out.is_contiguous() && core_attn_out.dim() == 3 && core_attn_out.size(1) == v.size(1) &&
+          core_attn_out.size(2) == v.size(2),
+      "core_attn_out must be contiguous [>= tokens, num_v_heads, head_v_dim]");
+  TORCH_CHECK(
+      ssm_state.dim() == 4 && ssm_state.size(0) > 0 && ssm_state[0].is_contiguous() && ssm_state.size(1) == v.size(1) &&
+          ssm_state.size(2) == v.size(2) && ssm_state.size(3) == q.size(2),
+      "ssm_state must be [cache_batch_size, num_v_heads, head_v_dim, head_k_dim] with contiguous rows");
+  TORCH_CHECK(
+      intermediate_states_buffer.size(2) == v.size(1) && intermediate_states_buffer.size(3) == v.size(2) &&
+          intermediate_states_buffer.size(4) == q.size(2),
+      "intermediate_states_buffer must be [scratch_rows, cache_steps, num_v_heads, head_v_dim, head_k_dim]");
+  TORCH_CHECK(
+      A_log.dim() == 1 && A_log.size(0) == v.size(1) && dt_bias.dim() == 1 && dt_bias.size(0) == v.size(1),
+      "A_log and dt_bias must be 1D of shape [num_v_heads]");
+  const auto act_dtype = core_attn_out.scalar_type();
+  TORCH_CHECK(
+      q.scalar_type() == act_dtype && k.scalar_type() == act_dtype && v.scalar_type() == act_dtype &&
+          b.scalar_type() == act_dtype && a.scalar_type() == act_dtype,
+      "q, k, v, b, a must match core_attn_out dtype (",
+      act_dtype,
+      ")");
+
+  TORCH_CHECK(q.size(0) <= std::numeric_limits<int>::max(), "token count exceeds int32 range");
   const int num_spec_decodes = cache_indices.size(0);
   TORCH_CHECK(intermediate_state_indices.size(0) == num_spec_decodes);
   TORCH_CHECK(num_spec_decodes > 0 && q.size(0) % num_spec_decodes == 0);
@@ -972,13 +1008,20 @@ void gated_delta_rule_verify(
       num_spec_tokens <= cache_steps,
       "num_spec_tokens (draft window length) must not exceed cache_steps "
       "(intermediate_states_buffer capacity per row)");
+  TORCH_CHECK(core_attn_out.size(0) >= q.size(0), "core_attn_out must hold every token");
+  if (token_indx.has_value()) {
+    TORCH_CHECK(
+        token_indx->device() == q.device() && token_indx->dim() == 1 && token_indx->size(0) == q.size(0) &&
+            token_indx->scalar_type() == at::kInt,
+        "token_indx must be a 1D int32 XPU tensor of shape [tokens]");
+  }
 
   const int num_k_heads = q.size(1);
   const int head_k_dim = q.size(2);
   const int num_v_heads = v.size(1);
   const int head_v_dim = v.size(2);
-  const int ssm_state_stride_0 = ssm_state.stride(0);
-  const int intermediate_states_stride_0 = intermediate_states_buffer.stride(0);
+  const int64_t ssm_state_stride_0 = ssm_state.stride(0);
+  const int64_t intermediate_states_stride_0 = intermediate_states_buffer.stride(0);
 
   if (retrieve_parent_token.has_value()) {
     TORCH_CHECK(
@@ -991,7 +1034,10 @@ void gated_delta_rule_verify(
     TORCH_CHECK(retrieve_parent_token->is_contiguous(), "retrieve_parent_token must be contiguous");
   }
 
-  TORCH_CHECK(num_v_heads % num_k_heads == 0);
+  TORCH_CHECK(
+      num_k_heads > 0 && num_v_heads > 0 && num_v_heads % num_k_heads == 0,
+      "num_v_heads must be a positive multiple of num_k_heads");
+  TORCH_CHECK(head_v_dim > 0 && head_v_dim % 4 == 0, "head_v_dim must be positive and divisible by 4");
   TORCH_CHECK(A_log.scalar_type() == at::kFloat, "A_log dtype must be float32, but got ", A_log.scalar_type());
   TORCH_CHECK(
       dt_bias.scalar_type() == core_attn_out.scalar_type(),
@@ -1004,23 +1050,34 @@ void gated_delta_rule_verify(
       intermediate_states_buffer.scalar_type() == ssm_state.scalar_type(),
       "intermediate_states_buffer dtype must match ssm_state dtype");
 
-  TORCH_CHECK(head_k_dim % sub_group_size == 0);
+  TORCH_CHECK(head_k_dim > 0 && head_k_dim % sub_group_size == 0, "head_k_dim must be positive and divisible by 32");
   const int k_bucket_size = head_k_dim / sub_group_size;
+
+  // The verify kernel indexes activations and weights as packed arrays.
+  const auto q_in = q.contiguous();
+  const auto k_in = k.contiguous();
+  const auto v_in = v.contiguous();
+  const auto b_in = b.contiguous();
+  const auto a_in = a.contiguous();
+  const auto A_log_in = A_log.contiguous();
+  const auto dt_bias_in = dt_bias.contiguous();
+  std::optional<torch::Tensor> token_indx_in =
+      token_indx.has_value() ? std::optional<torch::Tensor>(token_indx->contiguous()) : std::nullopt;
 
 #define VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size)                                \
   kernel_launcher_verify<scalar_t, state_scalar_t, index_scalar_t, k_bucket_size>(                     \
       queue,                                                                                           \
       reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                           \
-      reinterpret_cast<scalar_t*>(q.data_ptr()),                                                       \
-      reinterpret_cast<scalar_t*>(k.data_ptr()),                                                       \
-      reinterpret_cast<scalar_t*>(v.data_ptr()),                                                       \
-      reinterpret_cast<scalar_t*>(b.data_ptr()),                                                       \
-      reinterpret_cast<scalar_t*>(a.data_ptr()),                                                       \
-      reinterpret_cast<float*>(A_log.data_ptr()),                                                      \
-      reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),                                                 \
+      reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                                    \
+      reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                                    \
+      reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                                    \
+      reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                                    \
+      reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                                    \
+      reinterpret_cast<float*>(A_log_in.data_ptr()),                                                   \
+      reinterpret_cast<scalar_t*>(dt_bias_in.data_ptr()),                                              \
       reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                         \
       ssm_state_stride_0,                                                                              \
-      token_indx.has_value() ? reinterpret_cast<int*>(token_indx->data_ptr()) : nullptr,               \
+      token_indx_in.has_value() ? reinterpret_cast<int*>(token_indx_in->data_ptr()) : nullptr,         \
       reinterpret_cast<int*>(cache_indices.data_ptr()),                                                \
       reinterpret_cast<state_scalar_t*>(intermediate_states_buffer.data_ptr()),                        \
       intermediate_states_stride_0,                                                                    \
@@ -1276,7 +1333,14 @@ void gated_delta_rule(
   if (num_prefills == 0 && num_decodes > 0) {
     batch_size = num_decodes;
   }
+  TORCH_CHECK(qsl_in.size(0) >= static_cast<int64_t>(batch_size) + 1, "query_start_loc must cover every sequence");
+  TORCH_CHECK(
+      !has_init_in.has_value() || has_init_in->size(0) >= batch_size, "has_initial_state must cover every sequence");
   const int total_seqlen = static_cast<int>(q.size(0));
+  TORCH_CHECK(
+      q.size(1) <= std::numeric_limits<int>::max() && q.size(2) <= std::numeric_limits<int>::max() &&
+          v.size(1) <= std::numeric_limits<int>::max() && v.size(2) <= std::numeric_limits<int>::max(),
+      "head counts and dimensions exceed int32 range");
   const int num_k_heads = static_cast<int>(q.size(1));
   const int head_k_dim = static_cast<int>(q.size(2));
   const int num_v_heads = static_cast<int>(v.size(1));
@@ -1294,9 +1358,11 @@ void gated_delta_rule(
     TORCH_CHECK(ssm_state_stride_0 <= std::numeric_limits<int>::max(), "ssm_state stride(0) exceeds int32 range");
   } else {
     TORCH_CHECK(cache_indices_in.dim() == 1, "cache_indices must be a 1D int32 tensor");
+    TORCH_CHECK(cache_indices_in.size(0) >= batch_size, "cache_indices must cover every sequence");
   }
 
   TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && num_v_heads % num_k_heads == 0);
+  TORCH_CHECK(head_v_dim > 0 && head_v_dim % 4 == 0, "head_v_dim must be positive and divisible by 4");
   TORCH_CHECK(A_log_in.scalar_type() == at::kFloat, "A_log dtype must be float32, but got ", A_log_in.scalar_type());
   const auto act_dtype = core_attn_out.scalar_type();
   TORCH_CHECK(

@@ -35,10 +35,10 @@
 #include <algorithm>
 #include <sycl/sycl.hpp>
 
-#include "MemoryAccess.h"
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
+#include "VecUtils.h"
 #include "sgl_kernel_export.h"
 
 // TODO: Remove this when sycl float8 is supported
@@ -174,7 +174,7 @@ sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor outpu
   const int num_blocks =
       std::min((num_elements + block_size - 1) / block_size, is_static ? (int64_t)4096 : (int64_t)2048);
 
-  auto& Q = dpcppGetCurrentQueue();
+  auto& Q = get_current_queue();
   sycl::range<1> global_range(num_blocks * block_size);
   sycl::range<1> local_range(block_size);
 
@@ -207,8 +207,9 @@ sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor outpu
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "sgl_per_tensor_quant_fp8", [&] {
     using sycl_scalar_t = sycl_type_t<scalar_t>;
 
-    int vec_size = preferred_vector_width(dpcppGetDeviceIdOfCurrentQueue(), sizeof(sycl_scalar_t));
-    SGL_DISPATCH_VEC_SIZE(vec_size, [&] { LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, VEC_SIZE); });
+    // sycl::vec::load/store does not require vector-width alignment, so static max_vec_size is valid.
+    constexpr int vec_size = max_vec_size<sycl_scalar_t>();
+    LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, vec_size);
   });
 
 #undef LAUNCH_KERNEL

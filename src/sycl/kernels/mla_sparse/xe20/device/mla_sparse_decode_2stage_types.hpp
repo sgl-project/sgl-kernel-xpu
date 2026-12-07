@@ -123,7 +123,7 @@ static inline int resolve_sparse_2stage_num_kv_splits(
 
   const int64_t base_wgs = int64_t((h_q + B_H - 1) / B_H) * s_q * b * V_SPLIT;
   if (base_wgs <= 0) return 1;
-  const int64_t target_wgs = int64_t(WGS_PER_CORE) * dpcppMaxComputeUnitSize();
+  const int64_t target_wgs = int64_t(WGS_PER_CORE) * device_max_compute_units();
 
   int splits = static_cast<int>(std::max<int64_t>(1, target_wgs / base_wgs));
   splits = std::min(splits, kv_max_splits);

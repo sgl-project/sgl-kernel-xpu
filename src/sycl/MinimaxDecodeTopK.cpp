@@ -694,7 +694,7 @@ SGL_KERNEL_EXPORT void minimax_decode_topk(
   const at::Tensor score_c = score.contiguous();
   const at::Tensor seq_lens_c = seq_lens.contiguous();
 
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
   const auto b = static_cast<int32_t>(batch);
   const auto h = static_cast<int32_t>(num_heads);
   const auto s = static_cast<int32_t>(max_seqblock);
@@ -764,7 +764,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor> minimax_decode_topk_page_ta
   at::Tensor page_table = at::empty({batch * num_heads, max_sparse_pages}, options);
   at::Tensor real_seq_lens = at::empty({batch * num_heads}, options);
 
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
   const auto b = static_cast<int32_t>(batch);
   const auto h = static_cast<int32_t>(num_heads);
   const auto s = static_cast<int32_t>(max_seqblock);

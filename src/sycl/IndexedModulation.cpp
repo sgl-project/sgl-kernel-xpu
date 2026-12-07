@@ -4,16 +4,16 @@
 
 #include <sycl/sycl.hpp>
 
-#include "MemoryAccess.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
+#include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
 using bf16_t = sycl::ext::oneapi::bfloat16;
 
 template <typename index_t, int N>
 struct IndexedScaleShiftBf16Kernel {
-  using vec_t = aligned_vector_loop<bf16_t, N>;
+  using vec_t = aligned_vec<bf16_t, N>;
 
   bf16_t* x;
   const bf16_t* shift;
@@ -60,7 +60,7 @@ struct IndexedScaleShiftBf16Kernel {
 
 template <typename index_t, int N>
 struct IndexedGateBf16Kernel {
-  using vec_t = aligned_vector_loop<bf16_t, N>;
+  using vec_t = aligned_vec<bf16_t, N>;
 
   bf16_t* x;
   const bf16_t* gate;
@@ -105,8 +105,7 @@ struct IndexedGateBf16Kernel {
 };
 
 static int64_t indexed_modulation_workgroup_size(int64_t hidden_size) {
-  auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-  const int64_t max_wg = dpcppMaxWorkGroupSize(dev_id);
+  const int64_t max_wg = device_max_work_group_size();
   const int64_t wg_cap = std::min(hidden_size, max_wg);
   int64_t wg_size = 1;
   while ((wg_size << 1) <= wg_cap) {
@@ -115,7 +114,7 @@ static int64_t indexed_modulation_workgroup_size(int64_t hidden_size) {
   return wg_size;
 }
 
-// Largest N (lanes of bf16_t packed into one aligned_vector_loop load/store) such that
+// Largest N (lanes of bf16_t packed into one aligned_vec load/store) such that
 // hidden_size, every vectorized operand's row stride, and every vectorized operand's
 // base pointer alignment divide evenly by N (resp. N * sizeof(bf16_t)); falls back to 1 (scalar).
 // Memory-bandwidth-bound, so always prefer the widest N regardless of wg_size/occupancy.

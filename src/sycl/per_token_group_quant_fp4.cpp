@@ -306,7 +306,7 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_fp4(
     eps_f = 1e-10f;
   }
 
-  auto queue = dpcppGetCurrentQueue();
+  auto queue = get_current_queue();
 
   // Fixed rather than derived from num_groups: the old divisor-based sizing
   // could produce a work-group narrower than the sub-group the kernel ran on.

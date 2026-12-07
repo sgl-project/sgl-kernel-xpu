@@ -105,6 +105,7 @@ suites = {
         TestFile("test_qwen4_hyperconnection.py"),
         TestFile("test_sigmoid_mul.py"),
         TestFile("test_convrot_int8.py"),
+        TestFile("test_device.py", 10),
         # mono decode (Xe2 with at least 20 Xe cores; the TP2 file needs two such cards)
         TestFile("test_mono_decode.py", 240),
         TestFile("test_mono_decode_tp2.py", 240),

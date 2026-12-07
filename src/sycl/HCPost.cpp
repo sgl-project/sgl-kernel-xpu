@@ -169,7 +169,7 @@ SGL_KERNEL_EXPORT void hc_post(
   CHECK_SHAPE(comb_res_mix, T, 4, 4);
   CHECK_SAME_SHAPE(out, residual);
 
-  auto q = dpcppGetCurrentQueue();
+  auto q = get_current_queue();
 
   constexpr int VEC_SIZE = 4;
   TORCH_CHECK(D % VEC_SIZE == 0, "D must be a multiple of VEC_SIZE (", VEC_SIZE, "), got D=", D);

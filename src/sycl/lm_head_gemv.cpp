@@ -1,9 +1,9 @@
 #include <torch/all.h>
 
-#include <atomic>
 #include <cstdint>
-#include <cstdio>
+#include <limits>
 
+#include <c10/core/DeviceGuard.h>
 #include <c10/xpu/XPUStream.h>
 #include <sycl/sycl.hpp>
 
@@ -73,10 +73,15 @@ struct LmHeadGemv {
         acc1 += static_cast<float>(w1) * static_cast<float>(h1);
         acc2 += static_cast<float>(w2) * static_cast<float>(h2);
         acc3 += static_cast<float>(w3) * static_cast<float>(h3);
-        k += step;
       }
-      for (; k < K; k += kWork) {
-        acc0 += static_cast<float>(row[k]) * static_cast<float>(hidden[k]);
+      // Scalar tail for the K % kVec remainder elements. The 4-wide loop
+      // covers every full chunk exactly once across the work-group, so the
+      // remainder starts at (K / kVec) * kVec; lane lid takes the element
+      // at tail + lid and strides by the work-group size. (The previous
+      // tail continued from the per-lane k, which silently dropped the
+      // remainder elements at offsets 1..3 whenever K % 4 was 2 or 3.)
+      for (int tail = (K / kVec) * kVec + lid; tail < K; tail += kWork) {
+        acc0 += static_cast<float>(row[tail]) * static_cast<float>(hidden[tail]);
       }
     }
     const float acc = sycl::reduce_over_group(item.get_group(), acc0 + acc1 + acc2 + acc3, sycl::plus<float>());
@@ -191,14 +196,15 @@ struct LmHeadPipelined {
             acc[slot] += static_cast<float>(w3) * static_cast<float>(h3[slot]);
           }
         }
-        k += step;
       }
-      for (; k < K; k += kWork) {
-        const float w = static_cast<float>(row[k]);
+      // Scalar tail for the K % kVec remainder elements, as in LmHeadGemv:
+      // start at (K / kVec) * kVec + lid so no remainder element is dropped.
+      for (int tail = (K / kVec) * kVec + lid; tail < K; tail += kWork) {
+        const float w = static_cast<float>(row[tail]);
 #pragma unroll
         for (int slot = 0; slot < kSlots; ++slot) {
           if (slot < M) {
-            acc[slot] += w * static_cast<float>(hidden[static_cast<int64_t>(slot) * K + k]);
+            acc[slot] += w * static_cast<float>(hidden[static_cast<int64_t>(slot) * K + tail]);
           }
         }
       }
@@ -255,6 +261,8 @@ void launch_lm_head_rows(sycl::queue& queue, const T* hidden, const T* weight, T
 
 SGL_KERNEL_EXPORT torch::Tensor lm_head_gemv(torch::Tensor hidden, torch::Tensor weight) {
   TORCH_CHECK(hidden.is_xpu() && weight.is_xpu(), "lm_head_gemv tensors must be XPU");
+  TORCH_CHECK(hidden.device() == weight.device(), "lm_head_gemv hidden and weight must be on the same device");
+  const c10::DeviceGuard device_guard(hidden.device());
   TORCH_CHECK(hidden.dim() == 2 && weight.dim() == 2, "lm_head_gemv expects hidden[M,K] and weight[N,K]");
   TORCH_CHECK(hidden.is_contiguous() && weight.is_contiguous(), "lm_head_gemv tensors must be contiguous");
   TORCH_CHECK(hidden.size(1) == weight.size(1), "lm_head_gemv K mismatch");
@@ -262,16 +270,15 @@ SGL_KERNEL_EXPORT torch::Tensor lm_head_gemv(torch::Tensor hidden, torch::Tensor
       hidden.scalar_type() == weight.scalar_type() &&
           (hidden.scalar_type() == at::kHalf || hidden.scalar_type() == at::kBFloat16),
       "lm_head_gemv dtype must be fp16 or bf16");
+  TORCH_CHECK(
+      hidden.size(0) <= std::numeric_limits<int>::max() && hidden.size(1) <= std::numeric_limits<int>::max() &&
+          weight.size(0) <= std::numeric_limits<int>::max(),
+      "lm_head_gemv dimensions must fit in int32");
   const int M = static_cast<int>(hidden.size(0));
   const int K = static_cast<int>(hidden.size(1));
   const int N = static_cast<int>(weight.size(0));
   auto out = torch::empty({hidden.size(0), weight.size(0)}, hidden.options());
   auto queue = at::xpu::getCurrentXPUStream().queue();
-  static std::atomic<int> once{0};
-  if (once.fetch_add(1) == 0) {
-    std::fprintf(stderr, "SGL_GPTQ_LMHEAD\n");
-    std::fflush(stderr);
-  }
   if (hidden.scalar_type() == at::kHalf) {
     const auto* h = reinterpret_cast<const sycl::half*>(hidden.data_ptr<at::Half>());
     const auto* w = reinterpret_cast<const sycl::half*>(weight.data_ptr<at::Half>());

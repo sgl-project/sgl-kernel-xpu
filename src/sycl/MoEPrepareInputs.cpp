@@ -220,7 +220,7 @@ void compute_expert_offsets_sycl_impl(
   if (num_experts == 0) {
     return;
   }
-  const uint32_t max_wg_size = dpcppMaxWorkGroupSize(expert_offsets.device().index());
+  const uint32_t max_wg_size = device_max_work_group_size(expert_offsets.device().index());
   const uint32_t wg_size = std::min(max_wg_size, num_experts);
   const uint32_t experts_per_item = (num_experts + wg_size - 1) / wg_size;
   Kernel task(expert_offsets_ptr, atomic_buffer_ptr, num_experts, experts_per_item);

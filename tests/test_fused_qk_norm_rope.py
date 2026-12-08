@@ -1411,21 +1411,26 @@ def _eager_rope(x, cos_sin_cache, rope_dim, is_neox):
 # change 26-39 bf16 outputs per 10M elements; the 32768- and 18880-token cases hold 34M-68M
 # Q+K elements each, so a reorder in torch-xpu's nn.RMSNorm fails them. The last rows are
 # MiniMax-H3's DiT attention (MHA, 56 heads split over TP, head_dim 128, rope_dim 96) with
-# positions 0..N-1 as the model passes them.
+# positions 0..N-1 as the model passes them. The variant rows cover 4D q/k, int32 positions
+# and padded rows, whose odd token stride forces the scalar (vec_size 1) path.
 @pytest.mark.parametrize(
-    "num_tokens,num_qo_heads,num_kv_heads,head_dim,is_neox,rope_dim,shuffle_positions",
+    "num_tokens,num_qo_heads,num_kv_heads,head_dim,is_neox,rope_dim,shuffle_positions,variant",
     [
-        (32768, 14, 2, 64, True, 32, True),
-        (32768, 14, 2, 64, True, 64, True),
-        (32768, 14, 2, 128, True, 96, True),
-        (32768, 14, 2, 128, True, 128, True),
-        (32768, 14, 2, 64, False, 40, True),
-        (32768, 14, 2, 64, False, 64, True),
-        (32768, 14, 2, 128, False, 96, True),
-        (32768, 14, 2, 128, False, 128, True),
-        (18880, 14, 14, 128, True, 96, False),  # MiniMax-H3, TP 4 (5 s at 768p)
-        (18880, 7, 7, 128, True, 96, False),  # MiniMax-H3, TP 8: odd head count
-        (37, 56, 56, 128, True, 96, False),  # MiniMax-H3, TP 1: odd token count
+        (32768, 14, 2, 64, True, 32, True, "3d"),
+        (32768, 14, 2, 64, True, 64, True, "3d"),
+        (32768, 14, 2, 128, True, 96, True, "3d"),
+        (32768, 14, 2, 128, True, 128, True, "3d"),
+        (32768, 14, 2, 64, False, 40, True, "3d"),
+        (32768, 14, 2, 64, False, 64, True, "3d"),
+        (32768, 14, 2, 128, False, 96, True, "3d"),
+        (32768, 14, 2, 128, False, 128, True, "3d"),
+        (18880, 14, 14, 128, True, 96, False, "3d"),  # MiniMax-H3, TP 4 (5 s at 768p)
+        (18880, 7, 7, 128, True, 96, False, "3d"),  # MiniMax-H3, TP 8: odd head count
+        (37, 56, 56, 128, True, 96, False, "3d"),  # MiniMax-H3, TP 1: odd token count
+        (4096, 14, 14, 128, True, 96, False, "4d"),
+        (4096, 14, 2, 64, False, 40, True, "int32_positions"),
+        (4096, 14, 14, 128, True, 96, True, "padded_rows"),
+        (4096, 14, 2, 64, True, 32, True, "padded_rows"),
     ],
 )
 @pytest.mark.parametrize("scale", [1.0, 30.0])
@@ -1439,15 +1444,19 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
     is_neox,
     rope_dim,
     shuffle_positions,
+    variant,
     scale,
     cache_dtype,
 ):
     dtype = torch.bfloat16
     heads = num_qo_heads + 2 * num_kv_heads
     g = torch.Generator(device=device).manual_seed(head_dim * rope_dim)
-    qkv = (
-        scale * torch.randn(num_tokens, heads * head_dim, device=device, generator=g)
+    pad = 1 if variant == "padded_rows" else 0
+    padded = (
+        scale
+        * torch.randn(num_tokens, heads * head_dim + pad, device=device, generator=g)
     ).to(dtype)
+    qkv = padded[:, : heads * head_dim]
     norms = []
     for _ in range(2):
         norm = torch.nn.RMSNorm(head_dim, eps=1e-5, device=device, dtype=dtype)
@@ -1463,6 +1472,8 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
         positions = torch.randperm(num_tokens, device=device, generator=g)
     else:
         positions = torch.arange(num_tokens, device=device)
+    if variant == "int32_positions":
+        positions = positions.to(torch.int32)
 
     def split(buf):
         rows = buf.view(num_tokens, heads, head_dim)
@@ -1476,11 +1487,14 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
     ref_q = _eager_rope(norms[0](q), cache[positions], rope_dim, is_neox).to(dtype)
     ref_k = _eager_rope(norms[1](k), cache[positions], rope_dim, is_neox).to(dtype)
 
-    out = qkv.clone()
+    out_padded = padded.clone()
+    out = out_padded[:, : heads * head_dim]
     q, k = split(out)
+    # 4D: [batch, seq, heads, head_dim] views of the same rows
+    kq, kk = (t.unflatten(0, (2, -1)) for t in (q, k)) if variant == "4d" else (q, k)
     sgl_kernel.fused_inplace_qknorm_rope(
-        q,
-        k,
+        kq,
+        kk,
         norms[0].weight,
         norms[1].weight,
         cache,
@@ -1495,6 +1509,7 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
     assert torch.equal(k, ref_k)
     v_cols = slice((num_qo_heads + num_kv_heads) * head_dim, None)
     assert torch.equal(out[:, v_cols], qkv[:, v_cols])
+    assert torch.equal(out_padded[:, heads * head_dim :], padded[:, heads * head_dim :])
 
 
 @pytest.mark.parametrize(

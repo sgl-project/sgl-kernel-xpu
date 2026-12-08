@@ -1004,7 +1004,8 @@ struct FusedQKNormRopeCacheEagerKernel {
     const uint32_t start_worker_id = static_cast<uint32_t>(item.get_group(0)) * warps_per_block + warp_id;
     const uint32_t num_workers = static_cast<uint32_t>(item.get_group_range(0)) * warps_per_block;
     const uint32_t num_qk_heads = num_qo_heads + num_kv_heads;
-    const uint32_t num_works = num_qk_heads * num_tokens;
+    // 64-bit so the grid stride can't wrap at the launcher's 2^32 - 1 row limit
+    const uint64_t num_works = static_cast<uint64_t>(num_qk_heads) * num_tokens;
 
     // NeoX pairs dim d with d +/- rope_dim / 2, which the launcher aligns to whole lanes
     const int64_t half_rotary_lanes = rope_dim / 2 / kElemsPerThread;
@@ -1015,7 +1016,8 @@ struct FusedQKNormRopeCacheEagerKernel {
       partner_lane = static_cast<uint32_t>(first_half ? lane_id + half_rotary_lanes : lane_id - half_rotary_lanes);
     }
 
-    for (uint32_t idx = start_worker_id; idx < num_works; idx += num_workers) {
+    for (uint64_t work = start_worker_id; work < num_works; work += num_workers) {
+      const uint32_t idx = static_cast<uint32_t>(work);  // < num_works <= UINT32_MAX
       const uint32_t token_id = idx / num_qk_heads;
       const uint32_t head_id = idx % num_qk_heads;
       const bool load_q = head_id < num_qo_heads;

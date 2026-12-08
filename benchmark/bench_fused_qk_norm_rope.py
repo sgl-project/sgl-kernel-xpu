@@ -1,6 +1,5 @@
 import argparse
 import gc
-import inspect
 import itertools
 import math
 import os
@@ -439,17 +438,26 @@ CACHE_CONFIGS = [
 ]
 
 
-def supports_round_norm_before_rope(head_dim, rope_dim, is_neox, dtype_name):
-    """Shapes accepted by fused_inplace_qknorm_rope(round_norm_before_rope=True)."""
-    if (
-        "round_norm_before_rope"
-        not in inspect.signature(sgl_kernel.fused_inplace_qknorm_rope).parameters
-    ):
-        return False  # sgl_kernel build without round_norm_before_rope
-    if dtype_name != "bf16" or head_dim not in (64, 128):
-        return False
-    # NeoX: each rotary half must cover whole lanes of head_dim // 16 elements
-    return not is_neox or rope_dim % (head_dim // 8) == 0
+try:
+    from sgl_kernel import can_use_fused_inplace_qknorm_rope
+except ImportError:  # builds before round_norm_before_rope
+    can_use_fused_inplace_qknorm_rope = None
+
+
+def cache_kernel_supports(
+    head_dim, rope_dim, is_neox, dtype_name, cache_dtype_name, round_norm_before_rope
+):
+    """Whether fused_inplace_qknorm_rope accepts this config, so unsupported rows are skipped."""
+    if can_use_fused_inplace_qknorm_rope is None:
+        return not round_norm_before_rope
+    return can_use_fused_inplace_qknorm_rope(
+        head_dim,
+        rope_dim,
+        is_neox,
+        DTYPE_MAP[dtype_name],
+        ROPE_CACHE_DTYPE_MAP[cache_dtype_name],
+        round_norm_before_rope,
+    )
 
 
 @triton.testing.perf_report(
@@ -524,6 +532,10 @@ def benchmark_cache(
             )
 
     elif provider == "cache_fused":
+        if not cache_kernel_supports(
+            head_dim, rope_dim, is_neox, dtype_name, cache_dtype_name, False
+        ):
+            return float("nan"), float("nan"), float("nan")
 
         def fn() -> None:
             sgl_kernel.fused_inplace_qknorm_rope(
@@ -538,7 +550,9 @@ def benchmark_cache(
             )
 
     elif provider == "cache_fused_exact":
-        if not supports_round_norm_before_rope(head_dim, rope_dim, is_neox, dtype_name):
+        if not cache_kernel_supports(
+            head_dim, rope_dim, is_neox, dtype_name, cache_dtype_name, True
+        ):
             return float("nan"), float("nan"), float("nan")
 
         def fn() -> None:

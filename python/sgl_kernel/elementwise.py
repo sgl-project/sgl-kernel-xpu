@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 from sgl_kernel.utils import get_xpu_stream
@@ -60,6 +60,72 @@ def rmsnorm_indexed_scale_shift(
     """
     return torch.ops.sgl_kernel.rmsnorm_indexed_scale_shift(
         x, weight, shift, scale, indices, eps
+    )
+
+
+def rmsnorm_scale(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    eps: float = 1e-5,
+    fp32_norm: bool = False,
+) -> torch.Tensor:
+    r"""BF16-native RMSNorm times ``scale``, returning a new tensor.
+
+    Computes ``rms_norm(x) * scale`` with ``rms_norm(x) = x * rsqrt(mean(x^2) + eps) * weight``,
+    rounding to BF16 after every step like the eager BF16 chain (no FP32 upcast of ``x``). With
+    ``fp32_norm=True`` the norm instead runs in FP32 and rounds once to BF16, which is what the same
+    eager chain does under ``torch.autocast`` (``pow`` and ``rsqrt`` upcast, the rest promotes); the
+    ``* scale`` stays a BF16 product.
+
+    The sum of squares follows torch-xpu's reduction order, so the result equals the eager chain
+    element for element when ``hidden`` is a multiple of 256 (BF16 chain) or 128 (``fp32_norm``)
+    and there are at least 32 rows. Other shapes use the same arithmetic in their own sum order.
+
+    ``x`` is a contiguous BF16 XPU tensor ``[..., hidden]`` (``hidden <= 8192``, at most 2**31 - 1
+    rows), ``weight`` is ``[hidden]`` and ``scale`` is a contiguous BF16 tensor that broadcasts
+    against ``x`` as in PyTorch, restricted to ``[batch, 1, hidden]`` style layouts: its leading dims
+    equal ``x``'s and then are 1 (``[batch, 1, hidden]``, ``[1, 1, hidden]``, ``[hidden]`` for ``x`` of
+    ``[batch, seq_len, hidden]``). Others, e.g. ``[1, seq_len, hidden]``, raise.
+    """
+    return torch.ops.sgl_kernel.rmsnorm_scale(x, weight, scale, eps, fp32_norm)
+
+
+def rmsnorm_tanh_gate_residual(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-5,
+    fp32_norm: bool = False,
+) -> torch.Tensor:
+    r"""BF16-native ``residual + tanh(gate) * rms_norm(x)``, returning a new tensor.
+
+    ``rms_norm`` and the operand layouts are those of :func:`rmsnorm_scale`; ``gate`` is laid out
+    like ``scale`` there and ``residual`` has the shape of ``x``. Every step rounds to BF16 (``fp32_norm``: see
+    :func:`rmsnorm_scale`).
+    """
+    return torch.ops.sgl_kernel.rmsnorm_tanh_gate_residual(
+        x, gate, residual, weight, eps, fp32_norm
+    )
+
+
+def rmsnorm_tanh_gate_residual_rmsnorm_scale(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    next_weight: torch.Tensor,
+    next_scale: torch.Tensor,
+    eps: float = 1e-5,
+    fp32_norm: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    r"""``y = rmsnorm_tanh_gate_residual(...)`` followed by ``z = rmsnorm_scale(y, next_weight, next_scale)``.
+
+    Returns ``(y, z)`` from one launch; the layouts are those of the two ops above.
+    """
+    return torch.ops.sgl_kernel.rmsnorm_tanh_gate_residual_rmsnorm_scale(
+        x, gate, residual, weight, next_weight, next_scale, eps, fp32_norm
     )
 
 

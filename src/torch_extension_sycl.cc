@@ -65,6 +65,22 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("grouped_gemma_rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps, int group_size) -> ()");
   m.impl("grouped_gemma_rmsnorm", torch::kXPU, &at::native::xpu::grouped_gemma_rmsnorm);
 
+  m.def("rmsnorm_scale(Tensor x, Tensor weight, Tensor scale, float eps, bool fp32_norm=False) -> Tensor");
+  m.impl("rmsnorm_scale", torch::kXPU, &at::native::xpu::rmsnorm_scale);
+
+  m.def(
+      "rmsnorm_tanh_gate_residual(Tensor x, Tensor gate, Tensor residual, Tensor weight, float eps, "
+      "bool fp32_norm=False) -> Tensor");
+  m.impl("rmsnorm_tanh_gate_residual", torch::kXPU, &at::native::xpu::rmsnorm_tanh_gate_residual);
+
+  m.def(
+      "rmsnorm_tanh_gate_residual_rmsnorm_scale(Tensor x, Tensor gate, Tensor residual, Tensor weight, "
+      "Tensor next_weight, Tensor next_scale, float eps, bool fp32_norm=False) -> (Tensor, Tensor)");
+  m.impl(
+      "rmsnorm_tanh_gate_residual_rmsnorm_scale",
+      torch::kXPU,
+      &at::native::xpu::rmsnorm_tanh_gate_residual_rmsnorm_scale);
+
   m.def("qwen4_gate_value(Tensor! output, Tensor gate, Tensor value) -> ()");
   m.impl("qwen4_gate_value", torch::kXPU, &at::native::xpu::qwen4_gate_value);
 

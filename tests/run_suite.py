@@ -72,6 +72,7 @@ suites = {
         TestFile("test_hc_post.py"),
         TestFile("test_diffusion_scale_residual_norm.py"),
         TestFile("test_rmsnorm_indexed_scale_shift.py"),
+        TestFile("test_rmsnorm_scale_gate.py"),
         TestFile("test_jit_kernels.py"),
         TestFile("test_transfer_mamba.py"),
         TestFile("test_embedding_lora_a_fwd.py"),

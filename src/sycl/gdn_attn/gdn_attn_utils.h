@@ -13,6 +13,11 @@ static constexpr float l2norm_eps = 0.000001f;
 static constexpr int chunk_size_xe2 = 64;
 static constexpr int A_block_size_xe2 = 16;
 
+// Minimum total token count for the standalone `gated_delta_rule` op to select
+// the chunked (parallel) kernel over the sequential fallback. Tuned from
+// benchmark/bench_gdn_chunk_dispatch.py sweeps on Xe2 (BMG) (nk4/nv12 and nk16/nv32).
+static constexpr int64_t kChunkMinTokens = 512;
+
 enum class ActMode {
   silu = 0,
   swish = 1,

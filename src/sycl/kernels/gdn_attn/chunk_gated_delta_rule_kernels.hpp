@@ -85,6 +85,9 @@ CUTE_DEVICE void chunk_prepare_kernel(
   const int chunk_range = total_sg_range / num_v_heads;
   int chunk_id = total_sg_id % chunk_range;
   const int v_head_id = total_sg_id / chunk_range;
+  if (v_head_id >= num_v_heads) {
+    return;
+  }
 
   const float A_log_exp_h = -sycl::exp(A_log[v_head_id]);
   const float dt_bias_h = static_cast<float>(dt_bias[v_head_id]);
@@ -360,7 +363,8 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
   int pre_chunks = 0;
 
   for (int batch_id = 0; batch_id < batch_size; ++batch_id) {
-    const bool initial_state = has_initial_state[batch_id];
+    // Null mask means every sequence has an initial state (matches chunk_compute_wu_kernel).
+    const bool initial_state = has_initial_state == nullptr || has_initial_state[batch_id];
     const int seq_start_offset = query_start_loc[batch_id];
     const int seq_end_offset = query_start_loc[batch_id + 1];
     const int seq_len = seq_end_offset - seq_start_offset;
@@ -374,6 +378,12 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
 
     StateT* ssm_state_ptr = ssm_state + static_cast<int64_t>(cache_indices[batch_id]) * ssm_state_stride_0 +
                             v_head_id * head_v_dim * head_k_dim;
+
+    if (seq_len == 0 && !initial_state) {
+      for (int state_offset = local_id; state_offset < head_v_dim * head_k_dim; state_offset += local_range) {
+        ssm_state_ptr[state_offset] = static_cast<StateT>(0.0f);
+      }
+    }
 
     for (int chunk_id = 0; chunk_id < current_chunks; ++chunk_id) {
       const bool has_prev_state = (chunk_id != 0) || initial_state;
@@ -401,11 +411,9 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
 
       float g_last_value = a[(chunk_offset + current_chunk_size - 1) + v_head_id * total_virtual_seqlen];
       float g_last_value_exp = sycl::native::exp(g_last_value);
-      // WAR fence: the previous chunk iteration's sub-groups may
-      // still be reading g_slm_ptr/g_multi_slm_ptr/g_exp_slm_ptr in
-      // their output/state GEMM epilogues; all must arrive before any
-      // sub-group refills these SLM buffers for this chunk.
-      item.barrier(sycl::access::fence_space::local_space);
+      // Fence both SLM WAR (previous chunk's epilogues reading g_*_slm_ptr) and
+      // global RAW (previous chunk's ssm_state stores before this chunk's loads).
+      item.barrier(sycl::access::fence_space::global_and_local);
       CUTE_UNROLL
       for (int e = local_id; e < current_chunk_size; e += local_range) {
         float g_cumsum_value = a[(chunk_offset + e) + v_head_id * total_virtual_seqlen];
@@ -544,9 +552,9 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
             }
           }
 
-          // Barrier: ensure U_new[dv] is visible across all subgroups
-          // before O2U reads it via U_tensor_T.
-          item.barrier(sycl::access::fence_space::local_space);
+          // Global RAW fence: ensure U_new[dv] and O2_tensor stores are visible
+          // across all subgroups before O2U reads them from global memory.
+          item.barrier(sycl::access::fence_space::global_and_local);
 
           // --- O2U MMA: O[dv] += O1[dv] + O2 × U_T[dv] ---
           gemm_TTS(O2_tensor, U_tensor_T, tSrO_c, 0, dv, mma);
@@ -555,6 +563,10 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
           reorder(tSrO_c, tCrO_c);
           copy(copy_O_c, tCrO_c, tCgO_c);
         }
+
+        // WAR fence: ensure all subgroups finish reading S_tensor in the WS+QS
+        // loop before the state-update loop overwrites ssm_state in global memory.
+        item.barrier(sycl::access::fence_space::global_and_local);
       }
 
       auto K_tensor_T_shape = make_shape(head_k_dim, chunk_size);
@@ -597,6 +609,9 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
       }
 
       if (!has_prev_state) {
+        // Global RAW fence: ensure O2_tensor stores above are visible across
+        // all subgroups before O2U reads O2_tensor from global memory.
+        item.barrier(sycl::access::fence_space::global_and_local);
         for (int dv = 0; dv < head_v_dim / chunk_size; ++dv) {
           Tensor gO_C = local_tile(cO, wg_tile, make_coord(0, dv, 0), Step<_1, _1, X>{});
           auto tCrO_c = thr_copy_O_c.partition_sg_fragment_S(gO_C);

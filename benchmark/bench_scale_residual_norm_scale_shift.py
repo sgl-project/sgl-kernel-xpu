@@ -10,7 +10,7 @@ from sgl_kernel import fused_scale_residual_norm_scale_shift
 # seq_len 32760 is Wan 720p (21 latent frames x 1560 tokens).
 seq_len_range = [1024, 8192, 32760]
 hidden_range = [1536, 3072, 5120]
-dtype_range = [torch.bfloat16, torch.float16]
+dtype_range = [torch.bfloat16, torch.float16, torch.float32]
 
 configs = list(product(seq_len_range, hidden_range, dtype_range))
 
@@ -101,7 +101,11 @@ def benchmark(seq_len, hidden, dtype, provider):
 
 
 if __name__ == "__main__":
-    dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16}
+    dtype_map = {
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+        "float32": torch.float32,
+    }
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--seq-lens",
@@ -121,7 +125,7 @@ if __name__ == "__main__":
         "--dtypes",
         nargs="+",
         choices=list(dtype_map),
-        default=["bfloat16", "float16"],
+        default=["bfloat16", "float16", "float32"],
         help="List of dtypes",
     )
     args = parser.parse_args()

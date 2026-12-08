@@ -108,7 +108,7 @@ def check_against_reference(residual, x, gate, shift, scale, weight, bias, eps=1
 
 
 # One compiled kernel per (dtype, vector width): vec 2 (130), vec 1 (255), vec 4 (6660)
-# and vec 8 at the 8192 bound, where every thread runs the full loop.
+# and at the 8192 bound (vec 8 for fp16/bf16, vec 4 for fp32), where every thread runs the full loop.
 # Rows are independent work-groups, so one multi-row seq_len covers row indexing.
 @pytest.mark.parametrize("hidden", [130, 255, 6660, 8192])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])

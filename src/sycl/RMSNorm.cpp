@@ -423,7 +423,7 @@ using GemmaAddRMSNormNoRstdForward =
 template <typename scalar_t, typename weight_t, int rows_per_lane>
 struct GemmaRMSNormStridedPlaneKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
   using accscalar_t = acc_type<scalar_t>;
-  using vec_t = aligned_vector_loop<scalar_t, rows_per_lane>;
+  using vec_t = aligned_vec<scalar_t, rows_per_lane>;
   static constexpr int kRowsPerGroup = NUM_REDUCE_STAGES * rows_per_lane;
 
   GemmaRMSNormStridedPlaneKernelFunctor(
@@ -574,7 +574,7 @@ void launch_gemma_rmsnorm_strided_plane_kernel(
   int rows_per_lane =
       std::min(strided_plane_rows_vec_size(X, kMaxRowsPerLane), strided_plane_rows_vec_size(Y, kMaxRowsPerLane));
   // At least one work-group per Xe-core; at small batches this beats a wider vector (measured on B60).
-  const int64_t min_groups = dpcppGpuSubsliceCount();
+  const int64_t min_groups = device_subslice_count();
   while (rows_per_lane > 1 && M / (NUM_REDUCE_STAGES * rows_per_lane) < min_groups) {
     rows_per_lane >>= 1;
   }

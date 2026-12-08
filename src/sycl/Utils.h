@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "Device.h"
+#include "VecUtils.h"
 #include "jit/jit_arch.h"  // sgl::jit::Arch, consumed by arch_profile()
 
 #define SYCL_MAX_SUB_GROUP_SIZE device_max_sub_group_size()
@@ -152,42 +153,26 @@ using sycl_type_t = typename sycl_type<T>::type;
     return SGL_DISPATCH_BOOL2(BOOL_V2, BOOL_NAME2, BOOL_V3, BOOL_NAME3, __VA_ARGS__);          \
   })
 
-// Expand only the supplied widths (one to five), e.g. (1, 2, 4, 8).
-#define SGL_DISPATCH_VEC_SIZE_CASE(SIZE, ...) \
-  case SIZE: {                                \
-    constexpr uint32_t VEC_SIZE = SIZE;       \
-    return (__VA_ARGS__)();                   \
+#define _SGL_DISPATCH_VEC_CASE(W, ...)   \
+  if constexpr (_max_vec >= (W)) {       \
+    if (_vec == (W)) {                   \
+      constexpr uint32_t VEC_SIZE = (W); \
+      return (__VA_ARGS__)();            \
+    }                                    \
   }
 
-#define SGL_VEC_SIZE_CASES_1(BODY, A) SGL_DISPATCH_VEC_SIZE_CASE(A, BODY)
-#define SGL_VEC_SIZE_CASES_2(BODY, A, ...) SGL_DISPATCH_VEC_SIZE_CASE(A, BODY) SGL_VEC_SIZE_CASES_1(BODY, __VA_ARGS__)
-#define SGL_VEC_SIZE_CASES_3(BODY, A, ...) SGL_DISPATCH_VEC_SIZE_CASE(A, BODY) SGL_VEC_SIZE_CASES_2(BODY, __VA_ARGS__)
-#define SGL_VEC_SIZE_CASES_4(BODY, A, ...) SGL_DISPATCH_VEC_SIZE_CASE(A, BODY) SGL_VEC_SIZE_CASES_3(BODY, __VA_ARGS__)
-#define SGL_VEC_SIZE_CASES_5(BODY, A, ...) SGL_DISPATCH_VEC_SIZE_CASE(A, BODY) SGL_VEC_SIZE_CASES_4(BODY, __VA_ARGS__)
-#define SGL_VEC_SIZE_SELECT(_1, _2, _3, _4, _5, CASES, ...) CASES
-#define SGL_VEC_SIZE_UNPACK(...) __VA_ARGS__
-#define SGL_VEC_SIZE_CASES(BODY, ...) \
-  SGL_VEC_SIZE_SELECT(                \
-      __VA_ARGS__,                    \
-      SGL_VEC_SIZE_CASES_5,           \
-      SGL_VEC_SIZE_CASES_4,           \
-      SGL_VEC_SIZE_CASES_3,           \
-      SGL_VEC_SIZE_CASES_2,           \
-      SGL_VEC_SIZE_CASES_1)           \
-  (BODY, __VA_ARGS__)
-
-#define SGL_DISPATCH_VEC_SIZE_SET(SIZE, SIZES, ...)                 \
-  [&] {                                                             \
-    const auto _vec_size = SIZE;                                    \
-    switch (_vec_size) {                                            \
-      SGL_VEC_SIZE_CASES((__VA_ARGS__), SGL_VEC_SIZE_UNPACK SIZES)  \
-      default:                                                      \
-        TORCH_CHECK(false, "Unsupported vector size: ", _vec_size); \
-    }                                                               \
+// Dispatch VEC over power-of-two widths in [1, MAX_VEC], pruning widths above MAX_VEC at compile time.
+#define DISPATCH_ALIGNED_VEC_SIZE(MAX_VEC, VEC, ...)                                      \
+  [&] {                                                                                   \
+    constexpr uint32_t _max_vec = (MAX_VEC);                                              \
+    const auto _vec = (VEC);                                                              \
+    _SGL_DISPATCH_VEC_CASE(16, __VA_ARGS__)                                               \
+    _SGL_DISPATCH_VEC_CASE(8, __VA_ARGS__)                                                \
+    _SGL_DISPATCH_VEC_CASE(4, __VA_ARGS__)                                                \
+    _SGL_DISPATCH_VEC_CASE(2, __VA_ARGS__)                                                \
+    _SGL_DISPATCH_VEC_CASE(1, __VA_ARGS__)                                                \
+    TORCH_CHECK(false, "Unsupported vector size: ", _vec, " (max_vec = ", _max_vec, ")"); \
   }()
-
-// Default widths: 1/2/4/8/16. Other widths throw.
-#define SGL_DISPATCH_VEC_SIZE(SIZE, ...) SGL_DISPATCH_VEC_SIZE_SET(SIZE, (1, 2, 4, 8, 16), __VA_ARGS__)
 
 #define CUTLASS_CHECK(status)                                                       \
   {                                                                                 \

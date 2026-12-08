@@ -221,7 +221,7 @@ template <typename T, typename P>
 void launch(::sycl::queue& queue, const LaunchArgs& a) {
   if (a.num_rows <= 0 || a.hidden <= 0) return;
 
-  SGL_DISPATCH_VEC_SIZE_SET(a.vec_size, (1, 2, 4, 8), [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<T>(), a.vec_size, [&] {
     sycl_kernel_submit(
         static_cast<size_t>(a.num_rows) * kSrnssThreadsPerBlock,
         kSrnssThreadsPerBlock,
@@ -340,8 +340,9 @@ SGL_KERNEL_EXPORT std::tuple<torch::Tensor, torch::Tensor> fused_scale_residual_
   const auto bias_flat = bias.has_value() ? std::optional<at::Tensor>(bias->flatten()) : std::nullopt;
   const auto scale_flat = scale_is_vec != 0 ? std::optional<at::Tensor>(scale.flatten()) : std::nullopt;
   const auto shift_flat = shift_is_vec != 0 ? std::optional<at::Tensor>(shift.flatten()) : std::nullopt;
-  const int32_t vec_size =
-      get_vec_size(8, {out, residual_output, residual, x, gate, weight_flat, bias_flat, scale_flat, shift_flat});
+  const int32_t vec_size = get_vec_size(
+      max_vec_size_for_bytes(x.element_size()),
+      {out, residual_output, residual, x, gate, weight_flat, bias_flat, scale_flat, shift_flat});
 
   const LaunchArgs args = {
       residual_output.data_ptr(),

@@ -215,7 +215,7 @@ void launch_top_k_top_p_sampling(
 
   const uint32_t vec_size = std::gcd(16 / sizeof(float), static_cast<uint32_t>(vocab_size));
 
-  SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<float>(), vec_size, [&] {
     SGL_DISPATCH_BOOL(deterministic, DETERMINISTIC, [&] {
       auto kernel = TopKTopPSamplingKernel<VEC_SIZE, DETERMINISTIC>(
           probs,

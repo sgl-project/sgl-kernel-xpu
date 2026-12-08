@@ -130,7 +130,7 @@ static void silu_and_mul_clamp_sycl(sycl::queue& q, at::Tensor& input, at::Tenso
   }
   if (dim % vec_size != 0) vec_size = 1;
 
-  SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<KernelDType>(), vec_size, [&] {
     SiluAndMulClampFunctor<KernelDType, VEC_SIZE> kfn = {
         .input_ptr = _input, .output_ptr = _output, .dim = dim, .limit = limit};
     sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);

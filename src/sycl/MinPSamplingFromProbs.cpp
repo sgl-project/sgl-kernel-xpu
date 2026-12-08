@@ -157,7 +157,7 @@ void launch_min_p_sampling(
 
   const uint32_t vec_size = static_cast<uint32_t>(get_vec_size<float>({probs}));
 
-  SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<float>(), vec_size, [&] {
     SGL_DISPATCH_BOOL(deterministic, DETERMINISTIC, [&] {
       auto kernel = MinPSamplingKernel<float, VEC_SIZE, DETERMINISTIC>(
           probs_ptr,

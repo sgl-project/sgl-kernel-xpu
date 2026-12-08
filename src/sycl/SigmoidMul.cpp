@@ -123,12 +123,14 @@ SGL_KERNEL_EXPORT void fused_sigmoid_mul(torch::Tensor& output, torch::Tensor& i
 
   c10::DeviceGuard guard(input.device());
   SYCL_DISPATCH_FLOATING_TYPES_V1(input.scalar_type(), "fused_sigmoid_mul", [&] {
-    int vec_size = get_vec_size<scalar_t>({output, input, gate});
-    if (vec_size == 2) {
-      vec_size = 1;
-    }
-    SGL_DISPATCH_VEC_SIZE_SET(
-        vec_size, (1, 4, 8), [&] { ::launch<scalar_t, VEC_SIZE>(output, input, gate, head_dim, gate_stride_head); });
+    const int vec_size = get_vec_size<scalar_t>({output, input, gate});
+    DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<scalar_t>(), vec_size, [&] {
+      if constexpr (VEC_SIZE == 2) {
+        ::launch<scalar_t, 1>(output, input, gate, head_dim, gate_stride_head);
+      } else {
+        ::launch<scalar_t, VEC_SIZE>(output, input, gate, head_dim, gate_stride_head);
+      }
+    });
   });
 }
 

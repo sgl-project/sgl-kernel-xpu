@@ -2222,7 +2222,7 @@ def test_layout_b_square_matrix_non_mutation_and_xpu_graph():
     torch.xpu.manual_seed_all(303)
 
     # 1. Square matrix (N == K == 128): legacy K-major vs Layout-B N-major must produce identical results
-    # when passed directly to C++ op.
+    #    when passed directly to C++ op.
     e_sq, n_sq, k_sq = 5, 128, 128
     act = torch.randn((15, k_sq), dtype=torch.bfloat16, device="xpu") * 0.2
     w_legacy = (

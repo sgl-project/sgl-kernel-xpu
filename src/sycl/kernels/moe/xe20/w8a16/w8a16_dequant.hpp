@@ -30,26 +30,11 @@ namespace moe_w8a16 {
 
 using namespace cute;
 
-static constexpr int kShiftUnset = -1000;
-
 CUTE_DEVICE int fp8_required_shift_from_biased_exp(int exp_b) {
   if (exp_b < 10) return -64;
   if (exp_b <= 134) return 0;
   if (exp_b <= 198) return 64;
   return 120;
-}
-
-CUTE_DEVICE float fp8_shift_scale_factor(int shift_diff) {
-  // Valid shift_diff = old_shift - new_shift (< 0) or final my_shift:
-  // Differences between {-64, 0, 64, 120} are {-184, -128, -120, -64, -56, 0, 64, 120}.
-  if (shift_diff == 0) return 1.0f;
-  if (shift_diff <= -128) {
-    // Split into two normal powers of two when shift_diff < -126 (-184 or -128).
-    const uint32_t rem_bits = static_cast<uint32_t>(127 + (shift_diff + 64)) << 23;
-    return sycl::bit_cast<float>(rem_bits) * 0x1p-64f;
-  }
-  const uint32_t bits = static_cast<uint32_t>(127 + shift_diff) << 23;
-  return sycl::bit_cast<float>(bits);
 }
 
 CUTE_DEVICE float mxfp8_fold_multiplier(uint32_t e8m0, int shift) {
@@ -100,11 +85,13 @@ CUTE_DEVICE float fp32_e4m3_fold_multiplier(float scale, int shift) {
   "(NZ_PRED0) mov (M1_NM, 32) OUT_UW(0,0)<1> 0x7FC0:uw\n"                  \
   "(NZ_PRED1) mov (M1_NM, 32) OUT_UW(1,0)<1> 0x7FC0:uw\n"
 
-// Note: IGC/ocloc's vISA inline-asm validator only accepts "=rw", "+rw", and "rw"
-// (it rejects GCC's '&' modifier in "=&rw" with "Constraints for inline assembly
-// cannot be validated"). Using "+rw"(dst0) marks dst0 live-in at the asm boundary,
-// which prevents LLVM/IGC from aliasing dst0 with src0 or muls while vISA's
-// instruction-level liveness sees OUT_UW overwritten on the initial shl pair.
+// Note: Following upstream CUTLASS-SYCL (`reorder_xe.hpp`, `quantize_xe.hpp`),
+// use `"=rw"(dst0)` rather than `"+rw"(dst0)` (and `ocloc` rejects GCC's `"=&rw"`).
+// In IGC, inline vISA blocks are parsed into individual vISA instructions prior
+// to physical GRF allocation, so the vISA Finalizer tracks per-instruction live
+// ranges (`IN_UB` live through the second `shl`, `MULS_F` live through the second
+// `mul`) and never aliases `OUT_UW` with live inputs, while `"=rw"` avoids a
+// loop-carried false dependency on `tSrB` that would stall K-loop pipelining.
 template <ReorderKind Kind>
 CUTE_DEVICE void e4m3_reorder_folded(
     [[maybe_unused]] intel::uchar4 const& src0,
@@ -117,7 +104,7 @@ CUTE_DEVICE void e4m3_reorder_folded(
         ".decl OUT_UW v_type=G type=UW num_elts=64 alias=<%0,0>\n"
         "shl (M1_NM, 32) OUT_UW(0,0)<1> IN_UB(0,0)<1;1,0> 8:uw\n"
         "shl (M1_NM, 32) OUT_UW(1,0)<1> IN_UB(0,32)<1;1,0> 8:uw\n" MOE_E4M3_BF16_FOLDED_TAIL "}\n"
-        : "+rw"(dst0)
+        : "=rw"(dst0)
         : "rw"(src0), "rw"(muls));
   } else {
     static_assert(Kind == ReorderKind::VV, "unsupported E4M3 -> BF16 reorder kind for folded dequant");
@@ -126,7 +113,7 @@ CUTE_DEVICE void e4m3_reorder_folded(
         ".decl OUT_UW v_type=G type=UW num_elts=64 alias=<%0,0>\n"
         "shl (M1_NM, 32) OUT_UW(0,0)<1> IN_UB(0,0)<4;2,1> 8:uw\n"
         "shl (M1_NM, 32) OUT_UW(1,0)<1> IN_UB(0,2)<4;2,1> 8:uw\n" MOE_E4M3_BF16_FOLDED_TAIL "}\n"
-        : "+rw"(dst0)
+        : "=rw"(dst0)
         : "rw"(src0), "rw"(muls));
   }
 #elif defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)

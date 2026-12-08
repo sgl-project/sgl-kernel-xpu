@@ -4,7 +4,7 @@ import torch
 
 from .elementwise import silu_and_mul
 from .gemm import sgl_per_token_group_quant_8bit, sgl_per_token_group_quant_fp4
-from .utils import is_xe2_arch, is_xe3_arch
+from .utils import _query_device, is_xe3_arch
 
 _MOE_SCORING_FUNC_MAP = {
     "sigmoid": 0,
@@ -545,15 +545,22 @@ def _should_use_small_moe_prepare(
 _MAX_INPLACE_TRANSPOSE_BYTES = 16 << 20
 
 
-def _query_tensor_xpu_arch(w: torch.Tensor) -> Tuple[bool, bool]:
-    if w.device.type != "xpu":
-        return False, False
-    cur_idx = torch.xpu.current_device()
-    dev_idx = cur_idx if w.device.index is None else w.device.index
-    if dev_idx == cur_idx:
-        return is_xe2_arch(), is_xe3_arch()
-    major, minor = torch.ops.sgl_kernel.query_device.default(dev_idx)
+def _query_xpu_device_arch(dev_idx: int) -> Tuple[bool, bool]:
+    major, minor = _query_device(dev_idx)
     return (major == 2), (major == 3 and minor == 5)
+
+
+def _query_tensor_xpu_arch(
+    w: torch.Tensor, *, allow_non_xpu_fallback: bool = False
+) -> Tuple[bool, bool]:
+    if w.device.type == "xpu":
+        dev_idx = (
+            torch.xpu.current_device() if w.device.index is None else w.device.index
+        )
+        return _query_xpu_device_arch(dev_idx)
+    if allow_non_xpu_fallback and torch.xpu.is_available():
+        return _query_xpu_device_arch(torch.xpu.current_device())
+    return False, False
 
 
 def _is_valid_w8a16_scale_layout(scale: torch.Tensor) -> bool:
@@ -648,10 +655,11 @@ def _ensure_xe2_col_major_weight(
     """Return an aligned Layout-B `[E, N, K]` tensor using `O(1/E)` temporary memory.
 
     When `w` owns its contiguous `[E, N, K]` storage and satisfies 16B/64B
-    alignment, transposes expert blocks in place using a bounded `<= 16 MiB`
-    staging buffer and updates strides via `w.set_(...)` (preserving both
-    `w.untyped_storage()` and `w.data_ptr()` with 1.0x HBM). Falls back to a
-    pitched buffer when `w` is an unaligned shape or shared-storage slice.
+    alignment, transposes expert blocks in place using a staging buffer of size
+    `max(16 MiB, 1 expert)` (`O(1/E)` of layer weight) and updates strides via
+    `w.set_(...)` (preserving `w.untyped_storage()` and `w.data_ptr()` at 1.0x
+    HBM; mutates any alias sharing `w.untyped_storage()`). Falls back to a
+    pitched buffer when `w` is an unaligned shape or sub-slice.
     """
     norm = _normalize_col_major_view(w, require_hw_alignment=True)
     if norm is not None:
@@ -721,7 +729,7 @@ def _ensure_xe2_col_major_weight(
 def _ensure_xe3_row_major_weight(
     w: torch.Tensor, *, reinterleave_gpt_oss: bool = False
 ) -> torch.Tensor:
-    """Return a K-contiguous row-major `[E, N, K]` tensor on Xe3 using `O(1/E)` temporary memory."""
+    """Return a K-contiguous row-major `[E, N, K]` tensor on Xe3 using `max(16 MiB, 1 expert)` (`O(1/E)`) temporary memory."""
     norm = _normalize_col_major_view(w)
     if norm is not None:
         if w.device.type == "xpu" and torch.xpu.is_current_stream_capturing():
@@ -811,9 +819,11 @@ def prepare_moe_weights(
     Mirrors the semantic parameter vocabulary of `fused_experts` so upstream
     callers (`sglang`) invoke a single load-time hook on `nn.Parameter` tensors
     without exposing microarchitecture or layout details:
-    - On Xe2: converts BF16 and FP8/MXFP8 weights in place (`O(1/E)` <= 16 MiB
-      temporary memory via `set_()`) into N-contiguous Layout B, canonically
-      block-splitting `[gate, up]` for BF16 GPT-OSS (`gemm1_alpha` set).
+    - On Xe2: converts BF16 and FP8/MXFP8 weights in place (`max(16 MiB, 1 expert)`
+      = `O(1/E)` temporary memory via `set_()`) into N-contiguous Layout B,
+      canonically block-splitting `[gate, up]` for BF16 GPT-OSS (`gemm1_alpha`
+      set). Note: in-place `set_()` mutates the underlying storage; `.clone()`
+      first if keeping a separate K-major alias in tests.
     - On Xe3: ensures BF16/FP8 weights are K-major contiguous and pre-decodes
       MXFP4 E8M0 `uint8` scales into `float32` in place (`w_scale.data = ...`).
     - Idempotent across repeated calls and safely no-ops on unsupported dtypes
@@ -1130,7 +1140,7 @@ def fused_experts(
     - torch.Tensor: The output tensor after applying the MoE layer.
     """
 
-    xe2_arch, xe3_arch = _query_tensor_xpu_arch(w1)
+    xe2_arch, xe3_arch = _query_tensor_xpu_arch(w1, allow_non_xpu_fallback=True)
     assert (
         xe2_arch or xe3_arch
     ), "Current MoE is only supported on BMG (Xe2) or CRI (Xe3)"
@@ -1322,6 +1332,10 @@ def fused_experts(
     assert (topk_ids.shape == topk_weights.shape) and (
         topk_ids.shape[0] == hidden_states.shape[0]
     ), f"topk_ids shape {topk_ids.shape} and topk_weights shape {topk_weights.shape} must be equal and match hidden_states shape[0] {hidden_states.shape[0]}"
+
+    assert (
+        hidden_states.is_xpu and w1.is_xpu and w2.is_xpu
+    ), "fused_experts requires hidden_states, w1, and w2 to be XPU tensors"
 
     # Materialize Layout-B (on Xe2) or K-major (on Xe3) only after all validation passes.
     is_bf16_gpt_oss = (

@@ -12,7 +12,7 @@ import utils
 from mxfp4_utils import MXFP4_BLOCK_SIZE
 from mxfp4_utils import dequantize_mxfp4_2d as _dequantize_mxfp4_2d
 from mxfp4_utils import quantize_mxfp4_2d as _quantize_mxfp4_2d
-from sgl_kernel import fused_experts, is_xe2_arch, prepare_moe_weights
+from sgl_kernel import fused_experts, prepare_moe_weights
 
 device = utils.get_device()
 ref_device = utils.get_reference_device()
@@ -2213,7 +2213,7 @@ def test_moe_grouped_mm_nt_xe20_w4a16_mxfp4_ragged_production_tiles(
 
 
 @pytest.mark.skipif(
-    not is_xe2_arch(), reason="Layout-B and XPU Graph tests require Xe2"
+    not utils.is_xe2_device(), reason="Layout-B and XPU Graph tests require Xe2"
 )
 def test_layout_b_square_matrix_non_mutation_and_xpu_graph():
     """Verify square (N == K) Layout-B disambiguation, in-place upgrade without memory leak,
@@ -2384,7 +2384,9 @@ def _reference_moe_general(
     return out.to(torch.bfloat16)
 
 
-@pytest.mark.skipif(not is_xe2_arch(), reason="W8A16 extreme-scale tests require Xe2")
+@pytest.mark.skipif(
+    not utils.is_xe2_device(), reason="W8A16 extreme-scale tests require Xe2"
+)
 @pytest.mark.parametrize("avg_m", [8, 128])
 def test_w8a16_mixed_normal_and_extreme_scales_same_workgroup(avg_m):
     """Regression test for P0 subgroup divergence inside a single workgroup:
@@ -2467,7 +2469,9 @@ def test_w8a16_mixed_normal_and_extreme_scales_same_workgroup(avg_m):
     torch.testing.assert_close(out_huge, ref_huge, rtol=1.5e-2, atol=1.5e-2)
 
 
-@pytest.mark.skipif(not is_xe2_arch(), reason="Xe2 guard-rail tests require Xe2")
+@pytest.mark.skipif(
+    not utils.is_xe2_device(), reason="Xe2 guard-rail tests require Xe2"
+)
 def test_moe_guard_rails_and_parameter_wrapping():
     """Verify guard assertions (#2, #3, #4, #6, #8) and nn.Parameter wrapping."""
     torch.manual_seed(733)
@@ -2724,10 +2728,7 @@ def test_moe_guard_rails_and_parameter_wrapping():
     orig_fp8_ptr = w1_fp8_p.data_ptr()
     prepare_moe_weights(w1_fp8_p, w2_fp8_p, use_fp8_w8a8=True, w1_scale=s1, w2_scale=s2)
     assert w1_fp8_p.stride(1) == 1 and w1_fp8_p.data_ptr() == orig_fp8_ptr
-    with (
-        patch.object(moe_mod, "is_xe2_arch", return_value=False),
-        patch.object(moe_mod, "is_xe3_arch", return_value=True),
-    ):
+    with patch.object(moe_mod, "_query_xpu_device_arch", return_value=(False, True)):
         prepare_moe_weights(
             w1_fp8_p, w2_fp8_p, use_fp8_w8a8=True, w1_scale=s1, w2_scale=s2
         )
@@ -2772,7 +2773,7 @@ def test_moe_guard_rails_and_parameter_wrapping():
     torch.testing.assert_close(out_fp8_wide, out_fp8_ref, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(not is_xe2_arch(), reason="Xe2 Layout-B tests require Xe2")
+@pytest.mark.skipif(not utils.is_xe2_device(), reason="Xe2 Layout-B tests require Xe2")
 def test_moe_layout_b_review_regressions_and_opaque_prepare():
     """Verify O(1/E) in-place set_(), opaque Xe2/Xe3 prepare_moe_weights, 64B base check, odd BF16 shapes, E=1 stride(0)=0, N-major scale zero-copy, and E4M3 subnormals."""
     from unittest.mock import patch
@@ -2873,10 +2874,7 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
     torch.testing.assert_close(out_opaque, ref_gpt_big, rtol=1e-2, atol=1e-2)
 
     # Xe3 prepare_moe_weights restores K-major + re-interleaves GPT-OSS in-place, and pre-decodes MXFP4 scales in-place
-    with (
-        patch.object(moe_mod, "is_xe2_arch", return_value=False),
-        patch.object(moe_mod, "is_xe3_arch", return_value=True),
-    ):
+    with patch.object(moe_mod, "_query_xpu_device_arch", return_value=(False, True)):
         prepare_moe_weights(w1_param, w2_param, activation="silu", gemm1_alpha=1.702)
         assert w1_param.data_ptr() == orig_w1_ptr and w1_param.is_contiguous()
         torch.testing.assert_close(w1_param, w1_ref_copy, rtol=0, atol=0)
@@ -3056,6 +3054,157 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
     )
     ref_sub = (w_sub[0, : len(valid_bytes), 0].float() * 0.125).to(torch.bfloat16)
     torch.testing.assert_close(out_sub[0, : len(valid_bytes)], ref_sub, rtol=0, atol=0)
+
+    # 6. Per-device-index arch cache does not return stale device-0 result across heterogeneous XPU indices
+    import sgl_kernel.utils as utils_mod
+
+    utils_mod._query_device.cache_clear()
+    try:
+        with patch.object(
+            torch.ops.sgl_kernel.query_device,
+            "default",
+            side_effect=lambda idx: (2, 0) if idx == 0 else (3, 5),
+        ):
+            assert moe_mod._query_xpu_device_arch(0) == (True, False)
+            assert moe_mod._query_xpu_device_arch(1) == (False, True)
+    finally:
+        utils_mod._query_device.cache_clear()
+
+    # 6b. Oversized single expert (> _MAX_INPLACE_TRANSPOSE_BYTES budget) falls back to 1-expert
+    #     staging (`max(budget, 1 expert)`) on both Xe2 Layout-B and Xe3 K-major restore
+    w1_over_raw = (
+        torch.randn((4, 512, 512), dtype=torch.bfloat16, device=device) * 0.1
+    )  # 512 KiB/expert
+    w2_over_raw = (
+        torch.randn((4, 512, 256), dtype=torch.bfloat16, device=device) * 0.1
+    )  # 256 KiB/expert
+    w1_over_ref = w1_over_raw.clone()
+    w1_over = torch.nn.Parameter(w1_over_raw, requires_grad=False)
+    w2_over = torch.nn.Parameter(w2_over_raw, requires_grad=False)
+    orig_over_ptr = w1_over.data_ptr()
+    # Set budget to 128 KiB (< 512 KiB single expert)
+    with patch.object(moe_mod, "_MAX_INPLACE_TRANSPOSE_BYTES", 128 * 1024):
+        prepare_moe_weights(
+            w1_over, w2_over, activation="silu", gemm1_alpha=1.702, gemm1_limit=7.0
+        )
+        assert w1_over.stride(1) == 1 and w1_over.data_ptr() == orig_over_ptr
+        with patch.object(
+            moe_mod, "_query_xpu_device_arch", return_value=(False, True)
+        ):
+            prepare_moe_weights(
+                w1_over, w2_over, activation="silu", gemm1_alpha=1.702, gemm1_limit=7.0
+            )
+        assert w1_over.is_contiguous() and w1_over.data_ptr() == orig_over_ptr
+        torch.testing.assert_close(w1_over, w1_over_ref, rtol=0, atol=0)
+
+    # 7. C++ moe_grouped_mm_nt_xe20 rejects mixed CPU activations + XPU output/weights via CHECK_INPUT
+    cpu_act = torch.zeros((4, 64), dtype=torch.bfloat16)
+    xpu_w = torch.zeros((8, 64, 64), dtype=torch.bfloat16, device=device)
+    xpu_out = torch.zeros((4, 64), dtype=torch.bfloat16, device=device)
+    xpu_rows = torch.zeros((8,), dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="activations must be on XPU"):
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20(
+            xpu_out, cpu_act, xpu_w, None, xpu_rows, 8, 0, False
+        )
+
+    # 8. Fast-path shift=0 preserves tiny normal BF16 activation contributions (no 2^-64 premature underflow)
+    #    K=32, w=1.0, MXFP8 scale byte=127 (s=1.0), act=2^-100 -> exact sum = 32 * 2^-100 = 2^-95
+    w_one = (
+        torch.ones((8, 64, 32), dtype=torch.bfloat16, device=device)
+        .to(torch.float8_e4m3fn)
+        .transpose(1, 2)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    a_tiny_norm = torch.full((8, 32), 2.0**-100, dtype=torch.bfloat16, device=device)
+    s_mx_127 = torch.full((8, 64, 1), 127, dtype=torch.uint8, device=device)
+    out_tiny_norm = torch.empty((8, 64), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_tiny_norm, a_tiny_norm, w_one, s_mx_127, None, rows_sub, 8
+    )
+    expected_tiny = torch.full((8, 64), 2.0**-95, dtype=torch.bfloat16, device=device)
+    torch.testing.assert_close(out_tiny_norm, expected_tiny, rtol=0, atol=0)
+
+    # 9. Extreme-scale bucket transitions preserve both [tiny, huge] ([0, 207]) and
+    #    reverse-order [huge, tiny] ([207, 0]) block contributions without BF16 underflow
+    w_k64 = (
+        torch.ones((8, 64, 64), dtype=torch.bfloat16, device=device)
+        .to(torch.float8_e4m3fn)
+        .transpose(1, 2)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    expected_half = torch.full((8, 64), 0.5, dtype=torch.bfloat16, device=device)
+
+    # 9a. [0, 207] with A[:, 0] = 2^126 -> 0.5
+    a_bucket_fwd = torch.zeros((8, 64), dtype=torch.bfloat16, device=device)
+    a_bucket_fwd[:, 0] = 2.0**126
+    s_bucket_fwd = torch.zeros((8, 64, 2), dtype=torch.uint8, device=device)
+    s_bucket_fwd[:, :, 0] = 0
+    s_bucket_fwd[:, :, 1] = 207
+    out_bucket_fwd = torch.empty((8, 64), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_bucket_fwd, a_bucket_fwd, w_k64, s_bucket_fwd, None, rows_sub, 8
+    )
+    torch.testing.assert_close(out_bucket_fwd, expected_half, rtol=0, atol=0)
+
+    # 9b. Reverse-order [207, 0] with A[:, 32] = 2^126 -> 0.5 (not underflowed to 0.0!)
+    a_bucket_rev = torch.zeros((8, 64), dtype=torch.bfloat16, device=device)
+    a_bucket_rev[:, 32] = 2.0**126
+    s_bucket_rev = torch.zeros((8, 64, 2), dtype=torch.uint8, device=device)
+    s_bucket_rev[:, :, 0] = 207
+    s_bucket_rev[:, :, 1] = 0
+    out_bucket_rev = torch.empty((8, 64), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_bucket_rev, a_bucket_rev, w_k64, s_bucket_rev, None, rows_sub, 8
+    )
+    torch.testing.assert_close(out_bucket_rev, expected_half, rtol=0, atol=0)
+
+    # 10. End-to-end BF16 clamped-SwiGLU (swiglu_limit=10) crossing both +10 and -10 clamp boundaries
+    e_cl, h_cl, i_cl = 8, 64, 64
+    x_cl = torch.randn((12, h_cl), dtype=torch.bfloat16, device=device) * 2.0
+    w1_cl = (
+        torch.randn((e_cl, 2 * i_cl, h_cl), dtype=torch.bfloat16, device=device) * 0.5
+    )
+    w2_cl = torch.randn((e_cl, h_cl, i_cl), dtype=torch.bfloat16, device=device) * 0.015
+    b1_cl = torch.empty((e_cl, 2 * i_cl), dtype=torch.float32, device=device)
+    b1_cl[:, : i_cl // 2] = 15.0  # force gate > +10
+    b1_cl[:, i_cl // 2 : i_cl] = -4.0  # un-clamped negative gate
+    b1_cl[:, i_cl : i_cl + i_cl // 2] = 15.0  # force up > +10
+    b1_cl[:, i_cl + i_cl // 2 :] = -15.0  # force up < -10
+    tw_cl, ti_cl = torch.topk(
+        torch.softmax(
+            torch.randn((12, e_cl), dtype=torch.float32, device=device), dim=-1
+        ),
+        2,
+        dim=-1,
+    )
+    acc_cl = torch.zeros((12, h_cl), dtype=torch.float32, device=device)
+    for slot in range(2):
+        for e in range(e_cl):
+            m = ti_cl[:, slot] == e
+            if not m.any():
+                continue
+            g1 = (
+                (x_cl[m].float() @ w1_cl[e].float().t() + b1_cl[e])
+                .to(torch.bfloat16)
+                .float()
+            )
+            gate_c = g1[:, :i_cl].clamp(max=10.0)
+            up_c = g1[:, i_cl:].clamp(-10.0, 10.0)
+            act_c = (F.silu(gate_c) * up_c).to(torch.bfloat16).float()
+            acc_cl[m] += (act_c @ w2_cl[e].float().t()).to(
+                torch.bfloat16
+            ).float() * tw_cl[m, slot : slot + 1]
+    ref_cl = acc_cl.to(torch.bfloat16)
+    out_unclamped = fused_experts(
+        x_cl, w1_cl.clone(), w2_cl.clone(), tw_cl, ti_cl, b1=b1_cl
+    )
+    out_cl = fused_experts(
+        x_cl, w1_cl, w2_cl, tw_cl, ti_cl, b1=b1_cl, swiglu_limit=10.0
+    )
+    assert (out_cl.float() - out_unclamped.float()).abs().max().item() > 0.5
+    torch.testing.assert_close(out_cl, ref_cl, rtol=1.5e-2, atol=1.5e-2)
 
 
 if __name__ == "__main__":

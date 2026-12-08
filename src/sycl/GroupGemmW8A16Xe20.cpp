@@ -253,11 +253,12 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   const int avg_m = static_cast<int>(total_m / n_experts);
   const bool weight_scale_blocked = moe_w8a16::is_block_scale_mode(scale_mode);
   const int64_t total_weight_bytes = static_cast<int64_t>(n_experts) * gemm_n * gemm_k;
-  // Static round-robin scheduling avoids atomic setup on tiny matrices, whereas
-  // dynamic work-stealing keeps workgroups packed onto 1-2 experts at a time to
-  // avoid DTLB thrashing when total expert weights exceed L2/DTLB reach.
-  const bool static_scheduler =
-      (!weight_scale_blocked && gemm_k <= 128) || (total_m <= n_experts && total_weight_bytes <= (4LL << 20));
+  const int est_tiles = ((total_m + 15) / 16) * ((gemm_n + 63) / 64);
+  // Static round-robin scheduling avoids memset + atomic setup on single-wave
+  // decode (est_tiles <= 256) and tiny matrices, whereas dynamic work-stealing
+  // packs workgroups onto active experts when multi-wave decode exceeds DTLB reach.
+  const bool static_scheduler = (!weight_scale_blocked && gemm_k <= 128) ||
+                                (total_m <= n_experts && (est_tiles <= 256 || total_weight_bytes <= (4LL << 20)));
 
   auto stream = at::xpu::getCurrentXPUStream();
   auto queue = stream.queue();

@@ -174,8 +174,18 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
     double gemm1_alpha,
     double gemm1_limit) {
   TORCH_CHECK(n_experts > 0, "n_experts must be positive");
-  TORCH_CHECK(activations.dim() == 2 && output.dim() == 2, "activations and output must be 2D");
-  TORCH_CHECK(weights.dim() == 3, "weights must be 3D");
+  CHECK_INPUT(2, at::ScalarType::BFloat16, activations);
+  CHECK_DEVICE(output);
+  CHECK_DIM(2, output);
+  CHECK_DTYPE(at::ScalarType::BFloat16, output);
+  CHECK_DEVICE(weights);
+  CHECK_DIM(3, weights);
+  CHECK_DTYPE(at::ScalarType::BFloat16, weights);
+  CHECK_INPUT(1, at::ScalarType::Int, total_rows_for_experts);
+  TORCH_CHECK(
+      output.device() == activations.device() && weights.device() == activations.device() &&
+          total_rows_for_experts.device() == activations.device(),
+      "moe_grouped_mm_nt_xe20 tensors must be on the same XPU device");
   TORCH_CHECK(weights.size(0) == n_experts, "weights must have n_experts as the first dimension");
   TORCH_CHECK(
       n_experts == total_rows_for_experts.size(0),
@@ -229,21 +239,20 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
     }
   }
 
-  TORCH_CHECK(activations.is_contiguous(), "activations must be contiguous");
   if (bias.has_value()) {
+    const auto& bias_tensor = *bias;
+    CHECK_DEVICE(bias_tensor);
+    CHECK_DIM(2, bias_tensor);
     TORCH_CHECK(
-        bias->scalar_type() == at::kFloat,
+        bias_tensor.device() == activations.device(),
+        "moe_grouped_mm_nt_xe20: bias must be on the same XPU device as activations");
+    TORCH_CHECK(
+        bias_tensor.scalar_type() == at::kFloat,
         "moe_grouped_mm_nt_xe20: bias must be float32 (at::kFloat) to match kernel expectations");
-    TORCH_CHECK(bias->dim() == 2, "bias must be 2D [n_experts, N]");
-    TORCH_CHECK(bias->size(0) == n_experts && bias->size(1) == gemm_n, "bias shape mismatch with weight");
+    TORCH_CHECK(bias_tensor.size(0) == n_experts && bias_tensor.size(1) == gemm_n, "bias shape mismatch with weight");
     TORCH_CHECK(
         activation_type != static_cast<int>(ActivationType::RELU2), "RELU2 activation only supports no bias as of now");
   }
-  TORCH_CHECK(
-      activations.scalar_type() == weights.scalar_type(), "activations and weights must have the same data type");
-  TORCH_CHECK(
-      activations.scalar_type() == at::ScalarType::BFloat16,
-      "Only bfloat16 are supported in moe_grouped_mm_nt currently");
   TORCH_CHECK(
       activation_type >= static_cast<int>(ActivationType::MIN) &&
           activation_type <= static_cast<int>(ActivationType::MAX),

@@ -148,11 +148,12 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   //   3) Legacy K-major `[E, N, K]` with `stride(2) == 1` (converted on stream).
   at::Tensor weights_b;
   if (weights.size(1) == gemm_n && weights.size(2) == gemm_k && weights.stride(1) == 1 && weights.stride(2) >= gemm_n &&
-      weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(2)) {
+      (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(2))) {
     weights_b = weights;
   } else if (
       gemm_n != gemm_k && weights.size(1) == gemm_k && weights.size(2) == gemm_n && weights.stride(2) == 1 &&
-      weights.stride(1) >= gemm_n && weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(1)) {
+      weights.stride(1) >= gemm_n &&
+      (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(1))) {
     weights_b = weights.transpose(1, 2);
   } else {
     TORCH_CHECK(
@@ -177,10 +178,13 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
       ld_b_64 * gemm_k <= std::numeric_limits<int32_t>::max(),
       "W8A16 per-expert weight extent exceeds int32 2D block-load surface limit");
   const int ld_b = static_cast<int>(ld_b_64);
+  const uintptr_t weights_base_addr = reinterpret_cast<uintptr_t>(weights_b.data_ptr());
   TORCH_CHECK(
-      (ld_b % 16) == 0 && (expert_stride_b % 64) == 0,
-      "W8A16 Layout-B requires 16-byte pitch alignment (ld_b % 16 == 0) and "
-      "64-byte expert base alignment (expert_stride_b % 64 == 0), got ld_b=",
+      (weights_base_addr % 64) == 0 && (ld_b % 16) == 0 && (n_experts == 1 || (expert_stride_b % 64) == 0),
+      "W8A16 Layout-B requires 64-byte base alignment, 16-byte pitch alignment (ld_b % 16 == 0), and "
+      "64-byte expert base alignment (expert_stride_b % 64 == 0), got base_mod_64=",
+      (weights_base_addr % 64),
+      ", ld_b=",
       ld_b,
       ", expert_stride_b=",
       expert_stride_b);
@@ -232,7 +236,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   } else {
     TORCH_CHECK(
         weight_scales.stride(1) == 1 && weight_scales.stride(2) >= weight_scales.size(1) &&
-            weight_scales.stride(0) >= weight_scales.size(2) * weight_scales.stride(2),
+            (n_experts == 1 || weight_scales.stride(0) >= weight_scales.size(2) * weight_scales.stride(2)),
         "W8A16 3D weight_scales must be K-major contiguous or N-major (stride(1) == 1), got shape ",
         weight_scales.sizes(),
         " and stride ",

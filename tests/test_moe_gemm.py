@@ -12,7 +12,7 @@ import utils
 from mxfp4_utils import MXFP4_BLOCK_SIZE
 from mxfp4_utils import dequantize_mxfp4_2d as _dequantize_mxfp4_2d
 from mxfp4_utils import quantize_mxfp4_2d as _quantize_mxfp4_2d
-from sgl_kernel import convert_weights_to_col_major, fused_experts, is_xe2_arch
+from sgl_kernel import fused_experts, is_xe2_arch, prepare_moe_weights
 
 device = utils.get_device()
 ref_device = utils.get_reference_device()
@@ -2321,6 +2321,16 @@ def test_layout_b_square_matrix_non_mutation_and_xpu_graph():
     )
     b1_bf16 = torch.randn((e_sq, 2 * inter), dtype=torch.float32, device="xpu") * 0.05
     b2_bf16 = torch.randn((e_sq, hidden), dtype=torch.float32, device="xpu") * 0.05
+    w1_gpt_prep = torch.nn.Parameter(w1_bf16.clone(), requires_grad=False)
+    w2_gpt_prep = torch.nn.Parameter(w2_bf16.clone(), requires_grad=False)
+    prepare_moe_weights(
+        w1_gpt_prep,
+        w2_gpt_prep,
+        b1=b1_bf16,
+        b2=b2_bf16,
+        gemm1_alpha=alpha,
+        gemm1_limit=limit,
+    )
     out_gpt_legacy = fused_experts(
         x,
         w1_bf16,
@@ -2332,13 +2342,10 @@ def test_layout_b_square_matrix_non_mutation_and_xpu_graph():
         gemm1_alpha=alpha,
         gemm1_limit=limit,
     )
-    w1_gpt_col, w2_gpt_col = convert_weights_to_col_major(
-        w1_bf16, w2_bf16, deinterleave_gpt_oss=True
-    )
-    out_gpt_col = fused_experts(
+    out_gpt_prep = fused_experts(
         x,
-        w1_gpt_col,
-        w2_gpt_col,
+        w1_gpt_prep,
+        w2_gpt_prep,
         topk_w,
         topk_i,
         b1=b1_bf16,
@@ -2346,7 +2353,7 @@ def test_layout_b_square_matrix_non_mutation_and_xpu_graph():
         gemm1_alpha=alpha,
         gemm1_limit=limit,
     )
-    torch.testing.assert_close(out_gpt_col, out_gpt_legacy, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(out_gpt_prep, out_gpt_legacy, rtol=0, atol=0)
 
 
 def _reference_moe_general(
@@ -2479,25 +2486,12 @@ def test_moe_guard_rails_and_parameter_wrapping():
     s1 = torch.ones((e_dim, 1), dtype=torch.float32, device="xpu")
     s2 = torch.ones((e_dim, 1), dtype=torch.float32, device="xpu")
 
-    # #2: deinterleave_gpt_oss=True rejected on non-BF16, and gate_up_interleaved=False rejected on W8A16
-    with pytest.raises(AssertionError, match="only supported for bfloat16"):
-        convert_weights_to_col_major(w1_fp8, w2_fp8, deinterleave_gpt_oss=True)
-    with pytest.raises(AssertionError, match="gate_up_interleaved=True"):
-        fused_experts(
-            x,
-            w1_fp8,
-            w2_fp8,
-            topk_w,
-            topk_i,
-            use_fp8_w8a8=True,
-            w1_scale=s1,
-            w2_scale=s2,
-            gemm1_alpha=1.702,
-            gemm1_limit=7.0,
-            gate_up_interleaved=False,
-        )
+    from unittest.mock import patch
 
-    # #3: nn.Parameter wrapping strips Python attributes; explicit gate_up_interleaved=False preserves GPT-OSS fused BF16
+    import sgl_kernel.moe as moe_mod
+
+    # #3: Both load-time prepare_moe_weights and legacy lazy fused_experts upgrade produce
+    # identical canonical Layout-B (including across fresh nn.Parameter re-wrapping, zero Python attributes)
     w1_bf16 = (
         torch.randn((e_dim, 2 * inter, hidden), dtype=torch.bfloat16, device="xpu")
         * 0.1
@@ -2507,10 +2501,12 @@ def test_moe_guard_rails_and_parameter_wrapping():
     )
     b1 = torch.randn((e_dim, 2 * inter), dtype=torch.float32, device="xpu") * 0.05
     b2 = torch.randn((e_dim, hidden), dtype=torch.float32, device="xpu") * 0.05
+    w1_lazy = w1_bf16.clone()
+    w2_lazy = w2_bf16.clone()
     ref_gpt = fused_experts(
         x,
-        w1_bf16,
-        w2_bf16,
+        w1_lazy,
+        w2_lazy,
         topk_w,
         topk_i,
         b1=b1,
@@ -2518,12 +2514,20 @@ def test_moe_guard_rails_and_parameter_wrapping():
         gemm1_alpha=1.702,
         gemm1_limit=7.0,
     )
-    w1_col, w2_col = convert_weights_to_col_major(
-        w1_bf16, w2_bf16, deinterleave_gpt_oss=True
+    w1_prep = torch.nn.Parameter(w1_bf16.clone(), requires_grad=False)
+    w2_prep = torch.nn.Parameter(w2_bf16.clone(), requires_grad=False)
+    prepare_moe_weights(
+        w1_prep,
+        w2_prep,
+        b1=b1,
+        b2=b2,
+        gemm1_alpha=1.702,
+        gemm1_limit=7.0,
     )
-    w1_param = torch.nn.Parameter(w1_col, requires_grad=False)
-    w2_param = torch.nn.Parameter(w2_col, requires_grad=False)
-    assert not hasattr(w1_param, "_xpu_gate_up_block_split")
+    # Even if re-wrapped in a brand-new nn.Parameter (dropping all Python attributes),
+    # canonical Layout-B strides preserve full semantics with zero extra flags.
+    w1_param = torch.nn.Parameter(w1_prep.detach(), requires_grad=False)
+    w2_param = torch.nn.Parameter(w2_prep.detach(), requires_grad=False)
     out_param = fused_experts(
         x,
         w1_param,
@@ -2534,21 +2538,21 @@ def test_moe_guard_rails_and_parameter_wrapping():
         b2=b2,
         gemm1_alpha=1.702,
         gemm1_limit=7.0,
-        gate_up_interleaved=False,
     )
-    torch.testing.assert_close(out_param, ref_gpt, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(out_param, ref_gpt, rtol=0, atol=0)
 
-    # #4: In-place layout upgrade frees legacy memory immediately and eliminates duplicate cache
-    from unittest.mock import patch
-
-    import sgl_kernel.moe as moe_mod
-
-    w1_unwarmed = torch.randn_like(w1_bf16)
-    w2_unwarmed = torch.randn_like(w2_bf16)
+    # #4: In-place layout upgrade reuses storage and eliminates duplicate cache
+    w1_unwarmed = torch.randn(
+        (e_dim, 2 * inter, hidden), dtype=torch.bfloat16, device="xpu"
+    )
+    w2_unwarmed = torch.randn(
+        (e_dim, hidden, inter), dtype=torch.bfloat16, device="xpu"
+    )
+    orig_unwarmed_ptr = w1_unwarmed.data_ptr()
     out_buf = torch.empty_like(x)
     fused_experts(x, w1_unwarmed, w2_unwarmed, topk_w, topk_i)
     assert w1_unwarmed.stride(1) == 1 and w2_unwarmed.stride(1) == 1
-    upgraded_ptr = w1_unwarmed.data_ptr()
+    assert w1_unwarmed.data_ptr() == orig_unwarmed_ptr
 
     g_warm = torch.xpu.XPUGraph()
     torch.xpu.synchronize()
@@ -2564,42 +2568,40 @@ def test_moe_guard_rails_and_parameter_wrapping():
     ):
         with torch.xpu.graph(g_warm):
             out_buf.copy_(fused_experts(x, w1_unwarmed, w2_unwarmed, topk_w, topk_i))
-    assert seen_w1_ptrs[0] == upgraded_ptr
+    assert seen_w1_ptrs[0] == orig_unwarmed_ptr
 
-    # Xe3 in-place converts marked Layout B back to K-major contiguous and removes _xpu_weights_transposed
-    w_marked_xe3 = moe_mod.mark_weights_col_major(
+    # Xe3 in-place converts Layout-B back to K-major contiguous idempotently
+    w_col_xe3 = (
         torch.randn((e_dim, hidden, 2 * inter), dtype=torch.bfloat16, device="xpu")
+        .contiguous()
+        .transpose(1, 2)
     )
-    row_1 = moe_mod._ensure_xe3_row_major_weight(w_marked_xe3)
+    orig_xe3_ptr = w_col_xe3.data_ptr()
+    row_1 = moe_mod._ensure_xe3_row_major_weight(w_col_xe3)
     assert row_1.is_contiguous() and row_1.shape == (e_dim, 2 * inter, hidden)
-    assert not hasattr(w_marked_xe3, "_xpu_weights_transposed")
-    # Repeated call on Xe3 must remain idempotent and not invert layout
-    row_2 = moe_mod._ensure_xe3_row_major_weight(w_marked_xe3)
-    assert row_2.is_contiguous() and row_2.shape == (e_dim, 2 * inter, hidden)
-    assert row_2.data_ptr() == row_1.data_ptr()
+    assert row_1.data_ptr() == orig_xe3_ptr
+    row_2 = moe_mod._ensure_xe3_row_major_weight(w_col_xe3)
+    assert row_2.is_contiguous() and row_2.data_ptr() == orig_xe3_ptr
 
-    # Un-warmed graph capture does not mutate .data into graph private pool
-    w_capture = torch.randn_like(w1_bf16)
+    # Un-warmed graph capture fails fast instead of locking weight copies into graph private pool
+    w_capture = torch.randn(w1_bf16.shape, dtype=w1_bf16.dtype, device=w1_bf16.device)
     orig_c_ptr = w_capture.data_ptr()
     g_unwarmed = torch.xpu.XPUGraph()
     torch.xpu.synchronize()
-    with torch.xpu.graph(g_unwarmed):
-        out_buf.copy_(fused_experts(x, w_capture, w2_unwarmed, topk_w, topk_i))
-    assert w_capture.data_ptr() == orig_c_ptr
+    with pytest.raises(RuntimeError, match="before XPU Graph capture"):
+        with torch.xpu.graph(g_unwarmed):
+            out_buf.copy_(fused_experts(x, w_capture, w2_unwarmed, topk_w, topk_i))
+    assert w_capture.data_ptr() == orig_c_ptr and w_capture.is_contiguous()
 
-    # Xe2 planning for int4 returns STANDARD layout (never COL_MAJOR)
-    plan_int4 = moe_mod.get_moe_weight_plan("int4", (w1_bf16, w2_bf16))
-    assert plan_int4.weight_layout == moe_mod.MoeWeightLayout.STANDARD
-
-    # Xe3 rejects gate_up_interleaved=False
-    with (
-        patch.object(moe_mod, "is_xe2_arch", return_value=False),
-        patch.object(moe_mod, "is_xe3_arch", return_value=True),
-    ):
-        with pytest.raises(AssertionError, match="only supported on Xe2 BF16 MoE"):
-            fused_experts(
-                x, w1_bf16, w2_bf16, topk_w, topk_i, gate_up_interleaved=False
-            )
+    # Xe2 prepare_moe_weights on int4 is a no-op (never converts packed 4-bit weights to Layout-B)
+    w1_int4_dummy = torch.randint(
+        -128, 127, (e_dim, 2 * inter, hidden // 2), dtype=torch.int8, device="xpu"
+    )
+    w2_int4_dummy = torch.randint(
+        -128, 127, (e_dim, hidden, inter // 2), dtype=torch.int8, device="xpu"
+    )
+    prepare_moe_weights(w1_int4_dummy, w2_int4_dummy, use_int4_w4a16=True)
+    assert w1_int4_dummy.is_contiguous() and w2_int4_dummy.is_contiguous()
 
     # #6: BF16 path also enforces activation / swiglu_limit / gemm1_alpha mutual exclusion
     with pytest.raises(AssertionError, match="cannot be combined with"):
@@ -2647,28 +2649,51 @@ def test_moe_guard_rails_and_parameter_wrapping():
     w2_bf16_48 = (
         torch.randn((e_dim, hidden, 48), dtype=torch.bfloat16, device="xpu") * 0.1
     )
+    ref_bf16_48 = _reference_moe_general(
+        x, w1_bf16_48.clone(), w2_bf16_48.clone(), topk_w, topk_i
+    )
     out_bf16_48 = fused_experts(x, w1_bf16_48, w2_bf16_48, topk_w, topk_i)
-    ref_bf16_48 = _reference_moe_general(x, w1_bf16_48, w2_bf16_48, topk_w, topk_i)
     torch.testing.assert_close(out_bf16_48, ref_bf16_48, rtol=1.5e-2, atol=1.5e-2)
 
-    # Corner 1b: GPT-OSS block-split with bias and N % 64 != 0 verifies unfused_bias deinterleaving
+    # Corner 1b: GPT-OSS with bias and N % 64 != 0 (inter=48) matches exact FP32 GPT-OSS reference
+    w1_gpt_48 = (
+        torch.randn((e_dim, 2 * 48, hidden), dtype=torch.bfloat16, device="xpu") * 0.1
+    )
+    w2_gpt_48 = (
+        torch.randn((e_dim, hidden, 48), dtype=torch.bfloat16, device="xpu") * 0.1
+    )
     b1_48 = torch.randn((e_dim, 2 * 48), dtype=torch.float32, device="xpu") * 0.05
     b2_48 = torch.randn((e_dim, hidden), dtype=torch.float32, device="xpu") * 0.05
-    ref_gpt_48 = fused_experts(
-        x,
-        w1_bf16_48,
-        w2_bf16_48,
-        topk_w,
-        topk_i,
+    acc_48 = torch.zeros((x.shape[0], hidden), dtype=torch.float32, device="xpu")
+    for slot in range(topk_i.shape[1]):
+        for e in range(e_dim):
+            mask = topk_i[:, slot] == e
+            if not mask.any():
+                continue
+            g1 = x[mask].float() @ w1_gpt_48[e].float().t() + b1_48[e]
+            gate = g1[:, 0::2].clamp(max=7.0)
+            up = g1[:, 1::2].clamp(-7.0, 7.0)
+            act_48 = (
+                (gate * torch.sigmoid(1.702 * gate) * (up + 1.0))
+                .to(torch.bfloat16)
+                .float()
+            )
+            acc_48[mask] += (act_48 @ w2_gpt_48[e].float().t() + b2_48[e]) * topk_w[
+                mask, slot : slot + 1
+            ]
+    ref_gpt_48 = acc_48.to(torch.bfloat16)
+
+    w1_gpt_48_prep = torch.nn.Parameter(w1_gpt_48.clone(), requires_grad=False)
+    w2_gpt_48_prep = torch.nn.Parameter(w2_gpt_48.clone(), requires_grad=False)
+    prepare_moe_weights(
+        w1_gpt_48_prep,
+        w2_gpt_48_prep,
         b1=b1_48,
         b2=b2_48,
         gemm1_alpha=1.702,
         gemm1_limit=7.0,
     )
-    w1_gpt_48, w2_gpt_48 = convert_weights_to_col_major(
-        w1_bf16_48, w2_bf16_48, deinterleave_gpt_oss=True
-    )
-    out_gpt_48 = fused_experts(
+    out_gpt_48_lazy = fused_experts(
         x,
         w1_gpt_48,
         w2_gpt_48,
@@ -2678,53 +2703,35 @@ def test_moe_guard_rails_and_parameter_wrapping():
         b2=b2_48,
         gemm1_alpha=1.702,
         gemm1_limit=7.0,
-        gate_up_interleaved=False,
     )
-    torch.testing.assert_close(out_gpt_48, ref_gpt_48, rtol=1e-2, atol=1e-2)
-
-    # Corner 2: convert_weights_to_col_major(..., deinterleave_gpt_oss=True) on already-Layout-B weights
-    w1_plain_col, w2_plain_col = convert_weights_to_col_major(
-        w1_bf16, w2_bf16, deinterleave_gpt_oss=False
-    )
-    assert not getattr(w1_plain_col, "_xpu_gate_up_block_split", False)
-    w1_deint_col, w2_deint_col = convert_weights_to_col_major(
-        w1_plain_col, w2_plain_col, deinterleave_gpt_oss=True
-    )
-    assert getattr(w1_deint_col, "_xpu_gate_up_block_split", False)
-    out_deint_after = fused_experts(
+    out_gpt_48_prep = fused_experts(
         x,
-        w1_deint_col,
-        w2_deint_col,
+        w1_gpt_48_prep,
+        w2_gpt_48_prep,
         topk_w,
         topk_i,
-        b1=b1,
-        b2=b2,
+        b1=b1_48,
+        b2=b2_48,
         gemm1_alpha=1.702,
         gemm1_limit=7.0,
     )
-    torch.testing.assert_close(out_deint_after, ref_gpt, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(out_gpt_48_lazy, ref_gpt_48, rtol=1.5e-2, atol=1.5e-2)
+    torch.testing.assert_close(out_gpt_48_prep, out_gpt_48_lazy, rtol=0, atol=0)
 
-    # Architecture-agnostic get_moe_weight_plan + prepare_moe_weights (Xe2 vs Xe3)
-    plan_xe2 = moe_mod.get_moe_weight_plan(
-        "bf16", (w1_bf16, w2_bf16), deinterleave_gpt_oss=True
-    )
-    assert (
-        plan_xe2.weight_layout == moe_mod.MoeWeightLayout.COL_MAJOR
-        and not plan_xe2.gate_up_interleaved
-    )
-    (pw1, pw2), _ = moe_mod.prepare_moe_weights(plan_xe2, (w1_bf16, w2_bf16))
-    assert pw1.stride(1) == 1 and pw2.stride(1) == 1
+    # FP8 prepare_moe_weights on Xe2 vs Xe3
+    w1_fp8_p = torch.nn.Parameter(w1_fp8.clone(), requires_grad=False)
+    w2_fp8_p = torch.nn.Parameter(w2_fp8.clone(), requires_grad=False)
+    orig_fp8_ptr = w1_fp8_p.data_ptr()
+    prepare_moe_weights(w1_fp8_p, w2_fp8_p, use_fp8_w8a8=True, w1_scale=s1, w2_scale=s2)
+    assert w1_fp8_p.stride(1) == 1 and w1_fp8_p.data_ptr() == orig_fp8_ptr
     with (
         patch.object(moe_mod, "is_xe2_arch", return_value=False),
         patch.object(moe_mod, "is_xe3_arch", return_value=True),
     ):
-        plan_xe3 = moe_mod.get_moe_weight_plan("mxfp8", (w1_fp8, w2_fp8), (s1, s2))
-        assert plan_xe3.weight_layout == moe_mod.MoeWeightLayout.STANDARD
-        (pw1_xe3, _), (ps1_xe3, _) = moe_mod.prepare_moe_weights(
-            plan_xe3, (w1_fp8, w2_fp8), (s1, s2)
+        prepare_moe_weights(
+            w1_fp8_p, w2_fp8_p, use_fp8_w8a8=True, w1_scale=s1, w2_scale=s2
         )
-        assert pw1_xe3.data_ptr() == w1_fp8.data_ptr()
-        assert ps1_xe3.data_ptr() == s1.data_ptr()
+        assert w1_fp8_p.is_contiguous() and w1_fp8_p.data_ptr() == orig_fp8_ptr
 
     # SO-6: 64-bit expert_stride_b / expert_stride_s must not wrap past 2^31
     wide_stride = (1 << 31) + 128
@@ -2763,6 +2770,292 @@ def test_moe_guard_rails_and_parameter_wrapping():
         out_fp8_wide, act_e1, w_fp8_wide, s_fp8_wide, None, rows_e1, 1
     )
     torch.testing.assert_close(out_fp8_wide, out_fp8_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_xe2_arch(), reason="Xe2 Layout-B tests require Xe2")
+def test_moe_layout_b_review_regressions_and_opaque_prepare():
+    """Verify O(1/E) in-place set_(), opaque Xe2/Xe3 prepare_moe_weights, 64B base check, odd BF16 shapes, E=1 stride(0)=0, N-major scale zero-copy, and E4M3 subnormals."""
+    from unittest.mock import patch
+
+    import sgl_kernel.moe as moe_mod
+
+    device = "xpu"
+    torch.manual_seed(4242)
+    torch.xpu.manual_seed_all(4242)
+
+    # 1. P0-1 + Opaque prepare_moe_weights: O(1/E) peak temp memory, storage preservation, idempotence, and Xe2<->Xe3 round-trip
+    e_big, inter_big, hidden_big = 32, 256, 512  # w1 = 32 * 512 * 512 * 2B = 16 MiB
+    w1_raw = (
+        torch.randn(
+            (e_big, 2 * inter_big, hidden_big), dtype=torch.bfloat16, device=device
+        )
+        * 0.1
+    )
+    w2_raw = (
+        torch.randn((e_big, hidden_big, inter_big), dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    w1_ref_copy = w1_raw.clone()
+    w2_ref_copy = w2_raw.clone()
+    b1_big = (
+        torch.randn((e_big, 2 * inter_big), dtype=torch.float32, device=device) * 0.05
+    )
+    b2_big = torch.randn((e_big, hidden_big), dtype=torch.float32, device=device) * 0.05
+    x_big = torch.randn((8, hidden_big), dtype=torch.bfloat16, device=device)
+    scores = torch.softmax(
+        torch.randn((8, e_big), dtype=torch.float32, device=device), dim=-1
+    )
+    tw_big, ti_big = torch.topk(scores, 2, dim=-1)
+
+    ref_gpt_big = fused_experts(
+        x_big,
+        w1_ref_copy.clone(),
+        w2_ref_copy.clone(),
+        tw_big,
+        ti_big,
+        b1=b1_big,
+        b2=b2_big,
+        gemm1_alpha=1.702,
+        gemm1_limit=7.0,
+    )
+
+    w1_param = torch.nn.Parameter(w1_raw, requires_grad=False)
+    w2_param = torch.nn.Parameter(w2_raw, requires_grad=False)
+    b1_param = torch.nn.Parameter(b1_big.to(torch.bfloat16), requires_grad=False)
+    b2_param = torch.nn.Parameter(b2_big.to(torch.bfloat16), requires_grad=False)
+    orig_w1_ptr = w1_param.data_ptr()
+    orig_w2_ptr = w2_param.data_ptr()
+
+    # Cap chunk size to 2 experts (1 MiB) so peak delta is provably << sizeof(w1_param) (16 MiB)
+    torch.xpu.synchronize()
+    base_alloc = torch.xpu.memory_allocated()
+    torch.xpu.reset_peak_memory_stats()
+    with patch.object(moe_mod, "_MAX_INPLACE_TRANSPOSE_BYTES", 1 << 20):
+        prepare_moe_weights(
+            w1_param,
+            w2_param,
+            b1=b1_param,
+            b2=b2_param,
+            activation="silu",
+            gemm1_alpha=1.702,
+            gemm1_limit=7.0,
+        )
+    torch.xpu.synchronize()
+    peak_delta = torch.xpu.max_memory_allocated() - base_alloc
+    assert w1_param.data_ptr() == orig_w1_ptr and w2_param.data_ptr() == orig_w2_ptr
+    assert w1_param.stride(1) == 1 and w2_param.stride(1) == 1
+    assert b1_param.dtype == torch.float32 and b2_param.dtype == torch.float32
+    assert peak_delta < (
+        4 << 20
+    ), f"Expected O(1/E) temp memory < 4 MiB, got {peak_delta}"
+
+    # Calling prepare_moe_weights a second time must be 100% idempotent (must NOT double-deinterleave!)
+    prepare_moe_weights(
+        w1_param,
+        w2_param,
+        b1=b1_param,
+        b2=b2_param,
+        activation="silu",
+        gemm1_alpha=1.702,
+        gemm1_limit=7.0,
+    )
+    out_opaque = fused_experts(
+        x_big,
+        w1_param,
+        w2_param,
+        tw_big,
+        ti_big,
+        b1=b1_param,
+        b2=b2_param,
+        gemm1_alpha=1.702,
+        gemm1_limit=7.0,
+    )
+    torch.testing.assert_close(out_opaque, ref_gpt_big, rtol=1e-2, atol=1e-2)
+
+    # Xe3 prepare_moe_weights restores K-major + re-interleaves GPT-OSS in-place, and pre-decodes MXFP4 scales in-place
+    with (
+        patch.object(moe_mod, "is_xe2_arch", return_value=False),
+        patch.object(moe_mod, "is_xe3_arch", return_value=True),
+    ):
+        prepare_moe_weights(w1_param, w2_param, activation="silu", gemm1_alpha=1.702)
+        assert w1_param.data_ptr() == orig_w1_ptr and w1_param.is_contiguous()
+        torch.testing.assert_close(w1_param, w1_ref_copy, rtol=0, atol=0)
+        torch.testing.assert_close(w2_param, w2_ref_copy, rtol=0, atol=0)
+
+        w1_mxfp4 = torch.randint(0, 255, (8, 128, 64), dtype=torch.uint8, device=device)
+        w2_mxfp4 = torch.randint(0, 255, (8, 128, 32), dtype=torch.uint8, device=device)
+        s1_e8m0 = torch.nn.Parameter(
+            torch.full((8, 128, 4), 127, dtype=torch.uint8, device=device),
+            requires_grad=False,
+        )
+        s2_e8m0 = torch.nn.Parameter(
+            torch.full((8, 128, 2), 127, dtype=torch.uint8, device=device),
+            requires_grad=False,
+        )
+        prepare_moe_weights(
+            w1_mxfp4,
+            w2_mxfp4,
+            w1_scale=s1_e8m0,
+            w2_scale=s2_e8m0,
+            use_mxfp4_w4a16=True,
+        )
+        assert s1_e8m0.dtype == torch.float32 and s2_e8m0.dtype == torch.float32
+        torch.testing.assert_close(s1_e8m0, torch.ones_like(s1_e8m0), rtol=0, atol=0)
+
+    # 2. P1-4: 64B base-address alignment check in C++ & zero-regression odd BF16 shapes in fused_experts
+    raw_unaligned = torch.empty(
+        (8 * 128 * 128 + 16,), dtype=torch.float8_e4m3fn, device=device
+    )
+    w_bad_base = (
+        raw_unaligned[16 : 16 + 8 * 128 * 128].view(8, 128, 128).transpose(1, 2)
+    )
+    out_tmp = torch.empty((8, 128), dtype=torch.bfloat16, device=device)
+    rows_8 = torch.ones((8,), dtype=torch.int32, device=device)
+    s_ones = torch.ones((8,), dtype=torch.float32, device=device)
+    with pytest.raises(RuntimeError, match="64-byte base alignment"):
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+            out_tmp, x_big[:, :128].contiguous(), w_bad_base, s_ones, None, rows_8, 8
+        )
+
+    # Non-64-aligned BF16 shapes (24, 40, 56 — multiples of 8 BF16 = 16B) and unaligned slice auto-materialization
+    for hidden_odd, inter_odd in ((24, 24), (40, 24)):
+        x_odd = torch.randn((6, hidden_odd), dtype=torch.bfloat16, device=device)
+        tw_odd, ti_odd = torch.topk(
+            torch.softmax(
+                torch.randn((6, 8), dtype=torch.float32, device=device), dim=-1
+            ),
+            2,
+            dim=-1,
+        )
+        raw_bf16_slice = (
+            torch.randn(
+                (8 * 2 * inter_odd * hidden_odd + 8,),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            * 0.1
+        )
+        # Offset by 8 BF16 (16B, so % 64 != 0): fused_experts auto-materializes an aligned Layout-B buffer
+        w1_t = raw_bf16_slice[8 : 8 + 8 * 2 * inter_odd * hidden_odd].view(
+            8, 2 * inter_odd, hidden_odd
+        )
+        w2_t = (
+            torch.randn((8, hidden_odd, inter_odd), dtype=torch.bfloat16, device=device)
+            * 0.1
+        )
+        ref_odd = _reference_moe_general(
+            x_odd, w1_t.clone(), w2_t.clone(), tw_odd, ti_odd
+        )
+        out_odd = fused_experts(x_odd, w1_t, w2_t, tw_odd, ti_odd)
+        torch.testing.assert_close(out_odd, ref_odd, rtol=1.5e-2, atol=1.5e-2)
+
+    # 3. P1-5: E == 1 with stride(0) == 0 (.expand)
+    w_e1_base = (
+        torch.randn((1, 128, 128), dtype=torch.bfloat16, device=device)
+        .to(torch.float8_e4m3fn)
+        .transpose(1, 2)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    w_e1_exp = torch.as_strided(w_e1_base, (1, 128, 128), (0, 1, 128))
+    assert (
+        moe_mod._normalize_col_major_view(w_e1_exp, require_hw_alignment=True)
+        is not None
+    )
+    s_e1_exp = torch.as_strided(
+        torch.full((1, 1, 1), 0.25, dtype=torch.float32, device=device),
+        (1, 1, 1),
+        (0, 1, 1),
+    )
+    rows_e1 = torch.tensor([8], dtype=torch.int32, device=device)
+    act_128 = torch.randn((8, 128), dtype=torch.bfloat16, device=device)
+    out_e1_a = torch.empty((8, 128), dtype=torch.bfloat16, device=device)
+    out_e1_b = torch.empty((8, 128), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_e1_a, act_128, w_e1_base, s_e1_exp.contiguous(), None, rows_e1, 1
+    )
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_e1_b, act_128, w_e1_exp, s_e1_exp, None, rows_e1, 1
+    )
+    torch.testing.assert_close(out_e1_b, out_e1_a, rtol=0, atol=0)
+
+    # 4. P2-1: N-major 3D weight_scales pass through fused_experts zero-copy (without .contiguous())
+    w1_fp8 = torch.randn((8, 256, 256), dtype=torch.bfloat16, device=device).to(
+        torch.float8_e4m3fn
+    )
+    w2_fp8 = torch.randn((8, 256, 128), dtype=torch.bfloat16, device=device).to(
+        torch.float8_e4m3fn
+    )
+    s1_nmaj = (
+        torch.rand((8, 2, 2), dtype=torch.float32, device=device)
+        .transpose(1, 2)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    s2_nmaj = (
+        torch.rand((8, 1, 2), dtype=torch.float32, device=device)
+        .contiguous()
+        .transpose(1, 2)
+    )  # [8, 2, 1] with stride(1)==1
+    assert not s1_nmaj.is_contiguous() and s1_nmaj.stride(1) == 1
+    seen_s_ptrs = []
+    orig_w8a16 = torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16
+
+    def spy_w8a16(output, activations, weights, weight_scales, *args, **kwargs):
+        seen_s_ptrs.append(weight_scales.data_ptr())
+        return orig_w8a16(output, activations, weights, weight_scales, *args, **kwargs)
+
+    x_256 = torch.randn((8, 256), dtype=torch.bfloat16, device=device)
+    with patch.object(
+        torch.ops.sgl_kernel, "moe_grouped_mm_nt_xe20_w8a16", side_effect=spy_w8a16
+    ):
+        out_nmaj = fused_experts(
+            x_256,
+            w1_fp8,
+            w2_fp8,
+            (
+                tw_odd[:8]
+                if tw_odd.shape[0] >= 8
+                else torch.full((8, 2), 0.5, device=device)
+            ),
+            torch.zeros((8, 2), dtype=torch.int32, device=device),
+            use_fp8_w8a8=True,
+            w1_scale=s1_nmaj,
+            w2_scale=s2_nmaj,
+            block_shape=[128, 128],
+        )
+    assert seen_s_ptrs[0] == s1_nmaj.data_ptr()
+    out_kmaj = fused_experts(
+        x_256,
+        w1_fp8,
+        w2_fp8,
+        torch.full((8, 2), 0.5, device=device),
+        torch.zeros((8, 2), dtype=torch.int32, device=device),
+        use_fp8_w8a8=True,
+        w1_scale=s1_nmaj.contiguous(),
+        w2_scale=s2_nmaj.contiguous(),
+        block_shape=[128, 128],
+    )
+    torch.testing.assert_close(out_nmaj, out_kmaj, rtol=0, atol=0)
+
+    # 5. Q2: Verify all 254 non-NaN E4M3 normal & subnormal bytes (0x01..0x07, 0x81..0x87) are preserved (no FTZ)
+    valid_bytes = [b for b in range(256) if (b & 0x7F) != 0x7F]
+    raw_u8 = torch.zeros((8, 256, 128), dtype=torch.uint8, device=device)
+    for idx, b in enumerate(valid_bytes):
+        raw_u8[0, idx, 0] = b
+    w_sub = (
+        raw_u8.view(torch.float8_e4m3fn).transpose(1, 2).contiguous().transpose(1, 2)
+    )
+    a_sub = torch.zeros((8, 128), dtype=torch.bfloat16, device=device)
+    a_sub[:, 0] = 1.0
+    rows_sub = torch.tensor([8, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32, device=device)
+    ws_sub = torch.full((8, 2, 1), 0.125, dtype=torch.float32, device=device)
+    out_sub = torch.empty((8, 256), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_sub, a_sub, w_sub, ws_sub, None, rows_sub, 8
+    )
+    ref_sub = (w_sub[0, : len(valid_bytes), 0].float() * 0.125).to(torch.bfloat16)
+    torch.testing.assert_close(out_sub[0, : len(valid_bytes)], ref_sub, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

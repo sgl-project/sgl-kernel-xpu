@@ -8,11 +8,11 @@
 // subgroup reorder on Intel Xe2 (BMG).
 //
 // In Xe2 DPAS BLayout (BV = 2 for BF16), a 64-element (2-GRF) output chunk holds
-// 4 BF16 values per work-item arranged as:
-//   GRF 0: [lane 0..15 v=0 (col_even), lane 0..15 v=1 (col_odd)]
-//   GRF 1: [lane 0..15 v=2 (col_even), lane 0..15 v=3 (col_odd)]
-// Because `intel::vector_t<float, 2>` per lane also places `[lane 0..15 c=0,
-// lane 0..15 c=1]` into a 32-float register pair, replacing the conversion's
+// 4 BF16 values per work-item (`x_idx = sg_local_id / 2` in 0..7, `k_pair = sg_local_id % 2`):
+//   GRF 0: [lane 0..15 v=0 (col 0..7), lane 0..15 v=1 (col 8..15)]
+//   GRF 1: [lane 0..15 v=2 (col 0..7), lane 0..15 v=3 (col 8..15)]
+// Because `intel::vector_t<float, 2>` per lane also places `[lane 0..15 c=0 (col 0..7),
+// lane 0..15 c=1 (col 8..15)]` into a 32-float register pair, replacing the conversion's
 // `2^120` constant multiplier with per-lane `MULS_F` applies distinct
 // per-column scales in place at zero extra ALU cost and eliminates the
 // secondary accumulator (`tCrC_group`).
@@ -100,9 +100,16 @@ CUTE_DEVICE float fp32_e4m3_fold_multiplier(float scale, int shift) {
   "(NZ_PRED0) mov (M1_NM, 32) OUT_UW(0,0)<1> 0x7FC0:uw\n"                  \
   "(NZ_PRED1) mov (M1_NM, 32) OUT_UW(1,0)<1> 0x7FC0:uw\n"
 
+// Note: IGC/ocloc's vISA inline-asm validator only accepts "=rw", "+rw", and "rw"
+// (it rejects GCC's '&' modifier in "=&rw" with "Constraints for inline assembly
+// cannot be validated"). Using "+rw"(dst0) marks dst0 live-in at the asm boundary,
+// which prevents LLVM/IGC from aliasing dst0 with src0 or muls while vISA's
+// instruction-level liveness sees OUT_UW overwritten on the initial shl pair.
 template <ReorderKind Kind>
-CUTE_DEVICE void
-e4m3_reorder_folded(intel::uchar4 const& src0, intel::ushort4& dst0, intel::vector_t<float, 2> const& muls) {
+CUTE_DEVICE void e4m3_reorder_folded(
+    [[maybe_unused]] intel::uchar4 const& src0,
+    [[maybe_unused]] intel::ushort4& dst0,
+    [[maybe_unused]] intel::vector_t<float, 2> const& muls) {
 #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET) && SYCL_INTEL_TARGET == 20
   if constexpr (Kind == ReorderKind::UU) {
     asm("{\n"
@@ -110,7 +117,7 @@ e4m3_reorder_folded(intel::uchar4 const& src0, intel::ushort4& dst0, intel::vect
         ".decl OUT_UW v_type=G type=UW num_elts=64 alias=<%0,0>\n"
         "shl (M1_NM, 32) OUT_UW(0,0)<1> IN_UB(0,0)<1;1,0> 8:uw\n"
         "shl (M1_NM, 32) OUT_UW(1,0)<1> IN_UB(0,32)<1;1,0> 8:uw\n" MOE_E4M3_BF16_FOLDED_TAIL "}\n"
-        : "=rw"(dst0)
+        : "+rw"(dst0)
         : "rw"(src0), "rw"(muls));
   } else {
     static_assert(Kind == ReorderKind::VV, "unsupported E4M3 -> BF16 reorder kind for folded dequant");
@@ -119,7 +126,7 @@ e4m3_reorder_folded(intel::uchar4 const& src0, intel::ushort4& dst0, intel::vect
         ".decl OUT_UW v_type=G type=UW num_elts=64 alias=<%0,0>\n"
         "shl (M1_NM, 32) OUT_UW(0,0)<1> IN_UB(0,0)<4;2,1> 8:uw\n"
         "shl (M1_NM, 32) OUT_UW(1,0)<1> IN_UB(0,2)<4;2,1> 8:uw\n" MOE_E4M3_BF16_FOLDED_TAIL "}\n"
-        : "=rw"(dst0)
+        : "+rw"(dst0)
         : "rw"(src0), "rw"(muls));
   }
 #elif defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)

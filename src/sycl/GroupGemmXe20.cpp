@@ -172,8 +172,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
     const int64_t activation_type,  // 0=silu, 1=gelu, 2=swiglu_gpt_oss, 3=relu2
     bool fuse_act,
     double gemm1_alpha,
-    double gemm1_limit,
-    bool gate_up_interleaved) {
+    double gemm1_limit) {
   TORCH_CHECK(n_experts > 0, "n_experts must be positive");
   TORCH_CHECK(activations.dim() == 2 && output.dim() == 2, "activations and output must be 2D");
   TORCH_CHECK(weights.dim() == 3, "weights must be 3D");
@@ -187,17 +186,19 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
   TORCH_CHECK(output.size(0) == total_m, "output must have the same number of rows as activations");
 
   const bool is_fused_non_gated_relu2 = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::RELU2));
+  const bool is_fused_gpt_oss = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::SWIGLU_GPT_OSS));
   const int gemm_n =
       (fuse_act && !is_fused_non_gated_relu2) ? static_cast<int>(output.size(1) * 2) : static_cast<int>(output.size(1));
   const int avg_m = static_cast<int>(total_m / n_experts);
 
   at::Tensor weights_b;
   if (weights.size(1) == gemm_n && weights.size(2) == gemm_k && weights.stride(1) == 1 && weights.stride(2) >= gemm_n &&
-      weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(2)) {
+      (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(2))) {
     weights_b = weights;
   } else if (
       gemm_n != gemm_k && weights.size(1) == gemm_k && weights.size(2) == gemm_n && weights.stride(2) == 1 &&
-      weights.stride(1) >= gemm_n && weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(1)) {
+      weights.stride(1) >= gemm_n &&
+      (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(1))) {
     weights_b = weights.transpose(1, 2);
   } else {
     TORCH_CHECK(
@@ -212,7 +213,20 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
         weights.sizes(),
         " and stride ",
         weights.strides());
-    weights_b = weights.transpose(1, 2).contiguous().transpose(1, 2);
+    const int64_t padded_ld_b = ((static_cast<int64_t>(gemm_n) + 7) / 8) * 8;
+    const int64_t padded_expert_stride = (((padded_ld_b * gemm_k) + 31) / 32) * 32;
+    const int64_t total_elems = (n_experts - 1) * padded_expert_stride + padded_ld_b * gemm_k;
+    at::Tensor buf = (padded_ld_b == gemm_n && padded_expert_stride == static_cast<int64_t>(gemm_n) * gemm_k)
+                         ? at::empty({total_elems}, weights.options())
+                         : at::zeros({total_elems}, weights.options());
+    weights_b = buf.as_strided({n_experts, gemm_n, gemm_k}, {padded_expert_stride, 1, padded_ld_b});
+    if (is_fused_gpt_oss) {
+      const int half_n = gemm_n / 2;
+      weights_b.slice(1, 0, half_n).copy_(weights.slice(1, 0, gemm_n, 2));
+      weights_b.slice(1, half_n, gemm_n).copy_(weights.slice(1, 1, gemm_n, 2));
+    } else {
+      weights_b.copy_(weights);
+    }
   }
 
   TORCH_CHECK(activations.is_contiguous(), "activations must be contiguous");
@@ -237,17 +251,13 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
       activation_type,
       ". Supported values are 0 (silu), 1 (gelu), 2 (swiglu_gpt_oss), 3 (relu2)");
 
-  if (fuse_act && !is_fused_non_gated_relu2 &&
-      ((gate_up_interleaved && activation_type == static_cast<int64_t>(ActivationType::SWIGLU_GPT_OSS)) ||
-       (gemm_n % 64 != 0))) {
-    // Fallback to unfused GEMM1 + standalone activation when:
-    //   1) GPT-OSS weights are still interleaved ([g0, u0, ...] has N-stride 2), or
-    //   2) gemm_n % 64 != 0, where fused B1 base pointer (ptr_B + gemm_n / 2)
-    //      would not satisfy the 64-byte base alignment required by 2D block load.
+  if (fuse_act && !is_fused_non_gated_relu2 && (gemm_n % 64 != 0)) {
+    // Fallback to unfused GEMM1 + standalone activation when gemm_n % 64 != 0,
+    // where fused B1 base pointer (ptr_B + gemm_n / 2) would not satisfy the
+    // 64-byte base alignment required by 2D block load.
     at::Tensor intermediate = at::empty({total_m, gemm_n}, activations.options());
     std::optional<at::Tensor> unfused_bias = bias;
-    if (bias.has_value() && !gate_up_interleaved &&
-        activation_type == static_cast<int64_t>(ActivationType::SWIGLU_GPT_OSS)) {
+    if (bias.has_value() && is_fused_gpt_oss) {
       unfused_bias = at::cat({bias->slice(1, 0, gemm_n, 2), bias->slice(1, 1, gemm_n, 2)}, /*dim=*/1).contiguous();
     }
     moe_grouped_mm_nt_xe20(
@@ -260,15 +270,11 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
         activation_type,
         /*fuse_act=*/false,
         gemm1_alpha,
-        gemm1_limit,
-        /*gate_up_interleaved=*/true);
-    if (activation_type == static_cast<int64_t>(ActivationType::SWIGLU_GPT_OSS)) {
-      at::Tensor gpt_in = gate_up_interleaved
-                              ? intermediate
-                              : at::stack(
-                                    {intermediate.slice(1, 0, gemm_n / 2), intermediate.slice(1, gemm_n / 2, gemm_n)},
-                                    /*dim=*/2)
-                                    .flatten(1);
+        gemm1_limit);
+    if (is_fused_gpt_oss) {
+      at::Tensor gpt_in =
+          at::stack({intermediate.slice(1, 0, gemm_n / 2), intermediate.slice(1, gemm_n / 2, gemm_n)}, /*dim=*/2)
+              .flatten(1);
       static auto op = c10::Dispatcher::singleton()
                            .findSchemaOrThrow("sgl_kernel::swiglu_gpt_oss_sigmoid_alpha", "")
                            .typed<at::Tensor(at::Tensor, double, double)>();
@@ -300,10 +306,22 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
       ld_b_64 * gemm_k * static_cast<int64_t>(weights_b.element_size()) <= std::numeric_limits<int32_t>::max(),
       "BF16 per-expert weight extent exceeds int32 2D block-load surface limit");
   const int ld_b = static_cast<int>(ld_b_64);
+  const uintptr_t weights_base_addr = reinterpret_cast<uintptr_t>(weights_b.data_ptr());
+  const int64_t elem_bytes = static_cast<int64_t>(weights_b.element_size());
   TORCH_CHECK(
-      (ld_b * static_cast<int>(weights_b.element_size())) % 16 == 0 &&
-          (expert_stride_b * static_cast<int64_t>(weights_b.element_size())) % 64 == 0,
-      "BF16 Layout-B requires 16-byte pitch alignment and 64-byte expert base alignment, got ld_b=",
+      (gemm_k * elem_bytes) % 16 == 0 && (gemm_n * elem_bytes) % 16 == 0,
+      "BF16 grouped GEMM 2D block load/store requires N and K to be 16-byte aligned (multiples of 8 BF16 elements), "
+      "got N=",
+      gemm_n,
+      ", K=",
+      gemm_k);
+  TORCH_CHECK(
+      (weights_base_addr % 64) == 0 && (ld_b * elem_bytes) % 16 == 0 &&
+          (n_experts == 1 || (expert_stride_b * elem_bytes) % 64 == 0),
+      "BF16 Layout-B requires 64-byte base alignment, 16-byte pitch alignment, and 64-byte expert base alignment, got "
+      "base_mod_64=",
+      (weights_base_addr % 64),
+      ", ld_b=",
       ld_b,
       ", expert_stride_b=",
       expert_stride_b);

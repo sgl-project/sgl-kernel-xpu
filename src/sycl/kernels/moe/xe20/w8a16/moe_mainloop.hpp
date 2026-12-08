@@ -228,12 +228,6 @@ struct W8A16Mainloop<
         }
       }
 
-      const uint8_t* init_scale_ptr[thr_N * channel_num];
-      CUTLASS_PRAGMA_UNROLL
-      for (int s = 0; s < thr_N * channel_num; ++s) {
-        init_scale_ptr[s] = scale_ptr[s];
-      }
-
       uint32_t out_of_fast_range = 0u;
       if (is_mxfp8 && BLK_K == 32) {
         // Single-basic-block MXFP8 K-loop: 1 scale per K-tile (BLK_K == 32),
@@ -312,9 +306,16 @@ struct W8A16Mainloop<
         // Exact multi-bucket fallback for extreme scales (< 2^-53 or > 2^71).
         cute::clear(tCrC);
         CUTLASS_PRAGMA_UNROLL
-        for (int s = 0; s < thr_N * channel_num; ++s) {
-          scale_ptr[s] = init_scale_ptr[s];
-          slot_shift[s] = kShiftUnset;
+        for (int n = 0; n < thr_N; ++n) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int c = 0; c < channel_num; ++c) {
+            const int slot = n * channel_num + c;
+            const int col = n_tile_start + n_sg_start + n * SUBGROUP_SIZE + x_idx + c * (SUBGROUP_SIZE / channel_num);
+            const int clamped_col = cute::min(col, gemm_n - 1);
+            const int scale_row = clamped_col >> n_block_shift;
+            scale_ptr[slot] = w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
+            slot_shift[slot] = kShiftUnset;
+          }
         }
 
         for (int k_tile = 0, k_tile_prefetch = Stages; k_tile < k_tile_count; ++k_tile, ++k_tile_prefetch) {

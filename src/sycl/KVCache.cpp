@@ -97,8 +97,8 @@ store_cache(at::Tensor& k, at::Tensor& v, at::Tensor& k_cache, at::Tensor& v_cac
 
   if (num_tokens == 0) return;
 
-  auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-  int64_t max_wg_size = dpcppMaxWorkGroupSize(dev_id);
+  auto dev_id = current_device_id();
+  int64_t max_wg_size = device_max_work_group_size(dev_id);
   int64_t group_size = std::min<int64_t>(std::min<int64_t>(row_dim, 512), max_wg_size);
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
@@ -107,7 +107,7 @@ store_cache(at::Tensor& k, at::Tensor& v, at::Tensor& k_cache, at::Tensor& v_cac
   const double bytes = 4.0 * static_cast<double>(num_tokens) * static_cast<double>(row_dim) * elem +
                        static_cast<double>(num_tokens) * 8.0;
   const double flops = 0.0;
-  auto profiling_queue = dpcppGetCurrentQueue();
+  auto profiling_queue = get_current_queue();
   SGL_KERNEL_PERF_SCOPE("store_cache", profiling_queue, bytes, flops);
 #endif
 
@@ -142,7 +142,7 @@ store_cache(at::Tensor& k, at::Tensor& v, at::Tensor& k_cache, at::Tensor& v_cac
       cgh.parallel_for<decltype(kernel)>(
           sycl::nd_range<1>(sycl::range<1>(num_tokens * group_size), sycl::range<1>(group_size)), kernel);
     };
-    dpcppGetCurrentQueue().submit(cgf);
+    get_current_queue().submit(cgf);
   };
 
   switch (k.scalar_type()) {

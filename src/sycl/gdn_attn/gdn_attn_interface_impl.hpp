@@ -215,7 +215,7 @@ SGL_KERNEL_EXPORT void gdn_attention(
   auto projected_states_qkvz_active = projected_states_qkvz.narrow(0, 0, num_actual_tokens);
   auto projected_states_ba_active = projected_states_ba.narrow(0, 0, num_actual_tokens);
 
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
   auto dtype = projected_states_qkvz.dtype();
   auto device = projected_states_qkvz.device();
 
@@ -622,7 +622,7 @@ SGL_KERNEL_EXPORT void gated_delta_rule(
     return;
   }
 
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
   const auto A_log_c = A_log.contiguous();
   const auto dt_bias_c = dt_bias.contiguous();
   const auto qsl_c = query_start_loc.contiguous();
@@ -722,7 +722,7 @@ SGL_KERNEL_EXPORT void gated_delta_rule_verify(
     const std::optional<torch::Tensor>& token_indx,
     const std::optional<torch::Tensor>& retrieve_parent_token) {
   c10::DeviceGuard guard(q.device());
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
   gdn::gated_delta_rule_verify(
       queue,
       core_attn_out,

@@ -426,10 +426,10 @@ SGL_KERNEL_EXPORT void reconstruct_indices_from_tree_mask(
       " elements, got ",
       tree_mask.numel());
 
-  auto& queue = dpcppGetCurrentQueue();
+  auto& queue = get_current_queue();
   const int64_t bs = batch_size;
   const int64_t n = draft_token_num;
-  const int64_t max_wg = dpcppMaxWorkGroupSize();
+  const int64_t max_wg = device_max_work_group_size();
 
   // One work-group per request, one work-item per draft token
   const int64_t local_range = std::min<int64_t>(n, max_wg);

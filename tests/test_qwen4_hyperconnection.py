@@ -247,6 +247,20 @@ def test_in_place_aliasing(hidden):
         )
 
 
+def test_combine_norm_reshaped_weight():
+    hc, tokens, hidden, eps = 4, 7, 512, 1e-6
+    residual, block = make(tokens, hc * hidden), make(tokens, hidden)
+    weight_1d = make(hidden) * 0.1
+    combined_1d, normalized_1d = sgl_kernel.hc_combine_norm(
+        residual, block, None, weight_1d, eps, hc
+    )
+    combined_2d, normalized_2d = sgl_kernel.hc_combine_norm(
+        residual, block, None, weight_1d.view(hidden, 1), eps, hc
+    )
+    assert torch.equal(combined_1d, combined_2d)
+    assert torch.equal(normalized_1d, normalized_2d)
+
+
 @pytest.mark.parametrize("which", ["residual", "block", "injection", "weight"])
 @pytest.mark.parametrize("hidden", [2560, 64])
 def test_single_tensor_misaligned(which, hidden):

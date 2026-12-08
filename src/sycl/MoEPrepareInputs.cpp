@@ -96,7 +96,7 @@ void compute_problem_sizes_sycl_impl(
 
   const uint32_t topk_length = topk_ids.numel();
   auto dev_id = topk_ids.device().index();
-  uint32_t max_wg_size = dpcppMaxWorkGroupSize(dev_id);
+  uint32_t max_wg_size = device_max_work_group_size(dev_id);
   uint32_t max_tokens_per_expert = static_cast<uint32_t>(sycl::min(max_wg_size, topk_length));
 
   sycl::range<1> global_range{num_experts * max_tokens_per_expert};
@@ -416,7 +416,7 @@ void compute_arg_sorts_sycl_impl(
   const uint32_t topk = static_cast<uint32_t>(topk_ids.size(1));
   auto dev_id = topk_ids.device().index();
 
-  uint32_t wg_size = static_cast<uint32_t>(std::min((uint32_t)dpcppMaxWorkGroupSize(dev_id), topk_length));
+  uint32_t wg_size = static_cast<uint32_t>(std::min((uint32_t)device_max_work_group_size(dev_id), topk_length));
   uint32_t num_wgs = (topk_length + wg_size - 1) / wg_size;
 
   auto stream = at::xpu::getCurrentXPUStream();
@@ -712,7 +712,7 @@ size_t prepare_moe_input_small_local_memory_capacity(at::DeviceIndex device_inde
       "prepare_moe_input_small requires subgroup size ",
       Kernel::RequiredSubGroupSize);
   TORCH_CHECK(
-      dpcppMaxWorkGroupSize<Kernel>(device_index) >= Kernel::WGSize,
+      device_max_work_group_size<Kernel>(device_index) >= Kernel::WGSize,
       "prepare_moe_input_small requires work-group size ",
       Kernel::WGSize);
   return capacity_by_device.emplace(device_index, properties->local_mem_size).first->second;

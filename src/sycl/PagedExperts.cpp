@@ -370,7 +370,8 @@ struct PagedExpertsGatherKernel {
 int64_t decide_max_threads(at::DeviceIndex device) {
   static thread_local std::unordered_map<at::DeviceIndex, int64_t> limits;
   auto it = limits.find(device);
-  if (it == limits.end()) it = limits.emplace(device, dpcppMaxWorkGroupSize<PagedExpertsDecideKernel>(device)).first;
+  if (it == limits.end())
+    it = limits.emplace(device, device_max_work_group_size<PagedExpertsDecideKernel>(device)).first;
   return it->second;
 }
 
@@ -421,7 +422,7 @@ SGL_KERNEL_EXPORT void paged_experts_decide(
   // The state is staged in one work-group's local memory.
   const int64_t local_bytes = PagedExpertsDecideKernel::local_bytes(T, E, K);
   TORCH_CHECK(
-      local_bytes <= dpcppLocalMemSize(topk.device().index()),
+      local_bytes <= device_local_mem_size(topk.device().index()),
       "paged_experts_decide: E=",
       E,
       ", K=",

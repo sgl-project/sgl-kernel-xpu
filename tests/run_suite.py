@@ -30,6 +30,7 @@ suites = {
         TestFile("test_moe_gemm.py"),
         TestFile("test_moe_sum_reduce.py"),
         TestFile("test_moe_prepare_input.py"),
+        TestFile("test_paged_experts.py", 15),
         TestFile("test_swiglu_with_alpha_limit.py"),
         TestFile("test_per_token_group_quant_8bit.py"),
         TestFile("test_per_token_group_quant_mxfp4.py"),

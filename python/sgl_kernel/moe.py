@@ -179,6 +179,67 @@ def moe_sum(
     )
 
 
+def paged_experts_decide(
+    topk: torch.Tensor,
+    topk_weights: torch.Tensor,
+    step: torch.Tensor,
+    slot_expert: torch.Tensor,
+    expert_slot: torch.Tensor,
+    slot_lastuse: torch.Tensor,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    count: torch.Tensor,
+    run_ids: torch.Tensor,
+    run_w: torch.Tensor,
+) -> None:
+    """Make every expert in ``topk`` (``[T]`` int32 routed ids, outside ``[0, E)`` = padding,
+    ``T <= K``) resident in the layer's K expert slots, least recently used first.
+
+    Keeps the resident ones and gives each missing one, in entry order, the least recently used
+    slot the step does not use (lowest slot on ties). Moves the residency state in place: ``step``
+    ``[1]``, ``slot_expert`` and ``slot_lastuse`` ``[K]``, ``expert_slot`` ``[E]`` (-1: none).
+    Writes the page-in plan (expert -> slot) to ``src``/``dst`` ``[K]`` and its length to
+    ``count`` ``[1]``, and the MoE runner's inputs: ``run_ids`` ``[T]``, the slot holding each
+    entry's expert, and ``run_w`` ``[T]`` float32, its weight from ``topk_weights`` ``[T]``
+    float32; padding gets slot 0 and weight 0. All other tensors are int32.
+    """
+    torch.ops.sgl_kernel.paged_experts_decide.default(
+        topk,
+        topk_weights,
+        step,
+        slot_expert,
+        expert_slot,
+        slot_lastuse,
+        src,
+        dst,
+        count,
+        run_ids,
+        run_w,
+    )
+
+
+def paged_experts_gather(
+    hosts: torch.Tensor,
+    gpus: torch.Tensor,
+    row_bytes: torch.Tensor,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    count: torch.Tensor,
+    blocks: int = 256,
+) -> None:
+    """Copy expert ``src[i]`` into slot ``dst[i]`` for ``i < count[0]``, for every paged tensor.
+
+    ``hosts``/``gpus``/``row_bytes`` are int64 device tensors with one entry per paged tensor: the
+    address of its expert store in pinned host memory (``data_ptr()``), the address of its K-slot
+    device table, and its size per expert in bytes. ``src``/``dst``/``count`` are int32 device
+    tensors, as ``paged_experts_decide`` writes them; the count is read on the device. ``blocks``
+    work-groups of 128 work-items copy (fewer leave the device to a kernel running beside).
+    """
+    torch.ops.sgl_kernel.paged_experts_gather.default(
+        hosts, gpus, row_bytes, src, dst, count, blocks
+    )
+
+
 def moe_fused_gate(
     input_tensor,
     bias: Optional[torch.Tensor],

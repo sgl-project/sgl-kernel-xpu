@@ -764,11 +764,17 @@ def _canonicalize_xe2_mxfp8_zero_scales(
         e_dim, n_dim, k_dim = w.shape
         kb_dim = scale.shape[2]
         expert_bytes = n_dim * k_dim * w.element_size()
+        # Account for peak live intermediates per expert: optional contiguous
+        # chunk copy (when w is already Layout-B) + 1B/elem zero-comparison mask
+        # + 3 scale-sized bool masks.
+        per_expert_temp_bytes = (
+            2 if not w.is_contiguous() else 1
+        ) * expert_bytes + 3 * n_dim * kb_dim
         chunk = max(
             1,
             min(
                 e_dim,
-                max(1, _MAX_INPLACE_TRANSPOSE_BYTES // max(1, expert_bytes)),
+                max(1, _MAX_INPLACE_TRANSPOSE_BYTES // max(1, per_expert_temp_bytes)),
             ),
         )
         rebind_scale = not _can_reuse_storage_inplace(scale)
@@ -783,9 +789,10 @@ def _canonicalize_xe2_mxfp8_zero_scales(
             w_chunk = w[e0:e1]
             if not w_chunk.is_contiguous():
                 w_chunk = w_chunk.contiguous()
-            w_u8 = w_chunk.view(torch.uint8).view(e1 - e0, n_dim, kb_dim, 32)
-            fix_mask = (s_u8[e0:e1] == 0) & ((w_u8 & 0x7F) == 0).all(dim=-1)
+            block_all_zero = (w_chunk.view(e1 - e0, n_dim, kb_dim, 32) == 0).all(dim=-1)
+            fix_mask = (s_u8[e0:e1] == 0) & block_all_zero
             s_u8[e0:e1].masked_fill_(fix_mask, 127)
+            del w_chunk, block_all_zero, fix_mask
         if rebind_scale:
             scale.data = target_scale
 

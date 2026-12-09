@@ -328,10 +328,11 @@ struct W8A16Mainloop<
             //   - Tiny scales (0 < |s| < 2^-117): pre-scale B by s * 2^64 inside the
             //     reorder so large activations (e.g. A=2^126, B=8) cannot overflow FP32
             //     before scaling, then multiply by 2^-64 post-DPAS.
-            //   - Normal scales (2^-117 <= |s| < 2^8): fold s directly into B just like
-            //     the fast path (col_post = 1.0f), preventing overflow when a normal
-            //     small-scale group shares a K-slice with an extreme-scale group.
-            //   - Large/zero/NaN scales (|s| >= 2^8, 0, NaN): keep B unscaled (2^120)
+            //   - Normal or zero scales (2^-117 <= |s| < 2^8 or ±0.0f): fold s directly
+            //     into B just like the fast path (col_post = 1.0f), preventing both
+            //     overflow on small-scale groups and `inf * 0 = NaN` on zero-scale groups
+            //     when a K-slice mixes normal/zero scales with an extreme scale.
+            //   - Large/Inf/NaN scales (|s| >= 2^8, Inf, NaN): keep B unscaled (2^120)
             //     so small activations (e.g. A=2^-110) cannot underflow before scaling,
             //     then multiply by s post-DPAS.
             float col_mul = 0x1p120f;
@@ -354,7 +355,7 @@ struct W8A16Mainloop<
               if ((s_bits & 0x7FFFFFFFu) != 0u && exp_b < 10u) {
                 col_mul = (s * 0x1p64f) * 0x1p120f;
                 col_post = 0x1p-64f;
-              } else if ((s_bits & 0x7FFFFFFFu) != 0u && exp_b < 135u) {
+              } else if (exp_b < 135u) {
                 col_mul = s * 0x1p120f;
                 col_post = 1.0f;
               } else {

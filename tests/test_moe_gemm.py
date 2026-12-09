@@ -3310,6 +3310,22 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
         rtol=0,
         atol=0,
     )
+    # Mixed-regime zero-scale check (K=256 BlockFP32): group 0 triggers fallback via s=256
+    # with zero activations while group 1 has s=0.0 + overflowing A*B (2^126 * 8 = 2^129)
+    # -> must fold 0.0 into B and return exact 0.0, not inf * 0 = NaN.
+    ws_mix_zero = torch.empty((8, 1, 2), dtype=torch.float32, device=device)
+    ws_mix_zero[:, :, 0] = 256.0
+    ws_mix_zero[:, :, 1] = 0.0
+    out_mix_zero = torch.empty((8, 128), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_mix_zero, a_mix, w_mix_fp8, ws_mix_zero, None, rows_sub, 8
+    )
+    torch.testing.assert_close(
+        out_mix_zero,
+        torch.zeros((8, 128), dtype=torch.bfloat16, device=device),
+        rtol=0,
+        atol=0,
+    )
 
     # 11c. Xe3 weight assertion rejects non-contiguous row-major views with gaps between experts (stride(0) > N*K)
     w_gapped_base = torch.randn((8, 96, 64), dtype=torch.bfloat16, device=device)
@@ -3503,6 +3519,36 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
     s1_nz[0, 0, 0] = 0
     prepare_moe_weights(w1_nz, w2_nz, use_fp8_w8a8=True, w1_scale=s1_nz, w2_scale=s2_nz)
     assert int(s1_nz[0, 0, 0].item()) == 0
+
+    # Peak temporary memory bound check for MXFP8 canonicalization + Layout-B conversion
+    # on both initial K-major weights and idempotent Layout-B weights ([128, 512, 512] = 32 MiB)
+    w1_mx_big = torch.zeros((128, 512, 512), dtype=torch.float8_e4m3fn, device=device)
+    w2_mx_big = torch.zeros((128, 512, 256), dtype=torch.float8_e4m3fn, device=device)
+    s1_mx_big = torch.zeros((128, 512, 16), dtype=torch.uint8, device=device)
+    s2_mx_big = torch.zeros((128, 512, 8), dtype=torch.uint8, device=device)
+    w1_mx_big_p = torch.nn.Parameter(w1_mx_big, requires_grad=False)
+    w2_mx_big_p = torch.nn.Parameter(w2_mx_big, requires_grad=False)
+    s1_mx_big_p = torch.nn.Parameter(s1_mx_big, requires_grad=False)
+    s2_mx_big_p = torch.nn.Parameter(s2_mx_big, requires_grad=False)
+    del w1_mx_big, w2_mx_big, s1_mx_big, s2_mx_big
+    for pass_name in ("initial K-major", "idempotent Layout-B"):
+        torch.xpu.synchronize()
+        base_mx_alloc = torch.xpu.memory_allocated()
+        torch.xpu.reset_peak_memory_stats()
+        prepare_moe_weights(
+            w1_mx_big_p,
+            w2_mx_big_p,
+            use_fp8_w8a8=True,
+            w1_scale=s1_mx_big_p,
+            w2_scale=s2_mx_big_p,
+        )
+        torch.xpu.synchronize()
+        peak_mx_delta = torch.xpu.max_memory_allocated() - base_mx_alloc
+        assert peak_mx_delta <= moe_mod._MAX_INPLACE_TRANSPOSE_BYTES, (
+            f"MXFP8 {pass_name} peak temp memory {peak_mx_delta} exceeded "
+            f"{moe_mod._MAX_INPLACE_TRANSPOSE_BYTES} B"
+        )
+    assert (s1_mx_big_p == 127).all() and (s2_mx_big_p == 127).all()
 
 
 if __name__ == "__main__":

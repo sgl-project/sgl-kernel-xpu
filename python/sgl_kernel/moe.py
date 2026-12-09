@@ -736,71 +736,11 @@ def _ensure_xe2_col_major_weight(
     return w
 
 
-def _ensure_xe3_row_major_weight(
-    w: torch.Tensor, *, reinterleave_gpt_oss: bool = False
-) -> torch.Tensor:
-    """Return a K-contiguous row-major `[E, N, K]` tensor on Xe3 using `max(16 MiB, 1 expert)` (`O(1/E)`) temporary memory."""
-    norm = _normalize_col_major_view(w)
-    if norm is not None:
-        if w.device.type == "xpu" and torch.xpu.is_current_stream_capturing():
-            raise RuntimeError(
-                "MoE weights on XPU must be prepared via sgl_kernel.prepare_moe_weights(...) "
-                "after loading or warmed up once in eager mode before XPU Graph capture."
-            )
-        e_dim, n_dim, k_dim = norm.shape
-        can_reuse = (norm is w) and (e_dim > 0) and _can_reuse_storage_inplace(w)
-        kn_view = norm.transpose(1, 2)
-        if can_reuse and kn_view.is_contiguous():
-            expert_bytes = n_dim * k_dim * w.element_size()
-            chunk = max(
-                1,
-                min(
-                    e_dim, max(1, _MAX_INPLACE_TRANSPOSE_BYTES // max(1, expert_bytes))
-                ),
-            )
-            half_n = n_dim // 2
-            with torch.no_grad():
-                tmp = torch.empty((chunk, n_dim, k_dim), dtype=w.dtype, device=w.device)
-                for e0 in range(0, e_dim, chunk):
-                    c = min(chunk, e_dim - e0)
-                    buf = tmp[:c]
-                    if reinterleave_gpt_oss:
-                        buf[:, 0::2, :].copy_(norm[e0 : e0 + c, :half_n, :])
-                        buf[:, 1::2, :].copy_(norm[e0 : e0 + c, half_n:, :])
-                    else:
-                        buf.copy_(norm[e0 : e0 + c])
-                    kn_view[e0 : e0 + c].view(c, n_dim, k_dim).copy_(buf)
-                del tmp
-                w.set_(
-                    w.untyped_storage(),
-                    w.storage_offset(),
-                    (e_dim, n_dim, k_dim),
-                    (n_dim * k_dim, k_dim, 1),
-                )
-        else:
-            if reinterleave_gpt_oss:
-                half_n = n_dim // 2
-                converted = torch.empty(
-                    (e_dim, n_dim, k_dim), dtype=norm.dtype, device=norm.device
-                )
-                converted[:, 0::2, :].copy_(norm[:, :half_n, :])
-                converted[:, 1::2, :].copy_(norm[:, half_n:, :])
-            else:
-                converted = norm.contiguous()
-            with torch.no_grad():
-                w.data = converted
-        return w
+def _assert_xe3_row_major_weight(w: torch.Tensor) -> torch.Tensor:
+    """Validate that Xe3 MoE weights remain contiguous 3D row-major `[E, N, K]`."""
     assert (
-        w.ndim == 3 and w.stride(2) == 1
-    ), f"Expected 3D MoE weight with unit K-stride or Layout-B view, got shape={w.shape}, stride={w.stride()}"
-    if not w.is_contiguous():
-        if w.device.type == "xpu" and torch.xpu.is_current_stream_capturing():
-            raise RuntimeError(
-                "MoE weights on XPU must be prepared via sgl_kernel.prepare_moe_weights(...) "
-                "after loading or warmed up once in eager mode before XPU Graph capture."
-            )
-        with torch.no_grad():
-            w.data = w.contiguous()
+        w.ndim == 3 and w.is_contiguous()
+    ), f"Expected contiguous 3D row-major MoE weight on Xe3, got shape={w.shape}, stride={w.stride()}"
     return w
 
 
@@ -838,8 +778,9 @@ def prepare_moe_weights(
       otherwise allocates a fresh Layout-B buffer and rebinds `.data` so aliases
       are never corrupted), canonically block-splitting `[gate, up]` for BF16
       GPT-OSS (`gemm1_alpha` set).
-    - On Xe3: ensures BF16/FP8 weights are K-major contiguous and pre-decodes
-      MXFP4 E8M0 `uint8` scales into `float32` in place (`w_scale.data = ...`).
+    - On Xe3: leaves BF16 weights untouched (asserting contiguous row-major
+      `[E, N, K]`) and pre-decodes MXFP4 E8M0 `uint8` scales into `float32`
+      in place (`w_scale.data = ...`).
     - Idempotent across repeated calls and safely no-ops on unsupported dtypes
       or non-XPU tensors.
     """
@@ -890,8 +831,8 @@ def prepare_moe_weights(
         _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
         _ensure_xe2_col_major_weight(w2, deinterleave_gpt_oss=False)
     elif xe3:
-        _ensure_xe3_row_major_weight(w1, reinterleave_gpt_oss=is_bf16_gpt_oss)
-        _ensure_xe3_row_major_weight(w2, reinterleave_gpt_oss=False)
+        _assert_xe3_row_major_weight(w1)
+        _assert_xe3_row_major_weight(w2)
 
 
 def _resolve_moe_activation_type(
@@ -1405,10 +1346,8 @@ def fused_experts(
             )
             w2 = _ensure_xe2_col_major_weight(w2_orig)
         elif xe3_arch:
-            w1 = _ensure_xe3_row_major_weight(
-                w1_orig, reinterleave_gpt_oss=is_bf16_gpt_oss
-            )
-            w2 = _ensure_xe3_row_major_weight(w2_orig)
+            w1 = _assert_xe3_row_major_weight(w1_orig)
+            w2 = _assert_xe3_row_major_weight(w2_orig)
 
     num_tokens, hidden_dims = hidden_states.shape
 

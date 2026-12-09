@@ -3247,6 +3247,70 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
         expected_ex = torch.full((8, 128), exp_val, dtype=torch.bfloat16, device=device)
         torch.testing.assert_close(out_ex, expected_ex, rtol=0, atol=0)
 
+    # 11b. Tiny scale + large A*B product (K=128, A[:,0]=2^126, B[:,:,0]=8.0, scale=2^-118 -> 2048.0, not inf!)
+    a_ovf = torch.zeros((8, 128), dtype=torch.bfloat16, device=device)
+    a_ovf[:, 0] = 2.0**126
+    w_ovf = torch.zeros((8, 128, 128), dtype=torch.bfloat16, device=device)
+    w_ovf[:, :, 0] = 8.0
+    w_ovf_fp8 = (
+        w_ovf.to(torch.float8_e4m3fn).transpose(1, 2).contiguous().transpose(1, 2)
+    )
+    ws_ovf_blk = torch.full((8, 1, 1), 2.0**-118, dtype=torch.float32, device=device)
+    out_ovf_blk = torch.empty((8, 128), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_ovf_blk, a_ovf, w_ovf_fp8, ws_ovf_blk, None, rows_sub, 8
+    )
+    torch.testing.assert_close(
+        out_ovf_blk,
+        torch.full((8, 128), 2048.0, dtype=torch.bfloat16, device=device),
+        rtol=0,
+        atol=0,
+    )
+    # Same check on MXFP8 (e8m0=0 -> 2^-127, A[:,0]=2^126, B[:,:,0]=8.0 -> 4.0, not inf!)
+    ws_ovf_mx = torch.zeros((8, 128, 4), dtype=torch.uint8, device=device)
+    out_ovf_mx = torch.empty((8, 128), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_ovf_mx, a_ovf, w_ovf_fp8, ws_ovf_mx, None, rows_sub, 8
+    )
+    torch.testing.assert_close(
+        out_ovf_mx,
+        torch.full((8, 128), 4.0, dtype=torch.bfloat16, device=device),
+        rtol=0,
+        atol=0,
+    )
+    # Mixed-regime fallback check (K=256 BlockFP32): group 0 triggers fallback via s=2^20
+    # with zero activations while group 1 has a normal small scale (2^-100) + huge A*B
+    # (2^126 * 8 = 2^129) -> must fold s into B and return 2^29, not inf.
+    a_mix = torch.zeros((8, 256), dtype=torch.bfloat16, device=device)
+    a_mix[:, 128] = 2.0**126
+    w_mix = torch.zeros((8, 128, 256), dtype=torch.bfloat16, device=device)
+    w_mix[:, :, 128] = 8.0
+    w_mix_fp8 = (
+        w_mix.to(torch.float8_e4m3fn).transpose(1, 2).contiguous().transpose(1, 2)
+    )
+    ws_mix = torch.empty((8, 1, 2), dtype=torch.float32, device=device)
+    ws_mix[:, :, 0] = 2.0**20
+    ws_mix[:, :, 1] = 2.0**-100
+    out_mix = torch.empty((8, 128), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_mix, a_mix, w_mix_fp8, ws_mix, None, rows_sub, 8
+    )
+    torch.testing.assert_close(
+        out_mix,
+        torch.full((8, 128), 2.0**29, dtype=torch.bfloat16, device=device),
+        rtol=0,
+        atol=0,
+    )
+
+    # 11c. Xe3 row-major helper materializes row-major views with gaps between experts (stride(0) > N*K)
+    w_gapped_base = torch.randn((8, 96, 64), dtype=torch.bfloat16, device=device)
+    w_gapped = w_gapped_base[:, :64, :]
+    w_gapped_snap = w_gapped.clone()
+    assert w_gapped.stride(2) == 1 and not w_gapped.is_contiguous()
+    w_mat = moe_mod._ensure_xe3_row_major_weight(w_gapped)
+    assert w_mat.is_contiguous() and w_mat.shape == (8, 64, 64)
+    torch.testing.assert_close(w_mat, w_gapped_snap, rtol=0, atol=0)
+
     # 12. Blocking #2: Shared storage aliases (detach() / nn.Parameter(w_raw)) are never
     #     corrupted by destructive set_(), and invalid dtypes (float16) fail before mutating w1
     w1_al_src = torch.randn((8, 128, 64), dtype=torch.bfloat16, device=device) * 0.1

@@ -793,6 +793,14 @@ def _ensure_xe3_row_major_weight(
     assert (
         w.ndim == 3 and w.stride(2) == 1
     ), f"Expected 3D MoE weight with unit K-stride or Layout-B view, got shape={w.shape}, stride={w.stride()}"
+    if not w.is_contiguous():
+        if w.device.type == "xpu" and torch.xpu.is_current_stream_capturing():
+            raise RuntimeError(
+                "MoE weights on XPU must be prepared via sgl_kernel.prepare_moe_weights(...) "
+                "after loading or warmed up once in eager mode before XPU Graph capture."
+            )
+        with torch.no_grad():
+            w.data = w.contiguous()
     return w
 
 

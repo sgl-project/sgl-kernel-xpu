@@ -133,6 +133,11 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   TORCH_CHECK(n_experts > 0, "n_experts must be positive");
   CHECK_SHAPE(total_rows_for_experts, n_experts);
 
+  TORCH_CHECK(
+      activations.size(0) <= std::numeric_limits<int32_t>::max() &&
+          activations.size(1) <= std::numeric_limits<int32_t>::max() &&
+          output.size(1) <= std::numeric_limits<int32_t>::max(),
+      "W8A16 M, N, and K must fit in int32");
   const int total_m = static_cast<int>(activations.size(0));
   const int gemm_k = static_cast<int>(activations.size(1));
   const int gemm_n = static_cast<int>(output.size(1));

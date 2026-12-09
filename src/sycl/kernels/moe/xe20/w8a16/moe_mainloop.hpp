@@ -324,7 +324,46 @@ struct W8A16Mainloop<
           for (int sn = 0; sn < N_atoms; ++sn) {
             const uint8_t* sp = ep_scale_ptr[sn];
             ep_scale_ptr[sn] = sp + scale_k_step_bytes;
-            const float w_scale = is_mxfp8 ? ue8m0_to_float32(sp[0]) : *reinterpret_cast<const float*>(sp);
+            // Range-safe 3-regime per-column split:
+            //   - Tiny scales (0 < |s| < 2^-117): pre-scale B by s * 2^64 inside the
+            //     reorder so large activations (e.g. A=2^126, B=8) cannot overflow FP32
+            //     before scaling, then multiply by 2^-64 post-DPAS.
+            //   - Normal scales (2^-117 <= |s| < 2^8): fold s directly into B just like
+            //     the fast path (col_post = 1.0f), preventing overflow when a normal
+            //     small-scale group shares a K-slice with an extreme-scale group.
+            //   - Large/zero/NaN scales (|s| >= 2^8, 0, NaN): keep B unscaled (2^120)
+            //     so small activations (e.g. A=2^-110) cannot underflow before scaling,
+            //     then multiply by s post-DPAS.
+            float col_mul = 0x1p120f;
+            float col_post = 0.0f;
+            if (is_mxfp8) {
+              const uint32_t e8m0 = static_cast<uint32_t>(sp[0]);
+              if (e8m0 < 10u) {
+                col_mul = sycl::bit_cast<float>((e8m0 + 184u) << 23);
+                col_post = 0x1p-64f;
+              } else if (e8m0 < 135u) {
+                col_mul = sycl::bit_cast<float>((e8m0 + 120u) << 23);
+                col_post = 1.0f;
+              } else {
+                col_post = ue8m0_to_float32(static_cast<uint8_t>(e8m0));
+              }
+            } else {
+              const float s = *reinterpret_cast<const float*>(sp);
+              const uint32_t s_bits = sycl::bit_cast<uint32_t>(s);
+              const uint32_t exp_b = (s_bits >> 23) & 0xFFu;
+              if ((s_bits & 0x7FFFFFFFu) != 0u && exp_b < 10u) {
+                col_mul = (s * 0x1p64f) * 0x1p120f;
+                col_post = 0x1p-64f;
+              } else if ((s_bits & 0x7FFFFFFFu) != 0u && exp_b < 135u) {
+                col_mul = s * 0x1p120f;
+                col_post = 1.0f;
+              } else {
+                col_post = s;
+              }
+            }
+            mul_pairs[sn][0] = sycl::select_from_group(sg, col_mul, x_idx);
+            mul_pairs[sn][1] = sycl::select_from_group(sg, col_mul, x_idx + (SUBGROUP_SIZE / channel_num));
+
             CUTE_UNROLL
             for (int sm = 0; sm < M_atoms; ++sm) {
               cute::clear(acc_atom);
@@ -341,7 +380,7 @@ struct W8A16Mainloop<
               }
               CUTE_UNROLL
               for (int v = 0; v < size(acc_atom); ++v) {
-                tCrC_raw(v, sm, sn) += acc_atom(v) * w_scale;
+                tCrC_raw(v, sm, sn) += acc_atom(v) * col_post;
               }
             }
           }

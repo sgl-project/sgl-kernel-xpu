@@ -189,12 +189,17 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
       n_experts == total_rows_for_experts.size(0),
       "rows_for_experts must have the same size as the first dimension of weights");
 
+  const bool is_fused_non_gated_relu2 = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::RELU2));
+  const bool is_fused_gpt_oss = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::SWIGLU_GPT_OSS));
+  TORCH_CHECK(
+      activations.size(0) <= std::numeric_limits<int32_t>::max() &&
+          activations.size(1) <= std::numeric_limits<int32_t>::max() &&
+          output.size(1) <= std::numeric_limits<int32_t>::max() / (fuse_act && !is_fused_non_gated_relu2 ? 2 : 1),
+      "BF16 grouped GEMM M, N, and K must fit in int32");
   const int total_m = static_cast<int>(activations.size(0));
   const int gemm_k = static_cast<int>(activations.size(1));
   TORCH_CHECK(output.size(0) == total_m, "output must have the same number of rows as activations");
 
-  const bool is_fused_non_gated_relu2 = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::RELU2));
-  const bool is_fused_gpt_oss = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::SWIGLU_GPT_OSS));
   const int gemm_n =
       (fuse_act && !is_fused_non_gated_relu2) ? static_cast<int>(output.size(1) * 2) : static_cast<int>(output.size(1));
   TORCH_CHECK(gemm_n > 0 && gemm_k > 0, "BF16 grouped GEMM requires positive N and K, got N=", gemm_n, ", K=", gemm_k);

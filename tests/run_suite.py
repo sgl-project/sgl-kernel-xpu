@@ -30,6 +30,7 @@ suites = {
         TestFile("test_moe_gemm.py"),
         TestFile("test_moe_sum_reduce.py"),
         TestFile("test_moe_prepare_input.py"),
+        TestFile("test_paged_experts.py", 15),
         TestFile("test_swiglu_with_alpha_limit.py"),
         TestFile("test_per_token_group_quant_8bit.py"),
         TestFile("test_per_token_group_quant_mxfp4.py"),
@@ -71,6 +72,7 @@ suites = {
         TestFile("test_hc_post.py"),
         TestFile("test_diffusion_scale_residual_norm.py"),
         TestFile("test_rmsnorm_indexed_scale_shift.py"),
+        TestFile("test_rmsnorm_scale_gate.py"),
         TestFile("test_jit_kernels.py"),
         TestFile("test_transfer_mamba.py"),
         TestFile("test_embedding_lora_a_fwd.py"),
@@ -110,6 +112,7 @@ suites = {
         TestFile("test_mono_decode.py", 240),
         TestFile("test_mono_decode_tp2.py", 240),
         TestFile("test_monokernel_frontend.py", 10),
+        TestFile("test_gated_delta_rule.py"),
     ],
     # Nightly suite: exercises the wheel installed in the intel/sgl-kernel-xpu-dev
     # nightly image. Populate with longer-running or full-shape tests that are

@@ -133,6 +133,10 @@ void gemma_rmsnorm(torch::Tensor& output, torch::Tensor& input, torch::Tensor& w
 void gemma_fused_add_rmsnorm(torch::Tensor& input, torch::Tensor& residual, torch::Tensor& weight, double eps);
 void grouped_gemma_rmsnorm(
     torch::Tensor& output, torch::Tensor& input, torch::Tensor& weight, double eps, int64_t group_size);
+Tensor rmsnorm_scale(const Tensor&, const Tensor&, const Tensor&, double, bool);
+Tensor rmsnorm_tanh_gate_residual(const Tensor&, const Tensor&, const Tensor&, const Tensor&, double, bool);
+std::tuple<Tensor, Tensor> rmsnorm_tanh_gate_residual_rmsnorm_scale(
+    const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, double, bool);
 void qwen4_gate_value(torch::Tensor& output, torch::Tensor& gate, torch::Tensor& value);
 void qwen4_gate_reduce(torch::Tensor& output, torch::Tensor& key, torch::Tensor& query, torch::Tensor& value);
 void fused_sigmoid_mul(torch::Tensor& output, torch::Tensor& input, torch::Tensor& gate);
@@ -761,6 +765,28 @@ void moe_align_block_size(
 void moe_sum(torch::Tensor& input, torch::Tensor& output);
 
 void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling_factor);
+
+void paged_experts_decide(
+    const at::Tensor& topk,
+    const at::Tensor& weights,
+    at::Tensor& step,
+    at::Tensor& slot_expert,
+    at::Tensor& expert_slot,
+    at::Tensor& slot_lastuse,
+    at::Tensor& src,
+    at::Tensor& dst,
+    at::Tensor& count,
+    at::Tensor& run_ids,
+    at::Tensor& run_w);
+
+void paged_experts_gather(
+    const at::Tensor& hosts,
+    at::Tensor& gpus,
+    const at::Tensor& row_bytes,
+    const at::Tensor& src,
+    const at::Tensor& dst,
+    const at::Tensor& count,
+    int64_t blocks);
 
 void topk_softmax(
     torch::Tensor& topk_weights,

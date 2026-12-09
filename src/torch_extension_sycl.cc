@@ -65,6 +65,22 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("grouped_gemma_rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps, int group_size) -> ()");
   m.impl("grouped_gemma_rmsnorm", torch::kXPU, &at::native::xpu::grouped_gemma_rmsnorm);
 
+  m.def("rmsnorm_scale(Tensor x, Tensor weight, Tensor scale, float eps, bool fp32_norm=False) -> Tensor");
+  m.impl("rmsnorm_scale", torch::kXPU, &at::native::xpu::rmsnorm_scale);
+
+  m.def(
+      "rmsnorm_tanh_gate_residual(Tensor x, Tensor gate, Tensor residual, Tensor weight, float eps, "
+      "bool fp32_norm=False) -> Tensor");
+  m.impl("rmsnorm_tanh_gate_residual", torch::kXPU, &at::native::xpu::rmsnorm_tanh_gate_residual);
+
+  m.def(
+      "rmsnorm_tanh_gate_residual_rmsnorm_scale(Tensor x, Tensor gate, Tensor residual, Tensor weight, "
+      "Tensor next_weight, Tensor next_scale, float eps, bool fp32_norm=False) -> (Tensor, Tensor)");
+  m.impl(
+      "rmsnorm_tanh_gate_residual_rmsnorm_scale",
+      torch::kXPU,
+      &at::native::xpu::rmsnorm_tanh_gate_residual_rmsnorm_scale);
+
   m.def("qwen4_gate_value(Tensor! output, Tensor gate, Tensor value) -> ()");
   m.impl("qwen4_gate_value", torch::kXPU, &at::native::xpu::qwen4_gate_value);
 
@@ -359,6 +375,17 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 
   m.def("moe_sum(Tensor input, Tensor! output) -> ()");
   m.impl("moe_sum", torch::kXPU, &moe_sum);
+
+  m.def(
+      "paged_experts_decide(Tensor topk, Tensor weights, Tensor(a!) step, Tensor(b!) slot_expert, "
+      "Tensor(c!) expert_slot, Tensor(d!) slot_lastuse, Tensor(e!) src, Tensor(f!) dst, Tensor(g!) count, "
+      "Tensor(h!) run_ids, Tensor(i!) run_w) -> ()");
+  m.impl("paged_experts_decide", torch::kXPU, &paged_experts_decide);
+  // gpus holds the addresses of the tables the gather writes.
+  m.def(
+      "paged_experts_gather(Tensor hosts, Tensor(a!) gpus, Tensor row_bytes, Tensor src, Tensor dst, "
+      "Tensor count, int blocks=256) -> ()");
+  m.impl("paged_experts_gather", torch::kXPU, &paged_experts_gather);
 
 // Xe20 only kernels
 #if SYCL_INTEL_TARGET == 20

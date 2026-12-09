@@ -56,13 +56,19 @@ BenchFile = bench_suite.BenchFile
 #       TestFile("test_my_jit_kernel.py"),
 #       TestFile("test_my_slow_jit_case.py", estimated_time=300),
 #   ]
-JIT_ONLY_TESTS = []
+JIT_ONLY_TESTS = [
+    # 2.2 GB of pinned host memory, too much for a per-commit worker.
+    TestFile("test_paged_experts_large.py", 30),
+]
 
 # Tests that run only in the AOT nightly. Example:
 #   AOT_ONLY_TESTS = [
 #       TestFile("test_my_aot_kernel.py"),
 #   ]
-AOT_ONLY_TESTS = []
+AOT_ONLY_TESTS = [
+    # 2.2 GB of pinned host memory, too much for a per-commit worker.
+    TestFile("test_paged_experts_large.py", 30),
+]
 
 # Benchmarks that run only in the JIT nightly; tee_log/args are optional. Example:
 #   JIT_ONLY_BENCHMARKS = [

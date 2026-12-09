@@ -433,3 +433,80 @@ def test_gated_delta_rule_verify_commit_matches_decode(accepted_len, dtype):
         got = i["intermediate_states_buffer"][row, accepted_len - 1].float()
         expected = ref_snapshots[n, accepted_len - 1]
         torch.testing.assert_close(got, expected, rtol=3e-2, atol=5e-2)
+
+
+def _run_verify(i, num_spec_tokens, token_indx=None):
+    torch.ops.sgl_kernel.gated_delta_rule_verify(
+        i["core_attn_out"],
+        i["q"],
+        i["k"],
+        i["v"],
+        i["b"],
+        i["a"],
+        i["A_log"],
+        i["dt_bias"],
+        i["ssm_state"],
+        i["cache_indices"],
+        i["intermediate_states_buffer"],
+        i["intermediate_state_indices"],
+        num_spec_tokens,
+        token_indx,
+        None,
+    )
+    torch.xpu.synchronize()
+
+
+def test_gated_delta_rule_verify_strided_inputs_match_contiguous():
+    """Non-contiguous q/b/a views must give bit-identical results."""
+    num_spec_decodes, num_spec_tokens = 4, 3
+    i = _make_inputs(
+        num_spec_decodes, num_spec_tokens, torch.bfloat16, torch.device("xpu")
+    )
+    expected = {key: value.clone() for key, value in i.items()}
+    i["b"], i["a"] = torch.cat((i["b"], i["a"]), dim=1).chunk(2, dim=1)
+    packed_q = torch.cat((i["q"], i["k"]), dim=1)
+    i["q"] = packed_q[:, : i["k"].size(1)]
+    assert not (
+        i["b"].is_contiguous() or i["a"].is_contiguous() or i["q"].is_contiguous()
+    )
+    _run_verify(expected, num_spec_tokens)
+    _run_verify(i, num_spec_tokens)
+    torch.testing.assert_close(
+        i["core_attn_out"], expected["core_attn_out"], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        i["intermediate_states_buffer"],
+        expected["intermediate_states_buffer"],
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("head_v_dim", [0, 6])
+def test_gated_delta_rule_verify_invalid_head_v_dim_rejected(head_v_dim):
+    i = _make_inputs(2, 2, torch.bfloat16, torch.device("xpu"))
+    for key in ("v", "core_attn_out", "ssm_state"):
+        i[key] = i[key][:, :, :head_v_dim].contiguous()
+    i["intermediate_states_buffer"] = i["intermediate_states_buffer"][
+        :, :, :, :head_v_dim
+    ].contiguous()
+    with pytest.raises(RuntimeError, match="head_v_dim"):
+        _run_verify(i, 2)
+
+
+@pytest.mark.parametrize("field", ["q", "b"])
+def test_gated_delta_rule_verify_mismatched_dtype_rejected(field):
+    i = _make_inputs(2, 2, torch.bfloat16, torch.device("xpu"))
+    i[field] = i[field].float()
+    with pytest.raises(RuntimeError, match="must match core_attn_out dtype"):
+        _run_verify(i, 2)
+
+
+def test_gated_delta_rule_verify_bad_token_indx_and_output_rejected():
+    i = _make_inputs(2, 2, torch.bfloat16, torch.device("xpu"))
+    short_indx = torch.arange(3, dtype=torch.int32, device="xpu")
+    with pytest.raises(RuntimeError, match="token_indx"):
+        _run_verify(i, 2, token_indx=short_indx)
+    i["core_attn_out"] = i["core_attn_out"][:3].contiguous()
+    with pytest.raises(RuntimeError, match="core_attn_out must hold every token"):
+        _run_verify(i, 2)

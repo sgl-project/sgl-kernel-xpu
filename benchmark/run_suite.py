@@ -132,6 +132,11 @@ suites = {
             ],
             estimated_time=30,
         ),
+        BenchFile(
+            "bench_rmsnorm_scale_gate.py",
+            args=["--case", "32,3840", "--case", "1024,3840", "--case", "8192,3840"],
+            estimated_time=30,
+        ),
         BenchFile("bench_top_k_top_p_sampling_from_probs.py"),
         BenchFile("bench_min_p_sampling_from_probs.py"),
         BenchFile("bench_biased_topk.py"),
@@ -175,6 +180,24 @@ suites = {
         BenchFile("bench_qwen4_short_conv.py"),
         BenchFile("bench_qwen4_hyperconnection.py"),
         BenchFile("bench_sigmoid_mul.py"),
+        # --- GDN ---
+        BenchFile(
+            "bench_gdn_chunk_dispatch.py",
+            args=[
+                "--iters",
+                "20",
+                "--warmup",
+                "5",
+                "--lengths",
+                "256",
+                "512",
+                "4096",
+                "--multi-shapes",
+                "2048+2048",
+                "4096+4096",
+            ],
+            estimated_time=20,
+        ),
     ],
 }
 

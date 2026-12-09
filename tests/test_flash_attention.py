@@ -3511,9 +3511,10 @@ def test_flash_attn_varlen_seqused(d, causal, dtype, padded, window, return_lse)
 @pytest.mark.parametrize("d", [72, 128])
 def test_flash_attn_varlen_seqused_decode(d, return_lse, out_buffer):
     """Padded decode with seqused_q/seqused_k (max_seqlen_q == 1, which runs the
-    non-split prefill kernel): each real row must match a reference over its real
-    keys (and its LSE), and a real query with no keys or a sequence with no query
-    must come back zero with an LSE of -inf, also in a caller-supplied out."""
+    non-split prefill kernel), with NaN in the unused KV slots: each real row stays
+    within the derived bound of an independent fp32 reference (and its LSE), and a
+    real query with no keys or a sequence with no query comes back zero with an
+    LSE of -inf, also in a caller-supplied out."""
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
     if is_cri_device():
@@ -3535,10 +3536,16 @@ def test_flash_attn_varlen_seqused_decode(d, return_lse, out_buffer):
         )
         for _ in range(2)
     )
+    rows_k = torch.cat(
+        [torch.arange(b * max_k, b * max_k + n) for b, n in enumerate(seqlens_k)]
+    ).to(device)
+    # The kernel must never read the unused KV slots past seqused_k.
+    k_nan, v_nan = (torch.full_like(x, float("nan")) for x in (k, v))
+    k_nan[rows_k], v_nan[rows_k] = k[rows_k], v[rows_k]
     out = flash_attn_varlen_func(
         q,
-        k,
-        v,
+        k_nan,
+        v_nan,
         cu_seqlens_q=cu(1),
         cu_seqlens_k=cu(max_k),
         max_seqlen_q=1,
@@ -3550,22 +3557,17 @@ def test_flash_attn_varlen_seqused_decode(d, return_lse, out_buffer):
     )
     out, lse = out if return_lse else (out, None)
 
-    group = nheads // nheads_kv
-    for b, (len_q, len_k) in enumerate(zip(seqlens_q, seqlens_k)):
-        if len_q == 0 or len_k == 0:
-            assert (out[b] == 0).all(), f"sequence {b} has no query or no keys"
-            if return_lse:
-                assert (lse[:, b] == -float("inf")).all(), f"sequence {b}: LSE"
-            continue
-        k_b = k[b * max_k : b * max_k + len_k].float().repeat_interleave(group, 1)
-        v_b = v[b * max_k : b * max_k + len_k].float().repeat_interleave(group, 1)
-        scores = torch.einsum("hd,khd->hk", q[b].float(), k_b) * d**-0.5
-        ref = torch.einsum("hk,khd->hd", torch.softmax(scores, dim=-1), v_b)
-        torch.testing.assert_close(out[b].float(), ref, atol=1e-2, rtol=1e-2)
-        if return_lse:
-            torch.testing.assert_close(
-                lse[:, b], torch.logsumexp(scores, dim=-1), atol=1e-2, rtol=1e-3
-            )
+    (out_ref, lse_ref), (out_pt, lse_pt) = _seqused_ref(
+        q, k, v, seqlens_q, seqlens_k, False, (-1, -1)
+    )
+    pairs = list(zip(seqlens_q, seqlens_k))
+    real = [b for b, (len_q, len_k) in enumerate(pairs) if len_q and len_k]
+    empty = [b for b, (len_q, len_k) in enumerate(pairs) if not (len_q and len_k)]
+    _assert_within_ref_error(out[real], out_ref[real], out_pt[real], "out")
+    assert (out[empty] == 0).all(), "a sequence with no query or no keys must be zero"
+    if return_lse:
+        _assert_within_ref_error(lse[:, real], lse_ref[:, real], lse_pt[:, real], "lse")
+        assert (lse[:, empty] == -float("inf")).all(), "no query or keys: LSE"
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
@@ -3723,14 +3725,16 @@ def test_flash_attn_varlen_seqused_xpu_graph():
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
-@pytest.mark.parametrize("bad", ["dtype", "shape", "device", "noncontiguous"])
+@pytest.mark.parametrize("bad", ["dtype", "shape", "device", "noncontiguous", "sinks"])
 def test_flash_attn_varlen_seqused_rejects_bad_input(bad):
-    """seqused must be a contiguous int32 (batch_size,) tensor on q's device, and
-    a rejected call leaves a caller-supplied out untouched. Xe35 rejects any
-    seqused, so the same calls raise there too."""
+    """seqused must be a contiguous int32 (batch_size,) tensor on q's device, the
+    non-paged path rejects sink logits, and a rejected call leaves a
+    caller-supplied out untouched. Xe35 rejects any seqused, so the same calls
+    raise there too."""
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
-    batch_size, max_len, nheads, d = 2, 16, 4, 128
+    # head_dim 64 is the one the old sinks check let through to the runner.
+    batch_size, max_len, nheads, d = 2, 16, 4, 64 if bad == "sinks" else 128
     q = torch.randn(
         batch_size * max_len, nheads, d, device=device, dtype=torch.bfloat16
     )
@@ -3744,9 +3748,11 @@ def test_flash_attn_varlen_seqused_rejects_bad_input(bad):
         "noncontiguous": torch.tensor([3, 0, 5, 0], dtype=torch.int32, device=device)[
             ::2
         ],
+        "sinks": torch.tensor([3, 5], dtype=torch.int32, device=device),
     }[bad]
+    sinks = torch.zeros(nheads, device=device) if bad == "sinks" else None
     out = torch.full_like(q, 77.0)
-    with pytest.raises(RuntimeError, match="seqused"):
+    with pytest.raises(RuntimeError, match="seqused|sink"):
         flash_attn_varlen_func(
             q,
             q,
@@ -3756,6 +3762,7 @@ def test_flash_attn_varlen_seqused_rejects_bad_input(bad):
             max_seqlen_q=max_len,
             max_seqlen_k=max_len,
             seqused_q=seqused,
+            sinks=sinks,
             out=out,
         )
     assert (out == 77.0).all(), "a rejected call must leave out untouched"

@@ -926,12 +926,9 @@ void mha_fwd_nopage(
   params.d_rounded = head_size_rounded;
 
   params.softmax_scale = softmax_scale;
-  if (sinks_.has_value()) {
-    TORCH_CHECK(head_size == 64, "sink is only supported for head_size == 64, got ", head_size);
-    params.softmax_sink_ptr = sinks_.value().data_ptr();
-  } else {
-    params.softmax_sink_ptr = nullptr;
-  }
+  // The non-paged runners reject sink logits; reject them here, before out is touched.
+  TORCH_CHECK(!sinks_.has_value(), "No-page attention does not support sink logits");
+  params.softmax_sink_ptr = nullptr;
   params.softcap = softcap;
   params.p_dropout = 1.f;
 
@@ -1627,6 +1624,8 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   TORCH_CHECK(
       !has_seqused || (!page_table.has_value() && !rel_bias_.has_value()),
       "seqused_q / seqused_k are supported only for non-paged attention without relative bias");
+  int64_t batch_size = cu_seqlens_q.size(0) - 1;
+  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
   at::Tensor out = out_.has_value() ? *out_ : at::empty({q.size(0), q.size(1), v.size(-1)}, q.options());
   // k and v may be 3D (total_k, h_k, d) for non-paged or 4D (num_pages, page_size, h_k, d)
   // for paged KV cache; sub-functions validate their own shapes.
@@ -1645,9 +1644,6 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
                       ? at::full({q.size(1), q.size(0)}, -std::numeric_limits<float>::infinity(), lse_options)
                       : at::empty({q.size(1), q.size(0)}, lse_options);
   }
-
-  int64_t batch_size = cu_seqlens_q.size(0) - 1;
-  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   // Mirrors PR#269 flash_attentionXe35_common.hpp accounting:

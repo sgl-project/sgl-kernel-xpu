@@ -307,7 +307,7 @@ struct W8A16TileCfg {
 constexpr W8A16TileCfg kW8A16Tiles[] = {
     {"Shape<_16, _64, _32>", "Layout<Shape<_1, _4, _1>, Stride<_4, _1, _0>>"},
     {"Shape<_32, _64, _32>", "Layout<Shape<_1, _4, _1>, Stride<_4, _1, _0>>"},
-    {"Shape<_64, _64, _32>", "Layout<Shape<_2, _4, _1>, Stride<_4, _1, _0>>"},
+    {"Shape<_64, _128, _32>", "Layout<Shape<_2, _4, _1>, Stride<_4, _1, _0>>"},
     {"Shape<_128, _128, _32>", "Layout<Shape<_4, _4, _1>, Stride<_4, _1, _0>>"},
 };
 

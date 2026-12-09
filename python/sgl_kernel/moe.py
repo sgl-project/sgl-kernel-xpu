@@ -607,11 +607,19 @@ def _normalize_col_major_view(
 
 def _can_reuse_storage_inplace(w: torch.Tensor) -> bool:
     elem_bytes = w.element_size()
-    return (
+    if not (
         w.storage_offset() == 0
         and w.untyped_storage().nbytes() == w.numel() * elem_bytes
         and (w.data_ptr() % 64) == 0
-    )
+    ):
+        return False
+    # Prove exclusive StorageImpl ownership before destructive in-place set_():
+    # `st = w.untyped_storage()` holds 1 ref and `w`'s TensorImpl holds 1 ref -> 2 iff no alias exists.
+    storage_use_count = getattr(torch._C, "_storage_Use_Count", None)
+    if storage_use_count is None:
+        return False
+    st = w.untyped_storage()
+    return storage_use_count(st._cdata) == 2
 
 
 def _alloc_aligned_layout_b(
@@ -654,12 +662,14 @@ def _ensure_xe2_col_major_weight(
 ) -> torch.Tensor:
     """Return an aligned Layout-B `[E, N, K]` tensor using `O(1/E)` temporary memory.
 
-    When `w` owns its contiguous `[E, N, K]` storage and satisfies 16B/64B
-    alignment, transposes expert blocks in place using a staging buffer of size
-    `max(16 MiB, 1 expert)` (`O(1/E)` of layer weight) and updates strides via
-    `w.set_(...)` (preserving `w.untyped_storage()` and `w.data_ptr()` at 1.0x
-    HBM; mutates any alias sharing `w.untyped_storage()`). Falls back to a
-    pitched buffer when `w` is an unaligned shape or sub-slice.
+    When `w` exclusively owns its contiguous `[E, N, K]` storage (verified via
+    `StorageImpl` refcount) and satisfies 16B/64B alignment, transposes expert
+    blocks in place using a staging buffer of size `max(16 MiB, 1 expert)`
+    (`O(1/E)` of layer weight) and updates strides via `w.set_(...)` (preserving
+    `w.untyped_storage()` and `w.data_ptr()` at 1.0x HBM). When storage is
+    shared with any alias (e.g., `w.detach()`, view, or slice) or unaligned,
+    allocates a fresh Layout-B buffer and rebinds `w.data` without mutating the
+    shared storage.
     """
     norm = _normalize_col_major_view(w, require_hw_alignment=True)
     if norm is not None:
@@ -738,13 +748,9 @@ def _ensure_xe3_row_major_weight(
                 "after loading or warmed up once in eager mode before XPU Graph capture."
             )
         e_dim, n_dim, k_dim = norm.shape
+        can_reuse = (norm is w) and (e_dim > 0) and _can_reuse_storage_inplace(w)
         kn_view = norm.transpose(1, 2)
-        if (
-            norm is w
-            and kn_view.is_contiguous()
-            and _can_reuse_storage_inplace(w)
-            and e_dim > 0
-        ):
+        if can_reuse and kn_view.is_contiguous():
             expert_bytes = n_dim * k_dim * w.element_size()
             chunk = max(
                 1,
@@ -820,10 +826,10 @@ def prepare_moe_weights(
     callers (`sglang`) invoke a single load-time hook on `nn.Parameter` tensors
     without exposing microarchitecture or layout details:
     - On Xe2: converts BF16 and FP8/MXFP8 weights in place (`max(16 MiB, 1 expert)`
-      = `O(1/E)` temporary memory via `set_()`) into N-contiguous Layout B,
-      canonically block-splitting `[gate, up]` for BF16 GPT-OSS (`gemm1_alpha`
-      set). Note: in-place `set_()` mutates the underlying storage; `.clone()`
-      first if keeping a separate K-major alias in tests.
+      = `O(1/E)` temporary memory via `set_()` when storage is exclusively owned;
+      otherwise allocates a fresh Layout-B buffer and rebinds `.data` so aliases
+      are never corrupted), canonically block-splitting `[gate, up]` for BF16
+      GPT-OSS (`gemm1_alpha` set).
     - On Xe3: ensures BF16/FP8 weights are K-major contiguous and pre-decodes
       MXFP4 E8M0 `uint8` scales into `float32` in place (`w_scale.data = ...`).
     - Idempotent across repeated calls and safely no-ops on unsupported dtypes
@@ -1298,15 +1304,51 @@ def fused_experts(
             "w1_scale and w2_scale must use the same scalar, MXFP8, or 128x128 block layout, "
             f"got {w1_kind} vs {w2_kind}"
         )
+        assert (
+            w1.shape[1] > 0
+            and w1.shape[2] > 0
+            and w2.shape[1] > 0
+            and w2.shape[2] > 0
+            and w1.shape[1] % 64 == 0
+            and w1.shape[2] % 32 == 0
+            and w2.shape[1] % 64 == 0
+            and w2.shape[2] % 32 == 0
+        ), (
+            "FP8 W8A16 MoE requires positive N divisible by 64 and K divisible by 32, "
+            f"got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
+        )
         assert hidden_states.dtype == torch.bfloat16, "hidden_states must be bfloat16"
         if not _is_valid_w8a16_scale_layout(w1_scale):
             w1_scale = w1_scale.contiguous()
         if not _is_valid_w8a16_scale_layout(w2_scale):
             w2_scale = w2_scale.contiguous()
+    elif not use_4bit_w4a16:
+        assert (
+            hidden_states.dtype == torch.bfloat16
+            and w1.dtype == torch.bfloat16
+            and w2.dtype == torch.bfloat16
+        ), (
+            "Unquantized MoE requires bfloat16 hidden_states, w1, and w2, got "
+            f"hidden_states={hidden_states.dtype}, w1={w1.dtype}, w2={w2.dtype}"
+        )
+        assert (
+            w1.shape[1] > 0 and w1.shape[2] > 0 and w2.shape[1] > 0 and w2.shape[2] > 0
+        ), f"MoE weights must have positive N and K, got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
+        if xe2_arch:
+            assert (
+                w1.shape[1] % 8 == 0
+                and w1.shape[2] % 8 == 0
+                and w2.shape[1] % 8 == 0
+                and w2.shape[2] % 8 == 0
+            ), (
+                "Xe2 BF16 MoE requires N and K divisible by 8 (16-byte alignment), "
+                f"got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
+            )
     if b1 is not None:
         assert (
             b1.dtype == torch.bfloat16 or b1.dtype == torch.float32
         ), "b1 must be bfloat16 or float32"
+        assert b1.shape == w1.shape[:2], "b1 shape must match w1 shape[:2]"
         if (xe2_arch or xe3_arch) and b1.dtype == torch.bfloat16:
             # cast b1 to float32, since bias is accumulated in float32 in the kernel
             b1 = b1.float()
@@ -1314,12 +1356,16 @@ def fused_experts(
         assert (
             b2.dtype == torch.bfloat16 or b2.dtype == torch.float32
         ), "b2 must be bfloat16 or float32"
+        assert b2.shape == w2.shape[:2], "b2 shape must match w2 shape[:2]"
         if (xe2_arch or xe3_arch) and b2.dtype == torch.bfloat16:
             # cast b2 to float32, since bias is accumulated in float32 in the kernel
             b2 = b2.float()
     # Shape check
     # For packed 4-bit weights the last dim of w1/w2 is halved (2 values per
     # byte), so compute the actual (unpacked) inner dimensions for validation.
+    assert (
+        w1.ndim == 3 and w2.ndim == 3 and w1.shape[0] == w2.shape[0] and w1.shape[0] > 0
+    ), f"w1 and w2 must be 3D with matching positive E, got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
     _w1_inner = w1.shape[-1] * 2 if use_4bit_w4a16 else w1.shape[-1]
     _w2_inner = w2.shape[-1] * 2 if use_4bit_w4a16 else w2.shape[-1]
     assert hidden_states.ndim == 2, "hidden_states must be 2D"

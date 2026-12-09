@@ -208,22 +208,20 @@ struct W8A16Mainloop<
       const int reload_mask = (group_size / BLK_K) - 1;
 
       auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
-
-      const uint8_t* scale_ptr[thr_N * channel_num];
-      CUTLASS_PRAGMA_UNROLL
-      for (int n = 0; n < thr_N; ++n) {
-        CUTLASS_PRAGMA_UNROLL
-        for (int c = 0; c < channel_num; ++c) {
-          const int col = n_tile_start + n_sg_start + n * SUBGROUP_SIZE + x_idx + c * (SUBGROUP_SIZE / channel_num);
-          const int clamped_col = cute::min(col, gemm_n - 1);
-          const int scale_row = clamped_col >> n_block_shift;
-          scale_ptr[n * channel_num + c] =
-              w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
-        }
-      }
-
       uint32_t out_of_fast_range = 0u;
       if (is_mxfp8 && BLK_K == 32) {
+        const uint8_t* scale_ptr[thr_N * channel_num];
+        CUTLASS_PRAGMA_UNROLL
+        for (int n = 0; n < thr_N; ++n) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int c = 0; c < channel_num; ++c) {
+            const int col = n_tile_start + n_sg_start + n * SUBGROUP_SIZE + x_idx + c * (SUBGROUP_SIZE / channel_num);
+            const int clamped_col = cute::min(col, gemm_n - 1);
+            const int scale_row = clamped_col >> n_block_shift;
+            scale_ptr[n * channel_num + c] =
+                w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
+          }
+        }
         // Single-basic-block MXFP8 K-loop: 1 scale per K-tile (BLK_K == 32),
         // zero intra-loop branches so IGC pipelines loads, reorder, and DPAS.
         for (int k_tile = 0, k_tile_prefetch = Stages; k_tile < k_tile_count; ++k_tile, ++k_tile_prefetch) {
@@ -256,21 +254,23 @@ struct W8A16Mainloop<
           barrier_wait(barrier_scope);
         }
       } else {
+        // 128x128 BlockFP32: BLK_N <= 128 and every N-tile stays within a single
+        // 128-column scale block, so one uniform scalar load serves all lanes.
+        const int scale_row = (n_tile_start >> 7);
+        const uint8_t* blk_scale_ptr =
+            w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
         for (int k_base = 0, k_tile_prefetch = Stages; k_base < k_tile_count; k_base += 4) {
+          const float s = *reinterpret_cast<const float*>(blk_scale_ptr);
+          blk_scale_ptr += scale_k_step_bytes;
+          const uint32_t s_bits = sycl::bit_cast<uint32_t>(s);
+          const uint32_t exp_b = (s_bits >> 23) & 0xFFu;
+          out_of_fast_range |=
+              static_cast<uint32_t>(((s_bits & 0x7FFFFFFFu) != 0u) && (exp_b != 0xFFu) && ((exp_b - 10u) > 124u));
+          const float m_val = s * 0x1p120f;
           CUTLASS_PRAGMA_UNROLL
           for (int n = 0; n < thr_N; ++n) {
-            CUTLASS_PRAGMA_UNROLL
-            for (int c = 0; c < channel_num; ++c) {
-              const int slot = n * channel_num + c;
-              const uint8_t* sp = scale_ptr[slot];
-              scale_ptr[slot] = sp + scale_k_step_bytes;
-              const float s = *reinterpret_cast<const float*>(sp);
-              const uint32_t s_bits = sycl::bit_cast<uint32_t>(s);
-              const uint32_t exp_b = (s_bits >> 23) & 0xFFu;
-              out_of_fast_range |=
-                  static_cast<uint32_t>(((s_bits & 0x7FFFFFFFu) != 0u) && (exp_b != 0xFFu) && ((exp_b - 10u) > 124u));
-              mul_pairs[n][c] = s * 0x1p120f;
-            }
+            mul_pairs[n][0] = m_val;
+            mul_pairs[n][1] = m_val;
           }
 
           CUTLASS_PRAGMA_UNROLL
@@ -292,84 +292,57 @@ struct W8A16Mainloop<
       }
 
       if (sycl::any_of_group(sg, out_of_fast_range != 0u)) {
-        // Exact per-group bucketed fallback for extreme scales (< 2^-117 or >= 2^8).
-        // Accumulating each scale group in its own shift bucket {-64, 0, 64, 120}
-        // and unfolding immediately into FP32 `tCrC` preserves both [tiny, huge]
-        // and [huge, tiny] block contributions without cross-block BF16 underflow.
+        // Exact per-group unscaled fallback for extreme scales (< 2^-117 or >= 2^8):
+        // accumulate one DPAS (8x16) sub-tile at a time into an 8-float `acc_atom`
+        // (8 GRFs instead of a full 64-GRF second accumulator) so Tile_64_128_32
+        // and Tile_128_128_32 compile with 0 register spills on the fast path.
         cute::clear(tCrC);
-        SubgroupTensor tCrC_group = thr_mma.partition_sg_fragment_C(gD);
+        const uint8_t* ep_scale_ptr[SG_N / SUBGROUP_SIZE];
+        CUTLASS_PRAGMA_UNROLL
+        for (int sn = 0; sn < SG_N / SUBGROUP_SIZE; ++sn) {
+          const int global_n = n_tile_start + n_sg_start + sn * SUBGROUP_SIZE + sg_local_id;
+          const int clamped_n = cute::min(global_n, gemm_n - 1);
+          const int scale_row = clamped_n >> n_block_shift;
+          ep_scale_ptr[sn] = w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
+        }
         CUTLASS_PRAGMA_UNROLL
         for (int n = 0; n < thr_N; ++n) {
-          CUTLASS_PRAGMA_UNROLL
-          for (int c = 0; c < channel_num; ++c) {
-            const int slot = n * channel_num + c;
-            const int col = n_tile_start + n_sg_start + n * SUBGROUP_SIZE + x_idx + c * (SUBGROUP_SIZE / channel_num);
-            const int clamped_col = cute::min(col, gemm_n - 1);
-            const int scale_row = clamped_col >> n_block_shift;
-            scale_ptr[slot] = w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
-          }
+          mul_pairs[n][0] = 0x1p120f;
+          mul_pairs[n][1] = 0x1p120f;
         }
-
+        auto tSrA_raw = make_tensor(tSrA.data(), tSrA.layout());
+        auto tSrB_raw = make_tensor(tSrB.data(), tSrB.layout());
+        auto tCrC_raw = make_tensor(tCrC.data(), tCrC.layout());
+        auto acc_atom = make_tensor<float>(get<0>(tCrC.shape()));
+        constexpr int M_atoms = decltype(size<1>(tCrC.shape()))::value;
+        constexpr int N_atoms = decltype(size<2>(tCrC.shape()))::value;
+        constexpr int K_atoms = decltype(size<2>(tSrA.shape()))::value;
         const int tiles_per_group = reload_mask + 1;
-        int k_tile_prefetch = Stages;
         for (int group_base = 0; group_base < k_tile_count; group_base += tiles_per_group) {
-          cute::clear(tCrC_group);
-          int group_shift[thr_N * channel_num];
-
-          CUTLASS_PRAGMA_UNROLL
-          for (int n = 0; n < thr_N; ++n) {
-            CUTLASS_PRAGMA_UNROLL
-            for (int c = 0; c < channel_num; ++c) {
-              const int slot = n * channel_num + c;
-              const uint8_t* sp = scale_ptr[slot];
-              scale_ptr[slot] = sp + scale_k_step_bytes;
-              int req = 0;
-              uint32_t raw_scale = 0u;
-              if (is_mxfp8) {
-                const uint32_t e8m0 = static_cast<uint32_t>(sp[0]);
-                raw_scale = e8m0;
-                if (e8m0 != 0xFFu) {
-                  req = fp8_required_shift_from_biased_exp(static_cast<int>(e8m0));
-                }
-              } else {
-                const float s = *reinterpret_cast<const float*>(sp);
-                const uint32_t s_bits = sycl::bit_cast<uint32_t>(s);
-                raw_scale = s_bits;
-                const int exp_b = static_cast<int>((s_bits >> 23) & 0xFFu);
-                if ((s_bits & 0x7FFFFFFFu) != 0u && exp_b != 0xFF) {
-                  req = fp8_required_shift_from_biased_exp(exp_b);
+          const int group_end = cute::min(group_base + tiles_per_group, k_tile_count);
+          CUTE_UNROLL
+          for (int sn = 0; sn < N_atoms; ++sn) {
+            const uint8_t* sp = ep_scale_ptr[sn];
+            ep_scale_ptr[sn] = sp + scale_k_step_bytes;
+            const float w_scale = is_mxfp8 ? ue8m0_to_float32(sp[0]) : *reinterpret_cast<const float*>(sp);
+            CUTE_UNROLL
+            for (int sm = 0; sm < M_atoms; ++sm) {
+              cute::clear(acc_atom);
+              for (int k_tile = group_base; k_tile < group_end; ++k_tile) {
+                // Do not emit ScopeWorkgroup barriers in this subgroup-divergent fallback loop.
+                copy(tiled_copy_a, tAgA(_, _, _, k_tile), tArA_packed);
+                copy(tiled_copy_b, tBgBp(_, _, _, k_tile), tBrB_packed);
+                reorder(tArA_packed, tSrA);
+                e4m3_reorder_dequant(tBrB_packed, tSrB, mul_of);
+                CUTE_UNROLL
+                for (int kk = 0; kk < K_atoms; ++kk) {
+                  cute::gemm(mma, acc_atom, tSrA_raw(_, sm, kk), tSrB_raw(_, sn, kk), acc_atom);
                 }
               }
-              group_shift[slot] = req;
-              mul_pairs[n][c] = is_mxfp8 ? mxfp8_fold_multiplier(raw_scale, req)
-                                         : fp32_e4m3_fold_multiplier(sycl::bit_cast<float>(raw_scale), req);
-            }
-          }
-
-          const int group_end = cute::min(group_base + tiles_per_group, k_tile_count);
-          for (int k_tile = group_base; k_tile < group_end; ++k_tile, ++k_tile_prefetch) {
-            // Do not emit ScopeWorkgroup barriers in this subgroup-divergent fallback loop.
-            copy(tiled_copy_a, tAgA(_, _, _, k_tile), tArA_packed);
-            copy(tiled_copy_b, tBgBp(_, _, _, k_tile), tBrB_packed);
-            if (k_tile_prefetch < k_tile_count) {
-              prefetch(prefetch_a, pAgA(_, _, _, k_tile_prefetch));
-              prefetch(prefetch_b, pBgBp(_, _, _, k_tile_prefetch));
-            }
-            reorder(tArA_packed, tSrA);
-            e4m3_reorder_dequant(tBrB_packed, tSrB, mul_of);
-            cute::gemm(mma, tSrA, tSrB, tCrC_group);
-          }
-
-          const int src_lane = (sg_local_id & 7) * 2;
-          CUTLASS_PRAGMA_UNROLL
-          for (int n = 0; n < thr_N; ++n) {
-            const int s0 = sycl::select_from_group(sg, group_shift[n * 2 + 0], src_lane);
-            const int s1 = sycl::select_from_group(sg, group_shift[n * 2 + 1], src_lane);
-            const int my_shift = (sg_local_id < 8) ? s0 : s1;
-            const float unfold = sycl::bit_cast<float>(static_cast<uint32_t>(127 + my_shift) << 23);
-            CUTLASS_PRAGMA_UNROLL
-            for (int sm = 0; sm < SG_M; ++sm) {
-              tCrC(n * SG_M + sm) += tCrC_group(n * SG_M + sm) * unfold;
+              CUTE_UNROLL
+              for (int v = 0; v < size(acc_atom); ++v) {
+                tCrC_raw(v, sm, sn) += acc_atom(v) * w_scale;
+              }
             }
           }
         }

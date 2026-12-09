@@ -30,41 +30,13 @@ namespace moe_w8a16 {
 
 using namespace cute;
 
-CUTE_DEVICE int fp8_required_shift_from_biased_exp(int exp_b) {
-  if (exp_b < 10) return -64;
-  if (exp_b <= 134) return 0;
-  if (exp_b <= 198) return 64;
-  return 120;
-}
-
-CUTE_DEVICE float mxfp8_fold_multiplier(uint32_t e8m0, int shift) {
-  if (e8m0 == 0xFFu) {
-    return sycl::bit_cast<float>(0x7FC00000u);
-  }
-  const int fp32_exp = static_cast<int>(e8m0) + 120 - shift;
-  uint32_t bits = 0u;
-  if (fp32_exp >= 255) {
-    bits = 0x7F800000u;
-  } else if (fp32_exp > 0) {
-    bits = static_cast<uint32_t>(fp32_exp) << 23;
-  } else if (fp32_exp == 0) {
-    bits = 1u << 22;
-  }
+// Converts an OCP UE8M0 byte (representing 2^(byte - 127)) to IEEE 754 float32:
+// - byte == 0: 2^-127 is subnormal in IEEE 754 (exponent=0, mantissa=1<<22).
+// - byte == 0xff: OCP UE8M0 reserves 0xff for NaN (quiet-NaN 0x7fc00000u).
+// - byte in [1, 254]: 2^(byte - 127), normal IEEE 754 float32 (bits: byte << 23).
+CUTE_DEVICE float ue8m0_to_float32(uint8_t byte) {
+  const uint32_t bits = (byte == 0) ? (1u << 22) : (byte == 0xff) ? 0x7fc00000u : (static_cast<uint32_t>(byte) << 23);
   return sycl::bit_cast<float>(bits);
-}
-
-CUTE_DEVICE float fp32_e4m3_fold_multiplier(float scale, int shift) {
-  if (shift == 0) {
-    return scale * 0x1p120f;
-  }
-  if (shift == 64) {
-    return scale * 0x1p56f;
-  }
-  if (shift == 120) {
-    return scale;
-  }
-  // shift == -64: scale * 2^184 = (scale * 2^64) * 2^120
-  return (scale * 0x1p64f) * 0x1p120f;
 }
 
 #define MOE_E4M3_BF16_FOLDED_TAIL                                          \

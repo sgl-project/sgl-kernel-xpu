@@ -17,7 +17,7 @@ endfunction()
 # (4 AOT instances total, down from 7 split scalar/block instances).
 add_group_gemm_w8a16_xe20_inst("_16" "_64" "_32" "_1, _4, _1" "_4, _1, _0")
 add_group_gemm_w8a16_xe20_inst("_32" "_64" "_32" "_1, _4, _1" "_4, _1, _0")
-add_group_gemm_w8a16_xe20_inst("_64" "_64" "_32" "_2, _4, _1" "_4, _1, _0")
+add_group_gemm_w8a16_xe20_inst("_64" "_128" "_32" "_2, _4, _1" "_4, _1, _0")
 add_group_gemm_w8a16_xe20_inst("_128" "_128" "_32" "_4, _4, _1" "_4, _1, _0")
 
 list(APPEND ATen_XPU_SYCL_XE20 ${GROUP_GEMM_W8A16_XE20_INST_SRCS})

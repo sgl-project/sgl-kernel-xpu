@@ -7,7 +7,6 @@
 
 #include <cute/tensor.hpp>
 #include <limits>
-#include <map>
 
 #include "SGLKernelPerf.h"
 #include "Utils.h"
@@ -46,7 +45,7 @@ using ScaleMode = moe_w8a16::ScaleMode;
 
 using Tile_16_64_32 = Shape<_16, _64, _32>;
 using Tile_32_64_32 = Shape<_32, _64, _32>;
-using Tile_64_64_32 = Shape<_64, _64, _32>;
+using Tile_64_128_32 = Shape<_64, _128, _32>;
 using Tile_128_128_32 = Shape<_128, _128, _32>;
 
 using SG_1_4_1 = Layout<Shape<_1, _4, _1>, Stride<_4, _1, _0>>;
@@ -76,7 +75,7 @@ using SG_4_4_1 = Layout<Shape<_4, _4, _1>, Stride<_4, _1, _0>>;
 
 DECLARE_XE20_MOE_W8A16_EXTERN(Tile_16_64_32, SG_1_4_1)
 DECLARE_XE20_MOE_W8A16_EXTERN(Tile_32_64_32, SG_1_4_1)
-DECLARE_XE20_MOE_W8A16_EXTERN(Tile_64_64_32, SG_2_4_1)
+DECLARE_XE20_MOE_W8A16_EXTERN(Tile_64_128_32, SG_2_4_1)
 DECLARE_XE20_MOE_W8A16_EXTERN(Tile_128_128_32, SG_4_4_1)
 
 #undef DECLARE_XE20_MOE_W8A16_EXTERN
@@ -93,7 +92,7 @@ DECLARE_XE20_MOE_W8A16_EXTERN(Tile_128_128_32, SG_4_4_1)
       gemm_k,                                 \
       total_rows_for_experts.data_ptr<int>(), \
       static_cast<int>(n_experts),            \
-      atomic_buffer.data_ptr<int>(),          \
+      atomic_ptr,                             \
       ld_b,                                   \
       expert_stride_b,                        \
       expert_stride_s,                        \
@@ -140,6 +139,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   TORCH_CHECK(output.size(0) == total_m, "output rows must equal M_total");
   TORCH_CHECK(weights.size(0) == n_experts, "weights expert dimension mismatch");
   TORCH_CHECK(weight_scales.size(0) == n_experts, "weight scales expert dimension mismatch");
+  TORCH_CHECK(gemm_n > 0 && gemm_k > 0, "W8A16 requires positive N and K, got N=", gemm_n, ", K=", gemm_k);
   TORCH_CHECK(gemm_n % 64 == 0 && gemm_k % 32 == 0, "W8A16 requires N divisible by 64 and K divisible by 32");
 
   // Resolve Layout B:
@@ -249,6 +249,9 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   if (bias.has_value()) {
     TORCH_CHECK(bias->size(0) == n_experts && bias->size(1) == gemm_n, "bias shape must be [E, N]");
   }
+  if (total_m == 0) {
+    return;
+  }
 
   const int avg_m = static_cast<int>(total_m / n_experts);
   const bool weight_scale_blocked = moe_w8a16::is_block_scale_mode(scale_mode);
@@ -262,15 +265,11 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
 
   auto stream = at::xpu::getCurrentXPUStream();
   auto queue = stream.queue();
-  using StreamKey = std::pair<c10::DeviceIndex, c10::StreamId>;
-  thread_local std::map<StreamKey, at::Tensor> atomic_buffers;
-  auto [buffer_it, inserted] = atomic_buffers.try_emplace(StreamKey{stream.device_index(), stream.id()}, at::Tensor{});
-  at::Tensor& atomic_buffer = buffer_it->second;
-  if (inserted || !atomic_buffer.defined()) {
-    atomic_buffer = at::empty({1}, activations.options().dtype(at::kInt));
-  }
+  at::Tensor atomic_buffer;
+  int* atomic_ptr = nullptr;
   if (!static_scheduler) {
-    queue.memset(atomic_buffer.data_ptr(), 0, sizeof(int32_t));
+    atomic_buffer = at::zeros({1}, activations.options().dtype(at::kInt));
+    atomic_ptr = atomic_buffer.data_ptr<int>();
   }
   void* bias_ptr = bias.has_value() ? bias->data_ptr() : nullptr;
 
@@ -302,7 +301,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
           gemm_k,
           total_rows_for_experts.data_ptr<int>(),
           static_cast<int>(n_experts),
-          atomic_buffer.data_ptr<int>(),
+          atomic_ptr,
           ld_b,
           expert_stride_b,
           expert_stride_s,
@@ -322,7 +321,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
       LAUNCH_MOE_W8A16(Tile_32_64_32, SG_1_4_1);
       break;
     case 2:
-      LAUNCH_MOE_W8A16(Tile_64_64_32, SG_2_4_1);
+      LAUNCH_MOE_W8A16(Tile_64_128_32, SG_2_4_1);
       break;
     default:
       LAUNCH_MOE_W8A16(Tile_128_128_32, SG_4_4_1);

@@ -175,9 +175,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
     double gemm1_limit) {
   TORCH_CHECK(n_experts > 0, "n_experts must be positive");
   CHECK_INPUT(2, at::ScalarType::BFloat16, activations);
-  CHECK_DEVICE(output);
-  CHECK_DIM(2, output);
-  CHECK_DTYPE(at::ScalarType::BFloat16, output);
+  CHECK_INPUT(2, at::ScalarType::BFloat16, output);
   CHECK_DEVICE(weights);
   CHECK_DIM(3, weights);
   CHECK_DTYPE(at::ScalarType::BFloat16, weights);
@@ -199,6 +197,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
   const bool is_fused_gpt_oss = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::SWIGLU_GPT_OSS));
   const int gemm_n =
       (fuse_act && !is_fused_non_gated_relu2) ? static_cast<int>(output.size(1) * 2) : static_cast<int>(output.size(1));
+  TORCH_CHECK(gemm_n > 0 && gemm_k > 0, "BF16 grouped GEMM requires positive N and K, got N=", gemm_n, ", K=", gemm_k);
   const int avg_m = static_cast<int>(total_m / n_experts);
 
   at::Tensor weights_b;
@@ -241,14 +240,10 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
 
   if (bias.has_value()) {
     const auto& bias_tensor = *bias;
-    CHECK_DEVICE(bias_tensor);
-    CHECK_DIM(2, bias_tensor);
+    CHECK_INPUT(2, at::kFloat, bias_tensor);
     TORCH_CHECK(
         bias_tensor.device() == activations.device(),
         "moe_grouped_mm_nt_xe20: bias must be on the same XPU device as activations");
-    TORCH_CHECK(
-        bias_tensor.scalar_type() == at::kFloat,
-        "moe_grouped_mm_nt_xe20: bias must be float32 (at::kFloat) to match kernel expectations");
     TORCH_CHECK(bias_tensor.size(0) == n_experts && bias_tensor.size(1) == gemm_n, "bias shape mismatch with weight");
     TORCH_CHECK(
         activation_type != static_cast<int>(ActivationType::RELU2), "RELU2 activation only supports no bias as of now");
@@ -259,6 +254,9 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
       "Unsupported activation_type: ",
       activation_type,
       ". Supported values are 0 (silu), 1 (gelu), 2 (swiglu_gpt_oss), 3 (relu2)");
+  if (total_m == 0) {
+    return;
+  }
 
   if (fuse_act && !is_fused_non_gated_relu2 && (gemm_n % 64 != 0)) {
     // Fallback to unfused GEMM1 + standalone activation when gemm_n % 64 != 0,

@@ -322,6 +322,9 @@ class FMHAFwdEpilogue {
       for (int i = 0; i < rA_sum.size(); i++) {
         if constexpr (CollectiveMainloop::LocalMask || CollectiveMainloop::CausalMask) {
           rA_sum(i) = safe_recip(rA_sum(i));
+        } else if constexpr (!CollectiveMainloop::PagedKV) {
+          // seqused_k == 0 leaves a zero sum; other rows keep the exact division.
+          rA_sum(i) = (rA_sum(i) != ElementA(0)) ? ElementA(1) / rA_sum(i) : ElementA(0);
         } else {
           rA_sum(i) = ElementA(1) / rA_sum(i);
         }

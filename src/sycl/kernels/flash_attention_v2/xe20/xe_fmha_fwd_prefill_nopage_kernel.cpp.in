@@ -31,6 +31,7 @@
  **************************************************************************************************/
 // Auto-generated from xe_fmha_fwd_prefill_nopage_kernel.cpp.in
 // Template parameters: HEAD_DIM=@HEAD_DIM@, TILED_OUT_NP=@TILED_OUT_NP@, ELEM_TAG=@ELEM_TAG@ (non-paged / no_page attention)
+// JIT cache revision: XeFMHAFwdKernel arguments carry seqused; headers are not in the cache key.
 //
 // The non-paged (contiguous ragged) KV-cache prefill path is compiled into its
 // own translation unit / runner type (FmhaPrefillNpRunner) so its kernel

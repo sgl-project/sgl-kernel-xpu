@@ -38,6 +38,8 @@
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
+#include <limits>
+
 #include "kernels/flash_attention_v2/xe20/relative_attention.hpp"
 #include "kernels/flash_attention_v2/xe20/xe_fmha_fwd_decode_dispatch.hpp"
 #include "kernels/flash_attention_v2/xe20/xe_fmha_fwd_prefill_dispatch.hpp"
@@ -90,6 +92,17 @@ get_per_tensor_descale_ptr(const at::Tensor& descale, const at::Tensor& ref, con
       name,
       " must be a scalar or a view expanded from a single scalar element");
   return descale.data_ptr<float>();
+}
+
+// Device pointer of an optional per-sequence length tensor, or null when absent.
+int* get_seqused_ptr(
+    const std::optional<const at::Tensor>& seqused, const at::Tensor& q, int batch_size, const char* name) {
+  if (!seqused.has_value()) return nullptr;
+  CHECK_INPUT(seqused.value());
+  TORCH_CHECK(seqused->device() == q.device(), name, " must be on q's device");
+  TORCH_CHECK(seqused->dtype() == torch::kInt32, name, " must have dtype torch.int32");
+  TORCH_CHECK(seqused->dim() == 1 && seqused->size(0) == batch_size, name, " must have shape (batch_size,)");
+  return seqused->data_ptr<int>();
 }
 
 }  // namespace
@@ -810,7 +823,9 @@ void mha_fwd_nopage(
     float const softcap,
     at::Tensor& out,
     std::optional<at::Tensor>& softmax_lse,
-    std::optional<at::Tensor> skip_batch_mask_opt) {
+    std::optional<at::Tensor> skip_batch_mask_opt,
+    std::optional<const at::Tensor> seqused_q_,
+    std::optional<const at::Tensor> seqused_k_) {
   auto q_type = q.scalar_type();
   TORCH_CHECK(
       q_type == at::ScalarType::Half || q_type == at::ScalarType::BFloat16,
@@ -895,6 +910,8 @@ void mha_fwd_nopage(
 
   params.cu_seqlens_q = cu_seqlens_q.data_ptr<int>();
   params.cu_seqlens_k = cu_seqlens_k.data_ptr<int>();
+  params.seqused_q = get_seqused_ptr(seqused_q_, q, batch_size, "seqused_q");
+  params.seqused_k = get_seqused_ptr(seqused_k_, q, batch_size, "seqused_k");
 
   params.softmax_lse_ptr = return_softmax_lse ? softmax_lse->data_ptr() : nullptr;
   params.return_softmax_lse = return_softmax_lse;
@@ -909,12 +926,9 @@ void mha_fwd_nopage(
   params.d_rounded = head_size_rounded;
 
   params.softmax_scale = softmax_scale;
-  if (sinks_.has_value()) {
-    TORCH_CHECK(head_size == 64, "sink is only supported for head_size == 64, got ", head_size);
-    params.softmax_sink_ptr = sinks_.value().data_ptr();
-  } else {
-    params.softmax_sink_ptr = nullptr;
-  }
+  // The non-paged runners reject sink logits; reject them here, before out is touched.
+  TORCH_CHECK(!sinks_.has_value(), "No-page attention does not support sink logits");
+  params.softmax_sink_ptr = nullptr;
   params.softcap = softcap;
   params.p_dropout = 1.f;
 
@@ -951,6 +965,10 @@ void mha_fwd_nopage(
           params.d == 256 || params.d == 512,
       "Unsupported head size for non-paged prefill attention: ",
       params.d);
+  if (seqused_q_.has_value()) {
+    // Zeroed after validation: the kernel does not write rows past seqused_q, new or caller-supplied out.
+    out.zero_();
+  }
 
 #ifdef USE_FMHA_JIT
   {
@@ -1032,7 +1050,9 @@ void mha_fwd(
     std::optional<at::Tensor> skip_batch_mask_opt = std::nullopt,
     std::optional<const at::Tensor> rel_bias_ = std::nullopt,
     std::optional<const at::Tensor> block_id_ = std::nullopt,
-    std::optional<const at::Tensor> alibi_slopes_ = std::nullopt) {
+    std::optional<const at::Tensor> alibi_slopes_ = std::nullopt,
+    std::optional<const at::Tensor> seqused_q_ = std::nullopt,
+    std::optional<const at::Tensor> seqused_k_ = std::nullopt) {
   auto q_type = q.scalar_type();
   TORCH_CHECK(
       q_type == at::ScalarType::Half || q_type == at::ScalarType::BFloat16,
@@ -1078,7 +1098,9 @@ void mha_fwd(
         softcap,
         out,
         softmax_lse,
-        std::move(skip_batch_mask_opt));
+        std::move(skip_batch_mask_opt),
+        std::move(seqused_q_),
+        std::move(seqused_k_));
     return;
   }
 
@@ -1532,7 +1554,15 @@ void mha_fwd(
   // decode batches. The two complementary skip masks partition every query token
   // across the launches, so the shared buffers end up fully written with no
   // stitching or extra copies needed.
-  launch(prefill::mha_fwd, max_seqlen_q, is_prefill.logical_not(), std::nullopt, block_id_, std::nullopt);
+  launch(
+      prefill::mha_fwd,
+      max_seqlen_q,
+      is_prefill.logical_not(),
+      std::nullopt,
+      block_id_,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt);
 }
 
 }  // namespace chunkprefill
@@ -1571,7 +1601,9 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     std::optional<const at::Tensor>& rel_bias_,
     bool rel_bias_is_sheared,
     std::optional<const at::Tensor>& bidirectional_block_ids_,
-    std::optional<const at::Tensor>& alibi_slopes_) {
+    std::optional<const at::Tensor>& alibi_slopes_,
+    std::optional<const at::Tensor>& seqused_q_,
+    std::optional<const at::Tensor>& seqused_k_) {
   TORCH_CHECK(q.dim() == 3, "query must be in ragged format (total_q, h, d)");
   if (alibi_slopes_.has_value()) {
     const at::Tensor& slopes = alibi_slopes_.value();
@@ -1588,6 +1620,12 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
         "alibi_slopes does not support softcap, softmax LSE, sinks, rel_bias, bidirectional_block_ids or a sliding "
         "window");
   }
+  bool const has_seqused = seqused_q_.has_value() || seqused_k_.has_value();
+  TORCH_CHECK(
+      !has_seqused || (!page_table.has_value() && !rel_bias_.has_value()),
+      "seqused_q / seqused_k are supported only for non-paged attention without relative bias");
+  int64_t batch_size = cu_seqlens_q.size(0) - 1;
+  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
   at::Tensor out = out_.has_value() ? *out_ : at::empty({q.size(0), q.size(1), v.size(-1)}, q.options());
   // k and v may be 3D (total_k, h_k, d) for non-paged or 4D (num_pages, page_size, h_k, d)
   // for paged KV cache; sub-functions validate their own shapes.
@@ -1600,10 +1638,12 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 
   std::optional<at::Tensor> softmax_lse;
   if (return_softmax_lse) {
-    softmax_lse = at::empty({q.size(1), q.size(0)}, q.options().dtype(at::kFloat).device(q.device()));
+    auto const lse_options = q.options().dtype(at::kFloat).device(q.device());
+    // Rows past seqused_q get the LSE of a row with no keys.
+    softmax_lse = seqused_q_.has_value()
+                      ? at::full({q.size(1), q.size(0)}, -std::numeric_limits<float>::infinity(), lse_options)
+                      : at::empty({q.size(1), q.size(0)}, lse_options);
   }
-
-  int64_t batch_size = cu_seqlens_q.size(0) - 1;
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   // Mirrors PR#269 flash_attentionXe35_common.hpp accounting:
@@ -1675,7 +1715,8 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 
   bool const is_uniform_qlen = batch_size > 0 && q.size(0) == batch_size * static_cast<int64_t>(max_seqlen_q);
 
-  if (max_seqlen_q == 1) {
+  // The decode kernel does not read seqused; those batches take the non-split prefill path (several times slower).
+  if (max_seqlen_q == 1 && !has_seqused) {
     // Pure decode path. Decode also supports the pre-sheared relative-bias fast
     // path, so forward both relative-bias tail arguments.
     dispatch(decode::mha_fwd, std::nullopt, rel_bias_, rel_bias_is_sheared, alibi_slopes_);
@@ -1684,7 +1725,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     // Relative bias currently bypasses chunkprefill. For any request with
     // max_seqlen_q > 1, use the prefill sheared-bias layout for all rows,
     // including q_len == 1 rows in a mixed batch.
-    dispatch(prefill::mha_fwd, std::nullopt, rel_bias_, std::nullopt, alibi_slopes_);
+    dispatch(prefill::mha_fwd, std::nullopt, rel_bias_, std::nullopt, alibi_slopes_, std::nullopt, std::nullopt);
   } else if (!page_table.has_value() || is_uniform_qlen) {
     // Pure prefill path
     //
@@ -1696,7 +1737,8 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     //
     // This condition is sufficient but not necessary: a non-uniform
     // all-prefill batch falls through to chunkprefill, which is still correct.
-    dispatch(prefill::mha_fwd, std::nullopt, std::nullopt, bidirectional_block_ids_, std::nullopt);
+    dispatch(
+        prefill::mha_fwd, std::nullopt, std::nullopt, bidirectional_block_ids_, std::nullopt, seqused_q_, seqused_k_);
   } else {
     // Non-uniform paged batches fall back to chunkprefill.
     dispatch(chunkprefill::mha_fwd, bidirectional_block_ids_);

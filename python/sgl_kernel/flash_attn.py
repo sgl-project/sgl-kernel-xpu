@@ -236,6 +236,14 @@ def flash_attn_with_kvcache(
                  might come from any of the duplicate indices.
         cache_leftpad: (batch_size,), dtype torch.int32. The index that the KV cache starts. If None, assume 0.
         page_table [optional]: (batch_size, max_num_blocks_per_seq), dtype torch.int32.
+        max_seqlen_k [optional]: int. A caller-provided upper bound on
+            cache_seqlens, used to size buffers without a host-device sync.
+            On the page_size == 1 path it sizes the gathered KV buffer, so
+            it must be >= max(cache_seqlens): a smaller value reads out of
+            bounds, and the bound cannot be checked on the host without
+            reintroducing the sync it exists to avoid. Non-positive values
+            (the default 0, or a negative sentinel) mean "no bound" and
+            fall back to the live maximum.
         softmax_scale: float. The scaling of QK^T before applying softmax.
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
@@ -543,9 +551,12 @@ def _flash_attn_with_kvcache_page_size_1(
             0
         ) < seqlens.unsqueeze(1)
         flat_slots = page_table.long()[valid]
-        if not max_seqlen_k:
-            # No caller-provided bound: fall back to the live maximum,
-            # which costs a host-device sync.
+        if max_seqlen_k is None or max_seqlen_k <= 0:
+            # No caller-provided bound (0, None, or a negative sentinel):
+            # fall back to the live maximum, which costs a host-device
+            # sync. A bare `if not max_seqlen_k` would let a negative
+            # sentinel through to the kernel and silently corrupt the
+            # attention mask.
             max_seqlen_k = int(seqlens.max().item()) if seqlens.numel() > 0 else 0
     k_ragged = k_flat.index_select(0, flat_slots).contiguous()
     v_ragged = v_flat.index_select(0, flat_slots).contiguous()

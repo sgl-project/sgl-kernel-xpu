@@ -391,6 +391,39 @@ def fused_sigmoid_mul(
     return out
 
 
+_QKNORM_ROPE_HEAD_DIMS = (64, 96, 128, 256)
+_QKNORM_ROPE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_QKNORM_ROPE_CACHE_DTYPES = (torch.float32, torch.bfloat16)
+
+
+def can_use_fused_inplace_qknorm_rope(
+    head_dim: int,
+    rope_dim: int,
+    is_neox: bool,
+    dtype: torch.dtype,
+    cache_dtype: torch.dtype = torch.float32,
+    round_norm_before_rope: bool = False,
+) -> bool:
+    r"""Whether :func:`fused_inplace_qknorm_rope` accepts this configuration.
+
+    Mirrors the op's shape and dtype checks without launching it, so callers can choose
+    the fused path up front (as sglang's CUDA ``can_use_fused_inplace_qknorm_rope``).
+    """
+    if (
+        head_dim not in _QKNORM_ROPE_HEAD_DIMS
+        or cache_dtype not in _QKNORM_ROPE_CACHE_DTYPES
+    ):
+        return False
+    if not 0 < rope_dim <= head_dim or rope_dim % 2:
+        return False
+    if not round_norm_before_rope:
+        return dtype in _QKNORM_ROPE_DTYPES
+    if dtype != torch.bfloat16 or head_dim not in (64, 128):
+        return False
+    # NeoX: each rotary half must cover whole lanes of head_dim // 16 elements
+    return not is_neox or rope_dim % (head_dim // 8) == 0
+
+
 def fused_inplace_qknorm_rope(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -402,6 +435,7 @@ def fused_inplace_qknorm_rope(
     eps: float = 1e-6,
     head_dim: int = 0,
     rope_dim: int = 0,
+    round_norm_before_rope: bool = False,
 ) -> None:
     r"""Apply fused RMSNorm + RoPE to Q/K using a precomputed cos/sin cache.
 
@@ -434,6 +468,13 @@ def fused_inplace_qknorm_rope(
         Optional explicit head dimension. Defaults to ``q.size(-1)`` when set to 0.
     rope_dim: int
         Optional explicit rotary dimension. Defaults to ``cos_sin_cache.size(-1)`` when set to 0.
+    round_norm_before_rope: bool
+        Match PyTorch eager ``nn.RMSNorm`` followed by RoPE bit for bit: round the norm output
+        to the activation dtype before RoPE, then apply RoPE with eager's type promotion. A
+        cache in the activation dtype rounds each RoPE product and sum; a float32 cache keeps
+        the products and sum in float32 and rounds once, as ``x * cos_fp32`` does in eager.
+        Supported for ``head_dim`` 64 and 128 in bfloat16. With ``is_neox``, ``rope_dim // 2``
+        must be a multiple of ``head_dim // 16`` (e.g. 96 of 128, or 32 of 64).
 
     Note
     ----
@@ -450,6 +491,7 @@ def fused_inplace_qknorm_rope(
         eps,
         head_dim,
         rope_dim,
+        round_norm_before_rope,
     )
 
 

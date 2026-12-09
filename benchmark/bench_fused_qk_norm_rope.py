@@ -431,7 +431,33 @@ CACHE_CONFIGS = [
     (False, 3, 1, 4, 2, 64, 32, False, "bf16", "int32", "bf16"),
     (False, 4, 1, 6, 2, 96, 96, False, "bf16", "int32", "bf16"),
     (True, 2, 4, 16, 4, 128, 128, False, "bf16", "int32", "bf16"),
+    # MiniMax-H3 DiT per-rank shape: partial NeoX RoPE (rope_dim 96 of head_dim 128).
+    # rotary lanes = 12 (not a power of 2), so the non-exact path takes the CTA fallback.
+    (False, 18880, 1, 14, 14, 128, 96, True, "bf16", "int32", "fp32"),
+    (False, 18880, 1, 14, 14, 128, 96, True, "bf16", "int32", "bf16"),
 ]
+
+
+try:
+    from sgl_kernel import can_use_fused_inplace_qknorm_rope
+except ImportError:  # builds before round_norm_before_rope
+    can_use_fused_inplace_qknorm_rope = None
+
+
+def cache_kernel_supports(
+    head_dim, rope_dim, is_neox, dtype_name, cache_dtype_name, round_norm_before_rope
+):
+    """Whether fused_inplace_qknorm_rope accepts this config, so unsupported rows are skipped."""
+    if can_use_fused_inplace_qknorm_rope is None:
+        return not round_norm_before_rope
+    return can_use_fused_inplace_qknorm_rope(
+        head_dim,
+        rope_dim,
+        is_neox,
+        DTYPE_MAP[dtype_name],
+        ROPE_CACHE_DTYPE_MAP[cache_dtype_name],
+        round_norm_before_rope,
+    )
 
 
 @triton.testing.perf_report(
@@ -451,9 +477,13 @@ CACHE_CONFIGS = [
         ],
         x_vals=[list(config) for config in CACHE_CONFIGS],
         line_arg="provider",
-        line_vals=["native_split", "cache_fused"],
-        line_names=["Native split", "SGL Kernel cache fused"],
-        styles=[("blue", "-"), ("green", "-")],
+        line_vals=["native_split", "cache_fused", "cache_fused_exact"],
+        line_names=[
+            "Native split",
+            "SGL Kernel cache fused",
+            "SGL Kernel cache fused (round_norm_before_rope)",
+        ],
+        styles=[("blue", "-"), ("green", "-"), ("red", "-")],
         ylabel="Latency (us)",
         plot_name="fused-qk-norm-rope-with-cache-performance",
         args={},
@@ -502,6 +532,10 @@ def benchmark_cache(
             )
 
     elif provider == "cache_fused":
+        if not cache_kernel_supports(
+            head_dim, rope_dim, is_neox, dtype_name, cache_dtype_name, False
+        ):
+            return float("nan"), float("nan"), float("nan")
 
         def fn() -> None:
             sgl_kernel.fused_inplace_qknorm_rope(
@@ -513,6 +547,25 @@ def benchmark_cache(
                 positions,
                 is_neox,
                 1e-6,
+            )
+
+    elif provider == "cache_fused_exact":
+        if not cache_kernel_supports(
+            head_dim, rope_dim, is_neox, dtype_name, cache_dtype_name, True
+        ):
+            return float("nan"), float("nan"), float("nan")
+
+        def fn() -> None:
+            sgl_kernel.fused_inplace_qknorm_rope(
+                q,
+                k,
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                positions,
+                is_neox,
+                1e-6,
+                round_norm_before_rope=True,
             )
 
     else:

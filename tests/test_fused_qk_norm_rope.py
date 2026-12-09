@@ -1386,5 +1386,193 @@ def test_fused_k_norm_rope_flashmla_zero_batch():
     )
 
 
+def _eager_rope(x, cos_sin_cache, rope_dim, is_neox):
+    """PyTorch eager RoPE in the activation dtype, every op rounding."""
+    half = rope_dim // 2
+    cos, sin = cos_sin_cache.split(half, dim=-1)
+    cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+    x_rot, x_pass = x[..., :rope_dim], x[..., rope_dim:]
+    if is_neox:
+        x1, x2 = torch.chunk(x_rot, 2, dim=-1)
+        cos, sin = torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
+        x_rot = x_rot * cos + torch.cat((-x2, x1), dim=-1) * sin
+    else:
+        re, im = x_rot[..., 0::2], x_rot[..., 1::2]
+        x_rot = torch.stack((re * cos - im * sin, re * sin + im * cos), dim=-1).flatten(
+            -2
+        )
+    return torch.cat((x_rot, x_pass), dim=-1)
+
+
+# head_dim 64 and 128 are where torch-xpu's RMSNorm summation order is reproduced; NeoX
+# rope_dims include MiniMax-H3's 96 of 128 (a non-power-of-2 rotary lane count). Q and K
+# are GQA views of one packed qkv buffer; scales cover unit and large activations.
+# Measured on B60: other fp32 summation orders (sequential, reversed, pairwise, 16 lanes x 8)
+# change 26-39 bf16 outputs per 10M elements; the 32768- and 18880-token cases hold 34M-68M
+# Q+K elements each, so a reorder in torch-xpu's nn.RMSNorm fails them. The last rows are
+# MiniMax-H3's DiT attention (MHA, 56 heads split over TP, head_dim 128, rope_dim 96) with
+# positions 0..N-1 as the model passes them. The variant rows cover 4D q/k, int32 positions
+# and padded rows, whose odd token stride forces the scalar (vec_size 1) path.
+@pytest.mark.parametrize(
+    "num_tokens,num_qo_heads,num_kv_heads,head_dim,is_neox,rope_dim,shuffle_positions,variant",
+    [
+        (32768, 14, 2, 64, True, 32, True, "3d"),
+        (32768, 14, 2, 64, True, 64, True, "3d"),
+        (32768, 14, 2, 128, True, 96, True, "3d"),
+        (32768, 14, 2, 128, True, 128, True, "3d"),
+        (32768, 14, 2, 64, False, 40, True, "3d"),
+        (32768, 14, 2, 64, False, 64, True, "3d"),
+        (32768, 14, 2, 128, False, 96, True, "3d"),
+        (32768, 14, 2, 128, False, 128, True, "3d"),
+        (18880, 14, 14, 128, True, 96, False, "3d"),  # MiniMax-H3, TP 4 (5 s at 768p)
+        (18880, 7, 7, 128, True, 96, False, "3d"),  # MiniMax-H3, TP 8: odd head count
+        (37, 56, 56, 128, True, 96, False, "3d"),  # MiniMax-H3, TP 1: odd token count
+        (4096, 14, 14, 128, True, 96, False, "4d"),
+        (4096, 14, 2, 64, False, 40, True, "int32_positions"),
+        (4096, 14, 14, 128, True, 96, True, "padded_rows"),
+        (4096, 14, 2, 64, True, 32, True, "padded_rows"),
+    ],
+)
+@pytest.mark.parametrize("scale", [1.0, 30.0])
+@pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
+    num_tokens,
+    num_qo_heads,
+    num_kv_heads,
+    head_dim,
+    is_neox,
+    rope_dim,
+    shuffle_positions,
+    variant,
+    scale,
+    cache_dtype,
+):
+    dtype = torch.bfloat16
+    heads = num_qo_heads + 2 * num_kv_heads
+    g = torch.Generator(device=device).manual_seed(head_dim * rope_dim)
+    pad = 1 if variant == "padded_rows" else 0
+    padded = (
+        scale
+        * torch.randn(num_tokens, heads * head_dim + pad, device=device, generator=g)
+    ).to(dtype)
+    qkv = padded[:, : heads * head_dim]
+    norms = []
+    for _ in range(2):
+        norm = torch.nn.RMSNorm(head_dim, eps=1e-5, device=device, dtype=dtype)
+        norm.weight.copy_(1 + 0.2 * torch.randn(head_dim, device=device, generator=g))
+        norms.append(norm)
+    angles = (
+        torch.randn(num_tokens, rope_dim // 2, device=device, generator=g).cumsum(0)
+        * 0.01
+    )
+    # a genuine float32 cache (not bf16 values widened), or the bf16 cache eager uses
+    cache = torch.cat((angles.cos(), angles.sin()), dim=-1).to(cache_dtype)
+    if shuffle_positions:
+        positions = torch.randperm(num_tokens, device=device, generator=g)
+    else:
+        positions = torch.arange(num_tokens, device=device)
+    if variant == "int32_positions":
+        positions = positions.to(torch.int32)
+
+    def split(buf):
+        rows = buf.view(num_tokens, heads, head_dim)
+        return (
+            rows[:, :num_qo_heads],
+            rows[:, num_qo_heads : num_qo_heads + num_kv_heads],
+        )
+
+    q, k = split(qkv)
+    # eager type promotion: bf16 * fp32 RoPE stays in fp32 and rounds once in .to(dtype)
+    ref_q = _eager_rope(norms[0](q), cache[positions], rope_dim, is_neox).to(dtype)
+    ref_k = _eager_rope(norms[1](k), cache[positions], rope_dim, is_neox).to(dtype)
+
+    out_padded = padded.clone()
+    out = out_padded[:, : heads * head_dim]
+    q, k = split(out)
+    # 4D: [batch, seq, heads, head_dim] views of the same rows
+    kq, kk = (t.unflatten(0, (2, -1)) for t in (q, k)) if variant == "4d" else (q, k)
+    sgl_kernel.fused_inplace_qknorm_rope(
+        kq,
+        kk,
+        norms[0].weight,
+        norms[1].weight,
+        cache,
+        positions,
+        is_neox,
+        eps=1e-5,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        round_norm_before_rope=True,
+    )
+    assert torch.equal(q, ref_q)
+    assert torch.equal(k, ref_k)
+    v_cols = slice((num_qo_heads + num_kv_heads) * head_dim, None)
+    assert torch.equal(out[:, v_cols], qkv[:, v_cols])
+    assert torch.equal(out_padded[:, heads * head_dim :], padded[:, heads * head_dim :])
+
+
+@pytest.mark.parametrize(
+    "head_dim,is_neox,rope_dim,dtype",
+    [
+        (256, True, 128, torch.bfloat16),  # summation order not reproduced
+        (96, True, 96, torch.bfloat16),  # 6 elements per lane: not whole torch lanes
+        (128, True, 96, torch.float32),  # fp32 order not verified
+        (128, True, 96, torch.float16),  # per-op fp16 rounding not implemented
+        (128, True, 40, torch.bfloat16),  # rotary halves split a lane
+        (64, True, 12, torch.bfloat16),  # rotary halves split a lane at head_dim 64
+        (128, True, 0, torch.bfloat16),  # no rotary dims
+    ],
+)
+def test_fused_inplace_qknorm_rope_round_norm_before_rope_rejects_unsupported(
+    head_dim, is_neox, rope_dim, dtype
+):
+    q = torch.randn(4, 2, head_dim, dtype=dtype, device=device)
+    k = torch.randn(4, 2, head_dim, dtype=dtype, device=device)
+    w = torch.ones(head_dim, dtype=dtype, device=device)
+    cache = torch.zeros(4, rope_dim, dtype=torch.float32, device=device)
+    positions = torch.arange(4, device=device)
+    assert not sgl_kernel.can_use_fused_inplace_qknorm_rope(
+        head_dim, rope_dim, is_neox, dtype, round_norm_before_rope=True
+    )
+    with pytest.raises(RuntimeError, match="round_norm_before_rope"):
+        sgl_kernel.fused_inplace_qknorm_rope(
+            q, k, w, w, cache, positions, is_neox, round_norm_before_rope=True
+        )
+
+
+@pytest.mark.parametrize("round_norm_before_rope", [False, True])
+@pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("is_neox", [True, False])
+@pytest.mark.parametrize("head_dim", [48, 64, 96, 128, 256])
+def test_can_use_fused_inplace_qknorm_rope_matches_the_op(
+    head_dim, is_neox, dtype, cache_dtype, round_norm_before_rope
+):
+    for rope_dim in (0, 12, 16, 32, 36, 40, 64, 96, 128, 256, 512):
+        q = torch.randn(3, 2, head_dim, dtype=dtype, device=device)
+        k = torch.randn(3, 2, head_dim, dtype=dtype, device=device)
+        w = torch.ones(head_dim, dtype=dtype, device=device)
+        cache = torch.zeros(3, rope_dim, dtype=cache_dtype, device=device)
+        positions = torch.arange(3, device=device)
+        try:
+            sgl_kernel.fused_inplace_qknorm_rope(
+                q,
+                k,
+                w,
+                w,
+                cache,
+                positions,
+                is_neox,
+                round_norm_before_rope=round_norm_before_rope,
+            )
+            accepted = True
+        except RuntimeError:
+            accepted = False
+        assert accepted == sgl_kernel.can_use_fused_inplace_qknorm_rope(
+            head_dim, rope_dim, is_neox, dtype, cache_dtype, round_norm_before_rope
+        ), f"rope_dim={rope_dim}"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

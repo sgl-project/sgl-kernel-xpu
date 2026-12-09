@@ -28,11 +28,14 @@ AMONG_BLOCK_DTYPES = {
     "float16": torch.float16,
     "bfloat16": torch.bfloat16,
 }
+# DSv4.1: index_topk=512, candidate_topk_blocks=2048, candidate_block_size=8.
 among_batch_size_range = [32, 132]
-among_width_range = [4096, 16384]
-among_block_count_range = [64, 128]
+among_width_range = [16384, 65536]
+among_block_count_range = [64, 512, 2048]
 among_block_size_range = [8]
-among_topk_range = [128, 512]
+among_topk_range = [512]
+# Candidate source: block maxima of a row, block_size=1, top candidate_topk_blocks.
+among_source_topk = 2048
 among_dtype_range = ["float32"]
 AMONG_INDEX_DTYPES = {"int32": torch.int32, "int64": torch.int64}
 among_index_dtype_range = ["int32", "int64"]
@@ -122,6 +125,16 @@ def build_configs(
         if width % block_size == 0
         and block_count <= width // block_size
         and topk <= block_count * block_size
+    ]
+    topk_among_blocks_configs += [
+        (bs, width // 8, width // 8, 1, among_source_topk, dtype, index_dtype)
+        for bs, width, dtype, index_dtype in product(
+            among_batch_size_range,
+            among_width_range,
+            among_dtype_range,
+            among_index_dtype_range,
+        )
+        if among_source_topk <= width // 8
     ]
 
     return (

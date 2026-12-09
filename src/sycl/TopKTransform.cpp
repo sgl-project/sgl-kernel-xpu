@@ -24,8 +24,6 @@ constexpr std::array<int, 2> kSupportedTopK = {512, kMaxTopK};
 constexpr int kThreadsPerBlock = 1024;
 constexpr int kRadix = 256;
 constexpr int kRadixBits = 8;
-constexpr int kKeyBits = std::numeric_limits<uint32_t>::digits;
-constexpr int kRadixRounds = kKeyBits / kRadixBits;
 constexpr int kHistPad = 128;  // padding so suffix-sum can read [tx + j] safely
 constexpr int kHistStride = kRadix + kHistPad;
 constexpr int kSmemInputBytes = 32 * 1024;  // 32 KB for ping-pong index buffer
@@ -654,7 +652,7 @@ struct TopKTransformPagedKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
 };
 
 template <typename score_t, typename length_t, typename block_t>
-struct TopKAmongBlocksKernel {
+struct TopKAmongBlocksParams {
   const score_t* scores;
   const length_t* lengths;
   const block_t* blocks;
@@ -665,90 +663,103 @@ struct TopKAmongBlocksKernel {
   int block_count;
   int block_size;
   int topk;
+};
 
-  bool candidate(int64_t row, int index, int64_t& position, uint32_t& key) const {
-    const int64_t block = static_cast<int64_t>(blocks[row * block_count + index / block_size]);
-    if (block < 0 || block > (width - 1) / block_size) return false;
-    position = block * block_size + index % block_size;
-    if (position >= width || position >= static_cast<int64_t>(lengths[row])) return false;
-    const float score = static_cast<float>(scores[row * score_row_stride + position * score_col_stride]);
-    if (score == -std::numeric_limits<float>::infinity()) return false;
-    key = sycl::isnan(score) ? 0xffffffffu : convert_to_uint32(score);
-    return true;
+// Candidate i of a row is position blocks[i / block_size] * block_size + i % block_size;
+// invalid candidates read as -inf, which sorts below every live score.
+template <typename score_t, typename block_t>
+struct AmongBlocksInput {
+  const score_t* scores;
+  const block_t* blocks;
+  int64_t col_stride;
+  int64_t limit;
+  int64_t num_blocks;
+  int block_size;
+  int block_shift;  // log2(block_size) when it is a power of two, else -1
+
+  uint32_t block_index(uint32_t i) const {
+    return block_shift >= 0 ? i >> block_shift : i / block_size;
+  }
+  int64_t position(uint32_t i) const {
+    const uint32_t b = block_index(i);
+    return static_cast<int64_t>(blocks[b]) * block_size + (i - b * block_size);
+  }
+  float value_at(int64_t block, int64_t pos) const {
+    if (block < 0 || block >= num_blocks || pos >= limit) return -std::numeric_limits<float>::infinity();
+    return static_cast<float>(scores[pos * col_stride]);
+  }
+  float operator[](uint32_t i) const {
+    const uint32_t b = block_index(i);
+    const int64_t block = static_cast<int64_t>(blocks[b]);
+    return value_at(block, block * block_size + (i - b * block_size));
+  }
+  sgl_kernel::dsa_topk::Vec4 load4(uint32_t vi) const {
+    sgl_kernel::dsa_topk::Vec4 v;
+    const uint32_t i = vi * 4;
+    if (block_size % 4 == 0) {
+      // All four candidates share one block.
+      const uint32_t b = block_index(i);
+      const int64_t block = static_cast<int64_t>(blocks[b]);
+      const int64_t pos = block * block_size + (i - b * block_size);
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j)
+        v.v[j] = value_at(block, pos + j);
+    } else {
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j)
+        v.v[j] = (*this)[i + j];
+    }
+    return v;
+  }
+  sgl_kernel::dsa_topk::Vec4 load4_n(uint32_t vi, uint32_t n) const {
+    sgl_kernel::dsa_topk::Vec4 v;
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j)
+      v.v[j] = j < n ? (*this)[vi * 4 + j] : 0.f;
+    return v;
+  }
+};
+
+// DSA selection (coarse histogram + exact tie ranking) over block candidates.
+template <typename score_t, typename length_t, typename block_t>
+struct TopKAmongBlocksDsaKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
+  TopKAmongBlocksParams<score_t, length_t, block_t> base;
+  sycl::local_accessor<sgl_kernel::dsa_topk::Smem, 1> smem;
+
+  explicit TopKAmongBlocksDsaKernel(const TopKAmongBlocksParams<score_t, length_t, block_t>& b) : base(b) {}
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem = sycl::local_accessor<sgl_kernel::dsa_topk::Smem, 1>(1, cgh);
   }
 
   [[sycl::reqd_sub_group_size(32)]] void operator()(sycl::nd_item<1> item) const {
+    using Input = AmongBlocksInput<score_t, block_t>;
+    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
     const int64_t row = item.get_group(0);
-    const int tid = item.get_local_id(0);
-    const int candidates = block_count * block_size;
-    auto group = item.get_group();
-    int32_t* hist = *sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[2 * kHistStride]>(group);
-    int32_t* state = *sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[5]>(group);
-    if (tid == 0) {
-      state[0] = 0;
-      state[1] = topk;
+    const uint32_t tid = item.get_local_linear_id();
+    const uint32_t candidates = static_cast<uint32_t>(base.block_count) * base.block_size;
+    const uint32_t topk = base.topk;
+    int64_t* out = base.output + row * topk;
+    const Input input{
+        base.scores + row * base.score_row_stride,
+        base.blocks + row * base.block_count,
+        base.score_col_stride,
+        sycl::min(base.width, static_cast<int64_t>(base.lengths[row])),
+        (base.width - 1) / base.block_size + 1,
+        base.block_size,
+        (base.block_size & (base.block_size - 1)) == 0 ? sycl::ctz(base.block_size) : -1};
+    if (candidates <= topk) {
+      for (uint32_t i = tid; i < topk; i += kThreadsPerBlock)
+        out[i] = i < candidates && input[i] != kNegInf ? input.position(i) : -1;
+      return;
     }
-    item.barrier(sycl::access::fence_space::local_space);
-    for (int round = 0; round < kRadixRounds; ++round) {
-      if (tid < kRadix + 1) {
-        hist[tid] = 0;
-        hist[kHistStride + tid] = 0;
-      }
-      item.barrier(sycl::access::fence_space::local_space);
-      const int32_t prefix_state = sycl::group_broadcast(group, tid == 0 ? state[0] : 0, 0);
-      const uint32_t prefix = sycl::bit_cast<uint32_t>(prefix_state);
-      for (int index = tid; index < candidates; index += kThreadsPerBlock) {
-        int64_t position;
-        uint32_t key;
-        if (candidate(row, index, position, key) &&
-            (round == 0 || (key >> (kKeyBits - round * kRadixBits)) == prefix)) {
-          LocalAtomic(hist[(key >> (kKeyBits - kRadixBits - round * kRadixBits)) & 0xffu]).fetch_add(1);
-        }
-      }
-      item.barrier(sycl::access::fence_space::local_space);
-      run_cumsum(item, hist);
-      if (tid == 0) {
-        if (round == 0) {
-          state[1] = sycl::min(topk, hist[0]);
-          state[2] = state[1];
-        }
-        if (state[1] > 0) {
-          int bin = kRadix - 1;
-          while (bin > 0 && hist[bin] < state[1])
-            --bin;
-          state[0] = sycl::bit_cast<int32_t>((prefix << 8) | static_cast<uint32_t>(bin));
-          state[1] -= hist[bin + 1];
-        }
-      }
-      item.barrier(sycl::access::fence_space::local_space);
-      if (round == 0) {
-        const int32_t selected_count = sycl::group_broadcast(group, tid == 0 ? state[2] : 0, 0);
-        for (int index = selected_count + tid; index < topk; index += kThreadsPerBlock)
-          output[row * topk + index] = -1;
-        item.barrier(sycl::access::fence_space::global_and_local);
-        if (selected_count == 0) return;
-      }
-    }
-    if (tid == 0) state[3] = state[4] = 0;
-    item.barrier(sycl::access::fence_space::local_space);
-    const int32_t threshold_state = sycl::group_broadcast(group, tid == 0 ? state[0] : 0, 0);
-    const int32_t selected_count = sycl::group_broadcast(group, tid == 0 ? state[2] : 0, 0);
-    const int32_t threshold_count = sycl::group_broadcast(group, tid == 0 ? state[1] : 0, 0);
-    const uint32_t threshold = sycl::bit_cast<uint32_t>(threshold_state);
-    const int iterations = (candidates + kThreadsPerBlock - 1) / kThreadsPerBlock;
-    for (int iteration = 0; iteration < iterations; ++iteration) {
-      const int index = iteration * kThreadsPerBlock + tid;
-      int64_t position = 0;
-      uint32_t key = 0;
-      const bool valid = index < candidates && candidate(row, index, position, key);
-      const int greater = valid && key > threshold;
-      const int equal = valid && key == threshold;
-      const int greater_pos = wg_reserve(item, state[3], greater);
-      const int equal_pos = wg_reserve(item, state[4], equal);
-      if (greater || (equal && equal_pos < threshold_count)) {
-        const int output_index = greater ? greater_pos : selected_count - threshold_count + equal_pos;
-        output[row * topk + output_index] = position;
-      }
+    sgl_kernel::dsa_topk::select(
+        item, sgl_kernel::dsa_topk::TopKProblemT<Input, int64_t>{input, out, topk, candidates}, &smem[0]);
+    item.barrier(sycl::access::fence_space::global_and_local);
+    // out holds candidate ids; -inf picks mean fewer than topk live candidates.
+    for (uint32_t i = tid; i < topk; i += kThreadsPerBlock) {
+      const uint32_t c = static_cast<uint32_t>(out[i]);
+      out[i] = input[c] == kNegInf ? -1 : input.position(c);
     }
   }
 };
@@ -1026,7 +1037,7 @@ SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
     using score_t = decltype(score_tag);
     using length_t = decltype(length_tag);
     using block_t = decltype(block_tag);
-    TopKAmongBlocksKernel<score_t, length_t, block_t> kernel{
+    TopKAmongBlocksParams<score_t, length_t, block_t> params{
         scores.data_ptr<score_t>(),
         lengths.data_ptr<length_t>(),
         blocks.data_ptr<block_t>(),
@@ -1041,7 +1052,7 @@ SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
         sycl::range<1>(static_cast<size_t>(scores.size(0)) * kThreadsPerBlock),
         sycl::range<1>(kThreadsPerBlock),
         queue,
-        kernel);
+        TopKAmongBlocksDsaKernel<score_t, length_t, block_t>(params));
   };
   const bool lengths_i32 = lengths.scalar_type() == at::kInt;
   const bool blocks_i32 = blocks.scalar_type() == at::kInt;

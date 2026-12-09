@@ -249,21 +249,20 @@ SGL_KERNEL_EXPORT void qwen4_short_conv_state(
 
   auto q = c10::xpu::getCurrentXPUStream().queue();
   SYCL_DISPATCH_FLOATING_TYPES_V1(state.scalar_type(), "qwen4_short_conv_state", [&] {
-    DISPATCH_ALIGNED_VEC_SIZE(STATE_VEC, vectorize ? STATE_VEC : 1, [&] {
-      if constexpr (VEC_SIZE == 1 || VEC_SIZE == STATE_VEC) {
-        ShortConvStateKernel<scalar_t, VEC_SIZE> kernel{
-            {},
-            reinterpret_cast<scalar_t*>(state.data_ptr()),
-            state_indices.data_ptr<int64_t>(),
-            reinterpret_cast<const scalar_t*>(x.data_ptr()),
-            reinterpret_cast<scalar_t*>(conv_input.data_ptr()),
-            channels,
-            static_cast<int>(state_len),
-            {},
-            {}};
-        sycl_kernel_submit(
-            sycl::range<2>(tokens, channel_blocks * STATE_WG_SIZE), sycl::range<2>(1, STATE_WG_SIZE), q, kernel);
-      }
+    SGL_DISPATCH_BOOL(vectorize, VECTORIZE, [&] {
+      constexpr int VEC_SIZE = VECTORIZE ? STATE_VEC : 1;
+      ShortConvStateKernel<scalar_t, VEC_SIZE> kernel{
+          {},
+          reinterpret_cast<scalar_t*>(state.data_ptr()),
+          state_indices.data_ptr<int64_t>(),
+          reinterpret_cast<const scalar_t*>(x.data_ptr()),
+          reinterpret_cast<scalar_t*>(conv_input.data_ptr()),
+          channels,
+          static_cast<int>(state_len),
+          {},
+          {}};
+      sycl_kernel_submit(
+          sycl::range<2>(tokens, channel_blocks * STATE_WG_SIZE), sycl::range<2>(1, STATE_WG_SIZE), q, kernel);
     });
   });
 }

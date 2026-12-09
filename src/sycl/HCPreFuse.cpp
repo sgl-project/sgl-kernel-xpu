@@ -601,6 +601,8 @@ SGL_KERNEL_EXPORT void hc_pre_big_fuse(
           hc_post_mult_value,
           norm_weight,
           norm_eps);
+    } else {
+      TORCH_INTERNAL_ASSERT(false, "Unsupported vector size: ", VEC_SIZE);
     }
   });
 }

@@ -281,6 +281,8 @@ SGL_KERNEL_EXPORT void sgl_per_token_quant_fp8(at::Tensor input, at::Tensor outp
         } else {
           LAUNCH_BLOCK(sycl_scalar_t, cutlass::float_e4m3_t, VEC_SIZE);
         }
+      } else {
+        TORCH_INTERNAL_ASSERT(false, "Unsupported vector size: ", VEC_SIZE);
       }
     });
   });

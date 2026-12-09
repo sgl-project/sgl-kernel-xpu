@@ -162,9 +162,14 @@ using sycl_type_t = typename sycl_type<T>::type;
   }
 
 // Dispatch VEC over power-of-two widths in [1, MAX_VEC], pruning widths above MAX_VEC at compile time.
+// Wrapped in a generic lambda taking integral_constant so _max_vec is value-dependent and
+// discarded `if constexpr` branches do not instantiate unreachable SYCL kernels ([stmt.if]/2).
 #define DISPATCH_ALIGNED_VEC_SIZE(MAX_VEC, VEC, ...)                                      \
-  [&] {                                                                                   \
-    constexpr uint32_t _max_vec = (MAX_VEC);                                              \
+  [&](auto _max_vec_tag) {                                                                \
+    constexpr uint32_t _max_vec = decltype(_max_vec_tag)::value;                          \
+    static_assert(                                                                        \
+        _max_vec >= 1 && _max_vec <= 16 && (_max_vec & (_max_vec - 1)) == 0,              \
+        "MAX_VEC must be a power of two in [1, 16]");                                     \
     const auto _vec = (VEC);                                                              \
     _SGL_DISPATCH_VEC_CASE(16, __VA_ARGS__)                                               \
     _SGL_DISPATCH_VEC_CASE(8, __VA_ARGS__)                                                \
@@ -172,7 +177,7 @@ using sycl_type_t = typename sycl_type<T>::type;
     _SGL_DISPATCH_VEC_CASE(2, __VA_ARGS__)                                                \
     _SGL_DISPATCH_VEC_CASE(1, __VA_ARGS__)                                                \
     TORCH_CHECK(false, "Unsupported vector size: ", _vec, " (max_vec = ", _max_vec, ")"); \
-  }()
+  }(std::integral_constant<uint32_t, (MAX_VEC)>{})
 
 #define CUTLASS_CHECK(status)                                                       \
   {                                                                                 \

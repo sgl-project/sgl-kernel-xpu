@@ -3441,6 +3441,69 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
         8,
     )
 
+    # 15. Async GPU MXFP8 zero-weight e8m0 == 0 canonicalization (stays on fast path, zero host sync)
+    w1_mx_raw = (
+        torch.randn((8, 128, 64), dtype=torch.bfloat16, device=device) * 0.1
+    ).to(torch.float8_e4m3fn)
+    w2_mx_raw = (
+        torch.randn((8, 64, 64), dtype=torch.bfloat16, device=device) * 0.1
+    ).to(torch.float8_e4m3fn)
+    # Set expert 0 row 0 first 32 weights to +0.0 and -0.0 with e8m0 = 0 (OCP MX zero block)
+    w1_mx_raw[0, 0, :16] = 0.0
+    w1_mx_raw[0, 0, 16:32] = -0.0
+    s1_mx_raw = torch.full((8, 128, 2), 125, dtype=torch.uint8, device=device)
+    s2_mx_raw = torch.full((8, 64, 2), 125, dtype=torch.uint8, device=device)
+    s1_mx_raw[0, 0, 0] = 0
+    w1_mx_p = torch.nn.Parameter(w1_mx_raw, requires_grad=False)
+    w2_mx_p = torch.nn.Parameter(w2_mx_raw, requires_grad=False)
+    s1_mx_p = torch.nn.Parameter(s1_mx_raw, requires_grad=False)
+    s2_mx_p = torch.nn.Parameter(s2_mx_raw, requires_grad=False)
+    del w1_mx_raw, w2_mx_raw, s1_mx_raw, s2_mx_raw
+    orig_s1_ptr = s1_mx_p.data_ptr()
+    prepare_moe_weights(
+        w1_mx_p,
+        w2_mx_p,
+        use_fp8_w8a8=True,
+        w1_scale=s1_mx_p,
+        w2_scale=s2_mx_p,
+    )
+    assert int(s1_mx_p[0, 0, 0].item()) == 127
+    assert s1_mx_p.data_ptr() == orig_s1_ptr
+    # Idempotent on already-prepared Layout-B weights
+    prepare_moe_weights(
+        w1_mx_p,
+        w2_mx_p,
+        use_fp8_w8a8=True,
+        w1_scale=s1_mx_p,
+        w2_scale=s2_mx_p,
+    )
+    assert int(s1_mx_p[0, 0, 0].item()) == 127
+
+    # Shared-storage alias on float8_e8m0fnu scale is never mutated in place
+    w1_e8 = torch.zeros((8, 128, 64), dtype=torch.float8_e4m3fn, device=device)
+    w2_e8 = torch.zeros((8, 64, 64), dtype=torch.float8_e4m3fn, device=device)
+    s1_e8 = torch.full((8, 128, 2), 125, dtype=torch.uint8, device=device).view(
+        torch.float8_e8m0fnu
+    )
+    s2_e8 = torch.full((8, 64, 2), 125, dtype=torch.uint8, device=device).view(
+        torch.float8_e8m0fnu
+    )
+    s1_e8.view(torch.uint8)[0, 0, 0] = 0
+    s1_e8_alias = s1_e8.detach()
+    prepare_moe_weights(w1_e8, w2_e8, use_fp8_w8a8=True, w1_scale=s1_e8, w2_scale=s2_e8)
+    assert int(s1_e8.view(torch.uint8)[0, 0, 0].item()) == 127
+    assert int(s1_e8_alias.view(torch.uint8)[0, 0, 0].item()) == 0
+
+    # Non-zero weight block with e8m0 == 0 is NOT modified (stays 0 for exact slow-path fallback)
+    w1_nz = torch.zeros((8, 128, 64), dtype=torch.float8_e4m3fn, device=device)
+    w2_nz = torch.zeros((8, 64, 64), dtype=torch.float8_e4m3fn, device=device)
+    w1_nz[0, 0, 0] = 8.0
+    s1_nz = torch.full((8, 128, 2), 125, dtype=torch.uint8, device=device)
+    s2_nz = torch.full((8, 64, 2), 125, dtype=torch.uint8, device=device)
+    s1_nz[0, 0, 0] = 0
+    prepare_moe_weights(w1_nz, w2_nz, use_fp8_w8a8=True, w1_scale=s1_nz, w2_scale=s2_nz)
+    assert int(s1_nz[0, 0, 0].item()) == 0
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

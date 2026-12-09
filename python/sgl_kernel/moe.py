@@ -736,6 +736,60 @@ def _ensure_xe2_col_major_weight(
     return w
 
 
+def _canonicalize_xe2_mxfp8_zero_scales(
+    w: torch.Tensor, scale: Optional[torch.Tensor]
+) -> None:
+    """Canonicalize OCP MX all-zero weight blocks (`e8m0 == 0`) to `127` (`1.0`) async on device.
+
+    OCP MX quantizers encode all-zero 32-element weight blocks with `e8m0 = 0`
+    (`2^-127`), which falls below the Xe2 folded fast-path range `[2^-117, 2^7]`.
+    Rewriting `e8m0 = 0 -> 127` only where all 32 FP8 bytes are `±0.0` is
+    bit-exact (`±0.0 * 1.0 == ±0.0 * 2^-127`) and keeps padded/pruned checkpoints
+    on the fast path without any host-device synchronization.
+    """
+    if (
+        scale is None
+        or scale.ndim != 3
+        or scale.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+        or w.ndim != 3
+        or w.shape[0] != scale.shape[0]
+        or w.shape[1] != scale.shape[1]
+        or w.shape[2] != scale.shape[2] * 32
+    ):
+        return
+    if w.device.type == "xpu" and torch.xpu.is_current_stream_capturing():
+        return
+
+    with torch.no_grad():
+        e_dim, n_dim, k_dim = w.shape
+        kb_dim = scale.shape[2]
+        expert_bytes = n_dim * k_dim * w.element_size()
+        chunk = max(
+            1,
+            min(
+                e_dim,
+                max(1, _MAX_INPLACE_TRANSPOSE_BYTES // max(1, expert_bytes)),
+            ),
+        )
+        rebind_scale = not _can_reuse_storage_inplace(scale)
+        target_scale = scale.clone() if rebind_scale else scale
+        s_u8 = (
+            target_scale.view(torch.uint8)
+            if target_scale.dtype == torch.float8_e8m0fnu
+            else target_scale
+        )
+        for e0 in range(0, e_dim, chunk):
+            e1 = min(e_dim, e0 + chunk)
+            w_chunk = w[e0:e1]
+            if not w_chunk.is_contiguous():
+                w_chunk = w_chunk.contiguous()
+            w_u8 = w_chunk.view(torch.uint8).view(e1 - e0, n_dim, kb_dim, 32)
+            fix_mask = (s_u8[e0:e1] == 0) & ((w_u8 & 0x7F) == 0).all(dim=-1)
+            s_u8[e0:e1].masked_fill_(fix_mask, 127)
+        if rebind_scale:
+            scale.data = target_scale
+
+
 def _assert_xe3_row_major_weight(w: torch.Tensor) -> torch.Tensor:
     """Validate that Xe3 MoE weights remain contiguous 3D row-major `[E, N, K]`."""
     assert (
@@ -777,7 +831,9 @@ def prepare_moe_weights(
       = `O(1/E)` temporary memory via `set_()` when storage is exclusively owned;
       otherwise allocates a fresh Layout-B buffer and rebinds `.data` so aliases
       are never corrupted), canonically block-splitting `[gate, up]` for BF16
-      GPT-OSS (`gemm1_alpha` set).
+      GPT-OSS (`gemm1_alpha` set); for MXFP8 scales, asynchronously canonicalizes
+      all-zero weight blocks with `e8m0 == 0` to `127` (`scale = 1.0`, bit-exact)
+      so zero-padded/pruned checkpoints stay on the fast path without host sync.
     - On Xe3: leaves BF16 weights untouched (asserting contiguous row-major
       `[E, N, K]`) and pre-decodes MXFP4 E8M0 `uint8` scales into `float32`
       in place (`w_scale.data = ...`).
@@ -828,6 +884,9 @@ def prepare_moe_weights(
         w1.dtype == torch.bfloat16 and activation == "silu" and gemm1_alpha is not None
     )
     if xe2:
+        if w1.dtype == torch.float8_e4m3fn:
+            _canonicalize_xe2_mxfp8_zero_scales(w1, w1_scale)
+            _canonicalize_xe2_mxfp8_zero_scales(w2, w2_scale)
         _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
         _ensure_xe2_col_major_weight(w2, deinterleave_gpt_oss=False)
     elif xe3:

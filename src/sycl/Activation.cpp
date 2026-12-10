@@ -163,7 +163,7 @@ void dispatch_activation_and_mul(sycl::queue& queue, const at::Tensor& input, at
   SGL_KERNEL_PERF_SCOPE(ActivationOp<Kind>::name, queue, bytes, flops);
 #endif
 
-  SGL_DISPATCH_VEC_SIZE_SET(vec_size, (1, 2, 4, 8), [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<scalar_t>(), vec_size, [&] {
     ActivationAndMulKernel<scalar_t, Kind, VEC_SIZE> kernel{input_ptr, output_ptr, dim, limit};
     sycl_kernel_submit(num_group * wg_size, wg_size, queue, kernel);
   });
@@ -409,14 +409,14 @@ SGL_KERNEL_EXPORT void fused_sigmoid_mul(at::Tensor& output, at::Tensor& input, 
       ActivationOp<ActivationKind::kSigmoidMul>::flops * out_elems);
 #endif
   SYCL_DISPATCH_FLOATING_TYPES_V1(input.scalar_type(), ActivationOp<ActivationKind::kSigmoidMul>::name, [&] {
-    int vec_size = get_vec_size<scalar_t>({output, input, gate});
-    // TODO: evaluate why we need to do this
-    if (vec_size == 2) {
-      vec_size = 1;
-    }
+    const int vec_size = get_vec_size<scalar_t>({output, input, gate});
     SGL_DISPATCH_BOOL(round_sigmoid, ROUND_SIGMOID, [&] {
-      SGL_DISPATCH_VEC_SIZE_SET(vec_size, (1, 4, 8), [&] {
-        launch_sigmoid_mul<scalar_t, VEC_SIZE, ROUND_SIGMOID>(queue, input, gate, output, head_dim, gate_stride_head);
+      DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<scalar_t>(), vec_size, [&] {
+        if constexpr (VEC_SIZE == 2) {
+          launch_sigmoid_mul<scalar_t, 1, ROUND_SIGMOID>(queue, input, gate, output, head_dim, gate_stride_head);
+        } else {
+          launch_sigmoid_mul<scalar_t, VEC_SIZE, ROUND_SIGMOID>(queue, input, gate, output, head_dim, gate_stride_head);
+        }
       });
     });
   });

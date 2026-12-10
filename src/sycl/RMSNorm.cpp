@@ -270,12 +270,7 @@ void submit_rmsnorm(
     }                                                                   \
   } while (0)
 
-  // TODO: optimize logic in vec_size dispatch
-  if constexpr (sizeof(scalar_t) == 2) {
-    SGL_DISPATCH_VEC_SIZE_SET(vec_size, (1, 2, 4, 8), [&] { DISPATCH_RMSNORM_ITERS(VEC_SIZE); });
-  } else {
-    SGL_DISPATCH_VEC_SIZE_SET(vec_size, (1, 2, 4), [&] { DISPATCH_RMSNORM_ITERS(VEC_SIZE); });
-  }
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<scalar_t>(), vec_size, [&] { DISPATCH_RMSNORM_ITERS(VEC_SIZE); });
 
 #undef DISPATCH_RMSNORM_ITERS
 #undef SUBMIT_RMSNORM_CASE

@@ -18,9 +18,11 @@ def sigmoid_mul_ref(x, gate, round_sigmoid=False):
 def _tol(dtype, round_sigmoid):
     if round_sigmoid:
         return dict(rtol=0, atol=0)
-    if dtype == torch.bfloat16:
-        return dict(rtol=1e-2, atol=1e-2)
-    return dict(rtol=1e-3, atol=1e-3)
+    # One output ULP (2^-7 for bf16, 2^-10 for fp16): sycl::native::exp/recip differs
+    # from PyTorch fp32 sigmoid by ~1e-6, which can flip borderline products across
+    # a half-ULP rounding boundary when casting once on store.
+    ulp = 2**-7 if dtype == torch.bfloat16 else 2**-10
+    return dict(rtol=ulp, atol=ulp)
 
 
 def strided_gate(tokens, heads, head_dim, dtype):

@@ -183,31 +183,20 @@ indexed_scale_shift_bf16_(torch::Tensor& x, torch::Tensor& shift, torch::Tensor&
 
   dispatch_index_type(indices, "indexed_scale_shift_bf16_", [&](auto index_tag) {
     using index_t = decltype(index_tag);
-#define VEC_LAUNCH(N)                                                    \
-  case N: {                                                              \
-    IndexedScaleShiftBf16Kernel<index_t, N> kernel{                      \
-        reinterpret_cast<bf16_t*>(x.data_ptr<at::BFloat16>()),           \
-        reinterpret_cast<const bf16_t*>(shift.data_ptr<at::BFloat16>()), \
-        reinterpret_cast<const bf16_t*>(scale.data_ptr<at::BFloat16>()), \
-        indices.data_ptr<index_t>(),                                     \
-        rows,                                                            \
-        hidden_size,                                                     \
-        x.stride(0),                                                     \
-        shift.stride(0),                                                 \
-        scale.stride(0),                                                 \
-        indices.stride(0)};                                              \
-    sycl_kernel_submit(rows* wg_size, wg_size, queue, kernel);           \
-    break;                                                               \
-  }
-    switch (vec_size) {
-      VEC_LAUNCH(1);
-      VEC_LAUNCH(2);
-      VEC_LAUNCH(4);
-      VEC_LAUNCH(8);
-      default:
-        TORCH_CHECK(false, "indexed_scale_shift_bf16_: unsupported vector size: ", vec_size);
-    }
-#undef VEC_LAUNCH
+    DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<bf16_t>(), vec_size, [&] {
+      IndexedScaleShiftBf16Kernel<index_t, VEC_SIZE> kernel{
+          reinterpret_cast<bf16_t*>(x.data_ptr<at::BFloat16>()),
+          reinterpret_cast<const bf16_t*>(shift.data_ptr<at::BFloat16>()),
+          reinterpret_cast<const bf16_t*>(scale.data_ptr<at::BFloat16>()),
+          indices.data_ptr<index_t>(),
+          rows,
+          hidden_size,
+          x.stride(0),
+          shift.stride(0),
+          scale.stride(0),
+          indices.stride(0)};
+      sycl_kernel_submit(rows * wg_size, wg_size, queue, kernel);
+    });
   });
 }
 
@@ -233,30 +222,19 @@ indexed_gate_bf16_(torch::Tensor& x, torch::Tensor& gate, torch::Tensor& other, 
 
   dispatch_index_type(indices, "indexed_gate_bf16_", [&](auto index_tag) {
     using index_t = decltype(index_tag);
-#define VEC_LAUNCH(N)                                                    \
-  case N: {                                                              \
-    IndexedGateBf16Kernel<index_t, N> kernel{                            \
-        reinterpret_cast<bf16_t*>(x.data_ptr<at::BFloat16>()),           \
-        reinterpret_cast<const bf16_t*>(gate.data_ptr<at::BFloat16>()),  \
-        reinterpret_cast<const bf16_t*>(other.data_ptr<at::BFloat16>()), \
-        indices.data_ptr<index_t>(),                                     \
-        rows,                                                            \
-        hidden_size,                                                     \
-        x.stride(0),                                                     \
-        gate.stride(0),                                                  \
-        other.stride(0),                                                 \
-        indices.stride(0)};                                              \
-    sycl_kernel_submit(rows* wg_size, wg_size, queue, kernel);           \
-    break;                                                               \
-  }
-    switch (vec_size) {
-      VEC_LAUNCH(1);
-      VEC_LAUNCH(2);
-      VEC_LAUNCH(4);
-      VEC_LAUNCH(8);
-      default:
-        TORCH_CHECK(false, "indexed_gate_bf16_: unsupported vector size: ", vec_size);
-    }
-#undef VEC_LAUNCH
+    DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<bf16_t>(), vec_size, [&] {
+      IndexedGateBf16Kernel<index_t, VEC_SIZE> kernel{
+          reinterpret_cast<bf16_t*>(x.data_ptr<at::BFloat16>()),
+          reinterpret_cast<const bf16_t*>(gate.data_ptr<at::BFloat16>()),
+          reinterpret_cast<const bf16_t*>(other.data_ptr<at::BFloat16>()),
+          indices.data_ptr<index_t>(),
+          rows,
+          hidden_size,
+          x.stride(0),
+          gate.stride(0),
+          other.stride(0),
+          indices.stride(0)};
+      sycl_kernel_submit(rows * wg_size, wg_size, queue, kernel);
+    });
   });
 }

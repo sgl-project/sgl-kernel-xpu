@@ -120,7 +120,7 @@ void silu_and_mul_sycl(sycl::queue& q, at::Tensor& input, at::Tensor& out) {
   get_config<T_to>(input, out, numel, dim, wg_size, num_group, vec_size);
 
   using accscalar_t = at::opmath_type<T_to>;
-  SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<T_to>(), vec_size, [&] {
     op_and_mul_functor<T_to, silu_mul_dpcpp_functor<T_to, accscalar_t>, VEC_SIZE> kfn = {
         .input_ptr = _input, .output_ptr = _out, .num_ = numel, .dim = dim};
     sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);
@@ -185,7 +185,7 @@ void gelu_tanh_and_mul_sycl(sycl::queue& q, at::Tensor& input, at::Tensor& out) 
   get_config<T_to>(input, out, numel, dim, wg_size, num_group, vec_size);
 
   using accscalar_t = at::opmath_type<T_to>;
-  SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<T_to>(), vec_size, [&] {
     op_and_mul_functor<T_to, gelu_tanh_mul_dpcpp_functor<T_to, accscalar_t>, VEC_SIZE> kfn = {
         .input_ptr = _input, .output_ptr = _out, .num_ = numel, .dim = dim};
     sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);
@@ -250,7 +250,7 @@ void gelu_and_mul_sycl(sycl::queue& q, at::Tensor& input, at::Tensor& out) {
   get_config<T_to>(input, out, numel, dim, wg_size, num_group, vec_size);
 
   using accscalar_t = at::opmath_type<T_to>;
-  SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<T_to>(), vec_size, [&] {
     op_and_mul_functor<T_to, gelu_erf_mul_dpcpp_functor<T_to, accscalar_t>, VEC_SIZE> kfn = {
         .input_ptr = _input, .output_ptr = _out, .num_ = numel, .dim = dim};
     sycl_kernel_submit(num_group * wg_size, wg_size, q, kfn);

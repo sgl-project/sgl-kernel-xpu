@@ -315,7 +315,7 @@ void launch_top_p_renorm_kernel(
 
   const int vec_size = get_vec_size<float>({probs, renorm_probs});
 
-  SGL_DISPATCH_VEC_SIZE(vec_size, [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<float>(), vec_size, [&] {
     sycl_kernel_submit(
         global_size,
         local_size,

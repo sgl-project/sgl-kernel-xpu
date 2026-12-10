@@ -249,7 +249,8 @@ SGL_KERNEL_EXPORT void qwen4_short_conv_state(
 
   auto q = c10::xpu::getCurrentXPUStream().queue();
   SYCL_DISPATCH_FLOATING_TYPES_V1(state.scalar_type(), "qwen4_short_conv_state", [&] {
-    SGL_DISPATCH_VEC_SIZE_SET(vectorize ? STATE_VEC : 1, (1, 8), [&] {
+    SGL_DISPATCH_BOOL(vectorize, VECTORIZE, [&] {
+      constexpr int VEC_SIZE = VECTORIZE ? STATE_VEC : 1;
       ShortConvStateKernel<scalar_t, VEC_SIZE> kernel{
           {},
           reinterpret_cast<scalar_t*>(state.data_ptr()),

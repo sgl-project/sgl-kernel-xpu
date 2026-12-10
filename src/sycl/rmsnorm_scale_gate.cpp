@@ -515,7 +515,7 @@ void launch(::sycl::queue& queue, const LaunchArgs& a) {
     }
     return;
   }
-  SGL_DISPATCH_VEC_SIZE_SET(a.vec_size, (1, 2, 4, 8), [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<bf16>(), a.vec_size, [&] {
     sycl_kernel_submit(
         static_cast<size_t>(a.num_rows) * kThreadsPerBlock,
         kThreadsPerBlock,

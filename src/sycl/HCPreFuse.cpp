@@ -580,25 +580,29 @@ SGL_KERNEL_EXPORT void hc_pre_big_fuse(
   SGL_KERNEL_PERF_SCOPE("hc_pre_big_fuse", q, bytes, flops);
 #endif
 
-  SGL_DISPATCH_VEC_SIZE_SET(vec_size, (2, 4, 8), [&] {
-    launch_hc_pre_fuse_kernel<VEC_SIZE>(
-        q,
-        gemm_out_mul,
-        gemm_out_sqrsum,
-        hc_scale,
-        hc_base,
-        residual_flat,
-        post_mix,
-        comb_mix,
-        layer_input,
-        T,
-        hidden_size,
-        n_splits,
-        rms_eps,
-        hc_pre_eps,
-        hc_sinkhorn_eps,
-        hc_post_mult_value,
-        norm_weight,
-        norm_eps);
+  DISPATCH_ALIGNED_VEC_SIZE(8, vec_size, [&] {
+    if constexpr (VEC_SIZE >= 2) {
+      launch_hc_pre_fuse_kernel<VEC_SIZE>(
+          q,
+          gemm_out_mul,
+          gemm_out_sqrsum,
+          hc_scale,
+          hc_base,
+          residual_flat,
+          post_mix,
+          comb_mix,
+          layer_input,
+          T,
+          hidden_size,
+          n_splits,
+          rms_eps,
+          hc_pre_eps,
+          hc_sinkhorn_eps,
+          hc_post_mult_value,
+          norm_weight,
+          norm_eps);
+    } else {
+      TORCH_INTERNAL_ASSERT(false, "Unsupported vector size: ", VEC_SIZE);
+    }
   });
 }

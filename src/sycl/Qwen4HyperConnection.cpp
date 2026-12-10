@@ -437,7 +437,7 @@ SGL_KERNEL_EXPORT void qwen4_hc_silu(torch::Tensor& output, const torch::Tensor&
   auto q = c10::xpu::getCurrentXPUStream().queue();
   const float inv_hc = 1.0f / static_cast<float>(hc_count);
   const int max_v = n <= NARROW_MAX_OUTPUTS ? NARROW_VEC : VEC_SIZE;
-  SGL_DISPATCH_VEC_SIZE_SET(get_vec_size(max_v, {input.flatten(), output.flatten()}), (1, 2, 4, 8), [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<bf16>(), get_vec_size(max_v, {input.flatten(), output.flatten()}), [&] {
     constexpr int V = VEC_SIZE;
     const uint32_t items = n / V;
     launch_flat(q, items, SiluKernel<V>{as<bf16xV<V>>(input), as_mut<bf16xV<V>>(output), items, inv_hc});
@@ -460,7 +460,7 @@ qwen4_hc_gate_mix(torch::Tensor& output, const torch::Tensor& input, const torch
   c10::DeviceGuard guard(input.device());
   auto q = c10::xpu::getCurrentXPUStream().queue();
   const int max_v = rows * hidden <= NARROW_MAX_OUTPUTS ? NARROW_VEC : VEC_SIZE;
-  SGL_DISPATCH_VEC_SIZE_SET(get_vec_size(max_v, {input, gate, output}), (1, 2, 4, 8), [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<bf16>(), get_vec_size(max_v, {input, gate, output}), [&] {
     constexpr int V = VEC_SIZE;
     const uint32_t vecs_per_row = hidden / V;
     launch_rows(
@@ -499,7 +499,7 @@ SGL_KERNEL_EXPORT void qwen4_hc_combine(
 
   c10::DeviceGuard guard(residual.device());
   auto q = c10::xpu::getCurrentXPUStream().queue();
-  SGL_DISPATCH_VEC_SIZE_SET(get_vec_size(VEC_SIZE, {residual, block_output, output}), (1, 2, 4, 8), [&] {
+  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<bf16>(), get_vec_size(VEC_SIZE, {residual, block_output, output}), [&] {
     constexpr int V = VEC_SIZE;
     const uint32_t vecs_per_row = hidden / V;
     SGL_DISPATCH_BOOL(injection_data != nullptr, HAS_INJECTION, [&] {

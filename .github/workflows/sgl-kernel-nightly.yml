@@ -116,7 +116,7 @@ jobs:
         timeout-minutes: 20
         run: |
           # huggingface_hub reads HF_TOKEN from the env; `hf auth login` hits a rate-limited whoami call.
-          docker exec "${CONTAINER}" uv pip install pytest expecttest ray huggingface_hub tabulate
+          docker exec "${CONTAINER}" uv pip install pytest expecttest ray huggingface_hub tabulate gguf
 
       - name: Verify pre-installed sgl-kernel wheel
         run: |

@@ -1,5 +1,4 @@
 #include <ATen/ATen.h>
-#include <ATen/MemoryOverlap.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
@@ -296,12 +295,6 @@ void launch_norm(at::Tensor& x, at::Tensor& aux, const at::Tensor& weight, doubl
   TORCH_CHECK(weight.device() == x.device() && aux.device() == x.device(), kOpName, ": tensors must be on same device");
   CHECK_SAME_SHAPE(aux, x);
   TORCH_CHECK(aux.scalar_type() == x.scalar_type(), kOpName, ": tensor dtypes must match input");
-
-  if constexpr (NormOp<Kind>::add_residual) {
-    at::assert_no_overlap(x, aux);
-  } else {
-    at::assert_no_partial_overlap(aux, x);
-  }
 
   if (x.numel() == 0) {
     return;

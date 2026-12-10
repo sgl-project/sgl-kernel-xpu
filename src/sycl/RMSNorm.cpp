@@ -107,9 +107,12 @@ inline scalar_t apply_norm_weight(accscalar_t x, accscalar_t rstd, accscalar_t g
 // Unified RMSNorm kernel:
 // - `!AddResidual`: `x` is read-only input, `aux` is output.
 // - `AddResidual`:  `x` is input overwritten in-place with normalized output, `aux` is in-place residual.
+// - `ITERS == 0`:   uncached two-pass fallback for large/unbounded rows; `ITERS > 0` caches `ITERS` vectors in
+// registers.
 // - `weight_offset`: runtime scalar (0.0 for RMSNorm, 1.0 for Gemma) to avoid 2x AOT binaries.
-template <typename scalar_t, typename weight_t, int vec_size, int ITERS, bool AddResidual, bool CacheInputs>
+template <typename scalar_t, typename weight_t, int vec_size, int ITERS, bool AddResidual>
 struct RMSNormKernel {
+  static constexpr bool kCacheInputs = ITERS > 0;
   using accscalar_t = acc_type<scalar_t>;
   using vec_t = aligned_vec<scalar_t, vec_size>;
   using weight_vec_t = aligned_vec<weight_t, vec_size>;
@@ -163,9 +166,9 @@ struct RMSNormKernel {
     };
 
     accscalar_t sum_sq = 0;
-    vec_t reg[CacheInputs ? ITERS : 1];
+    vec_t reg[kCacheInputs ? ITERS : 1];
 
-    if constexpr (CacheInputs) {
+    if constexpr (kCacheInputs) {
 #pragma unroll
       for (int it = 0; it < ITERS; ++it) {
         const int64_t plane_offset = (static_cast<int64_t>(it) * wg_size + lid) * vec_size;
@@ -184,7 +187,7 @@ struct RMSNormKernel {
     const accscalar_t rstd =
         Numerics<accscalar_t>::rsqrt(sum_sq / static_cast<accscalar_t>(plane) + static_cast<accscalar_t>(eps));
 
-    if constexpr (CacheInputs) {
+    if constexpr (kCacheInputs) {
 #pragma unroll
       for (int it = 0; it < ITERS; ++it) {
         const int64_t plane_offset = (static_cast<int64_t>(it) * wg_size + lid) * vec_size;
@@ -203,6 +206,8 @@ struct RMSNormKernel {
   }
 };
 
+constexpr int kMaxNormCachedIters = 4;
+
 // Cached one-WG-per-row sizing shared across all 4 main RMSNorm entries.
 inline int32_t compute_row_wg_size(int64_t batch, int64_t plane, int vec_size) {
   constexpr int kSgSize = at::native::xpu::NUM_REDUCE_STAGES;
@@ -213,9 +218,7 @@ inline int32_t compute_row_wg_size(int64_t batch, int64_t plane, int vec_size) {
       static_cast<int>(info.max_work_items_per_tile) / static_cast<int>(info.max_sub_group_size) * kSgSize;
 
   const int64_t plane_vecs = (plane + vec_size - 1) / vec_size;
-  const int64_t threads_per_core = info.gpu_eu_count_per_subslice * info.gpu_hw_threads_per_eu;
-  const int rows_per_wave = static_cast<int>(
-      info.gpu_subslice_count * (threads_per_core / (at::native::xpu::kWideRowWorkgroupCap / kSgSize)));
+  const int rows_per_wave = at::native::xpu::wide_rows_per_wave(info);
 
   const int clamped_vecs = static_cast<int>(std::min<int64_t>(plane_vecs, std::numeric_limits<int>::max()));
   const int clamped_batch = static_cast<int>(std::min<int64_t>(batch, std::numeric_limits<int>::max()));
@@ -224,9 +227,9 @@ inline int32_t compute_row_wg_size(int64_t batch, int64_t plane, int vec_size) {
   const int max_wg = at::native::xpu::max_workgroup_for_row(device_max_wg, clamped_vecs, clamped_batch, rows_per_wave);
   const int wg = static_cast<int>(std::min<int64_t>(((plane_vecs + kSgSize - 1) / kSgSize) * kSgSize, max_wg));
   // Defined in Norm.h: halves `wg` to fit >= batch/2 concurrent WGs on device for better
-  // occupancy, while keeping per-item passes <= kMaxCachedIters (8) and wg >= 4 sub-groups (64).
+  // occupancy, while keeping per-item passes <= kMaxNormCachedIters and wg >= 4 sub-groups (64).
   return at::native::xpu::NormConfig::occupancy_limited_workgroup(
-      wg, clamped_plane, vec_size, clamped_batch, total_resource, at::native::xpu::kMaxCachedIters);
+      wg, clamped_plane, vec_size, clamped_batch, total_resource, kMaxNormCachedIters);
 }
 
 template <typename scalar_t, typename weight_t, bool AddResidual>
@@ -240,6 +243,7 @@ void submit_rmsnorm(
     acc_type<scalar_t> eps,
     acc_type<scalar_t> weight_offset,
     const RowLayout& layout) {
+  constexpr int kMaxVec = std::min(max_vec_size<scalar_t>(), max_vec_size<weight_t>());
   const int64_t plane = layout.params.plane;
   const int64_t iters =
       (plane + static_cast<int64_t>(wg_size) * vec_size - 1) / (static_cast<int64_t>(wg_size) * vec_size);
@@ -249,28 +253,31 @@ void submit_rmsnorm(
       static_cast<size_t>(layout.grid_d1),
       static_cast<size_t>(layout.grid_d2) * static_cast<size_t>(wg_size)};
 
-#define SUBMIT_RMSNORM_CASE(VEC, ITERS, CACHE)                           \
-  sycl_kernel_submit(                                                    \
-      global_range,                                                      \
-      local_range,                                                       \
-      queue,                                                             \
-      RMSNormKernel<scalar_t, weight_t, VEC, ITERS, AddResidual, CACHE>{ \
-          x, aux, weight, eps, weight_offset, layout.params})
+#define SUBMIT_RMSNORM_CASE(VEC, ITERS) \
+  sycl_kernel_submit(                   \
+      global_range,                     \
+      local_range,                      \
+      queue,                            \
+      RMSNormKernel<scalar_t, weight_t, VEC, ITERS, AddResidual>{x, aux, weight, eps, weight_offset, layout.params})
 
-#define DISPATCH_RMSNORM_ITERS(VEC)                                     \
-  do {                                                                  \
-    if (iters <= 1) {                                                   \
-      SUBMIT_RMSNORM_CASE(VEC, 1, true);                                \
-    } else if (iters <= 4) {                                            \
-      SUBMIT_RMSNORM_CASE(VEC, 4, true);                                \
-    } else if (iters <= at::native::xpu::kMaxCachedIters) {             \
-      SUBMIT_RMSNORM_CASE(VEC, at::native::xpu::kMaxCachedIters, true); \
-    } else {                                                            \
-      SUBMIT_RMSNORM_CASE(VEC, 1, false);                               \
-    }                                                                   \
+#define DISPATCH_RMSNORM_ITERS(VEC)                  \
+  do {                                               \
+    if (iters <= 1) {                                \
+      SUBMIT_RMSNORM_CASE(VEC, 1);                   \
+    } else if (iters <= kMaxNormCachedIters) {       \
+      SUBMIT_RMSNORM_CASE(VEC, kMaxNormCachedIters); \
+    } else {                                         \
+      SUBMIT_RMSNORM_CASE(VEC, 0);                   \
+    }                                                \
   } while (0)
 
-  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<scalar_t>(), vec_size, [&] { DISPATCH_RMSNORM_ITERS(VEC_SIZE); });
+  DISPATCH_ALIGNED_VEC_SIZE(kMaxVec, vec_size, [&] {
+    if constexpr (VEC_SIZE == 2) {
+      TORCH_INTERNAL_ASSERT(false, "Unsupported vector size: ", VEC_SIZE);
+    } else {
+      DISPATCH_RMSNORM_ITERS(VEC_SIZE);
+    }
+  });
 
 #undef DISPATCH_RMSNORM_ITERS
 #undef SUBMIT_RMSNORM_CASE
@@ -323,9 +330,14 @@ void launch_norm(at::Tensor& x, at::Tensor& aux, const at::Tensor& weight, doubl
       input_t* aux_ptr = aux.data_ptr<input_t>();
       const weight_t* w_ptr = weight.data_ptr<weight_t>();
       const acc_t weight_offset = static_cast<acc_t>(NormOp<Kind>::weight_offset);
-      int vec_size = get_vec_size<input_t>({x, aux, weight});
+      constexpr int kMaxVec = std::min(max_vec_size<input_t>(), max_vec_size<weight_t>());
+      int vec_size = get_vec_size(kMaxVec, {x, aux, weight});
+      // VEC = 2 is pruned to reduce AOT .so size; keep {1, 4, 8}.
+      if (vec_size == 2) {
+        vec_size = 1;
+      }
       while (vec_size > 1 && (N / vec_size) < at::native::xpu::NUM_REDUCE_STAGES) {
-        vec_size >>= 1;
+        vec_size = (vec_size == 4) ? 1 : (vec_size >> 1);
       }
       const int32_t wg_size = compute_row_wg_size(M, N, vec_size);
       submit_rmsnorm<input_t, weight_t, NormOp<Kind>::add_residual>(

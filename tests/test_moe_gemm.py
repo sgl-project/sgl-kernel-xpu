@@ -2580,18 +2580,6 @@ def test_moe_guard_rails_and_parameter_wrapping():
             out_buf.copy_(fused_experts(x, w1_unwarmed, w2_unwarmed, topk_w, topk_i))
     assert seen_w1_ptrs[0] == orig_unwarmed_ptr
 
-    # Xe3 keeps weights untouched: accepts contiguous row-major and rejects Layout-B
-    w_row_xe3 = torch.randn(
-        (e_dim, 2 * inter, hidden), dtype=torch.bfloat16, device="xpu"
-    )
-    orig_xe3_ptr = w_row_xe3.data_ptr()
-    assert moe_mod._assert_xe3_row_major_weight(w_row_xe3) is w_row_xe3
-    assert w_row_xe3.is_contiguous() and w_row_xe3.data_ptr() == orig_xe3_ptr
-    moe_mod._ensure_xe2_col_major_weight(w_row_xe3)
-    assert w_row_xe3.stride(1) == 1
-    with pytest.raises(ValueError, match="contiguous 3D row-major"):
-        moe_mod._assert_xe3_row_major_weight(w_row_xe3)
-
     # Un-warmed graph capture fails fast instead of locking weight copies into graph private pool
     w_capture = torch.randn(w1_bf16.shape, dtype=w1_bf16.dtype, device=w1_bf16.device)
     orig_c_ptr = w_capture.data_ptr()
@@ -2731,7 +2719,7 @@ def test_moe_guard_rails_and_parameter_wrapping():
     )
     torch.testing.assert_close(out_gpt_48_prep, out_gpt_48_lazy, rtol=0, atol=0)
 
-    # FP8 prepare_moe_weights on Xe2 vs Xe3
+    # FP8 prepare_moe_weights: no-op on Xe3, Layout-B in-place on Xe2
     w1_fp8_p = torch.nn.Parameter(w1_fp8.clone(), requires_grad=False)
     w2_fp8_p = torch.nn.Parameter(w2_fp8.clone(), requires_grad=False)
     orig_fp8_ptr = w1_fp8_p.data_ptr()
@@ -2742,11 +2730,6 @@ def test_moe_guard_rails_and_parameter_wrapping():
         assert w1_fp8_p.is_contiguous() and w1_fp8_p.data_ptr() == orig_fp8_ptr
     prepare_moe_weights(w1_fp8_p, w2_fp8_p, use_fp8_w8a8=True, w1_scale=s1, w2_scale=s2)
     assert w1_fp8_p.stride(1) == 1 and w1_fp8_p.data_ptr() == orig_fp8_ptr
-    with patch.object(moe_mod, "_query_xpu_device_arch", return_value=(False, True)):
-        with pytest.raises(ValueError, match="contiguous 3D row-major"):
-            prepare_moe_weights(
-                w1_fp8_p, w2_fp8_p, use_fp8_w8a8=True, w1_scale=s1, w2_scale=s2
-            )
 
     # SO-6: 64-bit expert_stride_b / expert_stride_s must not wrap past 2^31
     wide_stride = (1 << 31) + 128
@@ -2897,13 +2880,9 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
         out_opaque, ref_gpt_big, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
     )
 
-    # Xe3 prepare_moe_weights keeps row-major BF16 weights untouched (rejecting Layout-B),
-    # and pre-decodes MXFP4 scales in-place
+    # Xe3 prepare_moe_weights is a clean no-op (preserves origin/main Xe3 behavior
+    # including ld_b-padded BF16 weights and uint8 MXFP4 scales untouched)
     with patch.object(moe_mod, "_query_xpu_device_arch", return_value=(False, True)):
-        with pytest.raises(ValueError, match="contiguous 3D row-major"):
-            prepare_moe_weights(
-                w1_param, w2_param, activation="silu", gemm1_alpha=1.702
-            )
         w1_xe3_ptr = w1_ref_copy.data_ptr()
         prepare_moe_weights(
             w1_ref_copy, w2_ref_copy, activation="silu", gemm1_alpha=1.702
@@ -2927,8 +2906,7 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
             w2_scale=s2_e8m0,
             use_mxfp4_w4a16=True,
         )
-        assert s1_e8m0.dtype == torch.float32 and s2_e8m0.dtype == torch.float32
-        torch.testing.assert_close(s1_e8m0, torch.ones_like(s1_e8m0), rtol=0, atol=0)
+        assert s1_e8m0.dtype == torch.uint8 and s2_e8m0.dtype == torch.uint8
 
     # 2. P1-4: 64B base-address alignment check in C++ & zero-regression odd BF16 shapes in fused_experts
     raw_unaligned = torch.empty(
@@ -3340,13 +3318,6 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
         rtol=0,
         atol=0,
     )
-
-    # 11c. Xe3 weight assertion rejects non-contiguous row-major views with gaps between experts (stride(0) > N*K)
-    w_gapped_base = torch.randn((8, 96, 64), dtype=torch.bfloat16, device=device)
-    w_gapped = w_gapped_base[:, :64, :]
-    assert w_gapped.stride(2) == 1 and not w_gapped.is_contiguous()
-    with pytest.raises(ValueError, match="contiguous 3D row-major"):
-        moe_mod._assert_xe3_row_major_weight(w_gapped)
 
     # 12. Blocking #2: Shared storage aliases (detach() / nn.Parameter(w_raw)) are never
     #     corrupted by destructive set_(), and invalid dtypes (float16) fail before mutating w1

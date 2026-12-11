@@ -812,15 +812,6 @@ def _canonicalize_xe2_mxfp8_zero_scales(
             scale.data = target_scale
 
 
-def _assert_xe3_row_major_weight(w: torch.Tensor) -> torch.Tensor:
-    """Validate that Xe3 MoE weights remain contiguous 3D row-major `[E, N, K]`."""
-    if not (w.ndim == 3 and w.is_contiguous()):
-        raise ValueError(
-            f"Expected contiguous 3D row-major MoE weight on Xe3, got shape={w.shape}, stride={w.stride()}"
-        )
-    return w
-
-
 def prepare_moe_weights(
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -854,14 +845,14 @@ def prepare_moe_weights(
       = `O(1/E)` temporary memory via `set_()` when storage is exclusively owned;
       otherwise allocates a fresh Layout-B buffer and rebinds `.data` so aliases
       are never corrupted), canonically block-splitting `[gate, up]` for BF16
-      GPT-OSS (`gemm1_alpha` set); for MXFP8 scales, asynchronously canonicalizes
-      all-zero weight blocks with `e8m0 == 0` to `127` (`scale = 1.0`, bit-exact)
-      so zero-padded/pruned checkpoints stay on the fast path without host sync
-      (K-major `[E, N, K/32]` MXFP8 scales are preferred over N-major for L1
-      locality and 4x-K vectorized scale loads).
-    - On Xe3: leaves BF16 weights untouched (asserting contiguous row-major
-      `[E, N, K]`) and pre-decodes MXFP4 E8M0 `uint8` scales into `float32`
-      in place (`w_scale.data = ...`).
+      GPT-OSS (`gemm1_alpha` set); casts BF16 biases to FP32; for MXFP8 scales,
+      asynchronously canonicalizes all-zero weight blocks with `e8m0 == 0` to
+      `127` (`scale = 1.0`, bit-exact) so zero-padded/pruned checkpoints stay on
+      the fast path without host sync (K-major `[E, N, K/32]` MXFP8 scales are
+      preferred over N-major for L1 locality and 4x-K vectorized scale loads).
+    - On Xe3 and future XPU architectures: currently a no-op (preserving existing
+      Xe3 behavior unchanged while providing a stable entry point for future
+      architecture-specific layout optimizations).
     - Idempotent across repeated calls and safely no-ops on unsupported dtypes
       or non-XPU tensors.
     """
@@ -878,8 +869,8 @@ def prepare_moe_weights(
         swiglu_limit,
         kwargs,
     )
-    xe2, xe3 = _query_tensor_xpu_arch(w1)
-    if not (xe2 or xe3):
+    xe2, _ = _query_tensor_xpu_arch(w1)
+    if not xe2:
         return
 
     with torch.no_grad():
@@ -888,18 +879,7 @@ def prepare_moe_weights(
         if b2 is not None and b2.dtype == torch.bfloat16:
             b2.data = b2.float()
 
-    if use_int4_w4a16:
-        return
-
-    if use_mxfp4_w4a16:
-        if xe3:
-            with torch.no_grad():
-                for s in (w1_scale, w2_scale):
-                    if s is not None and s.dtype in (
-                        torch.uint8,
-                        torch.float8_e8m0fnu,
-                    ):
-                        s.data = _mxfp4_e8m0_to_fp32(s)
+    if use_int4_w4a16 or use_mxfp4_w4a16:
         return
 
     if w1.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
@@ -908,15 +888,11 @@ def prepare_moe_weights(
     is_bf16_gpt_oss = (
         w1.dtype == torch.bfloat16 and activation == "silu" and gemm1_alpha is not None
     )
-    if xe2:
-        if w1.dtype == torch.float8_e4m3fn:
-            _canonicalize_xe2_mxfp8_zero_scales(w1, w1_scale)
-            _canonicalize_xe2_mxfp8_zero_scales(w2, w2_scale)
-        _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
-        _ensure_xe2_col_major_weight(w2, deinterleave_gpt_oss=False)
-    elif xe3:
-        _assert_xe3_row_major_weight(w1)
-        _assert_xe3_row_major_weight(w2)
+    if w1.dtype == torch.float8_e4m3fn:
+        _canonicalize_xe2_mxfp8_zero_scales(w1, w1_scale)
+        _canonicalize_xe2_mxfp8_zero_scales(w2, w2_scale)
+    _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
+    _ensure_xe2_col_major_weight(w2, deinterleave_gpt_oss=False)
 
 
 def _resolve_moe_activation_type(
@@ -1256,11 +1232,7 @@ def fused_experts(
         assert w1_scale is not None, "w1_scale must be provided for 4-bit W4A16"
         assert w2_scale is not None, "w2_scale must be provided for 4-bit W4A16"
         if use_mxfp4_w4a16:
-            mxfp4_scale_dtypes = (
-                (torch.uint8, torch.float8_e8m0fnu, torch.float32)
-                if xe3_arch
-                else (torch.uint8, torch.float8_e8m0fnu)
-            )
+            mxfp4_scale_dtypes = (torch.uint8, torch.float8_e8m0fnu)
             assert (
                 w1_scale.dtype in mxfp4_scale_dtypes
                 and w2_scale.dtype in mxfp4_scale_dtypes
@@ -1403,20 +1375,16 @@ def fused_experts(
         hidden_states.is_xpu and w1.is_xpu and w2.is_xpu
     ), "fused_experts requires hidden_states, w1, and w2 to be XPU tensors"
 
-    # Materialize Layout-B (on Xe2) or K-major (on Xe3) only after all validation passes.
+    # Materialize Layout-B on Xe2 only after all validation passes (Xe3 is left unchanged).
     is_bf16_gpt_oss = (
         not use_fp8_weight
         and not use_4bit_w4a16
         and activation == "silu"
         and gemm1_alpha is not None
     )
-    if not use_4bit_w4a16:
-        if xe2_arch:
-            w1 = _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
-            w2 = _ensure_xe2_col_major_weight(w2)
-        elif xe3_arch:
-            w1 = _assert_xe3_row_major_weight(w1)
-            w2 = _assert_xe3_row_major_weight(w2)
+    if not use_4bit_w4a16 and xe2_arch:
+        w1 = _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
+        w2 = _ensure_xe2_col_major_weight(w2)
 
     num_tokens, hidden_dims = hidden_states.shape
 
@@ -1444,16 +1412,8 @@ def fused_experts(
             # direct-multiplier scales (unlike moe_grouped_mm_nt_xe20_w4a16,
             # which decodes E8M0 bytes on-device); decode once here.
             # TODO: Decodes E8M0 bytes on-device on Xe3, and remove this host-side decode.
-            w1_scale_xe35 = (
-                w1_scale
-                if w1_scale.dtype == torch.float32
-                else _mxfp4_e8m0_to_fp32(w1_scale)
-            )
-            w2_scale_xe35 = (
-                w2_scale
-                if w2_scale.dtype == torch.float32
-                else _mxfp4_e8m0_to_fp32(w2_scale)
-            )
+            w1_scale_xe35 = _mxfp4_e8m0_to_fp32(w1_scale)
+            w2_scale_xe35 = _mxfp4_e8m0_to_fp32(w2_scale)
     if b1 is not None:
         assert b1.shape == w1.shape[:2], "b1 shape must match w1 shape[:2]"
     if b2 is not None:

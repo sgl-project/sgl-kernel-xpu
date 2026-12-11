@@ -104,7 +104,7 @@ jobs:
         timeout-minutes: 20
         run: |
           # huggingface_hub reads HF_TOKEN from the env; `hf auth login` hits a rate-limited whoami call.
-          docker exec ci_sglkernel_xpu uv pip install pytest expecttest ray huggingface_hub
+          docker exec ci_sglkernel_xpu uv pip install pytest expecttest ray huggingface_hub gguf
 
       - name: Run Sglang Kernel Cases
         # A green run takes ~60 min; the margin fits one wedged file's watchdog + retry.

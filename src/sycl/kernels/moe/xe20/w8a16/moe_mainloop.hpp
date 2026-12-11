@@ -84,6 +84,13 @@ struct W8A16Mainloop<
 
   W8A16Mainloop() {}
 
+  CUTE_DEVICE static float read_fp_scale(const uint8_t* scale_bytes, int64_t idx, bool scale_is_bf16) {
+    if (scale_is_bf16) {
+      return static_cast<float>(reinterpret_cast<const cutlass::bfloat16_t*>(scale_bytes)[idx]);
+    }
+    return reinterpret_cast<const float*>(scale_bytes)[idx];
+  }
+
   template <typename Coord>
   CUTLASS_DEVICE void operator()(
       ATensor& A,
@@ -97,7 +104,10 @@ struct W8A16Mainloop<
       int thr_id,
       const float* Bias,
       int gemm_n,
-      int scale_mode) {
+      int scale_mode,
+      int group_size,
+      int n_block_shift,
+      bool scale_is_bf16) {
     auto wg_m = get<0>(blk_coord);
     auto wg_n = get<1>(blk_coord);
     auto wg_tile = mma.tile_mnk();
@@ -174,8 +184,10 @@ struct W8A16Mainloop<
         const int global_n = n_tile_start + n_sg_start + sn * SUBGROUP_SIZE + sg_local_id;
         const int clamped_n = cute::min(global_n, gemm_n - 1);
         const int scale_idx =
-            (scale_mode == static_cast<int>(ScaleMode::ScalarGateUp) && clamped_n >= gemm_n / 2) ? 1 : 0;
-        const float weight_scale = reinterpret_cast<const float*>(w_scale_bytes)[scale_idx];
+            (scale_mode == static_cast<int>(ScaleMode::PerChannelN))
+                ? clamped_n
+                : ((scale_mode == static_cast<int>(ScaleMode::ScalarGateUp) && clamped_n >= gemm_n / 2) ? 1 : 0);
+        const float weight_scale = read_fp_scale(w_scale_bytes, scale_idx, scale_is_bf16);
         CUTLASS_PRAGMA_UNROLL
         for (int sm = 0; sm < SG_M; ++sm) {
           tCrC(sn * SG_M + sm) *= weight_scale;
@@ -201,11 +213,10 @@ struct W8A16Mainloop<
 
       const int x_idx = sg_local_id / channel_num;
       const bool is_mxfp8 = (scale_mode == static_cast<int>(ScaleMode::BlockMXFP8));
-      const int scale_elem_bytes = is_mxfp8 ? 1 : 4;
+      const int scale_elem_bytes = is_mxfp8 ? 1 : (scale_is_bf16 ? 2 : 4);
       const int64_t scale_k_step_bytes = w_scale_k_stride * scale_elem_bytes;
-      const int n_block_shift = is_mxfp8 ? 0 : 7;  // 1x32 MXFP8 vs 128x128 FP8 block
-      const int group_size = is_mxfp8 ? 32 : 128;
-      const int reload_mask = (group_size / BLK_K) - 1;
+      const int tiles_per_group = cute::max(1, cute::min(k_tile_count, group_size / BLK_K));
+      const int reload_mask = (group_size >= k_tile_count * BLK_K) ? 0x7FFFFFFF : (tiles_per_group - 1);
 
       auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
       uint32_t out_of_fast_range = 0u;
@@ -302,11 +313,11 @@ struct W8A16Mainloop<
             barrier_wait(barrier_scope);
           }
         }
-      } else {
-        // 128x128 BlockFP32: BLK_N <= 128 and every N-tile stays within a single
-        // 128-column scale block, so one uniform scalar load serves all lanes via
-        // hardware `<0;1,0>` scalar broadcast (`e4m3_reorder_dequant_scalar`).
-        const int scale_row = (n_tile_start >> 7);
+      } else if (n_block_shift >= 7 && group_size == 128 && !scale_is_bf16 && ((k_tile_count & 3) == 0)) {
+        // Uniform 128x128+ FP32 block scale fast path: BLK_N <= 128 and block_n >= 128,
+        // so every N-tile stays within a single scale row and one uniform scalar load
+        // serves all lanes via hardware `<0;1,0>` broadcast (`e4m3_reorder_dequant_scalar`).
+        const int scale_row = (n_tile_start >> n_block_shift);
         const uint8_t* blk_scale_ptr =
             w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
         for (int k_base = 0, k_tile_prefetch = Stages; k_base < k_tile_count; k_base += 4) {
@@ -333,6 +344,53 @@ struct W8A16Mainloop<
             cute::gemm(mma, tSrA, tSrB, tCrC);
             barrier_wait(barrier_scope);
           }
+        }
+      } else {
+        // General power-of-two 2D block / GroupNK / BF16 scale K-loop.
+        const uint8_t* scale_ptr[thr_N * channel_num];
+        CUTLASS_PRAGMA_UNROLL
+        for (int n = 0; n < thr_N; ++n) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int c = 0; c < channel_num; ++c) {
+            const int col = n_tile_start + n_sg_start + n * SUBGROUP_SIZE + x_idx + c * (SUBGROUP_SIZE / channel_num);
+            const int clamped_col = cute::min(col, gemm_n - 1);
+            const int scale_row = clamped_col >> n_block_shift;
+            scale_ptr[n * channel_num + c] =
+                w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
+          }
+        }
+        for (int k_tile = 0, k_tile_prefetch = Stages; k_tile < k_tile_count; ++k_tile, ++k_tile_prefetch) {
+          barrier_arrive(barrier_scope);
+          copy(tiled_copy_a, tAgA(_, _, _, k_tile), tArA_packed);
+          copy(tiled_copy_b, tBgBp(_, _, _, k_tile), tBrB_packed);
+
+          if ((k_tile & reload_mask) == 0) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int n = 0; n < thr_N; ++n) {
+              CUTLASS_PRAGMA_UNROLL
+              for (int c = 0; c < channel_num; ++c) {
+                const int slot = n * channel_num + c;
+                const uint8_t* sp = scale_ptr[slot];
+                scale_ptr[slot] = sp + scale_k_step_bytes;
+                const float s = read_fp_scale(sp, 0, scale_is_bf16);
+                const uint32_t s_bits = sycl::bit_cast<uint32_t>(s);
+                const uint32_t exp_b = (s_bits >> 23) & 0xFFu;
+                out_of_fast_range |=
+                    static_cast<uint32_t>(((s_bits & 0x7FFFFFFFu) != 0u) && (exp_b != 0xFFu) && ((exp_b - 10u) > 124u));
+                mul_pairs[n][c] = s * 0x1p120f;
+              }
+            }
+          }
+
+          if (k_tile_prefetch < k_tile_count) {
+            prefetch(prefetch_a, pAgA(_, _, _, k_tile_prefetch));
+            prefetch(prefetch_b, pBgBp(_, _, _, k_tile_prefetch));
+          }
+
+          reorder(tArA_packed, tSrA);
+          e4m3_reorder_dequant(tBrB_packed, tSrB, mul_of);
+          cute::gemm(mma, tSrA, tSrB, tCrC);
+          barrier_wait(barrier_scope);
         }
       }
 
@@ -362,7 +420,6 @@ struct W8A16Mainloop<
         constexpr int M_atoms = decltype(size<1>(tCrC.shape()))::value;
         constexpr int N_atoms = decltype(size<2>(tCrC.shape()))::value;
         constexpr int K_atoms = decltype(size<2>(tSrA.shape()))::value;
-        const int tiles_per_group = reload_mask + 1;
         for (int group_base = 0; group_base < k_tile_count; group_base += tiles_per_group) {
           const int group_end = cute::min(group_base + tiles_per_group, k_tile_count);
           CUTE_UNROLL
@@ -394,7 +451,7 @@ struct W8A16Mainloop<
                 col_post = ue8m0_to_float32(static_cast<uint8_t>(e8m0));
               }
             } else {
-              const float s = *reinterpret_cast<const float*>(sp);
+              const float s = read_fp_scale(sp, 0, scale_is_bf16);
               const uint32_t s_bits = sycl::bit_cast<uint32_t>(s);
               const uint32_t exp_b = (s_bits >> 23) & 0xFFu;
               if ((s_bits & 0x7FFFFFFFu) != 0u && exp_b < 10u) {

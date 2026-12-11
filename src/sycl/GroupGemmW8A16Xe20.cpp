@@ -39,6 +39,9 @@ __attribute__((visibility("default"))) void Xe20MoEGEMMW8A16Launcher(
     int64_t scale_n_stride,
     int64_t scale_k_stride,
     int scale_mode,
+    int group_size,
+    int n_block_shift,
+    bool scale_is_bf16,
     bool static_scheduler);
 
 using ScaleMode = moe_w8a16::ScaleMode;
@@ -71,6 +74,9 @@ using SG_4_4_1 = Layout<Shape<_4, _4, _1>, Stride<_4, _1, _0>>;
       int64_t,                                                   \
       int64_t,                                                   \
       int,                                                       \
+      int,                                                       \
+      int,                                                       \
+      bool,                                                      \
       bool);
 
 DECLARE_XE20_MOE_W8A16_EXTERN(Tile_16_64_32, SG_1_4_1)
@@ -99,6 +105,9 @@ DECLARE_XE20_MOE_W8A16_EXTERN(Tile_128_128_32, SG_4_4_1)
       scale_n_stride,                         \
       scale_k_stride,                         \
       scale_mode,                             \
+      group_size,                             \
+      n_block_shift,                          \
+      scale_is_bf16,                          \
       static_scheduler)
 
 SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
@@ -145,7 +154,9 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   TORCH_CHECK(weights.size(0) == n_experts, "weights expert dimension mismatch");
   TORCH_CHECK(weight_scales.size(0) == n_experts, "weight scales expert dimension mismatch");
   TORCH_CHECK(gemm_n > 0 && gemm_k > 0, "W8A16 requires positive N and K, got N=", gemm_n, ", K=", gemm_k);
-  TORCH_CHECK(gemm_n % 64 == 0 && gemm_k % 32 == 0, "W8A16 requires N divisible by 64 and K divisible by 32");
+  TORCH_CHECK(
+      gemm_n >= 64 && gemm_n % 16 == 0 && gemm_k % 32 == 0,
+      "W8A16 requires N >= 64 divisible by 16 and K divisible by 32");
 
   // Resolve Layout B:
   //   1) Preferred N-major view `[E, N, K]` with `stride(1) == 1` (zero-copy).
@@ -197,15 +208,22 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   const bool is_mxfp8 =
       (weight_scales.scalar_type() == at::ScalarType::Byte ||
        weight_scales.scalar_type() == at::ScalarType::Float8_e8m0fnu);
+  bool scale_is_bf16 = false;
   int scale_mode = static_cast<int>(ScaleMode::ScalarSingle);
+  int group_size = gemm_k;
+  int n_block_shift = 0;
 
   if (is_mxfp8) {
     CHECK_DIM(3, weight_scales);
     TORCH_CHECK(weight_scales.size(1) == gemm_n, "MXFP8 scale N dimension must equal N");
     TORCH_CHECK(gemm_k % 32 == 0 && weight_scales.size(2) == gemm_k / 32, "MXFP8 scale K dimension must be K/32");
     scale_mode = static_cast<int>(ScaleMode::BlockMXFP8);
+    group_size = 32;
   } else {
-    TORCH_CHECK(weight_scales.scalar_type() == at::kFloat, "W8A16 non-MXFP8 weight_scales must be float32");
+    TORCH_CHECK(
+        weight_scales.scalar_type() == at::kFloat || weight_scales.scalar_type() == at::kBFloat16,
+        "W8A16 non-MXFP8 weight_scales must be float32 or bfloat16");
+    scale_is_bf16 = (weight_scales.scalar_type() == at::kBFloat16);
     if (weight_scales.dim() == 1) {
       scale_mode = static_cast<int>(ScaleMode::ScalarSingle);
     } else if (weight_scales.dim() == 2) {
@@ -213,16 +231,62 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
         scale_mode = static_cast<int>(ScaleMode::ScalarSingle);
       } else if (weight_scales.size(1) == 2) {
         scale_mode = static_cast<int>(ScaleMode::ScalarGateUp);
+      } else if (weight_scales.size(1) == gemm_n) {
+        scale_mode = static_cast<int>(ScaleMode::PerChannelN);
       } else {
-        TORCH_CHECK(false, "W8A16 2D weight_scales second dim must be 1 or 2, got ", weight_scales.size(1));
+        TORCH_CHECK(
+            false, "W8A16 2D weight_scales second dim must be 1, 2, or N (", gemm_n, "), got ", weight_scales.size(1));
       }
     } else if (weight_scales.dim() == 3) {
-      const int64_t expected_n = (gemm_n + 127) / 128;
+      const int64_t s_n = weight_scales.size(1);
+      const int64_t s_k = weight_scales.size(2);
       TORCH_CHECK(
-          gemm_k % 128 == 0 && weight_scales.size(1) == expected_n && weight_scales.size(2) == gemm_k / 128,
-          "W8A16 3D FP8 block scales must have shape [E, ceil(N/128), K/128] with K divisible by 128, got ",
-          weight_scales.sizes());
-      scale_mode = static_cast<int>(ScaleMode::BlockFP32);
+          s_n >= 1 && s_n <= gemm_n, "W8A16 3D weight_scales size(1) must be in [1, N (", gemm_n, ")], got ", s_n);
+      TORCH_CHECK(
+          s_k >= 1 && gemm_k % s_k == 0,
+          "W8A16 K (",
+          gemm_k,
+          ") must be divisible by weight_scales.size(2) (",
+          s_k,
+          ")");
+      if (s_n == gemm_n && s_k == 1) {
+        scale_mode = static_cast<int>(ScaleMode::PerChannelN);
+      } else {
+        group_size = static_cast<int>(gemm_k / s_k);
+        if (s_k > 1) {
+          TORCH_CHECK(
+              group_size >= 32 && (group_size & (group_size - 1)) == 0,
+              "W8A16 group_size must be a power of two >= 32, got ",
+              group_size);
+        }
+        if (s_n == gemm_n) {
+          scale_mode = static_cast<int>(ScaleMode::GroupNK);
+          n_block_shift = 0;
+        } else if (s_n == 1) {
+          scale_mode = static_cast<int>(ScaleMode::BlockFP32);
+          n_block_shift = 31;
+        } else {
+          int matched_shift = -1;
+          for (int sh = 1; sh <= 20; ++sh) {
+            const int64_t blk_n = int64_t{1} << sh;
+            if (((gemm_n + blk_n - 1) >> sh) == s_n) {
+              matched_shift = sh;
+              break;
+            }
+          }
+          TORCH_CHECK(
+              matched_shift > 0,
+              "Unsupported 3D W8A16 weight_scales shape ",
+              weight_scales.sizes(),
+              " for N=",
+              gemm_n,
+              ", K=",
+              gemm_k,
+              " (expected size(1) == ceil(N / block_n) for a power-of-two block_n)");
+          scale_mode = static_cast<int>(ScaleMode::BlockFP32);
+          n_block_shift = matched_shift;
+        }
+      }
     } else {
       TORCH_CHECK(false, "W8A16 weight_scales must be 1D, 2D, or 3D");
     }
@@ -319,6 +383,9 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
           expert_stride_s,
           scale_n_stride,
           scale_k_stride,
+          group_size,
+          n_block_shift,
+          scale_is_bf16,
           static_scheduler,
           jit_arch_code(),
           &jit_err),

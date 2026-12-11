@@ -76,5 +76,123 @@ def test_hadamard_transform(dim: int, dtype: torch.dtype) -> None:
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dim", [1000, 17000])
+@torch.inference_mode()
+def test_hadamard_large_non_pow2(dim: int, dtype: torch.dtype) -> None:
+    if not torch.xpu.is_available():
+        pytest.skip("XPU is required for SYCL hadamard accuracy comparison")
+
+    rtol, atol = (
+        (3e-4, 3e-3)
+        if dtype == torch.float32
+        else ((1e-2, 5e-2) if dtype == torch.bfloat16 else (3e-3, 5e-3))
+    )
+    x = _setup_inputs(5, dim, dtype)
+    scale = 1.0 / math.sqrt(dim)
+    out_sycl = hadamard_transform(x, scale=scale)
+    out_ref = _ref_torch_impl(x, scale=scale)
+    torch.testing.assert_close(out_sycl.float(), out_ref.float(), rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dim", [256, 1024, 16384])
+@torch.inference_mode()
+def test_hadamard_unaligned_1d(dim: int, dtype: torch.dtype) -> None:
+    if not torch.xpu.is_available():
+        pytest.skip("XPU is required for SYCL hadamard accuracy comparison")
+
+    rtol, atol = (
+        (3e-4, 3e-3)
+        if dtype == torch.float32
+        else ((1e-2, 5e-2) if dtype == torch.bfloat16 else (3e-3, 5e-3))
+    )
+    torch.manual_seed(0)
+    buf = torch.randn(dim + 1, device="xpu", dtype=dtype)
+    x = buf[1:]  # contiguous 1D slice offset from 16B base alignment
+    scale = 1.0 / math.sqrt(dim)
+    out_sycl = hadamard_transform(x, scale=scale)
+    out_ref = _ref_torch_impl(x, scale=scale)
+    torch.testing.assert_close(out_sycl.float(), out_ref.float(), rtol=rtol, atol=atol)
+
+
+@torch.inference_mode()
+def test_hadamard_shapes_and_empty() -> None:
+    if not torch.xpu.is_available():
+        pytest.skip("XPU is required for SYCL hadamard tests")
+
+    x_empty = torch.empty((0, 64), device="xpu", dtype=torch.bfloat16)
+    out_empty = hadamard_transform(x_empty, scale=0.125)
+    assert out_empty.shape == (0, 64)
+    assert out_empty.dtype == torch.bfloat16
+
+    x_3d = torch.randn(2, 5, 64, device="xpu", dtype=torch.bfloat16)
+    out_3d = hadamard_transform(x_3d, scale=0.125)
+    torch.testing.assert_close(
+        out_3d.float(), _ref_torch_impl(x_3d, scale=0.125).float(), rtol=1e-2, atol=5e-2
+    )
+
+
+@torch.inference_mode()
+def test_hadamard_invalid_inputs() -> None:
+    if not torch.xpu.is_available():
+        pytest.skip("XPU is required for SYCL hadamard tests")
+
+    with pytest.raises((RuntimeError, ValueError)):
+        hadamard_transform(torch.tensor(1.0, device="xpu", dtype=torch.float32), 1.0)
+    with pytest.raises((RuntimeError, ValueError)):
+        hadamard_transform(torch.empty((2, 0), device="xpu", dtype=torch.bfloat16), 1.0)
+    with pytest.raises((RuntimeError, ValueError)):
+        hadamard_transform(
+            torch.empty((2, 32769), device="xpu", dtype=torch.bfloat16), 1.0
+        )
+    with pytest.raises((RuntimeError, ValueError)):
+        hadamard_transform(
+            torch.randn(4, 65, device="xpu", dtype=torch.bfloat16)[:, :64], 1.0
+        )
+    with pytest.raises((RuntimeError, ValueError)):
+        hadamard_transform(torch.randn(4, 64, device="xpu", dtype=torch.float64), 1.0)
+
+
+@pytest.mark.parametrize("dim", [4096, 16384])
+@torch.inference_mode()
+def test_hadamard_graph_capture(dim: int) -> None:
+    if not torch.xpu.is_available():
+        pytest.skip("XPU is required for SYCL hadamard graph capture test")
+
+    torch.manual_seed(0)
+    x = torch.randn(4, dim, device="xpu", dtype=torch.bfloat16)
+    scale = 1.0 / math.sqrt(dim)
+
+    # Warmup before capture
+    _ = hadamard_transform(x, scale=scale)
+    torch.xpu.synchronize()
+
+    g = torch.xpu.XPUGraph()
+    with torch.xpu.graph(g):
+        out = hadamard_transform(x, scale=scale)
+
+    new_x = torch.randn(4, dim, device="xpu", dtype=torch.bfloat16)
+    x.copy_(new_x)
+    g.replay()
+    torch.xpu.synchronize()
+
+    out_ref = _ref_torch_impl(new_x, scale=scale)
+    torch.testing.assert_close(out.float(), out_ref.float(), rtol=1e-2, atol=5e-2)
+
+
+@torch.inference_mode()
+def test_hadamard_2pass_chunked_large_batch() -> None:
+    if not torch.xpu.is_available():
+        pytest.skip("XPU is required for SYCL hadamard chunked 2-pass test")
+
+    # Exceeds the 64 MiB fp32 workspace cap (1024 rows at dim=16384) to verify multi-chunk offsets.
+    x = _setup_inputs(1100, 16384, torch.bfloat16)
+    scale = 1.0 / math.sqrt(16384)
+    out_sycl = hadamard_transform(x, scale=scale)
+    out_ref = _ref_torch_impl(x, scale=scale)
+    torch.testing.assert_close(out_sycl.float(), out_ref.float(), rtol=1e-2, atol=5e-2)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

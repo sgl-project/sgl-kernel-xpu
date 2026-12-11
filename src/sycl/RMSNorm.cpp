@@ -13,6 +13,8 @@
 #include "SYCLHelpers.h"
 #include "Utils.h"
 #include "VecUtils.h"
+#include "comm/AccumulateType.h"
+#include "comm/Numerics.h"
 #include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
@@ -227,7 +229,7 @@ inline int32_t compute_row_wg_size(int64_t batch, int64_t plane, int vec_size) {
   const int wg = static_cast<int>(std::min<int64_t>(((plane_vecs + kSgSize - 1) / kSgSize) * kSgSize, max_wg));
   // Defined in Norm.h: halves `wg` to fit >= batch/2 concurrent WGs on device for better
   // occupancy, while keeping per-item passes <= kMaxNormCachedIters and wg >= 4 sub-groups (64).
-  return at::native::xpu::NormConfig::occupancy_limited_workgroup(
+  return at::native::xpu::occupancy_limited_workgroup(
       wg, clamped_plane, vec_size, clamped_batch, total_resource, kMaxNormCachedIters);
 }
 
@@ -270,13 +272,7 @@ void submit_rmsnorm(
     }                                                \
   } while (0)
 
-  DISPATCH_ALIGNED_VEC_SIZE(kMaxVec, vec_size, [&] {
-    if constexpr (VEC_SIZE == 2) {
-      TORCH_INTERNAL_ASSERT(false, "Unsupported vector size: ", VEC_SIZE);
-    } else {
-      DISPATCH_RMSNORM_ITERS(VEC_SIZE);
-    }
-  });
+  DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2(kMaxVec, vec_size, [&] { DISPATCH_RMSNORM_ITERS(VEC_SIZE); });
 
 #undef DISPATCH_RMSNORM_ITERS
 #undef SUBMIT_RMSNORM_CASE

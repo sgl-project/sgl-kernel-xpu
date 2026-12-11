@@ -1,22 +1,16 @@
 #include <ATen/ATen.h>
 #include <ATen/OpMathType.h>
 #include <ATen/Parallel.h>
-#include <c10/util/Float8_e4m3fn.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <initializer_list>
-#include <iostream>
-#include <numeric>
 #include <sycl/sycl.hpp>
 #include <type_traits>
-#include <vector>
 
 #include "Norm.h"
-#include "QuantUtils.h"
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
@@ -25,26 +19,42 @@
 #include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
-// TODO: Remove this when sycl float8 is supported
-using cutlass::float_e4m3_t;
-
 namespace at::native::xpu {
 
-template <typename T>
-inline T divUp(T m, T n) {
-  return (m + n - 1) / n;
-}
+namespace {
 
-// Sub-group reduction for sum
-template <typename T>
-inline T subGroupReduceSum(T val, const sycl::sub_group& sg) {
-  return sycl::reduce_over_group(sg, val, sycl::plus<T>());
-}
+// dispatch pattern used only in this file
+#define SGL_DISPATCH_FLOATING_TYPES_V2_AND_FP8(TYPE, NAME, ...) \
+  do {                                                          \
+    if ((TYPE) == at::ScalarType::Float8_e4m3fn) {              \
+      using scalar_t = cutlass::float_e4m3_t;                   \
+      (__VA_ARGS__)();                                          \
+    } else {                                                    \
+      SYCL_DISPATCH_FLOATING_TYPES_V2(TYPE, NAME, __VA_ARGS__); \
+    }                                                           \
+  } while (0)
+
+#define _SGL_HEAD_DIM_CASE(DIM, ...)    \
+  case (DIM): {                         \
+    constexpr int64_t kHeadDim = (DIM); \
+    return (__VA_ARGS__)();             \
+  }
+
+#define SGL_DISPATCH_HEAD_DIM(HEAD_DIM, NAME, ...)                                   \
+  [&]() -> decltype(auto) {                                                          \
+    switch (HEAD_DIM) {                                                              \
+      _SGL_HEAD_DIM_CASE(64, __VA_ARGS__)                                            \
+      _SGL_HEAD_DIM_CASE(96, __VA_ARGS__)                                            \
+      _SGL_HEAD_DIM_CASE(128, __VA_ARGS__)                                           \
+      _SGL_HEAD_DIM_CASE(256, __VA_ARGS__)                                           \
+      default:                                                                       \
+        TORCH_CHECK(false, "Unsupported head dimension for ", NAME, ": ", HEAD_DIM); \
+    }                                                                                \
+  }()
 
 // Uses exp2(x * log2_base) instead of pow(base, x): exp2 lowers to a single
 // hardware instruction on Intel GPUs, whereas pow goes through a slow
-// polynomial path. Callers precompute log2_base = log2(base) once on the
-// host (see launchFusedQKNormRopeImpl below) instead of passing base.
+// polynomial path. Callers precompute log2_base = log2(base) once on the host.
 inline float computeFreqYarn(float log2_base, int rotary_dim, int half_dim, float factor, float low, float high) {
   const float exponent = -2.0f * static_cast<float>(half_dim) / static_cast<float>(rotary_dim);
   float freq = sycl::exp2(exponent * log2_base);
@@ -58,12 +68,10 @@ inline float computeFreqYarn(float log2_base, int rotary_dim, int half_dim, floa
       high_adj += 0.001f;
     }
 
-    // Match Python: dim_range is [0, 2, 4, 6, ...], so use 2*half_dim
     float dim_value = 2.0f * static_cast<float>(half_dim);
     float linear_func = (dim_value - low) / (high_adj - low);
     float ramp_func = sycl::fmin(sycl::fmax(linear_func, 0.0f), 1.0f);
 
-    // Match Python formula exactly
     freq = inv_freq_interpolation * (1.0f - ramp_func) + inv_freq_extrapolation * ramp_func;
   }
 
@@ -75,111 +83,13 @@ struct PersistentLaunchConfig {
   int64_t gridSize;
 };
 
-template <typename T>
-struct TypeTag {
-  using type = T;
-};
-
-template <bool kAllowFloat8, typename Fn>
-inline void dispatchFusedQKNormRopeScalarType(at::ScalarType scalar_type, const char* kernel_name, Fn&& fn) {
-  switch (scalar_type) {
-    case at::ScalarType::Half:
-      fn(TypeTag<sycl::half>{});
-      break;
-    case at::ScalarType::BFloat16:
-      fn(TypeTag<sycl::ext::oneapi::bfloat16>{});
-      break;
-    case at::ScalarType::Float:
-      fn(TypeTag<float>{});
-      break;
-    case at::ScalarType::Float8_e4m3fn:
-      if constexpr (kAllowFloat8) {
-        fn(TypeTag<float_e4m3_t>{});
-        break;
-      }
-      [[fallthrough]];
-    default:
-      TORCH_CHECK(false, "Unsupported dtype for ", kernel_name, ": ", scalar_type);
-  }
+template <typename scalar_t, int64_t kElemsPerThread>
+constexpr int max_vec_for_elems() {
+  constexpr int max_pow2_div = static_cast<int>(kElemsPerThread & -kElemsPerThread);
+  constexpr int v = std::min(max_vec_size<scalar_t>(), max_pow2_div);
+  return (v == 2) ? 1 : v;
 }
 
-template <typename Fn>
-inline void dispatchFusedQKNormRopeCacheType(at::ScalarType scalar_type, const char* kernel_name, Fn&& fn) {
-  switch (scalar_type) {
-    case at::ScalarType::BFloat16:
-      fn(TypeTag<sycl::ext::oneapi::bfloat16>{});
-      break;
-    case at::ScalarType::Float:
-      fn(TypeTag<float>{});
-      break;
-    default:
-      TORCH_CHECK(false, "Unsupported dtype for ", kernel_name, ": ", scalar_type);
-  }
-}
-
-template <typename Fn>
-inline void dispatchFusedQKNormRopePositionsType(at::ScalarType scalar_type, const char* kernel_name, Fn&& fn) {
-  switch (scalar_type) {
-    case at::ScalarType::Int:
-      fn(TypeTag<int32_t>{});
-      break;
-    case at::ScalarType::Long:
-      fn(TypeTag<int64_t>{});
-      break;
-    default:
-      TORCH_CHECK(false, "Unsupported dtype for ", kernel_name, " positions: ", scalar_type);
-  }
-}
-
-template <typename Fn>
-inline void dispatchFusedQKNormRopeHeadDim(int64_t head_dim, const char* kernel_name, Fn&& fn) {
-  switch (head_dim) {
-    case 64:
-      fn(std::integral_constant<int64_t, 64>{});
-      break;
-    case 96:
-      fn(std::integral_constant<int64_t, 96>{});
-      break;
-    case 128:
-      fn(std::integral_constant<int64_t, 128>{});
-      break;
-    case 256:
-      fn(std::integral_constant<int64_t, 256>{});
-      break;
-    default:
-      TORCH_CHECK(false, "Unsupported head dimension for ", kernel_name, ": ", head_dim);
-  }
-}
-
-// Dispatches over vectorized VecSize instantiations (16/8/4/2), accepting
-// only widths that both fit within the per-lane element count and divide it
-// evenly, then unconditionally falling back to scalar (VecSize=1) -- always
-// valid regardless of alignment -- if none matched, guaranteeing the kernel
-// is always launched.
-template <int64_t kElemsPerThread, typename Fn>
-inline void dispatchFusedQKNormRopeVecSize(int64_t vec_size, Fn&& fn) {
-  bool dispatched = false;
-  auto try_vec_size = [&](auto vec_size_tag) {
-    constexpr int64_t kCandidate = decltype(vec_size_tag)::value;
-    if constexpr (kCandidate <= kElemsPerThread && kElemsPerThread % kCandidate == 0) {
-      if (!dispatched && vec_size == kCandidate) {
-        fn(vec_size_tag);
-        dispatched = true;
-      }
-    }
-  };
-  try_vec_size(std::integral_constant<int64_t, 16>{});
-  try_vec_size(std::integral_constant<int64_t, 8>{});
-  try_vec_size(std::integral_constant<int64_t, 4>{});
-  try_vec_size(std::integral_constant<int64_t, 2>{});
-  if (!dispatched) {
-    fn(std::integral_constant<int64_t, 1>{});
-  }
-}
-
-// Caps work-group size for warp-per-(token,head) kernels: work-groups wider
-// than 512 sub-groups-of-16 add barrier/sync overhead without improving
-// occupancy, so the cap only applies at that width.
 inline int64_t capWorkgroupSize(int64_t maxWgSize, int64_t subgroupSize) {
   if (subgroupSize == 16) {
     maxWgSize = std::min<int64_t>(maxWgSize, 512);
@@ -187,14 +97,6 @@ inline int64_t capWorkgroupSize(int64_t maxWgSize, int64_t subgroupSize) {
   return std::max(maxWgSize, subgroupSize);
 }
 
-// Computes an occupancy-aware, persistent-kernel launch config for kernels
-// where each sub-group handles one unit of work, with a grid-stride loop
-// consuming any remainder.
-//  - blockSize: sub-groups per work-group, capped by the max work-group size.
-//  - gridSize: capped by the device's resident work-item capacity (rescaled
-//    to this kernel's sub-group width) -- the SYCL analog of CUDA's "max
-//    active blocks per SM * SM count" -- so oversubscribed work is consumed
-//    by the in-kernel grid-stride loop instead of launching extra work-groups.
 inline PersistentLaunchConfig computePersistentLaunchConfig(int64_t totalWork, int64_t subgroupSize) {
   auto dev_id = current_device_id();
   const int64_t maxWgSize = capWorkgroupSize(device_max_work_group_size(dev_id), subgroupSize);
@@ -206,13 +108,12 @@ inline PersistentLaunchConfig computePersistentLaunchConfig(int64_t totalWork, i
   const int64_t totalResource = std::max<int64_t>(
       subgroupSize, device_max_work_items_per_tile(dev_id) / device_max_sub_group_size(dev_id) * subgroupSize);
   const int64_t maxResidentBlocks = std::max<int64_t>(1, totalResource / blockSize);
-  const int64_t neededBlocks = divUp(totalWork, subgroupsPerWg);
+  const int64_t neededBlocks = div_up(totalWork, subgroupsPerWg);
   const int64_t gridSize = std::max<int64_t>(1, std::min(neededBlocks, maxResidentBlocks));
 
   return {blockSize, gridSize};
 }
 
-// Shared row addressing: base + token_id*token_stride + head_id*head_stride.
 template <typename T>
 inline T* rowPtr(T* base, int64_t token_id, int64_t head_id, int64_t token_stride, int64_t head_stride) {
   return base + token_id * token_stride + head_id * head_stride;
@@ -224,150 +125,153 @@ inline void ropeRotate(float x_re, float x_im, float f_re, float f_im, float& ou
   out_im = x_re * f_im + x_im * f_re;
 }
 
-// SYCL Kernel for Fused QK Norm and RoPE (packed QKV layout, legacy path):
-// analytic (YaRN-aware) RoPE frequencies computed on the fly, rather than
-// read from a cache. Not used by production sglang model code today (which
-// uses the cos_sin_cache op below); kept for existing test/benchmark
-// coverage. Each sub-group processes one (token, head) pair from Q or K
-// (V heads untouched).
-template <int head_dim, bool interleave, typename scalar_t, int VecSize>
+template <bool ApplyNorm, typename scalar_t, int head_dim>
+constexpr int fused_qk_norm_rope_sg_size() {
+  if constexpr (head_dim != 96 && (std::is_same_v<scalar_t, cutlass::float_e4m3_t> || head_dim == 256)) {
+    return 32;
+  }
+  return NUM_REDUCE_STAGES;
+}
+
+// Unified QKV Norm+RoPE / WeightScale+RoPE kernel (packed QKV layout):
+// analytic (YaRN-aware) RoPE frequencies computed on the fly.
+// `ApplyNorm = true` corresponds to `fused_qk_norm_rope`;
+// `ApplyNorm = false` corresponds to `fused_qk_rope`.
+template <int head_dim, bool interleave, bool ApplyNorm, typename scalar_t, int VecSize>
 struct FusedQKNormRopeKernel {
+  static constexpr int kSgSize = fused_qk_norm_rope_sg_size<ApplyNorm, scalar_t, head_dim>();
+
   scalar_t* qkv;
-  int num_heads_q;
-  int num_heads_k;
-  int num_heads_v;
+  int64_t num_heads_q;
+  int64_t num_heads_k;
+  int64_t num_heads_v;
   float eps;
   const scalar_t* q_weight;
   const scalar_t* k_weight;
   float log2_base;
   const int* position_ids;
-  int num_tokens;
+  int64_t num_tokens;
   float factor;
   float low;
   float high;
   float attention_factor;
   int rotary_dim;
 
-  [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
+  [[sycl::reqd_sub_group_size(kSgSize)]] void operator()(sycl::nd_item<1> item) const {
     using accscalar_t = float;
-    constexpr int numElemsPerThread = head_dim / NUM_REDUCE_STAGES;
+    constexpr int numElemsPerThread = head_dim / kSgSize;
     static_assert(numElemsPerThread % VecSize == 0, "VecSize must evenly divide numElemsPerThread");
-    // The interleave path pairs elements[i +/- 1] within a lane, so each lane
-    // must hold an even number of elements.
     static_assert(
         !interleave || numElemsPerThread % 2 == 0, "numElemsPerThread must be even for the interleaved pairing");
     constexpr int numChunks = numElemsPerThread / VecSize;
     using VecT = aligned_vec<scalar_t, VecSize>;
 
     auto sg = item.get_sub_group();
-    const int laneId = static_cast<int>(item.get_local_id(0) % NUM_REDUCE_STAGES);
-    const int warpId = static_cast<int>(item.get_local_id(0) / NUM_REDUCE_STAGES);
-    const int warpsPerBlock = static_cast<int>(item.get_local_range(0) / NUM_REDUCE_STAGES);
-    const int startWorkerId = static_cast<int>(item.get_group(0)) * warpsPerBlock + warpId;
-    const int numWorkers = static_cast<int>(item.get_group_range(0)) * warpsPerBlock;
+    const int laneId = static_cast<int>(item.get_local_id(0) % kSgSize);
+    const int warpId = static_cast<int>(item.get_local_id(0) / kSgSize);
+    const int warpsPerBlock = static_cast<int>(item.get_local_range(0) / kSgSize);
+    const uint32_t startWorkerId = static_cast<uint32_t>(item.get_group(0)) * warpsPerBlock + warpId;
+    const uint32_t numWorkers = static_cast<uint32_t>(item.get_group_range(0)) * warpsPerBlock;
 
-    const int totalQKHeads = num_heads_q + num_heads_k;
-    const int totalWarps = num_tokens * totalQKHeads;
+    const uint32_t totalQKHeads = static_cast<uint32_t>(num_heads_q + num_heads_k);
+    const uint32_t totalWarps = static_cast<uint32_t>(num_tokens) * totalQKHeads;
 
-    // Grid-stride loop: when the launch is persistent (fewer work-groups than
-    // totalWarps would need for a 1:1 mapping), each sub-group processes
-    // multiple (token, head) pairs in sequence instead of exactly one.
-    for (int globalWarpId = startWorkerId; globalWarpId < totalWarps; globalWarpId += numWorkers) {
-      const int tokenIdx = globalWarpId / totalQKHeads;
-      const int headIdx = globalWarpId % totalQKHeads;
+    for (uint32_t globalWarpId = startWorkerId; globalWarpId < totalWarps; globalWarpId += numWorkers) {
+      const int64_t tokenIdx = static_cast<int64_t>(globalWarpId / totalQKHeads);
+      const int64_t headIdx = static_cast<int64_t>(globalWarpId % totalQKHeads);
       const bool isQ = headIdx < num_heads_q;
-      const int localHeadIdx = isQ ? headIdx : (headIdx - num_heads_q);
+      const int64_t localHeadIdx = isQ ? headIdx : (headIdx - num_heads_q);
 
-      const int64_t totalHeads = static_cast<int64_t>(num_heads_q) + num_heads_k + num_heads_v;
+      const int64_t totalHeads = num_heads_q + num_heads_k + num_heads_v;
       const int64_t rowStride = totalHeads * head_dim;
-      const int64_t kColOffset = static_cast<int64_t>(num_heads_q) * head_dim;
-      const int64_t headColOffset = isQ ? static_cast<int64_t>(localHeadIdx) * head_dim
-                                        : kColOffset + static_cast<int64_t>(localHeadIdx) * head_dim;
-      const int64_t rowBase = static_cast<int64_t>(tokenIdx) * rowStride + headColOffset;
+      const int64_t kColOffset = num_heads_q * head_dim;
+      const int64_t headColOffset = isQ ? localHeadIdx * head_dim : kColOffset + localHeadIdx * head_dim;
+      const int64_t rowBase = tokenIdx * rowStride + headColOffset;
       const int64_t offsetThread = rowBase + static_cast<int64_t>(laneId) * numElemsPerThread;
 
       accscalar_t elements[numElemsPerThread];
-      accscalar_t sumOfSquares = 0;
+      accscalar_t sumOfSquares = 0.0f;
 #pragma unroll
       for (int c = 0; c < numChunks; c++) {
         const VecT in_vec = *reinterpret_cast<const VecT*>(qkv + offsetThread + c * VecSize);
 #pragma unroll
         for (int v = 0; v < VecSize; v++) {
-          accscalar_t val = static_cast<accscalar_t>(in_vec[v]);
+          const accscalar_t val = static_cast<accscalar_t>(in_vec[v]);
           elements[c * VecSize + v] = val;
-          sumOfSquares += val * val;
+          if constexpr (ApplyNorm) {
+            sumOfSquares += val * val;
+          }
         }
       }
 
-      // Reduce sum across sub-group (warp)
-      sumOfSquares = subGroupReduceSum(sumOfSquares, sg);
+      float scale_factor = 1.0f;
+      if constexpr (ApplyNorm) {
+        sumOfSquares = sycl::reduce_over_group(sg, sumOfSquares, sycl::plus<float>());
+        scale_factor = sycl::rsqrt(sumOfSquares / static_cast<float>(head_dim) + eps);
+      }
 
-      // Compute RMS normalization factor
-      float rms_rcp = sycl::rsqrt(sumOfSquares / static_cast<float>(head_dim) + eps);
-
-      // Normalize elements
       const scalar_t* weight_ptr = isQ ? q_weight : k_weight;
 #pragma unroll
       for (int c = 0; c < numChunks; c++) {
         const VecT w_vec = *reinterpret_cast<const VecT*>(weight_ptr + laneId * numElemsPerThread + c * VecSize);
 #pragma unroll
         for (int v = 0; v < VecSize; v++) {
-          accscalar_t weight = static_cast<accscalar_t>(w_vec[v]);
-          elements[c * VecSize + v] *= rms_rcp * weight;
+          const accscalar_t weight = static_cast<accscalar_t>(w_vec[v]);
+          if constexpr (ApplyNorm) {
+            elements[c * VecSize + v] *= scale_factor * weight;
+          } else {
+            elements[c * VecSize + v] *= weight;
+          }
         }
       }
 
-      // Apply RoPE to normalized elements
-      accscalar_t elements2[numElemsPerThread];
-      accscalar_t cos_vals[numElemsPerThread];
-      accscalar_t sin_vals[numElemsPerThread];
-      float pos_id = static_cast<float>(position_ids[tokenIdx]);
+      const float pos_id = static_cast<float>(position_ids[tokenIdx]);
       const int rotary_lanes = rotary_dim / numElemsPerThread;
       const bool applyRotary = (laneId < rotary_lanes);
 
-      if (applyRotary) {
-        if constexpr (interleave) {
-          // Interleave mode
-          for (int i = 0; i < numElemsPerThread; i++) {
-            elements2[i] = (i % 2 == 0) ? -elements[i + 1] : elements[i - 1];
-
-            int dim_idx = laneId * numElemsPerThread + i;
-            int half_dim = dim_idx / 2;
-            float freq = computeFreqYarn(log2_base, rotary_dim, half_dim, factor, low, high);
-            float theta = pos_id * freq;
-            sin_vals[i] = sycl::sin(theta);
-            cos_vals[i] = sycl::cos(theta);
-          }
-        } else {
-          // Neox style - use XOR shuffle like CUDA
-          sycl::group_barrier(sg);
-          const int half_rotary_lanes = rotary_lanes / 2;
-
-          for (int i = 0; i < numElemsPerThread; i++) {
-            // XOR shuffle to exchange between first and second half
-            elements2[i] = sycl::permute_group_by_xor(sg, elements[i], half_rotary_lanes);
-            if (laneId < half_rotary_lanes) {
-              elements2[i] = -elements2[i];
+      if constexpr (interleave) {
+        if (applyRotary) {
+          constexpr int numPairs = numElemsPerThread / 2;
+          // Pair members (2p, 2p+1) share half_dim and sin/cos.
+#pragma unroll
+          for (int p = 0; p < numPairs; p++) {
+            const int dim_idx = laneId * numElemsPerThread + 2 * p;
+            const int half_dim = dim_idx / 2;
+            const float freq = computeFreqYarn(log2_base, rotary_dim, half_dim, factor, low, high);
+            const float theta = pos_id * freq;
+            float c = 0.0f;
+            const float s = ApplyNorm ? sycl::sincos(theta, &c) : sycl::native::sin(theta);
+            if constexpr (!ApplyNorm) {
+              c = sycl::native::cos(theta);
             }
-
-            int dim_idx = laneId * numElemsPerThread + i;
-            dim_idx = (dim_idx * 2) % rotary_dim;
-            int half_dim = dim_idx / 2;
-            float freq = computeFreqYarn(log2_base, rotary_dim, half_dim, factor, low, high);
-            float theta = pos_id * freq;
-            sin_vals[i] = sycl::sin(theta);
-            cos_vals[i] = sycl::cos(theta);
+            const float x_re = elements[2 * p];
+            const float x_im = elements[2 * p + 1];
+            elements[2 * p] = (x_re * c - x_im * s) * attention_factor;
+            elements[2 * p + 1] = (x_im * c + x_re * s) * attention_factor;
           }
-          sycl::group_barrier(sg);
         }
-
-        // Apply rotation with attention_factor
+      } else {
+        const int half_rotary_lanes = rotary_lanes / 2;
+        const bool first_half = (laneId < half_rotary_lanes);
+        const int half_base = laneId * numElemsPerThread - (first_half ? 0 : rotary_dim / 2);
+#pragma unroll
         for (int i = 0; i < numElemsPerThread; i++) {
-          elements[i] = (elements[i] * cos_vals[i] + elements2[i] * sin_vals[i]) * attention_factor;
+          const float partner = sycl::permute_group_by_xor(sg, elements[i], half_rotary_lanes);
+          if (applyRotary) {
+            const float swapped = first_half ? -partner : partner;
+            const int half_dim = half_base + i;
+            const float freq = computeFreqYarn(log2_base, rotary_dim, half_dim, factor, low, high);
+            const float theta = pos_id * freq;
+            float c = 0.0f;
+            const float s = ApplyNorm ? sycl::sincos(theta, &c) : sycl::native::sin(theta);
+            if constexpr (!ApplyNorm) {
+              c = sycl::native::cos(theta);
+            }
+            elements[i] = (elements[i] * c + swapped * s) * attention_factor;
+          }
         }
       }
 
-      // Store results
 #pragma unroll
       for (int c = 0; c < numChunks; c++) {
         VecT out_vec;
@@ -381,53 +285,13 @@ struct FusedQKNormRopeKernel {
   }
 };
 
-template <int head_dim, bool interleave, typename scalar_t, int VecSize>
-void launchFusedQKNormRopeVecImpl(
-    void* qkv,
-    int num_tokens,
-    int num_heads_q,
-    int num_heads_k,
-    int num_heads_v,
-    float eps,
-    const void* q_weight,
-    const void* k_weight,
-    float log2_base,
-    const int* position_ids,
-    float factor,
-    float low,
-    float high,
-    float attention_factor,
-    int rotary_dim,
-    sycl::queue& q,
-    int64_t gridSize,
-    int64_t blockSize) {
-  FusedQKNormRopeKernel<head_dim, interleave, scalar_t, VecSize> kernel{
-      static_cast<scalar_t*>(qkv),
-      num_heads_q,
-      num_heads_k,
-      num_heads_v,
-      eps,
-      static_cast<const scalar_t*>(q_weight),
-      static_cast<const scalar_t*>(k_weight),
-      log2_base,
-      position_ids,
-      num_tokens,
-      factor,
-      low,
-      high,
-      attention_factor,
-      rotary_dim};
-
-  sycl_kernel_submit(sycl::range<1>(gridSize * blockSize), sycl::range<1>(blockSize), q, kernel);
-}
-
-template <int head_dim, bool interleave, typename scalar_t>
+template <int head_dim, bool interleave, bool ApplyNorm, typename scalar_t>
 void launchFusedQKNormRopeImpl(
     void* qkv,
-    int num_tokens,
-    int num_heads_q,
-    int num_heads_k,
-    int num_heads_v,
+    int64_t num_tokens,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t num_heads_v,
     float eps,
     const void* q_weight,
     const void* k_weight,
@@ -440,39 +304,141 @@ void launchFusedQKNormRopeImpl(
     int rotary_dim,
     int vec_size,
     sycl::queue& q) {
-  const int totalQKHeads = num_heads_q + num_heads_k;
-  const int64_t totalWarps = static_cast<int64_t>(num_tokens) * totalQKHeads;
-  const auto launch_cfg = computePersistentLaunchConfig(totalWarps, NUM_REDUCE_STAGES);
-
-  // Precompute log2(base) once per launch instead of per-thread (see
-  // compute_freq_yarn above).
+  constexpr int kSgSize = fused_qk_norm_rope_sg_size<ApplyNorm, scalar_t, head_dim>();
+  const int64_t totalQKHeads = num_heads_q + num_heads_k;
+  const int64_t totalWarps = num_tokens * totalQKHeads;
+  const auto launch_cfg = computePersistentLaunchConfig(totalWarps, kSgSize);
   const float log2_base = std::log2(base);
 
-  constexpr int64_t numElemsPerThread = head_dim / NUM_REDUCE_STAGES;
+  constexpr int64_t kElemsPerThread = head_dim / kSgSize;
+  constexpr int kMaxVec = max_vec_for_elems<scalar_t, kElemsPerThread>();
 
-  dispatchFusedQKNormRopeVecSize<numElemsPerThread>(vec_size, [&](auto vec_size_tag) {
-    constexpr int kVecSize = static_cast<int>(decltype(vec_size_tag)::value);
-    launchFusedQKNormRopeVecImpl<head_dim, interleave, scalar_t, kVecSize>(
-        qkv,
-        num_tokens,
+  DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2(kMaxVec, vec_size, [&] {
+    FusedQKNormRopeKernel<head_dim, interleave, ApplyNorm, scalar_t, static_cast<int>(VEC_SIZE)> kernel{
+        static_cast<scalar_t*>(qkv),
         num_heads_q,
         num_heads_k,
         num_heads_v,
         eps,
-        q_weight,
-        k_weight,
+        static_cast<const scalar_t*>(q_weight),
+        static_cast<const scalar_t*>(k_weight),
         log2_base,
         position_ids,
+        num_tokens,
         factor,
         low,
         high,
         attention_factor,
-        rotary_dim,
-        q,
-        launch_cfg.gridSize,
-        launch_cfg.blockSize);
+        rotary_dim};
+
+    sycl_kernel_submit(
+        sycl::range<1>(launch_cfg.gridSize * launch_cfg.blockSize), sycl::range<1>(launch_cfg.blockSize), q, kernel);
   });
 }
+
+template <bool ApplyNorm>
+void launch_fused_qk_norm_or_rope(
+    torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t num_heads_v,
+    int64_t head_dim,
+    double eps,
+    torch::Tensor& q_weight,
+    torch::Tensor& k_weight,
+    double base,
+    bool is_neox,
+    torch::Tensor& position_ids,
+    double factor,
+    double low,
+    double high,
+    double attention_factor,
+    int64_t rotary_dim,
+    const char* op_name) {
+  CHECK_INPUT(2, qkv);
+  CHECK_INPUT(1, at::ScalarType::Int, position_ids);
+  CHECK_INPUT(1, qkv.scalar_type(), q_weight);
+  CHECK_INPUT(1, qkv.scalar_type(), k_weight);
+
+  TORCH_CHECK(q_weight.size(0) == head_dim, "Query weights size must match head dimension");
+  TORCH_CHECK(k_weight.size(0) == head_dim, "Key weights size must match head dimension");
+  TORCH_CHECK(
+      rotary_dim > 0 && rotary_dim <= head_dim,
+      "rotary_dim must be in the range (0, head_dim], got ",
+      rotary_dim,
+      " with head_dim ",
+      head_dim);
+  TORCH_CHECK(rotary_dim % 2 == 0, "rotary_dim must be even for RoPE, got ", rotary_dim);
+
+  const int64_t num_tokens = qkv.size(0);
+  TORCH_CHECK(position_ids.size(0) == num_tokens, "Number of tokens in position_ids must match QKV");
+  const int64_t total_heads = num_heads_q + num_heads_k + num_heads_v;
+  TORCH_CHECK(
+      qkv.size(1) == total_heads * head_dim, "QKV tensor size must match total number of heads and head dimension");
+  TORCH_CHECK(
+      num_tokens * (num_heads_q + num_heads_k) <= static_cast<int64_t>(UINT32_MAX),
+      op_name,
+      ": (num_tokens * qk_heads) exceeds uint32 range");
+
+  if (num_tokens == 0 || (num_heads_q + num_heads_k) == 0) {
+    return;
+  }
+
+  auto queue = get_current_queue();
+  const bool interleave = !is_neox;
+
+  SGL_PERF_SCOPE(
+      op_name,
+      queue,
+      2.0 * static_cast<double>(num_tokens) * (num_heads_q + num_heads_k) * head_dim * qkv.element_size() +
+          2.0 * static_cast<double>(head_dim) * q_weight.element_size(),
+      static_cast<double>(num_tokens) * (num_heads_q + num_heads_k) *
+          ((ApplyNorm ? 4.0 * head_dim : 1.0 * head_dim) + 4.0 * rotary_dim));
+
+  SGL_DISPATCH_FLOATING_TYPES_V2_AND_FP8(qkv.scalar_type(), (ApplyNorm ? "fused_qk_norm_rope" : "fused_qk_rope"), [&] {
+    SGL_DISPATCH_HEAD_DIM(head_dim, op_name, [&] {
+      if constexpr (!ApplyNorm && kHeadDim == 96) {
+        TORCH_CHECK(false, "Unsupported head dimension for fused_qk_rope: ", head_dim);
+      } else {
+        constexpr int kSgSize = fused_qk_norm_rope_sg_size<ApplyNorm, scalar_t, static_cast<int>(kHeadDim)>();
+        constexpr int64_t kElemsPerThread = kHeadDim / kSgSize;
+        TORCH_CHECK(rotary_dim % kElemsPerThread == 0, "rotary_dim must be divisible by numElemsPerThread");
+        if (is_neox) {
+          const int64_t half_rotary_lanes = rotary_dim / kElemsPerThread / 2;
+          TORCH_CHECK(
+              half_rotary_lanes >= 1 && half_rotary_lanes < kSgSize &&
+                  (half_rotary_lanes & (half_rotary_lanes - 1)) == 0,
+              "half_rotary_lanes must be a power of 2 for neox style, got ",
+              half_rotary_lanes);
+        }
+        constexpr int kMaxVec = max_vec_for_elems<scalar_t, kElemsPerThread>();
+        const int vec_size = get_vec_size(kMaxVec, {qkv, q_weight, k_weight});
+        SGL_DISPATCH_BOOL(interleave, INTERLEAVE, [&] {
+          launchFusedQKNormRopeImpl<static_cast<int>(kHeadDim), INTERLEAVE, ApplyNorm, scalar_t>(
+              qkv.data_ptr(),
+              num_tokens,
+              num_heads_q,
+              num_heads_k,
+              num_heads_v,
+              static_cast<float>(eps),
+              q_weight.data_ptr(),
+              k_weight.data_ptr(),
+              static_cast<float>(base),
+              position_ids.data_ptr<int>(),
+              static_cast<float>(factor),
+              static_cast<float>(low),
+              static_cast<float>(high),
+              static_cast<float>(attention_factor),
+              static_cast<int>(rotary_dim),
+              vec_size,
+              queue);
+        });
+      }
+    });
+  });
+}
+
+}  // namespace
 
 SGL_KERNEL_EXPORT void fused_qk_norm_rope(
     torch::Tensor& qkv,
@@ -491,121 +457,87 @@ SGL_KERNEL_EXPORT void fused_qk_norm_rope(
     double high,
     double attention_factor,
     int64_t rotary_dim) {
-  // Input validation
-  TORCH_CHECK(qkv.dim() == 2, "QKV tensor must be 2D: [num_tokens, (num_heads_q+num_heads_k+num_heads_v)*head_dim]");
-  TORCH_CHECK(position_ids.dim() == 1, "Position IDs must be 1D: [num_tokens]");
-  TORCH_CHECK(q_weight.dim() == 1, "Query weights must be 1D: [head_dim]");
-  TORCH_CHECK(k_weight.dim() == 1, "Key weights must be 1D: [head_dim]");
-  TORCH_CHECK(q_weight.size(0) == head_dim, "Query weights size must match head dimension");
-  TORCH_CHECK(k_weight.size(0) == head_dim, "Key weights size must match head dimension");
-  TORCH_CHECK(rotary_dim % (head_dim / NUM_REDUCE_STAGES) == 0, "rotary_dim must be divisible by numElemsPerThread");
-
-  if (is_neox) {
-    int64_t half_rotary_lanes = rotary_dim / (head_dim / NUM_REDUCE_STAGES) / 2;
-    TORCH_CHECK(
-        half_rotary_lanes >= 1 && (half_rotary_lanes & (half_rotary_lanes - 1)) == 0,
-        "half_rotary_lanes must be a power of 2 for neox style, got ",
-        half_rotary_lanes);
-  }
-
-  CHECK_DEVICE(qkv);
-  CHECK_CONTIGUOUS(qkv);
-  CHECK_DEVICE(position_ids);
-  CHECK_CONTIGUOUS(position_ids);
-  TORCH_CHECK(
-      position_ids.scalar_type() == at::ScalarType::Int,
-      "position_ids must have dtype int32 (at::kInt); got ",
-      position_ids.scalar_type());
-  CHECK_DEVICE(q_weight);
-  CHECK_CONTIGUOUS(q_weight);
-  CHECK_DEVICE(k_weight);
-  CHECK_CONTIGUOUS(k_weight);
-
-  int64_t num_tokens = qkv.size(0);
-  TORCH_CHECK(position_ids.size(0) == num_tokens, "Number of tokens in position_ids must match QKV");
-
-  int64_t total_heads = num_heads_q + num_heads_k + num_heads_v;
-  TORCH_CHECK(
-      qkv.size(1) == total_heads * head_dim, "QKV tensor size must match total number of heads and head dimension");
-
-  auto queue = get_current_queue();
-  bool interleave = !is_neox;
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  SGL_KERNEL_PERF_BEGIN(perf, "fused_qk_norm_rope", queue);
-#endif
-
-  dispatchFusedQKNormRopeScalarType<true>(qkv.scalar_type(), "fused_qk_norm_rope", [&](auto scalar_tag) {
-    using scalar_t = typename decltype(scalar_tag)::type;
-    dispatchFusedQKNormRopeHeadDim(head_dim, "fusedQKNormRope", [&](auto head_dim_tag) {
-      constexpr int64_t kHeadDimConst = decltype(head_dim_tag)::value;
-      constexpr int64_t kElemsPerThread = kHeadDimConst / NUM_REDUCE_STAGES;
-      constexpr int max_vec = std::gcd(max_vec_size<scalar_t>(), static_cast<int>(kElemsPerThread));
-      const int vec_size = get_vec_size(max_vec, {qkv, q_weight, k_weight});
-      if (interleave) {
-        launchFusedQKNormRopeImpl<kHeadDimConst, true, scalar_t>(
-            qkv.data_ptr(),
-            static_cast<int>(num_tokens),
-            static_cast<int>(num_heads_q),
-            static_cast<int>(num_heads_k),
-            static_cast<int>(num_heads_v),
-            static_cast<float>(eps),
-            q_weight.data_ptr(),
-            k_weight.data_ptr(),
-            static_cast<float>(base),
-            position_ids.data_ptr<int>(),
-            static_cast<float>(factor),
-            static_cast<float>(low),
-            static_cast<float>(high),
-            static_cast<float>(attention_factor),
-            static_cast<int>(rotary_dim),
-            vec_size,
-            queue);
-      } else {
-        launchFusedQKNormRopeImpl<kHeadDimConst, false, scalar_t>(
-            qkv.data_ptr(),
-            static_cast<int>(num_tokens),
-            static_cast<int>(num_heads_q),
-            static_cast<int>(num_heads_k),
-            static_cast<int>(num_heads_v),
-            static_cast<float>(eps),
-            q_weight.data_ptr(),
-            k_weight.data_ptr(),
-            static_cast<float>(base),
-            position_ids.data_ptr<int>(),
-            static_cast<float>(factor),
-            static_cast<float>(low),
-            static_cast<float>(high),
-            static_cast<float>(attention_factor),
-            static_cast<int>(rotary_dim),
-            vec_size,
-            queue);
-      }
-    });
-  });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  // Per q/k head we do: RMSNorm (~4 * head_dim flops) + RoPE on rotary_dim lanes (~4 * rotary_dim flops).
-  const double qk_heads = static_cast<double>(num_heads_q) + static_cast<double>(num_heads_k);
-  const double flops = static_cast<double>(num_tokens) *
-                       (qk_heads * (4.0 * static_cast<double>(head_dim) + 4.0 * static_cast<double>(rotary_dim)));
-  const double qkv_elem = static_cast<double>(qkv.element_size());
-  const double w_elem = static_cast<double>(q_weight.element_size());
-  // Read+write q,k rows (v skipped); read q_weight/k_weight.
-  const double bytes = 2.0 * static_cast<double>(num_tokens) * qk_heads * static_cast<double>(head_dim) * qkv_elem +
-                       2.0 * static_cast<double>(head_dim) * w_elem;
-  SGL_KERNEL_PERF_END(perf, bytes, flops);
-#endif
+  launch_fused_qk_norm_or_rope<true>(
+      qkv,
+      num_heads_q,
+      num_heads_k,
+      num_heads_v,
+      head_dim,
+      eps,
+      q_weight,
+      k_weight,
+      base,
+      is_neox,
+      position_ids,
+      factor,
+      low,
+      high,
+      attention_factor,
+      rotary_dim,
+      "fused_qk_norm_rope");
 }
 
+SGL_KERNEL_EXPORT void fused_qk_rope(
+    torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t num_heads_v,
+    int64_t head_dim,
+    torch::Tensor& q_weight,
+    torch::Tensor& k_weight,
+    double base,
+    bool is_neox,
+    torch::Tensor& position_ids,
+    double factor,
+    double low,
+    double high,
+    double attention_factor,
+    int64_t rotary_dim) {
+  launch_fused_qk_norm_or_rope<false>(
+      qkv,
+      num_heads_q,
+      num_heads_k,
+      num_heads_v,
+      head_dim,
+      0.0,
+      q_weight,
+      k_weight,
+      base,
+      is_neox,
+      position_ids,
+      factor,
+      low,
+      high,
+      attention_factor,
+      rotary_dim,
+      "fused_qk_rope");
+}
+
+namespace {
+
+template <typename scalar_t, typename index_t>
+struct FusedQKNormRopeCacheParams {
+  scalar_t* q_ptr;
+  scalar_t* k_ptr;
+  const scalar_t* q_weight_ptr;
+  const scalar_t* k_weight_ptr;
+  const void* cos_sin_cache_ptr;  // [max_position, rope_dim]
+  const index_t* positions;       // [num_tokens]
+  int64_t q_token_stride;
+  int64_t k_token_stride;
+  int64_t q_head_stride;
+  int64_t k_head_stride;
+  int64_t num_qo_heads;
+  int64_t num_kv_heads;
+  int64_t num_tokens;
+  int64_t rope_dim;
+  float eps;
+  bool cache_is_fp32;
+};
+
 // SYCL Kernel for Fused QK Norm + RoPE using a precomputed cos/sin cache
-// (mirrors CUDA's qknorm_rope.cuh). q/k must be 3D tensors (after flattening
-// any leading batch/seq dims): [num_tokens, num_heads, head_dim]. Only the
-// last dimension (head_dim) is required to be contiguous; the token and head
-// strides may be arbitrary (e.g. q/k sliced out of a larger packed buffer),
-// so they are passed in explicitly rather than assumed to equal
-// num_heads * head_dim / head_dim.
-template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename cache_t, typename IdType, int64_t kVecSize>
+// (mirrors CUDA's qknorm_rope.cuh).
+template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename index_t, int64_t kVecSize>
 struct FusedQKNormRopeCacheKernel {
   static_assert(kHeadDim <= 256, "Only head_dim <= 256 is supported");
   static_assert(
@@ -613,29 +545,54 @@ struct FusedQKNormRopeCacheKernel {
 
   static constexpr uint32_t kElemsPerThread = static_cast<uint32_t>(kHeadDim / NUM_REDUCE_STAGES);
   static_assert(kElemsPerThread % kVecSize == 0, "kVecSize must evenly divide kElemsPerThread");
-  // The non-neox (interleaved) path rotates (elems[i], elems[i+1]) pairs
-  // within a lane, so each lane must hold an even number of elements.
   static_assert(
       kIsNeox || kElemsPerThread % 2 == 0, "kElemsPerThread must be even for the interleaved real/imag pairing");
   static constexpr uint32_t kNumChunks = kElemsPerThread / kVecSize;
 
-  scalar_t* q_ptr;
-  scalar_t* k_ptr;
-  const scalar_t* q_weight_ptr;
-  const scalar_t* k_weight_ptr;
-  const cache_t* cos_sin_cache_ptr;  // [max_position, kRopeDim]
-  const IdType* positions;           // [num_tokens]
-  int64_t rope_dim;
+  FusedQKNormRopeCacheParams<scalar_t, index_t> p;
   int64_t rotary_lanes;
   int64_t half_rotary_lanes;
-  int64_t q_token_stride;  // elements between consecutive tokens in q
-  int64_t k_token_stride;  // elements between consecutive tokens in k
-  int64_t q_head_stride;   // elements between consecutive heads in q (may differ from kHeadDim)
-  int64_t k_head_stride;   // elements between consecutive heads in k (may differ from kHeadDim)
-  uint32_t num_qo_heads;
-  uint32_t num_kv_heads;
-  uint32_t num_tokens;
-  float eps;
+
+  template <typename CacheT, typename SubGroup>
+  inline void apply_cache_rope(
+      SubGroup& sg, uint32_t lane_id, int64_t cos_base, int64_t sin_base, bool apply_rotary, float* elems) const {
+    const auto* cos_ptr = static_cast<const CacheT*>(p.cos_sin_cache_ptr) + cos_base;
+    const auto* sin_ptr = static_cast<const CacheT*>(p.cos_sin_cache_ptr) + sin_base;
+    if constexpr (kIsNeox) {
+      float permuted[kElemsPerThread];
+#pragma unroll
+      for (uint32_t i = 0; i < kElemsPerThread; ++i) {
+        permuted[i] = sycl::permute_group_by_xor(sg, elems[i], static_cast<int>(half_rotary_lanes));
+      }
+      if (apply_rotary) {
+        const bool first_half = static_cast<int64_t>(lane_id) < half_rotary_lanes;
+        const int half_base =
+            static_cast<int>(lane_id * kElemsPerThread) - (first_half ? 0 : static_cast<int>(p.rope_dim / 2));
+#pragma unroll
+        for (uint32_t i = 0; i < kElemsPerThread; ++i) {
+          const float swapped = first_half ? -permuted[i] : permuted[i];
+          const int half_idx = half_base + static_cast<int>(i);
+          const float cos_v = static_cast<float>(cos_ptr[half_idx]);
+          const float sin_v = static_cast<float>(sin_ptr[half_idx]);
+          elems[i] = elems[i] * cos_v + swapped * sin_v;
+        }
+      }
+    } else {
+      if (apply_rotary) {
+#pragma unroll
+        for (uint32_t i = 0; i < kElemsPerThread; i += 2) {
+          const int half_idx = static_cast<int>(lane_id * kElemsPerThread + i) / 2;
+          ropeRotate(
+              elems[i],
+              elems[i + 1],
+              static_cast<float>(cos_ptr[half_idx]),
+              static_cast<float>(sin_ptr[half_idx]),
+              elems[i],
+              elems[i + 1]);
+        }
+      }
+    }
+  }
 
   [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
     auto sg = item.get_sub_group();
@@ -645,25 +602,22 @@ struct FusedQKNormRopeCacheKernel {
     const uint32_t start_worker_id = static_cast<uint32_t>(item.get_group(0)) * warps_per_block + warp_id;
     const uint32_t num_workers = static_cast<uint32_t>(item.get_group_range(0)) * warps_per_block;
 
-    const uint32_t num_qk_heads = num_qo_heads + num_kv_heads;
-    const uint32_t num_works = num_qk_heads * num_tokens;
+    const uint32_t nqk = static_cast<uint32_t>(p.num_qo_heads + p.num_kv_heads);
+    const uint32_t num_works = nqk * static_cast<uint32_t>(p.num_tokens);
 
     for (uint32_t idx = start_worker_id; idx < num_works; idx += num_workers) {
-      const uint32_t token_id = idx / num_qk_heads;
-      const uint32_t head_id = idx % num_qk_heads;
-      const bool load_q = head_id < num_qo_heads;
+      const int64_t token_id = static_cast<int64_t>(idx / nqk);
+      const int64_t head_id = static_cast<int64_t>(idx % nqk);
+      const bool load_q = head_id < p.num_qo_heads;
 
       scalar_t* row_ptr;
       const scalar_t* weight_ptr;
       if (load_q) {
-        row_ptr =
-            rowPtr(q_ptr, static_cast<int64_t>(token_id), static_cast<int64_t>(head_id), q_token_stride, q_head_stride);
-        weight_ptr = q_weight_ptr;
+        row_ptr = rowPtr(p.q_ptr, token_id, head_id, p.q_token_stride, p.q_head_stride);
+        weight_ptr = p.q_weight_ptr;
       } else {
-        const uint32_t k_head_id = head_id - num_qo_heads;
-        row_ptr = rowPtr(
-            k_ptr, static_cast<int64_t>(token_id), static_cast<int64_t>(k_head_id), k_token_stride, k_head_stride);
-        weight_ptr = k_weight_ptr;
+        row_ptr = rowPtr(p.k_ptr, token_id, head_id - p.num_qo_heads, p.k_token_stride, p.k_head_stride);
+        weight_ptr = p.k_weight_ptr;
       }
 
       using VecT = aligned_vec<scalar_t, kVecSize>;
@@ -680,8 +634,8 @@ struct FusedQKNormRopeCacheKernel {
         }
       }
 
-      sum_of_squares = subGroupReduceSum(sum_of_squares, sg);
-      const float norm_factor = sycl::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + eps);
+      sum_of_squares = sycl::reduce_over_group(sg, sum_of_squares, sycl::plus<float>());
+      const float norm_factor = sycl::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + p.eps);
 
 #pragma unroll
       for (uint32_t c = 0; c < kNumChunks; ++c) {
@@ -693,49 +647,15 @@ struct FusedQKNormRopeCacheKernel {
         }
       }
 
-      const int64_t pos = static_cast<int64_t>(positions[token_id]);
-      const cache_t* cos_ptr = cos_sin_cache_ptr + pos * rope_dim;
-      const cache_t* sin_ptr = cos_ptr + rope_dim / 2;
+      const int64_t pos = static_cast<int64_t>(p.positions[token_id]);
+      const int64_t cos_base = pos * p.rope_dim;
+      const int64_t sin_base = cos_base + p.rope_dim / 2;
       const bool apply_rotary = static_cast<int64_t>(lane_id) < rotary_lanes;
 
-      if constexpr (kIsNeox) {
-        sycl::group_barrier(sg);
-        float permuted[kElemsPerThread];
-#pragma unroll
-        for (uint32_t i = 0; i < kElemsPerThread; ++i) {
-          permuted[i] = sycl::permute_group_by_xor(sg, elems[i], static_cast<int>(half_rotary_lanes));
-        }
-        sycl::group_barrier(sg);
-        if (apply_rotary) {
-#pragma unroll
-          for (uint32_t i = 0; i < kElemsPerThread; ++i) {
-            float swapped = permuted[i];
-            if (static_cast<int64_t>(lane_id) < half_rotary_lanes) {
-              swapped = -swapped;
-            }
-
-            int dim_idx = static_cast<int>(lane_id * kElemsPerThread + i);
-            dim_idx = (dim_idx * 2) % static_cast<int>(rope_dim);
-            const int half_idx = dim_idx / 2;
-            const float cos = static_cast<float>(cos_ptr[half_idx]);
-            const float sin = static_cast<float>(sin_ptr[half_idx]);
-            elems[i] = elems[i] * cos + swapped * sin;
-          }
-        }
+      if (p.cache_is_fp32) {
+        apply_cache_rope<float>(sg, lane_id, cos_base, sin_base, apply_rotary, elems);
       } else {
-        if (apply_rotary) {
-#pragma unroll
-          for (uint32_t i = 0; i < kElemsPerThread; i += 2) {
-            const int half_idx = static_cast<int>(lane_id * kElemsPerThread + i) / 2;
-            ropeRotate(
-                elems[i],
-                elems[i + 1],
-                static_cast<float>(cos_ptr[half_idx]),
-                static_cast<float>(sin_ptr[half_idx]),
-                elems[i],
-                elems[i + 1]);
-          }
-        }
+        apply_cache_rope<sycl::ext::oneapi::bfloat16>(sg, lane_id, cos_base, sin_base, apply_rotary, elems);
       }
 
 #pragma unroll
@@ -751,138 +671,97 @@ struct FusedQKNormRopeCacheKernel {
   }
 };
 
-template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename cache_t, typename IdType, int64_t kVecSize>
-void launchFusedQKNormRopeCacheVecImpl(
-    scalar_t* q_ptr,
-    scalar_t* k_ptr,
-    const scalar_t* q_weight_ptr,
-    const scalar_t* k_weight_ptr,
-    const cache_t* cos_sin_cache_ptr,
-    const IdType* positions_ptr,
-    int64_t q_token_stride,
-    int64_t k_token_stride,
-    int64_t q_head_stride,
-    int64_t k_head_stride,
-    int64_t num_tokens,
-    int64_t num_qo_heads,
-    int64_t num_kv_heads,
-    int64_t rope_dim,
-    int64_t rotary_lanes,
-    int64_t half_rotary_lanes,
-    float eps,
-    sycl::queue& queue,
-    int64_t gridSize,
-    int64_t blockSize) {
-  using KernelT = FusedQKNormRopeCacheKernel<kHeadDim, kIsNeox, scalar_t, cache_t, IdType, kVecSize>;
-  KernelT kernel{
-      q_ptr,
-      k_ptr,
-      q_weight_ptr,
-      k_weight_ptr,
-      cos_sin_cache_ptr,
-      positions_ptr,
-      rope_dim,
-      rotary_lanes,
-      half_rotary_lanes,
-      q_token_stride,
-      k_token_stride,
-      q_head_stride,
-      k_head_stride,
-      static_cast<uint32_t>(num_qo_heads),
-      static_cast<uint32_t>(num_kv_heads),
-      static_cast<uint32_t>(num_tokens),
-      eps};
-
-  sycl_kernel_submit(sycl::range<1>(gridSize * blockSize), sycl::range<1>(blockSize), queue, kernel);
-}
-
-template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename cache_t, typename IdType>
+// CTA fallback for non-lane-aligned rope_dim in `fused_inplace_qknorm_rope`.
+// head_dim, is_neox, and cache_is_fp32 are runtime parameters so only
+// (scalar_t, index_t) are instantiated.
+template <typename scalar_t, typename index_t>
 struct FusedQKNormRopeCacheCTAKernel {
-  scalar_t* q_ptr;
-  scalar_t* k_ptr;
-  const scalar_t* q_weight_ptr;
-  const scalar_t* k_weight_ptr;
-  const cache_t* cos_sin_cache_ptr;
-  const IdType* positions;
-  int64_t rope_dim;
-  int64_t q_token_stride;
-  int64_t k_token_stride;
-  int64_t q_head_stride;
-  int64_t k_head_stride;
-  uint32_t num_qo_heads;
-  uint32_t num_kv_heads;
-  uint32_t num_tokens;
-  float eps;
+  FusedQKNormRopeCacheParams<scalar_t, index_t> p;
+  int64_t head_dim;
+  bool is_neox;
   sycl::local_accessor<float, 1> stage;
+
+  template <typename CacheT>
+  inline void
+  write_cta_row(scalar_t* row_ptr, int64_t local_id, int64_t workgroup_size, int64_t cos_base, int64_t sin_base) const {
+    const int64_t half_rope_dim = p.rope_dim / 2;
+    const auto* cos_ptr = static_cast<const CacheT*>(p.cos_sin_cache_ptr) + cos_base;
+    const auto* sin_ptr = static_cast<const CacheT*>(p.cos_sin_cache_ptr) + sin_base;
+    for (int64_t dim = local_id; dim < head_dim; dim += workgroup_size) {
+      float out = stage[dim];
+      if (dim < p.rope_dim) {
+        if (is_neox) {
+          const bool first_half = dim < half_rope_dim;
+          const int64_t partner_dim = first_half ? dim + half_rope_dim : dim - half_rope_dim;
+          const float partner = stage[partner_dim];
+          const int64_t half_idx = first_half ? dim : dim - half_rope_dim;
+          const float cos_v = static_cast<float>(cos_ptr[half_idx]);
+          const float sin_v = static_cast<float>(sin_ptr[half_idx]);
+          out = out * cos_v + (first_half ? -partner : partner) * sin_v;
+        } else {
+          const bool even_dim = (dim & 1) == 0;
+          const int64_t partner_dim = even_dim ? dim + 1 : dim - 1;
+          const float partner = stage[partner_dim];
+          const int64_t half_idx = dim / 2;
+          const float cos_v = static_cast<float>(cos_ptr[half_idx]);
+          const float sin_v = static_cast<float>(sin_ptr[half_idx]);
+          out = even_dim ? out * cos_v - partner * sin_v : out * cos_v + partner * sin_v;
+        }
+      }
+      row_ptr[dim] = static_cast<scalar_t>(out);
+    }
+  }
 
   [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
     const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
     const int64_t workgroup_size = static_cast<int64_t>(item.get_local_range(0));
     const int64_t workgroup_id = static_cast<int64_t>(item.get_group(0));
     const int64_t num_workgroups = static_cast<int64_t>(item.get_group_range(0));
-    const int64_t num_qk_heads = static_cast<int64_t>(num_qo_heads) + static_cast<int64_t>(num_kv_heads);
-    const int64_t num_works = static_cast<int64_t>(num_tokens) * num_qk_heads;
+    const uint32_t nqk = static_cast<uint32_t>(p.num_qo_heads + p.num_kv_heads);
+    const uint32_t num_works = static_cast<uint32_t>(p.num_tokens) * nqk;
 
-    for (int64_t work_id = workgroup_id; work_id < num_works; work_id += num_workgroups) {
-      const int64_t token_id = work_id / num_qk_heads;
-      const int64_t head_id = work_id % num_qk_heads;
-      const bool load_q = head_id < static_cast<int64_t>(num_qo_heads);
+    for (uint32_t work_id = static_cast<uint32_t>(workgroup_id); work_id < num_works;
+         work_id += static_cast<uint32_t>(num_workgroups)) {
+      const int64_t token_id = static_cast<int64_t>(work_id / nqk);
+      const int64_t head_id = static_cast<int64_t>(work_id % nqk);
+      const bool load_q = head_id < p.num_qo_heads;
 
       scalar_t* row_ptr;
       const scalar_t* weight_ptr;
       if (load_q) {
-        row_ptr = rowPtr(q_ptr, token_id, head_id, q_token_stride, q_head_stride);
-        weight_ptr = q_weight_ptr;
+        row_ptr = rowPtr(p.q_ptr, token_id, head_id, p.q_token_stride, p.q_head_stride);
+        weight_ptr = p.q_weight_ptr;
       } else {
-        row_ptr = rowPtr(k_ptr, token_id, head_id - static_cast<int64_t>(num_qo_heads), k_token_stride, k_head_stride);
-        weight_ptr = k_weight_ptr;
+        row_ptr = rowPtr(p.k_ptr, token_id, head_id - p.num_qo_heads, p.k_token_stride, p.k_head_stride);
+        weight_ptr = p.k_weight_ptr;
       }
 
       float sum_of_squares = 0.0f;
-      for (int64_t dim = local_id; dim < kHeadDim; dim += workgroup_size) {
+      for (int64_t dim = local_id; dim < head_dim; dim += workgroup_size) {
         const float x = static_cast<float>(row_ptr[dim]);
         stage[dim] = x;
         sum_of_squares += x * x;
       }
 
       sum_of_squares = sycl::reduce_over_group(item.get_group(), sum_of_squares, sycl::plus<float>());
-      const float norm_factor = sycl::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + eps);
+      const float norm_factor = sycl::rsqrt(sum_of_squares / static_cast<float>(head_dim) + p.eps);
 
       item.barrier(sycl::access::fence_space::local_space);
 
-      for (int64_t dim = local_id; dim < kHeadDim; dim += workgroup_size) {
+      for (int64_t dim = local_id; dim < head_dim; dim += workgroup_size) {
         stage[dim] = stage[dim] * norm_factor * static_cast<float>(weight_ptr[dim]);
       }
 
       item.barrier(sycl::access::fence_space::local_space);
 
-      const int64_t pos = static_cast<int64_t>(positions[token_id]);
-      const cache_t* cos_ptr = cos_sin_cache_ptr + pos * rope_dim;
-      const cache_t* sin_ptr = cos_ptr + rope_dim / 2;
-      const int64_t half_rope_dim = rope_dim / 2;
+      const int64_t pos = static_cast<int64_t>(p.positions[token_id]);
+      const int64_t cos_base = pos * p.rope_dim;
+      const int64_t sin_base = cos_base + p.rope_dim / 2;
 
-      for (int64_t dim = local_id; dim < kHeadDim; dim += workgroup_size) {
-        float out = stage[dim];
-        if (dim < rope_dim) {
-          if constexpr (kIsNeox) {
-            const bool first_half = dim < half_rope_dim;
-            const int64_t partner_dim = first_half ? dim + half_rope_dim : dim - half_rope_dim;
-            const float partner = stage[partner_dim];
-            const int64_t half_idx = first_half ? dim : dim - half_rope_dim;
-            const float cos_v = static_cast<float>(cos_ptr[half_idx]);
-            const float sin_v = static_cast<float>(sin_ptr[half_idx]);
-            out = out * cos_v + (first_half ? -partner : partner) * sin_v;
-          } else {
-            const bool even_dim = (dim & 1) == 0;
-            const int64_t partner_dim = even_dim ? dim + 1 : dim - 1;
-            const float partner = stage[partner_dim];
-            const int64_t half_idx = dim / 2;
-            const float cos_v = static_cast<float>(cos_ptr[half_idx]);
-            const float sin_v = static_cast<float>(sin_ptr[half_idx]);
-            out = even_dim ? out * cos_v - partner * sin_v : out * cos_v + partner * sin_v;
-          }
-        }
-        row_ptr[dim] = static_cast<scalar_t>(out);
+      if (p.cache_is_fp32) {
+        write_cta_row<float>(row_ptr, local_id, workgroup_size, cos_base, sin_base);
+      } else {
+        write_cta_row<sycl::ext::oneapi::bfloat16>(row_ptr, local_id, workgroup_size, cos_base, sin_base);
       }
 
       item.barrier(sycl::access::fence_space::local_space);
@@ -890,70 +769,9 @@ struct FusedQKNormRopeCacheCTAKernel {
   }
 };
 
-template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename cache_t, typename IdType>
-void launchFusedQKNormRopeCacheCTAImpl(
-    scalar_t* q_ptr,
-    scalar_t* k_ptr,
-    const scalar_t* q_weight_ptr,
-    const scalar_t* k_weight_ptr,
-    const cache_t* cos_sin_cache_ptr,
-    const IdType* positions_ptr,
-    int64_t q_token_stride,
-    int64_t k_token_stride,
-    int64_t q_head_stride,
-    int64_t k_head_stride,
-    int64_t num_tokens,
-    int64_t num_qo_heads,
-    int64_t num_kv_heads,
-    int64_t rope_dim,
-    float eps,
-    sycl::queue& queue) {
-  const int64_t num_works = num_tokens * (num_qo_heads + num_kv_heads);
-  const int64_t max_wg_size = capWorkgroupSize(device_max_work_group_size(current_device_id()), NUM_REDUCE_STAGES);
-  const int64_t workgroup_size = std::max<int64_t>(
-      NUM_REDUCE_STAGES,
-      std::min<int64_t>(max_wg_size, divUp<int64_t>(kHeadDim, NUM_REDUCE_STAGES) * NUM_REDUCE_STAGES));
-  const int64_t max_resident_wgs =
-      std::max<int64_t>(1, device_max_work_items_per_tile(current_device_id()) / workgroup_size);
-  const int64_t num_wgs = std::max<int64_t>(1, std::min<int64_t>(num_works, max_resident_wgs));
-
-  queue.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<float, 1> stage(sycl::range<1>(static_cast<size_t>(kHeadDim)), cgh);
-    FusedQKNormRopeCacheCTAKernel<kHeadDim, kIsNeox, scalar_t, cache_t, IdType> kernel{
-        q_ptr,
-        k_ptr,
-        q_weight_ptr,
-        k_weight_ptr,
-        cos_sin_cache_ptr,
-        positions_ptr,
-        rope_dim,
-        q_token_stride,
-        k_token_stride,
-        q_head_stride,
-        k_head_stride,
-        static_cast<uint32_t>(num_qo_heads),
-        static_cast<uint32_t>(num_kv_heads),
-        static_cast<uint32_t>(num_tokens),
-        eps,
-        stage};
-    cgh.parallel_for(
-        sycl::nd_range<1>(
-            sycl::range<1>(static_cast<size_t>(num_wgs * workgroup_size)),
-            sycl::range<1>(static_cast<size_t>(workgroup_size))),
-        kernel);
-  });
-}
-
 // round_norm_before_rope: reproduce PyTorch eager `nn.RMSNorm` followed by
-// RoPE in the activation dtype, bit for bit on XPU. The norm output is rounded
-// to scalar_t before RoPE, and each RoPE product and the sum are rounded, as
-// eager rounds every op. The sum of squares follows torch-xpu's RMSNorm order
-// for head_dim 64 and 128: head_dim / 4 "torch lanes" of 4 consecutive elements
-// accumulated left to right, then a pairwise tree (lane i + lane i + half, ...).
-// With 16-lane sub-groups each SYCL lane holds head_dim / 64 such partials.
-// cache_t (float or bf16) is read as float; RoPE then follows eager's type promotion
-// for that cache dtype (see roundRopeProduct).
-template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename cache_t, typename IdType, int64_t kVecSize>
+// RoPE in BF16 bit-for-bit on XPU for head_dim in {64, 128}.
+template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename index_t, int64_t kVecSize>
 struct FusedQKNormRopeCacheEagerKernel {
   static constexpr uint32_t kElemsPerThread = static_cast<uint32_t>(kHeadDim / NUM_REDUCE_STAGES);
   static constexpr uint32_t kTorchLaneElems = 4;
@@ -963,39 +781,63 @@ struct FusedQKNormRopeCacheEagerKernel {
   static_assert(kElemsPerThread % kVecSize == 0, "kVecSize must evenly divide kElemsPerThread");
   static constexpr uint32_t kNumChunks = kElemsPerThread / kVecSize;
 
-  scalar_t* q_ptr;
-  scalar_t* k_ptr;
-  const scalar_t* q_weight_ptr;
-  const scalar_t* k_weight_ptr;
-  const cache_t* cos_sin_cache_ptr;  // [max_position, rope_dim]
-  const IdType* positions;           // [num_tokens]
-  int64_t rope_dim;
-  int64_t q_token_stride;
-  int64_t k_token_stride;
-  int64_t q_head_stride;
-  int64_t k_head_stride;
-  uint32_t num_qo_heads;
-  uint32_t num_kv_heads;
-  uint32_t num_tokens;
-  float eps;
+  FusedQKNormRopeCacheParams<scalar_t, index_t> p;
 
   static inline float roundToScalar(float v) {
     return static_cast<float>(static_cast<scalar_t>(v));
   }
 
-  // A RoPE product follows eager's type promotion: x * cos in the activation dtype rounds
-  // when the cache holds that dtype; with a float32 cache (bf16 * fp32 -> fp32) it stays
-  // in fp32, and the sum then rounds once when stored, as the CUDA kernel does.
-  static inline float roundRopeProduct(float v) {
-    if constexpr (std::is_same_v<cache_t, float>) {
-      return v;
+  static inline float roundRopeProduct(float v, bool is_fp32_cache) {
+    return is_fp32_cache ? v : roundToScalar(v);
+  }
+
+  template <typename CacheT, typename SubGroup>
+  inline void apply_eager_rope(
+      SubGroup& sg,
+      uint32_t lane_id,
+      int64_t cos_base,
+      int64_t sin_base,
+      bool first_half,
+      bool neox_rotary_lane,
+      uint32_t partner_lane,
+      float* elems) const {
+#pragma clang fp contract(off)
+    constexpr bool kFp32Cache = std::is_same_v<CacheT, float>;
+    const auto* cos_ptr = static_cast<const CacheT*>(p.cos_sin_cache_ptr) + cos_base;
+    const auto* sin_ptr = static_cast<const CacheT*>(p.cos_sin_cache_ptr) + sin_base;
+    if constexpr (kIsNeox) {
+      float partner[kElemsPerThread];
+#pragma unroll
+      for (uint32_t i = 0; i < kElemsPerThread; ++i) {
+        partner[i] = sycl::select_from_group(sg, elems[i], partner_lane);
+      }
+      if (neox_rotary_lane) {
+        const int64_t half_offset = first_half ? 0 : p.rope_dim / 2;
+#pragma unroll
+        for (uint32_t i = 0; i < kElemsPerThread; ++i) {
+          const int64_t half_idx = static_cast<int64_t>(lane_id * kElemsPerThread + i) - half_offset;
+          const float lhs = roundRopeProduct(elems[i] * static_cast<float>(cos_ptr[half_idx]), kFp32Cache);
+          const float rhs = roundRopeProduct(partner[i] * static_cast<float>(sin_ptr[half_idx]), kFp32Cache);
+          elems[i] = first_half ? lhs - rhs : lhs + rhs;
+        }
+      }
     } else {
-      return roundToScalar(v);
+#pragma unroll
+      for (uint32_t i = 0; i < kElemsPerThread; i += 2) {
+        const int64_t dim = static_cast<int64_t>(lane_id * kElemsPerThread + i);
+        if (dim < p.rope_dim) {
+          const float cos_v = static_cast<float>(cos_ptr[dim / 2]);
+          const float sin_v = static_cast<float>(sin_ptr[dim / 2]);
+          const float re = elems[i];
+          const float im = elems[i + 1];
+          elems[i] = roundRopeProduct(re * cos_v, kFp32Cache) - roundRopeProduct(im * sin_v, kFp32Cache);
+          elems[i + 1] = roundRopeProduct(re * sin_v, kFp32Cache) + roundRopeProduct(im * cos_v, kFp32Cache);
+        }
+      }
     }
   }
 
   [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
-    // every product and sum must round separately, as the eager ops do
 #pragma clang fp contract(off)
     auto sg = item.get_sub_group();
     const uint32_t lane_id = static_cast<uint32_t>(item.get_local_id(0) % NUM_REDUCE_STAGES);
@@ -1003,12 +845,10 @@ struct FusedQKNormRopeCacheEagerKernel {
     const uint32_t warps_per_block = static_cast<uint32_t>(item.get_local_range(0) / NUM_REDUCE_STAGES);
     const uint32_t start_worker_id = static_cast<uint32_t>(item.get_group(0)) * warps_per_block + warp_id;
     const uint32_t num_workers = static_cast<uint32_t>(item.get_group_range(0)) * warps_per_block;
-    const uint32_t num_qk_heads = num_qo_heads + num_kv_heads;
-    // 64-bit so the grid stride can't wrap at the launcher's 2^32 - 1 row limit
-    const uint64_t num_works = static_cast<uint64_t>(num_qk_heads) * num_tokens;
+    const uint32_t nqk = static_cast<uint32_t>(p.num_qo_heads + p.num_kv_heads);
+    const uint32_t num_works = nqk * static_cast<uint32_t>(p.num_tokens);
 
-    // NeoX pairs dim d with d +/- rope_dim / 2, which the launcher aligns to whole lanes
-    const int64_t half_rotary_lanes = rope_dim / 2 / kElemsPerThread;
+    const int64_t half_rotary_lanes = p.rope_dim / 2 / kElemsPerThread;
     const bool first_half = static_cast<int64_t>(lane_id) < half_rotary_lanes;
     const bool neox_rotary_lane = static_cast<int64_t>(lane_id) < 2 * half_rotary_lanes;
     uint32_t partner_lane = lane_id;
@@ -1016,25 +856,18 @@ struct FusedQKNormRopeCacheEagerKernel {
       partner_lane = static_cast<uint32_t>(first_half ? lane_id + half_rotary_lanes : lane_id - half_rotary_lanes);
     }
 
-    for (uint64_t work = start_worker_id; work < num_works; work += num_workers) {
-      const uint32_t idx = static_cast<uint32_t>(work);  // < num_works <= UINT32_MAX
-      const uint32_t token_id = idx / num_qk_heads;
-      const uint32_t head_id = idx % num_qk_heads;
-      const bool load_q = head_id < num_qo_heads;
+    for (uint32_t idx = start_worker_id; idx < num_works; idx += num_workers) {
+      const int64_t token_id = static_cast<int64_t>(idx / nqk);
+      const int64_t head_id = static_cast<int64_t>(idx % nqk);
+      const bool load_q = head_id < p.num_qo_heads;
       scalar_t* row_ptr;
       const scalar_t* weight_ptr;
       if (load_q) {
-        row_ptr =
-            rowPtr(q_ptr, static_cast<int64_t>(token_id), static_cast<int64_t>(head_id), q_token_stride, q_head_stride);
-        weight_ptr = q_weight_ptr;
+        row_ptr = rowPtr(p.q_ptr, token_id, head_id, p.q_token_stride, p.q_head_stride);
+        weight_ptr = p.q_weight_ptr;
       } else {
-        row_ptr = rowPtr(
-            k_ptr,
-            static_cast<int64_t>(token_id),
-            static_cast<int64_t>(head_id - num_qo_heads),
-            k_token_stride,
-            k_head_stride);
-        weight_ptr = k_weight_ptr;
+        row_ptr = rowPtr(p.k_ptr, token_id, head_id - p.num_qo_heads, p.k_token_stride, p.k_head_stride);
+        weight_ptr = p.k_weight_ptr;
       }
 
       using VecT = aligned_vec<scalar_t, kVecSize>;
@@ -1050,29 +883,29 @@ struct FusedQKNormRopeCacheEagerKernel {
 
       float partial[kPartials];
 #pragma unroll
-      for (uint32_t p = 0; p < kPartials; ++p) {
-        const float* x = elems + p * kTorchLaneElems;
+      for (uint32_t p_idx = 0; p_idx < kPartials; ++p_idx) {
+        const float* x = elems + p_idx * kTorchLaneElems;
         float s = x[0] * x[0];
 #pragma unroll
         for (uint32_t e = 1; e < kTorchLaneElems; ++e) {
           const float sq = x[e] * x[e];
           s = s + sq;
         }
-        partial[p] = s;
+        partial[p_idx] = s;
       }
 #pragma unroll
       for (int mask = NUM_REDUCE_STAGES / 2; mask >= 1; mask >>= 1) {
 #pragma unroll
-        for (uint32_t p = 0; p < kPartials; ++p) {
-          partial[p] = partial[p] + sycl::permute_group_by_xor(sg, partial[p], mask);
+        for (uint32_t p_idx = 0; p_idx < kPartials; ++p_idx) {
+          partial[p_idx] = partial[p_idx] + sycl::permute_group_by_xor(sg, partial[p_idx], mask);
         }
       }
       float sum_of_squares = partial[0];
 #pragma unroll
-      for (uint32_t p = 1; p < kPartials; ++p) {
-        sum_of_squares = sum_of_squares + partial[p];
+      for (uint32_t p_idx = 1; p_idx < kPartials; ++p_idx) {
+        sum_of_squares = sum_of_squares + partial[p_idx];
       }
-      const float rstd = sycl::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + eps);
+      const float rstd = sycl::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + p.eps);
 
 #pragma unroll
       for (uint32_t c = 0; c < kNumChunks; ++c) {
@@ -1084,38 +917,15 @@ struct FusedQKNormRopeCacheEagerKernel {
         }
       }
 
-      const int64_t pos = static_cast<int64_t>(positions[token_id]);
-      const cache_t* cos_ptr = cos_sin_cache_ptr + pos * rope_dim;
-      const cache_t* sin_ptr = cos_ptr + rope_dim / 2;
-      if constexpr (kIsNeox) {
-        float partner[kElemsPerThread];
-#pragma unroll
-        for (uint32_t i = 0; i < kElemsPerThread; ++i) {
-          partner[i] = sycl::select_from_group(sg, elems[i], partner_lane);
-        }
-        if (neox_rotary_lane) {
-          const int64_t half_offset = first_half ? 0 : rope_dim / 2;
-#pragma unroll
-          for (uint32_t i = 0; i < kElemsPerThread; ++i) {
-            const int64_t half_idx = static_cast<int64_t>(lane_id * kElemsPerThread + i) - half_offset;
-            const float lhs = roundRopeProduct(elems[i] * static_cast<float>(cos_ptr[half_idx]));
-            const float rhs = roundRopeProduct(partner[i] * static_cast<float>(sin_ptr[half_idx]));
-            elems[i] = first_half ? lhs - rhs : lhs + rhs;
-          }
-        }
+      const int64_t pos = static_cast<int64_t>(p.positions[token_id]);
+      const int64_t cos_base = pos * p.rope_dim;
+      const int64_t sin_base = cos_base + p.rope_dim / 2;
+
+      if (p.cache_is_fp32) {
+        apply_eager_rope<float>(sg, lane_id, cos_base, sin_base, first_half, neox_rotary_lane, partner_lane, elems);
       } else {
-#pragma unroll
-        for (uint32_t i = 0; i < kElemsPerThread; i += 2) {
-          const int64_t dim = static_cast<int64_t>(lane_id * kElemsPerThread + i);
-          if (dim < rope_dim) {
-            const float cos = static_cast<float>(cos_ptr[dim / 2]);
-            const float sin = static_cast<float>(sin_ptr[dim / 2]);
-            const float re = elems[i];
-            const float im = elems[i + 1];
-            elems[i] = roundRopeProduct(re * cos) - roundRopeProduct(im * sin);
-            elems[i + 1] = roundRopeProduct(re * sin) + roundRopeProduct(im * cos);
-          }
-        }
+        apply_eager_rope<sycl::ext::oneapi::bfloat16>(
+            sg, lane_id, cos_base, sin_base, first_half, neox_rotary_lane, partner_lane, elems);
       }
 
 #pragma unroll
@@ -1131,180 +941,90 @@ struct FusedQKNormRopeCacheEagerKernel {
   }
 };
 
-template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename cache_t, typename IdType>
-void launchFusedQKNormRopeCacheEagerImpl(
-    scalar_t* q_ptr,
-    scalar_t* k_ptr,
-    const scalar_t* q_weight_ptr,
-    const scalar_t* k_weight_ptr,
-    const cache_t* cos_sin_cache_ptr,
-    const IdType* positions_ptr,
-    int64_t q_token_stride,
-    int64_t k_token_stride,
-    int64_t q_head_stride,
-    int64_t k_head_stride,
-    int64_t num_tokens,
-    int64_t num_qo_heads,
-    int64_t num_kv_heads,
-    int64_t rope_dim,
-    float eps,
-    int vec_size,
-    sycl::queue& queue) {
-  constexpr int64_t kElemsPerThread = kHeadDim / NUM_REDUCE_STAGES;
-  TORCH_CHECK(
-      rope_dim > 0 && rope_dim <= kHeadDim, "round_norm_before_rope needs 0 < rope_dim <= head_dim, got ", rope_dim);
-  // the kernel indexes (token, head) rows with uint32_t
-  TORCH_CHECK(
-      num_tokens * (num_qo_heads + num_kv_heads) <= static_cast<int64_t>(UINT32_MAX),
-      "round_norm_before_rope supports at most 2^32 - 1 (token, head) rows, got ",
-      num_tokens * (num_qo_heads + num_kv_heads));
-  if constexpr (kIsNeox) {
-    TORCH_CHECK(
-        rope_dim % (2 * kElemsPerThread) == 0,
-        "round_norm_before_rope with NeoX RoPE needs each rotary half to cover whole lanes (rope_dim % ",
-        2 * kElemsPerThread,
-        " == 0), got ",
-        rope_dim);
-  }
-  const auto launch_cfg = computePersistentLaunchConfig(num_tokens * (num_qo_heads + num_kv_heads), NUM_REDUCE_STAGES);
-  dispatchFusedQKNormRopeVecSize<kElemsPerThread>(vec_size, [&](auto vec_size_tag) {
-    constexpr int64_t kVecSize = decltype(vec_size_tag)::value;
-    FusedQKNormRopeCacheEagerKernel<kHeadDim, kIsNeox, scalar_t, cache_t, IdType, kVecSize> kernel{
-        q_ptr,
-        k_ptr,
-        q_weight_ptr,
-        k_weight_ptr,
-        cos_sin_cache_ptr,
-        positions_ptr,
-        rope_dim,
-        q_token_stride,
-        k_token_stride,
-        q_head_stride,
-        k_head_stride,
-        static_cast<uint32_t>(num_qo_heads),
-        static_cast<uint32_t>(num_kv_heads),
-        static_cast<uint32_t>(num_tokens),
-        eps};
-    sycl_kernel_submit(
-        sycl::range<1>(launch_cfg.gridSize * launch_cfg.blockSize),
-        sycl::range<1>(launch_cfg.blockSize),
-        queue,
-        kernel);
-  });
-}
+template <int64_t kHeadDim, bool kIsNeox, typename scalar_t>
+struct QKNormRopeCacheTraits {
+  static constexpr bool kSupportsEager =
+      (kHeadDim == 64 || kHeadDim == 128) && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
+  static constexpr int64_t kElemsPerThread = kHeadDim / NUM_REDUCE_STAGES;
+  static constexpr int kMaxVec = max_vec_for_elems<scalar_t, kElemsPerThread>();
 
-template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename cache_t, typename IdType>
+  static inline bool needs_cta(int64_t rope_dim) {
+    if (rope_dim % kElemsPerThread != 0) {
+      return true;
+    }
+    if constexpr (kIsNeox) {
+      const int64_t rotary_lanes = rope_dim / kElemsPerThread;
+      return rotary_lanes < 2 || (rotary_lanes & (rotary_lanes - 1)) != 0;
+    }
+    return false;
+  }
+
+  static inline void validate_eager(int64_t rope_dim) {
+    TORCH_CHECK(kSupportsEager, "round_norm_before_rope supports bfloat16 with head_dim 64 and 128, got ", kHeadDim);
+    TORCH_CHECK(
+        rope_dim > 0 && rope_dim <= kHeadDim, "round_norm_before_rope needs 0 < rope_dim <= head_dim, got ", rope_dim);
+    if constexpr (kIsNeox) {
+      TORCH_CHECK(
+          rope_dim % (2 * kElemsPerThread) == 0,
+          "round_norm_before_rope with NeoX RoPE needs each rotary half to cover whole lanes (rope_dim % ",
+          2 * kElemsPerThread,
+          " == 0), got ",
+          rope_dim);
+    }
+  }
+};
+
+template <int64_t kHeadDim, bool kIsNeox, typename scalar_t, typename index_t>
 void launchFusedQKNormRopeCacheImpl(
-    scalar_t* q_ptr,
-    scalar_t* k_ptr,
-    const scalar_t* q_weight_ptr,
-    const scalar_t* k_weight_ptr,
-    const cache_t* cos_sin_cache_ptr,
-    const IdType* positions_ptr,
-    int64_t q_token_stride,
-    int64_t k_token_stride,
-    int64_t q_head_stride,
-    int64_t k_head_stride,
-    int64_t num_tokens,
-    int64_t num_qo_heads,
-    int64_t num_kv_heads,
-    int64_t rope_dim,
-    float eps,
+    const FusedQKNormRopeCacheParams<scalar_t, index_t>& p,
     int vec_size,
     bool round_norm_before_rope,
     sycl::queue& queue) {
-  // Checked before the warp/CTA choice below: the eager-rounding kernel has its
-  // own lane layout, and the CTA fallback doesn't reproduce eager rounding.
+  using Traits = QKNormRopeCacheTraits<kHeadDim, kIsNeox, scalar_t>;
   if (round_norm_before_rope) {
-    // the torch-xpu RMSNorm summation order is only reproduced for these head dims, and
-    // per-op rounding only for bf16 (the host check rejects other dtypes); no other instances
-    if constexpr ((kHeadDim == 64 || kHeadDim == 128) && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>) {
-      launchFusedQKNormRopeCacheEagerImpl<kHeadDim, kIsNeox, scalar_t, cache_t, IdType>(
-          q_ptr,
-          k_ptr,
-          q_weight_ptr,
-          k_weight_ptr,
-          cos_sin_cache_ptr,
-          positions_ptr,
-          q_token_stride,
-          k_token_stride,
-          q_head_stride,
-          k_head_stride,
-          num_tokens,
-          num_qo_heads,
-          num_kv_heads,
-          rope_dim,
-          eps,
-          vec_size,
-          queue);
+    Traits::validate_eager(p.rope_dim);
+  } else {
+    TORCH_CHECK(p.rope_dim > 0 && p.rope_dim <= kHeadDim, "Invalid rope_dim: ", p.rope_dim);
+    if (Traits::needs_cta(p.rope_dim)) {
+      const int64_t num_works = p.num_tokens * (p.num_qo_heads + p.num_kv_heads);
+      const int64_t max_wg_size = capWorkgroupSize(device_max_work_group_size(current_device_id()), NUM_REDUCE_STAGES);
+      const int64_t workgroup_size = std::max<int64_t>(
+          NUM_REDUCE_STAGES,
+          std::min<int64_t>(max_wg_size, div_up<int64_t>(kHeadDim, NUM_REDUCE_STAGES) * NUM_REDUCE_STAGES));
+      const int64_t max_resident_wgs =
+          std::max<int64_t>(1, device_max_work_items_per_tile(current_device_id()) / workgroup_size);
+      const int64_t num_wgs = std::max<int64_t>(1, std::min<int64_t>(num_works, max_resident_wgs));
+
+      queue.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> stage(sycl::range<1>(static_cast<size_t>(kHeadDim)), cgh);
+        FusedQKNormRopeCacheCTAKernel<scalar_t, index_t> kernel{p, kHeadDim, kIsNeox, stage};
+        cgh.parallel_for(
+            sycl::nd_range<1>(
+                sycl::range<1>(static_cast<size_t>(num_wgs * workgroup_size)),
+                sycl::range<1>(static_cast<size_t>(workgroup_size))),
+            kernel);
+      });
       return;
-    } else {
-      TORCH_CHECK(false, "round_norm_before_rope supports bfloat16 with head_dim 64 and 128, got ", kHeadDim);
     }
   }
-  const int64_t totalWork = num_tokens * (num_qo_heads + num_kv_heads);
-  const auto launch_cfg = computePersistentLaunchConfig(totalWork, NUM_REDUCE_STAGES);
 
-  constexpr int64_t kElemsPerThread = kHeadDim / NUM_REDUCE_STAGES;
-  TORCH_CHECK(rope_dim > 0 && rope_dim <= kHeadDim, "Invalid rope_dim: ", rope_dim);
-  // The warp kernel assigns each lane kElemsPerThread consecutive elements and
-  // decides apply_rotary at lane granularity, so the rope region must end on a
-  // lane boundary (rope_dim % kElemsPerThread == 0). Its neox path additionally
-  // swaps the first/second rope halves via an XOR sub-group shuffle with
-  // half_rotary_lanes, which only pairs lanes correctly when rotary_lanes is a
-  // power of two (>= 2). Any configuration the warp kernel can't express falls
-  // back to the CTA kernel, which stages rows through local memory and indexes
-  // per element, so it has neither restriction.
-  const bool lane_aligned = (rope_dim % kElemsPerThread == 0);
-  const int64_t rotary_lanes = rope_dim / kElemsPerThread;
-  const int64_t half_rotary_lanes = rotary_lanes / 2;
-  bool use_cta = !lane_aligned;
-  if constexpr (kIsNeox) {
-    use_cta = use_cta || rotary_lanes < 2 || (rotary_lanes & (rotary_lanes - 1)) != 0;
-  }
-  if (use_cta) {
-    launchFusedQKNormRopeCacheCTAImpl<kHeadDim, kIsNeox, scalar_t, cache_t, IdType>(
-        q_ptr,
-        k_ptr,
-        q_weight_ptr,
-        k_weight_ptr,
-        cos_sin_cache_ptr,
-        positions_ptr,
-        q_token_stride,
-        k_token_stride,
-        q_head_stride,
-        k_head_stride,
-        num_tokens,
-        num_qo_heads,
-        num_kv_heads,
-        rope_dim,
-        eps,
-        queue);
-    return;
-  }
-  dispatchFusedQKNormRopeVecSize<kElemsPerThread>(vec_size, [&](auto vec_size_tag) {
-    constexpr int64_t kVecSize = decltype(vec_size_tag)::value;
-    launchFusedQKNormRopeCacheVecImpl<kHeadDim, kIsNeox, scalar_t, cache_t, IdType, kVecSize>(
-        q_ptr,
-        k_ptr,
-        q_weight_ptr,
-        k_weight_ptr,
-        cos_sin_cache_ptr,
-        positions_ptr,
-        q_token_stride,
-        k_token_stride,
-        q_head_stride,
-        k_head_stride,
-        num_tokens,
-        num_qo_heads,
-        num_kv_heads,
-        rope_dim,
-        rotary_lanes,
-        half_rotary_lanes,
-        eps,
-        queue,
-        launch_cfg.gridSize,
-        launch_cfg.blockSize);
+  const auto launch_cfg =
+      computePersistentLaunchConfig(p.num_tokens * (p.num_qo_heads + p.num_kv_heads), NUM_REDUCE_STAGES);
+  const auto global_range = sycl::range<1>(launch_cfg.gridSize * launch_cfg.blockSize);
+  const auto local_range = sycl::range<1>(launch_cfg.blockSize);
+
+  DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2(Traits::kMaxVec, vec_size, [&] {
+    if (round_norm_before_rope) {
+      if constexpr (Traits::kSupportsEager) {
+        FusedQKNormRopeCacheEagerKernel<kHeadDim, kIsNeox, scalar_t, index_t, static_cast<int64_t>(VEC_SIZE)> kernel{p};
+        sycl_kernel_submit(global_range, local_range, queue, kernel);
+      }
+    } else {
+      const int64_t rotary_lanes = p.rope_dim / Traits::kElemsPerThread;
+      FusedQKNormRopeCacheKernel<kHeadDim, kIsNeox, scalar_t, index_t, static_cast<int64_t>(VEC_SIZE)> kernel{
+          p, rotary_lanes, rotary_lanes / 2};
+      sycl_kernel_submit(global_range, local_range, queue, kernel);
+    }
   });
 }
 
@@ -1323,10 +1043,16 @@ void launchFusedQKNormRopeCacheImpl(
 //     real/imag pairing works for any head_dim/rope_dim (e.g. DSV4's 512).
 // ============================================================================
 
-template <int64_t kHeadDim, typename scalar_t, typename IdType, int64_t kVecSize>
+template <int64_t kHeadDim>
+constexpr int q_norm_rope_warp_sg_size() {
+  return (kHeadDim > 256) ? 32 : NUM_REDUCE_STAGES;
+}
+
+template <int64_t kHeadDim, typename scalar_t, typename index_t, int64_t kVecSize>
 struct FusedQNormRopeWarpKernel {
-  static_assert(kHeadDim % NUM_REDUCE_STAGES == 0, "head_dim must be divisible by NUM_REDUCE_STAGES");
-  static constexpr uint32_t kElemsPerThread = static_cast<uint32_t>(kHeadDim / NUM_REDUCE_STAGES);
+  static constexpr int kSgSize = q_norm_rope_warp_sg_size<kHeadDim>();
+  static_assert(kHeadDim % kSgSize == 0, "head_dim must be divisible by kSgSize");
+  static constexpr uint32_t kElemsPerThread = static_cast<uint32_t>(kHeadDim / kSgSize);
   static_assert(kElemsPerThread % kVecSize == 0, "kVecSize must evenly divide kElemsPerThread");
   static_assert(kElemsPerThread % 2 == 0, "kElemsPerThread must be even for real/imag pairing");
   static constexpr uint32_t kNumChunks = kElemsPerThread / kVecSize;
@@ -1334,41 +1060,36 @@ struct FusedQNormRopeWarpKernel {
   const scalar_t* q_ptr;
   scalar_t* out_ptr;
   const float* freqs_cis_ptr;  // [max_position, rope_dim], interleaved re/im
-  const IdType* positions;     // [num_tokens]
+  const index_t* positions;    // [num_tokens]
   int64_t q_token_stride;
   int64_t q_head_stride;
   int64_t out_token_stride;
   int64_t out_head_stride;
   int64_t rope_dim;
-  uint32_t num_heads;
-  uint32_t num_tokens;
+  int64_t num_heads;
+  int64_t num_tokens;
   float eps;
 
-  [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
+  [[sycl::reqd_sub_group_size(kSgSize)]] void operator()(sycl::nd_item<1> item) const {
     auto sg = item.get_sub_group();
-    const uint32_t lane_id = static_cast<uint32_t>(item.get_local_id(0) % NUM_REDUCE_STAGES);
-    const uint32_t warp_id = static_cast<uint32_t>(item.get_local_id(0) / NUM_REDUCE_STAGES);
-    const uint32_t warps_per_block = static_cast<uint32_t>(item.get_local_range(0) / NUM_REDUCE_STAGES);
+    const uint32_t lane_id = static_cast<uint32_t>(item.get_local_id(0) % kSgSize);
+    const uint32_t warp_id = static_cast<uint32_t>(item.get_local_id(0) / kSgSize);
+    const uint32_t warps_per_block = static_cast<uint32_t>(item.get_local_range(0) / kSgSize);
     const uint32_t start_worker_id = static_cast<uint32_t>(item.get_group(0)) * warps_per_block + warp_id;
     const uint32_t num_workers = static_cast<uint32_t>(item.get_group_range(0)) * warps_per_block;
 
-    const uint32_t num_works = num_tokens * num_heads;
-
-    // rope_dim % kElemsPerThread == 0 is enforced by the host launcher before
-    // selecting this path, so nope_dim is also a multiple of kElemsPerThread
-    // and every lane's contiguous block is either fully nope or fully rope.
+    const uint32_t nheads = static_cast<uint32_t>(num_heads);
+    const uint32_t num_works = static_cast<uint32_t>(num_tokens) * nheads;
     const int64_t nope_dim = kHeadDim - rope_dim;
     const int64_t rotary_lanes = rope_dim / static_cast<int64_t>(kElemsPerThread);
-    const bool is_rope_lane = static_cast<int64_t>(lane_id) >= (NUM_REDUCE_STAGES - rotary_lanes);
+    const bool is_rope_lane = static_cast<int64_t>(lane_id) >= (kSgSize - rotary_lanes);
 
     for (uint32_t idx = start_worker_id; idx < num_works; idx += num_workers) {
-      const uint32_t token_id = idx / num_heads;
-      const uint32_t head_id = idx % num_heads;
+      const int64_t token_id = static_cast<int64_t>(idx / nheads);
+      const int64_t head_id = static_cast<int64_t>(idx % nheads);
 
-      const scalar_t* row_in =
-          rowPtr(q_ptr, static_cast<int64_t>(token_id), static_cast<int64_t>(head_id), q_token_stride, q_head_stride);
-      scalar_t* row_out = rowPtr(
-          out_ptr, static_cast<int64_t>(token_id), static_cast<int64_t>(head_id), out_token_stride, out_head_stride);
+      const scalar_t* row_in = rowPtr(q_ptr, token_id, head_id, q_token_stride, q_head_stride);
+      scalar_t* row_out = rowPtr(out_ptr, token_id, head_id, out_token_stride, out_head_stride);
 
       using VecT = aligned_vec<scalar_t, kVecSize>;
       float elems[kElemsPerThread];
@@ -1384,7 +1105,7 @@ struct FusedQNormRopeWarpKernel {
         }
       }
 
-      sum_of_squares = subGroupReduceSum(sum_of_squares, sg);
+      sum_of_squares = sycl::reduce_over_group(sg, sum_of_squares, sycl::plus<float>());
       const float norm_factor = sycl::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + eps);
 
 #pragma unroll
@@ -1395,8 +1116,6 @@ struct FusedQNormRopeWarpKernel {
       if (is_rope_lane) {
         const int64_t pos = static_cast<int64_t>(positions[token_id]);
         const float* freq_row = freqs_cis_ptr + pos * rope_dim;
-        // First owned element's rope-local offset (>=0 and even, by the
-        // alignment precondition above).
         const int64_t lane_rope_base = static_cast<int64_t>(lane_id) * kElemsPerThread - nope_dim;
 #pragma unroll
         for (uint32_t i = 0; i < kElemsPerThread; i += 2) {
@@ -1418,12 +1137,12 @@ struct FusedQNormRopeWarpKernel {
   }
 };
 
-template <int64_t kHeadDim, typename scalar_t, typename IdType>
+template <int64_t kHeadDim, typename scalar_t, typename index_t>
 void launchFusedQNormRopeWarpImpl(
     const scalar_t* q_ptr,
     scalar_t* out_ptr,
     const float* freqs_cis_ptr,
-    const IdType* positions,
+    const index_t* positions,
     int64_t q_token_stride,
     int64_t q_head_stride,
     int64_t out_token_stride,
@@ -1434,15 +1153,15 @@ void launchFusedQNormRopeWarpImpl(
     float eps,
     int vec_size,
     sycl::queue& queue) {
+  constexpr int kSgSize = q_norm_rope_warp_sg_size<kHeadDim>();
   const int64_t totalWork = num_tokens * num_heads;
-  const auto launch_cfg = computePersistentLaunchConfig(totalWork, NUM_REDUCE_STAGES);
+  const auto launch_cfg = computePersistentLaunchConfig(totalWork, kSgSize);
 
-  constexpr int64_t kElemsPerThread = kHeadDim / NUM_REDUCE_STAGES;
+  constexpr int64_t kElemsPerThread = kHeadDim / kSgSize;
+  constexpr int kMaxVec = max_vec_for_elems<scalar_t, kElemsPerThread>();
 
-  dispatchFusedQKNormRopeVecSize<kElemsPerThread>(vec_size, [&](auto vec_size_tag) {
-    constexpr int64_t kVecSize = decltype(vec_size_tag)::value;
-    using KernelT = FusedQNormRopeWarpKernel<kHeadDim, scalar_t, IdType, kVecSize>;
-    KernelT kernel{
+  DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2(kMaxVec, vec_size, [&] {
+    FusedQNormRopeWarpKernel<kHeadDim, scalar_t, index_t, static_cast<int64_t>(VEC_SIZE)> kernel{
         q_ptr,
         out_ptr,
         freqs_cis_ptr,
@@ -1452,8 +1171,8 @@ void launchFusedQNormRopeWarpImpl(
         out_token_stride,
         out_head_stride,
         rope_dim,
-        static_cast<uint32_t>(num_heads),
-        static_cast<uint32_t>(num_tokens),
+        num_heads,
+        num_tokens,
         eps};
     sycl_kernel_submit(
         sycl::range<1>(launch_cfg.gridSize * launch_cfg.blockSize),
@@ -1463,43 +1182,43 @@ void launchFusedQNormRopeWarpImpl(
   });
 }
 
-// CTA path: one work-group per (token, head) row (grid-stride when rows
-// exceed resident work-groups). head_dim/rope_dim are runtime values.
-template <typename scalar_t, typename IdType, int64_t kVecSize>
+// CTA path: one work-group per (token, head) row. head_dim/rope_dim are runtime values.
+template <typename scalar_t, typename index_t, int64_t kVecSize>
 struct FusedQNormRopeCTAKernel {
   using VecT = aligned_vec<scalar_t, kVecSize>;
 
   const scalar_t* q_ptr;
   scalar_t* out_ptr;
   const float* freqs_cis_ptr;
-  const IdType* positions;
+  const index_t* positions;
   int64_t q_token_stride;
   int64_t q_head_stride;
   int64_t out_token_stride;
   int64_t out_head_stride;
   int64_t head_dim;
   int64_t rope_dim;
-  uint32_t num_heads;
-  uint32_t num_tokens;
+  int64_t num_heads;
+  int64_t num_tokens;
   float eps;
-  sycl::local_accessor<float, 1> stage;  // [head_dim], raw (pre-norm) row values
+  sycl::local_accessor<float, 1> stage;
 
   [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
     const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
     const int64_t workgroup_size = static_cast<int64_t>(item.get_local_range(0));
     const int64_t workgroup_id = static_cast<int64_t>(item.get_group(0));
     const int64_t num_workgroups = static_cast<int64_t>(item.get_group_range(0));
-    const int64_t num_works = static_cast<int64_t>(num_tokens) * static_cast<int64_t>(num_heads);
+    const uint32_t nheads = static_cast<uint32_t>(num_heads);
+    const uint32_t num_works = static_cast<uint32_t>(num_tokens) * nheads;
     const int64_t nope_dim = head_dim - rope_dim;
 
-    for (int64_t work_id = workgroup_id; work_id < num_works; work_id += num_workgroups) {
-      const int64_t token_id = work_id / num_heads;
-      const int64_t head_id = work_id % num_heads;
+    for (uint32_t work_id = static_cast<uint32_t>(workgroup_id); work_id < num_works;
+         work_id += static_cast<uint32_t>(num_workgroups)) {
+      const int64_t token_id = static_cast<int64_t>(work_id / nheads);
+      const int64_t head_id = static_cast<int64_t>(work_id % nheads);
 
       const scalar_t* row_in = rowPtr(q_ptr, token_id, head_id, q_token_stride, q_head_stride);
       scalar_t* row_out = rowPtr(out_ptr, token_id, head_id, out_token_stride, out_head_stride);
 
-      // Phase 1: load, stage into local memory, accumulate sum-of-squares.
       float sum_of_squares = 0.0f;
       for (int64_t dim = local_id * kVecSize; dim < head_dim; dim += workgroup_size * kVecSize) {
         const VecT in_vec = *reinterpret_cast<const VecT*>(row_in + dim);
@@ -1514,14 +1233,11 @@ struct FusedQNormRopeCTAKernel {
       sum_of_squares = sycl::reduce_over_group(item.get_group(), sum_of_squares, sycl::plus<float>());
       const float norm_factor = sycl::rsqrt(sum_of_squares / static_cast<float>(head_dim) + eps);
 
-      // Wait for every lane to finish staging before reading neighbors for
-      // RoPE pairing below.
       item.barrier(sycl::access::fence_space::local_space);
 
       const int64_t pos = static_cast<int64_t>(positions[token_id]);
       const float* freq_row = freqs_cis_ptr + pos * rope_dim;
 
-      // Phase 2: read back, apply norm + RoPE, vectorized store.
       for (int64_t dim = local_id * kVecSize; dim < head_dim; dim += workgroup_size * kVecSize) {
         VecT out_vec;
 #pragma unroll
@@ -1546,77 +1262,25 @@ struct FusedQNormRopeCTAKernel {
         *reinterpret_cast<VecT*>(row_out + dim) = out_vec;
       }
 
-      // Wait before the next grid-stride iteration reuses `stage`.
       item.barrier(sycl::access::fence_space::local_space);
     }
   }
 };
 
-// Work-group size for the CTA path: sub-group-sized (16-lane) chunks that
-// cover head_dim/vec_size elements, capped by the device max. Mirrors
-// QKNormCommon.h's cta_workgroup_size.
 inline int64_t computeQNormRopeCTAWorkgroupSize(int64_t head_dim, int64_t vec_size) {
   const int64_t max_wg_size = capWorkgroupSize(device_max_work_group_size(current_device_id()), NUM_REDUCE_STAGES);
-  const int64_t plane_vecs = divUp(head_dim, vec_size);
-  int64_t workgroup_size = divUp(plane_vecs, static_cast<int64_t>(NUM_REDUCE_STAGES)) * NUM_REDUCE_STAGES;
+  const int64_t plane_vecs = div_up(head_dim, vec_size);
+  int64_t workgroup_size = div_up(plane_vecs, static_cast<int64_t>(NUM_REDUCE_STAGES)) * NUM_REDUCE_STAGES;
   workgroup_size = std::min(workgroup_size, max_wg_size);
   return std::max<int64_t>(workgroup_size, NUM_REDUCE_STAGES);
 }
 
-template <typename scalar_t, typename IdType, int64_t kVecSize>
-void launchFusedQNormRopeCTAImpl(
-    const scalar_t* q_ptr,
-    scalar_t* out_ptr,
-    const float* freqs_cis_ptr,
-    const IdType* positions,
-    int64_t q_token_stride,
-    int64_t q_head_stride,
-    int64_t out_token_stride,
-    int64_t out_head_stride,
-    int64_t head_dim,
-    int64_t rope_dim,
-    int64_t num_tokens,
-    int64_t num_heads,
-    float eps,
-    sycl::queue& queue) {
-  const int64_t num_works = num_tokens * num_heads;
-  const int64_t workgroup_size = computeQNormRopeCTAWorkgroupSize(head_dim, kVecSize);
-
-  const int64_t max_resident_wgs =
-      std::max<int64_t>(1, device_max_work_items_per_tile(current_device_id()) / workgroup_size);
-  const int64_t num_wgs = std::max<int64_t>(1, std::min<int64_t>(num_works, max_resident_wgs));
-
-  queue.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<float, 1> stage(sycl::range<1>(static_cast<size_t>(head_dim)), cgh);
-    FusedQNormRopeCTAKernel<scalar_t, IdType, kVecSize> kernel{
-        q_ptr,
-        out_ptr,
-        freqs_cis_ptr,
-        positions,
-        q_token_stride,
-        q_head_stride,
-        out_token_stride,
-        out_head_stride,
-        head_dim,
-        rope_dim,
-        static_cast<uint32_t>(num_heads),
-        static_cast<uint32_t>(num_tokens),
-        eps,
-        stage};
-    cgh.parallel_for(
-        sycl::nd_range<1>(
-            sycl::range<1>(static_cast<size_t>(num_wgs * workgroup_size)),
-            sycl::range<1>(static_cast<size_t>(workgroup_size))),
-        kernel);
-  });
-}
-
-template <typename scalar_t, typename IdType>
+template <typename scalar_t, typename index_t>
 void launchFusedQNormRopeCTA(
     const scalar_t* q_ptr,
     scalar_t* out_ptr,
     const float* freqs_cis_ptr,
-    const IdType* positions,
+    const index_t* positions,
     int64_t q_token_stride,
     int64_t q_head_stride,
     int64_t out_token_stride,
@@ -1628,11 +1292,6 @@ void launchFusedQNormRopeCTA(
     float eps,
     int vec_size,
     sycl::queue& queue) {
-  // `stage` in FusedQNormRopeCTAKernel is head_dim floats of SLM per
-  // work-group; unlike the warp path (register-only), this scales directly
-  // with head_dim, so an unbounded head_dim could request more SLM than the
-  // device provides per work-group. Fail loudly instead of letting the SYCL
-  // runtime reject (or silently misbehave on) an oversized local_accessor.
   const auto dev_id = current_device_id();
   const int64_t required_slm_bytes = head_dim * static_cast<int64_t>(sizeof(float));
   const int64_t available_slm_bytes = device_local_mem_size(dev_id);
@@ -1646,14 +1305,83 @@ void launchFusedQNormRopeCTA(
       available_slm_bytes,
       " bytes of local memory per work-group");
 
-  // head_dim is a runtime value here (unlike the warp path), so there's no
-  // real compile-time elems-per-thread to pass. 16 is just the largest
-  // candidate dispatchFusedQKNormRopeVecSize ever tries, used as a ceiling
-  // that lets every candidate (16/8/4/2) pass its `if constexpr` filter;
-  // the actual choice is made at runtime via `vec_size == kCandidate`.
-  dispatchFusedQKNormRopeVecSize<16>(vec_size, [&](auto vec_size_tag) {
-    constexpr int64_t kVecSize = decltype(vec_size_tag)::value;
-    launchFusedQNormRopeCTAImpl<scalar_t, IdType, kVecSize>(
+  const int64_t num_works = num_tokens * num_heads;
+  constexpr int kMaxVec = max_vec_size<scalar_t>();
+
+  DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2(kMaxVec, vec_size, [&] {
+    const int64_t workgroup_size = computeQNormRopeCTAWorkgroupSize(head_dim, VEC_SIZE);
+    const int64_t max_resident_wgs = std::max<int64_t>(1, device_max_work_items_per_tile(dev_id) / workgroup_size);
+    const int64_t num_wgs = std::max<int64_t>(1, std::min<int64_t>(num_works, max_resident_wgs));
+
+    queue.submit([&](sycl::handler& cgh) {
+      sycl::local_accessor<float, 1> stage(sycl::range<1>(static_cast<size_t>(head_dim)), cgh);
+      FusedQNormRopeCTAKernel<scalar_t, index_t, static_cast<int64_t>(VEC_SIZE)> kernel{
+          q_ptr,
+          out_ptr,
+          freqs_cis_ptr,
+          positions,
+          q_token_stride,
+          q_head_stride,
+          out_token_stride,
+          out_head_stride,
+          head_dim,
+          rope_dim,
+          num_heads,
+          num_tokens,
+          eps,
+          stage};
+      cgh.parallel_for(
+          sycl::nd_range<1>(
+              sycl::range<1>(static_cast<size_t>(num_wgs * workgroup_size)),
+              sycl::range<1>(static_cast<size_t>(workgroup_size))),
+          kernel);
+    });
+  });
+}
+
+template <int64_t kHeadDim, typename scalar_t>
+struct QNormRopeTraits {
+  static constexpr bool kUseWarp = (kHeadDim > 0);
+  static constexpr int kMaxVec = kUseWarp
+                                     ? max_vec_for_elems<scalar_t, kHeadDim / q_norm_rope_warp_sg_size<kHeadDim>()>()
+                                     : max_vec_size<scalar_t>();
+};
+
+template <int64_t kHeadDim, typename scalar_t, typename index_t>
+void launchFusedQNormRopeImpl(
+    const scalar_t* q_ptr,
+    scalar_t* out_ptr,
+    const float* freqs_cis_ptr,
+    const index_t* positions,
+    int64_t q_token_stride,
+    int64_t q_head_stride,
+    int64_t out_token_stride,
+    int64_t out_head_stride,
+    int64_t head_dim,
+    int64_t rope_dim,
+    int64_t num_tokens,
+    int64_t num_heads,
+    float eps,
+    int vec_size,
+    sycl::queue& queue) {
+  if constexpr (QNormRopeTraits<kHeadDim, scalar_t>::kUseWarp) {
+    launchFusedQNormRopeWarpImpl<kHeadDim, scalar_t, index_t>(
+        q_ptr,
+        out_ptr,
+        freqs_cis_ptr,
+        positions,
+        q_token_stride,
+        q_head_stride,
+        out_token_stride,
+        out_head_stride,
+        rope_dim,
+        num_tokens,
+        num_heads,
+        eps,
+        vec_size,
+        queue);
+  } else {
+    launchFusedQNormRopeCTA<scalar_t, index_t>(
         q_ptr,
         out_ptr,
         freqs_cis_ptr,
@@ -1667,99 +1395,85 @@ void launchFusedQNormRopeCTA(
         num_tokens,
         num_heads,
         eps,
+        vec_size,
         queue);
-  });
+  }
 }
+
+#define _SGL_Q_NORM_ROPE_DIM_CASE(DIM, ROPE_DIM, ...)                    \
+  case (DIM):                                                            \
+    if ((ROPE_DIM) % ((DIM) / q_norm_rope_warp_sg_size<(DIM)>()) == 0) { \
+      constexpr int64_t kHeadDim = (DIM);                                \
+      return (__VA_ARGS__)();                                            \
+    }                                                                    \
+    break;
+
+#define SGL_DISPATCH_Q_NORM_ROPE_HEAD_DIM(HEAD_DIM, ROPE_DIM, ...) \
+  [&]() -> decltype(auto) {                                        \
+    switch (HEAD_DIM) {                                            \
+      _SGL_Q_NORM_ROPE_DIM_CASE(64, ROPE_DIM, __VA_ARGS__)         \
+      _SGL_Q_NORM_ROPE_DIM_CASE(128, ROPE_DIM, __VA_ARGS__)        \
+      _SGL_Q_NORM_ROPE_DIM_CASE(192, ROPE_DIM, __VA_ARGS__)        \
+      _SGL_Q_NORM_ROPE_DIM_CASE(256, ROPE_DIM, __VA_ARGS__)        \
+      _SGL_Q_NORM_ROPE_DIM_CASE(512, ROPE_DIM, __VA_ARGS__)        \
+      default:                                                     \
+        break;                                                     \
+    }                                                              \
+    constexpr int64_t kHeadDim = 0;                                \
+    return (__VA_ARGS__)();                                        \
+  }()
+
+}  // namespace
 
 SGL_KERNEL_EXPORT void fused_q_norm_rope(
     torch::Tensor& q_input, torch::Tensor& q_output, torch::Tensor& freqs_cis, torch::Tensor& positions, double eps) {
-  TORCH_CHECK(q_input.dim() == 3, "q_input must be 3D: [num_tokens, num_heads, head_dim]");
-  TORCH_CHECK(q_output.dim() == 3, "q_output must be 3D: [num_tokens, num_heads, head_dim]");
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, q_input);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, q_output);
+  CHECK_SAME_SHAPE(q_input, q_output);
   TORCH_CHECK(q_input.scalar_type() == q_output.scalar_type(), "q_input and q_output must have the same dtype");
-  TORCH_CHECK(freqs_cis.scalar_type() == at::ScalarType::Float, "freqs_cis must be float32");
-  TORCH_CHECK(freqs_cis.dim() == 2, "freqs_cis must be 2D: [max_position, rope_dim]");
-
-  CHECK_DEVICE(q_input);
-  TORCH_CHECK(q_input.stride(-1) == 1, "q_input must be contiguous in its last dimension (head_dim)");
-  CHECK_DEVICE(q_output);
-  TORCH_CHECK(q_output.stride(-1) == 1, "q_output must be contiguous in its last dimension (head_dim)");
-  CHECK_DEVICE(freqs_cis);
-  CHECK_CONTIGUOUS(freqs_cis);
-  CHECK_DEVICE(positions);
-  CHECK_CONTIGUOUS(positions);
+  CHECK_INPUT(2, at::ScalarType::Float, freqs_cis);
+  CHECK_INPUT(1, positions);
+  CHECK_DTYPES(positions, at::ScalarType::Int, at::ScalarType::Long);
 
   const int64_t num_tokens = q_input.size(0);
   const int64_t num_heads = q_input.size(1);
   const int64_t head_dim = q_input.size(2);
-  TORCH_CHECK(
-      q_output.size(0) == num_tokens && q_output.size(1) == num_heads && q_output.size(2) == head_dim,
-      "q_output shape must match q_input");
-  TORCH_CHECK(positions.dim() == 1, "positions must be 1D [num_tokens]");
   TORCH_CHECK(positions.size(0) == num_tokens, "positions size must match q_input's token count");
 
   const int64_t rope_dim = freqs_cis.size(1);
   TORCH_CHECK(rope_dim % 2 == 0, "rope_dim must be even (interleaved re/im)");
   TORCH_CHECK(rope_dim > 0 && rope_dim <= head_dim, "rope_dim must be in (0, head_dim]");
 
-  if (num_tokens == 0) return;
+  if (num_tokens == 0 || num_heads == 0) {
+    return;
+  }
+  TORCH_CHECK(
+      num_tokens * num_heads <= static_cast<int64_t>(UINT32_MAX),
+      "fused_q_norm_rope: (num_tokens * num_heads) exceeds uint32 range");
 
   const int64_t q_token_stride = q_input.stride(0);
   const int64_t q_head_stride = q_input.stride(1);
   const int64_t out_token_stride = q_output.stride(0);
   const int64_t out_head_stride = q_output.stride(1);
-
   auto queue = get_current_queue();
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  SGL_KERNEL_PERF_BEGIN(perf, "fused_q_norm_rope", queue);
-#endif
+  SGL_PERF_SCOPE(
+      "fused_q_norm_rope",
+      queue,
+      static_cast<double>(num_tokens) * num_heads * head_dim * (q_input.element_size() + q_output.element_size()) +
+          static_cast<double>(num_tokens) * rope_dim * freqs_cis.element_size(),
+      static_cast<double>(num_tokens) * num_heads * (4.0 * head_dim + 4.0 * rope_dim));
 
-  dispatchFusedQKNormRopeScalarType<false>(q_input.scalar_type(), "fused_q_norm_rope", [&](auto scalar_tag) {
-    using scalar_t = typename decltype(scalar_tag)::type;
-    dispatchFusedQKNormRopePositionsType(positions.scalar_type(), "fused_q_norm_rope", [&](auto id_tag) {
-      using IdType = typename decltype(id_tag)::type;
-
+  SYCL_DISPATCH_FLOATING_TYPES_V2(q_input.scalar_type(), "fused_q_norm_rope", [&] {
+    AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "fused_q_norm_rope", [&] {
       const scalar_t* q_ptr = static_cast<const scalar_t*>(q_input.data_ptr());
       scalar_t* out_ptr = static_cast<scalar_t*>(q_output.data_ptr());
       const float* freqs_ptr = static_cast<const float*>(freqs_cis.data_ptr());
-      const IdType* pos_ptr = static_cast<const IdType*>(positions.data_ptr());
+      const index_t* pos_ptr = positions.data_ptr<index_t>();
 
-      // Warp path for head_dim in {64,128,192,256} when rope_dim aligns to a
-      // lane boundary; everything else (incl. head_dim > 256, e.g. DSV4's
-      // 512) falls back to CTA. Try each head_dim through one lambda
-      // instead of repeating the ~10-argument call three times.
-      bool dispatched = false;
-      auto try_warp_head_dim = [&](auto head_dim_tag) {
-        constexpr int64_t kHeadDimConst = decltype(head_dim_tag)::value;
-        constexpr int64_t kElemsPerThread = kHeadDimConst / NUM_REDUCE_STAGES;
-        if (dispatched || head_dim != kHeadDimConst || rope_dim % kElemsPerThread != 0) return;
-        dispatched = true;
-        constexpr int max_vec = std::gcd(max_vec_size<scalar_t>(), static_cast<int>(kElemsPerThread));
-        const int vec_size = get_vec_size(max_vec, {q_input, q_output});
-        launchFusedQNormRopeWarpImpl<kHeadDimConst, scalar_t, IdType>(
-            q_ptr,
-            out_ptr,
-            freqs_ptr,
-            pos_ptr,
-            q_token_stride,
-            q_head_stride,
-            out_token_stride,
-            out_head_stride,
-            rope_dim,
-            num_tokens,
-            num_heads,
-            static_cast<float>(eps),
-            vec_size,
-            queue);
-      };
-      try_warp_head_dim(std::integral_constant<int64_t, 64>{});
-      try_warp_head_dim(std::integral_constant<int64_t, 128>{});
-      try_warp_head_dim(std::integral_constant<int64_t, 192>{});
-      try_warp_head_dim(std::integral_constant<int64_t, 256>{});
-
-      if (!dispatched) {
-        const int vec_size = get_vec_size<scalar_t>({q_input, q_output});
-        launchFusedQNormRopeCTA<scalar_t, IdType>(
+      SGL_DISPATCH_Q_NORM_ROPE_HEAD_DIM(head_dim, rope_dim, [&] {
+        const int vec_size = get_vec_size(QNormRopeTraits<kHeadDim, scalar_t>::kMaxVec, {q_input, q_output});
+        launchFusedQNormRopeImpl<kHeadDim, scalar_t, index_t>(
             q_ptr,
             out_ptr,
             freqs_ptr,
@@ -1775,430 +1489,9 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
             static_cast<float>(eps),
             vec_size,
             queue);
-      }
+      });
     });
   });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  // Q-only norm+rope: RMSNorm (~4*head_dim) + RoPE (~4*rope_dim) per token*head.
-  const double flops = static_cast<double>(num_tokens) * static_cast<double>(num_heads) *
-                       (4.0 * static_cast<double>(head_dim) + 4.0 * static_cast<double>(rope_dim));
-  const double q_in_elem = static_cast<double>(q_input.element_size());
-  const double q_out_elem = static_cast<double>(q_output.element_size());
-  const double freqs_elem = static_cast<double>(freqs_cis.element_size());
-  const double bytes = static_cast<double>(num_tokens) * static_cast<double>(num_heads) *
-                           static_cast<double>(head_dim) * (q_in_elem + q_out_elem) +
-                       static_cast<double>(num_tokens) * static_cast<double>(rope_dim) * freqs_elem;
-  SGL_KERNEL_PERF_END(perf, bytes, flops);
-#endif
-}
-
-// ============================================================================
-// Fused K Norm + RoPE + FlashMLA Paged Cache Store
-// (`fused_k_norm_rope_flashmla`)
-// ============================================================================
-
-constexpr float FP8_E4M3_MAX = 448.0f;
-// Each FP8 quantization scale chunk / warp covers 64 elements
-constexpr int64_t kElementsPerScaleChunk = 64;
-
-template <typename scalar_t, typename IdType, int64_t kVecSize>
-struct FusedKNormRopeFlashMLAKernel {
-  using VecT = aligned_vec<scalar_t, kVecSize>;
-
-  const scalar_t* kv_ptr;
-  const scalar_t* kv_weight_ptr;
-  const float* freqs_cis_ptr;
-  const IdType* positions;
-  const int32_t* out_loc;
-  uint8_t* kvcache_ptr;
-  int64_t kv_stride_batch;
-  int64_t kPageBytes;
-  int64_t page_size;
-  int32_t page_bits;
-  int64_t head_dim;
-  int64_t rope_dim;
-  uint32_t num_tokens;
-  float eps;
-
-  sycl::local_accessor<float, 1> stage;    // [head_dim]
-  sycl::local_accessor<float, 1> stage_w;  // [head_dim]
-
-  [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
-    const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
-    const int64_t workgroup_size = static_cast<int64_t>(item.get_local_range(0));
-    const int64_t workgroup_id = static_cast<int64_t>(item.get_group(0));
-    const int64_t num_workgroups = static_cast<int64_t>(item.get_group_range(0));
-    const int64_t sg_id = local_id / NUM_REDUCE_STAGES;
-    const int64_t lane_id = local_id % NUM_REDUCE_STAGES;
-    const int64_t nope_dim = head_dim - rope_dim;
-    const int64_t num_nope_sgs = divUp<int64_t>(nope_dim, kElementsPerScaleChunk);
-    const int64_t value_bytes = nope_dim + rope_dim * 2;
-    const int64_t scale_slot_bytes = divUp<int64_t>(num_nope_sgs, 8) * 8;
-
-    for (int64_t token_id = workgroup_id; token_id < static_cast<int64_t>(num_tokens); token_id += num_workgroups) {
-      const int32_t slot = out_loc[token_id];
-
-      // Phase 1: load kv and kv_weight into SLM, compute sum of squares
-      const scalar_t* row_kv = kv_ptr + token_id * kv_stride_batch;
-      float sum_of_squares = 0.0f;
-
-      for (int64_t dim = local_id * kVecSize; dim < head_dim; dim += workgroup_size * kVecSize) {
-        const VecT in_vec = *reinterpret_cast<const VecT*>(row_kv + dim);
-        const VecT w_vec = *reinterpret_cast<const VecT*>(kv_weight_ptr + dim);
-#pragma unroll
-        for (int64_t v = 0; v < kVecSize; ++v) {
-          const float x = static_cast<float>(in_vec[v]);
-          const float w = static_cast<float>(w_vec[v]);
-          stage[dim + v] = x;
-          stage_w[dim + v] = w;
-          sum_of_squares += x * x;
-        }
-      }
-
-      sum_of_squares = sycl::reduce_over_group(item.get_group(), sum_of_squares, sycl::plus<float>());
-      const float norm_factor = sycl::rsqrt(sum_of_squares / static_cast<float>(head_dim) + eps);
-
-      item.barrier(sycl::access::fence_space::local_space);
-
-      // Phase 2: normalize values in SLM
-      for (int64_t dim = local_id * kVecSize; dim < head_dim; dim += workgroup_size * kVecSize) {
-#pragma unroll
-        for (int64_t v = 0; v < kVecSize; ++v) {
-          const int64_t d = dim + v;
-          stage[d] = stage[d] * norm_factor * stage_w[d];
-        }
-      }
-
-      item.barrier(sycl::access::fence_space::local_space);
-
-      // If slot < 0, skip cache write (out of window or padded token)
-      if (slot < 0) {
-        item.barrier(sycl::access::fence_space::local_space);
-        continue;
-      }
-
-      const int64_t page = slot >> page_bits;
-      const int64_t offset = slot & (page_size - 1);
-      uint8_t* page_ptr = kvcache_ptr + page * kPageBytes;
-      uint8_t* value_ptr = page_ptr + offset * value_bytes;
-      uint8_t* scale_ptr = page_ptr + page_size * value_bytes + offset * scale_slot_bytes;
-
-      // Phase 3: NoPE FP8 quant (for sub-groups 0..num_nope_sgs-1) and RoPE (for remaining sub-groups)
-      if (sg_id < num_nope_sgs) {
-        // Each sub-group (16 lanes) handles 1 chunk of 64 elements (4 elems/lane)
-        const int64_t chunk_idx = sg_id;
-        const int64_t chunk_start = chunk_idx * kElementsPerScaleChunk;
-        float local_max = 0.0f;
-        float x_vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-        for (int64_t v = 0; v < 4; ++v) {
-          const int64_t d = chunk_start + lane_id * 4 + v;
-          if (d < nope_dim) {
-            const float x = stage[d];
-            x_vals[v] = x;
-            local_max = sycl::fmax(local_max, sycl::fabs(x));
-          }
-        }
-
-        const float abs_max = sycl::reduce_over_group(item.get_sub_group(), local_max, sycl::maximum<float>());
-        const float scale_raw = sycl::fmax(1e-4f, abs_max) / FP8_E4M3_MAX;
-        const uint8_t ue8m0 = castToUE8M0(scale_raw);
-
-        if (lane_id == 0) {
-          scale_ptr[chunk_idx] = ue8m0;
-        }
-
-        const float inv_scale = invScaleUE8M0(ue8m0);
-
-#pragma unroll
-        for (int64_t v = 0; v < 4; ++v) {
-          const int64_t d = chunk_start + lane_id * 4 + v;
-          if (d < nope_dim) {
-            float qval = x_vals[v] * inv_scale;
-            qval = sycl::fmax(-FP8_E4M3_MAX, sycl::fmin(qval, FP8_E4M3_MAX));
-            const cutlass::float_e4m3_t fp8_elem = static_cast<cutlass::float_e4m3_t>(qval);
-            value_ptr[d] = sycl::bit_cast<uint8_t>(fp8_elem);
-          }
-        }
-      } else {
-        // RoPE sub-groups: handle elements from nope_dim to head_dim
-        const int64_t pos = static_cast<int64_t>(positions[token_id]);
-        const float* freq_row = freqs_cis_ptr + pos * rope_dim;
-        const int64_t rope_sg_idx = sg_id - num_nope_sgs;
-        const int64_t num_rope_sgs = divUp<int64_t>(rope_dim, kElementsPerScaleChunk);
-
-        if (rope_sg_idx < num_rope_sgs) {
-          const int64_t rope_chunk_start = rope_sg_idx * kElementsPerScaleChunk;
-          // Each sub-group (16 lanes) handles 32 complex pairs (2 pairs = 4 elems / lane)
-#pragma unroll
-          for (int64_t pair_step = 0; pair_step < 2; ++pair_step) {
-            const int64_t pair_idx = rope_chunk_start / 2 + lane_id * 2 + pair_step;
-            const int64_t p = pair_idx * 2;  // relative index in rope_dim
-            if (p + 1 < rope_dim) {
-              const int64_t abs_d = nope_dim + p;
-              const float x_re = stage[abs_d];
-              const float x_im = stage[abs_d + 1];
-              const float f_re = freq_row[p];
-              const float f_im = freq_row[p + 1];
-
-              const float rot_re = x_re * f_re - x_im * f_im;
-              const float rot_im = x_re * f_im + x_im * f_re;
-
-              const sycl::ext::oneapi::bfloat16 bf_re(rot_re);
-              const sycl::ext::oneapi::bfloat16 bf_im(rot_im);
-
-              auto* rope_dest = reinterpret_cast<sycl::ext::oneapi::bfloat16*>(value_ptr + nope_dim) + p;
-              rope_dest[0] = bf_re;
-              rope_dest[1] = bf_im;
-            }
-          }
-        }
-
-        // Fill padding bytes in scale slot if last sub-group lane 0
-        if (sg_id == (workgroup_size / NUM_REDUCE_STAGES - 1) && lane_id == 0) {
-          for (int64_t pad = num_nope_sgs; pad < scale_slot_bytes; ++pad) {
-            scale_ptr[pad] = 0;
-          }
-        }
-      }
-
-      item.barrier(sycl::access::fence_space::local_space);
-    }
-  }
-};
-
-template <typename scalar_t, typename IdType, int64_t kVecSize>
-void launchFusedKNormRopeFlashMLAImpl(
-    const scalar_t* kv_ptr,
-    const scalar_t* kv_weight_ptr,
-    const float* freqs_cis_ptr,
-    const IdType* positions,
-    const int32_t* out_loc,
-    uint8_t* kvcache_ptr,
-    int64_t kv_stride_batch,
-    int64_t kPageBytes,
-    int64_t page_size,
-    int32_t page_bits,
-    int64_t head_dim,
-    int64_t rope_dim,
-    int64_t num_tokens,
-    float eps,
-    sycl::queue& queue) {
-  const int64_t nope_dim = head_dim - rope_dim;
-  const int64_t num_sgs =
-      divUp<int64_t>(nope_dim, kElementsPerScaleChunk) + divUp<int64_t>(rope_dim, kElementsPerScaleChunk);
-  const int64_t workgroup_size = std::max<int64_t>(NUM_REDUCE_STAGES, num_sgs * NUM_REDUCE_STAGES);
-
-  const int64_t max_resident_wgs =
-      std::max<int64_t>(1, device_max_work_items_per_tile(current_device_id()) / workgroup_size);
-  const int64_t num_wgs = std::max<int64_t>(1, std::min<int64_t>(num_tokens, max_resident_wgs));
-
-  queue.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<float, 1> stage(sycl::range<1>(static_cast<size_t>(head_dim)), cgh);
-    sycl::local_accessor<float, 1> stage_w(sycl::range<1>(static_cast<size_t>(head_dim)), cgh);
-
-    FusedKNormRopeFlashMLAKernel<scalar_t, IdType, kVecSize> kernel{
-        kv_ptr,
-        kv_weight_ptr,
-        freqs_cis_ptr,
-        positions,
-        out_loc,
-        kvcache_ptr,
-        kv_stride_batch,
-        kPageBytes,
-        page_size,
-        page_bits,
-        head_dim,
-        rope_dim,
-        static_cast<uint32_t>(num_tokens),
-        eps,
-        stage,
-        stage_w};
-
-    cgh.parallel_for(
-        sycl::nd_range<1>(
-            sycl::range<1>(static_cast<size_t>(num_wgs * workgroup_size)),
-            sycl::range<1>(static_cast<size_t>(workgroup_size))),
-        kernel);
-  });
-}
-
-template <typename scalar_t, typename IdType>
-void launchFusedKNormRopeFlashMLA(
-    const scalar_t* kv_ptr,
-    const scalar_t* kv_weight_ptr,
-    const float* freqs_cis_ptr,
-    const IdType* positions,
-    const int32_t* out_loc,
-    uint8_t* kvcache_ptr,
-    int64_t kv_stride_batch,
-    int64_t kPageBytes,
-    int64_t page_size,
-    int32_t page_bits,
-    int64_t head_dim,
-    int64_t rope_dim,
-    int64_t num_tokens,
-    float eps,
-    int vec_size,
-    sycl::queue& queue) {
-  const auto dev_id = current_device_id();
-  const int64_t required_slm_bytes = 2 * head_dim * static_cast<int64_t>(sizeof(float));
-  const int64_t available_slm_bytes = device_local_mem_size(dev_id);
-  TORCH_CHECK(
-      required_slm_bytes <= available_slm_bytes,
-      "fused_k_norm_rope_flashmla: head_dim=",
-      head_dim,
-      " requires ",
-      required_slm_bytes,
-      " bytes of SLM staging, but the device only provides ",
-      available_slm_bytes,
-      " bytes of local memory per work-group");
-
-  dispatchFusedQKNormRopeVecSize<16>(vec_size, [&](auto vec_size_tag) {
-    constexpr int64_t kVecSize = decltype(vec_size_tag)::value;
-    launchFusedKNormRopeFlashMLAImpl<scalar_t, IdType, kVecSize>(
-        kv_ptr,
-        kv_weight_ptr,
-        freqs_cis_ptr,
-        positions,
-        out_loc,
-        kvcache_ptr,
-        kv_stride_batch,
-        kPageBytes,
-        page_size,
-        page_bits,
-        head_dim,
-        rope_dim,
-        num_tokens,
-        eps,
-        queue);
-  });
-}
-
-SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
-    torch::Tensor& kv,
-    torch::Tensor& kv_weight,
-    torch::Tensor& freqs_cis,
-    torch::Tensor& positions,
-    torch::Tensor& out_loc,
-    torch::Tensor& kvcache,
-    double eps,
-    int64_t page_size) {
-  TORCH_CHECK(kv.dim() == 2, "kv must be 2D [num_tokens, head_dim]");
-  const int64_t head_dim = kv.size(1);
-  TORCH_CHECK(kv_weight.dim() == 1, "kv_weight must be 1D [head_dim]");
-  TORCH_CHECK(
-      kv_weight.size(0) == head_dim, "kv_weight size (", kv_weight.size(0), ") must match head_dim (", head_dim, ")");
-  TORCH_CHECK(kv.scalar_type() == kv_weight.scalar_type(), "kv and kv_weight must have the same dtype");
-  TORCH_CHECK(freqs_cis.scalar_type() == at::ScalarType::Float, "freqs_cis must be float32");
-  TORCH_CHECK(freqs_cis.dim() == 2, "freqs_cis must be 2D [max_pos, rope_dim]");
-  const int64_t rope_dim = freqs_cis.size(1);
-  TORCH_CHECK(rope_dim % 2 == 0, "rope_dim must be even");
-  TORCH_CHECK(rope_dim > 0 && rope_dim <= head_dim, "rope_dim must be in (0, head_dim]");
-  TORCH_CHECK(positions.dim() == 1, "positions must be 1D [num_tokens]");
-  TORCH_CHECK(out_loc.dim() == 1, "out_loc must be 1D [num_tokens]");
-  TORCH_CHECK(out_loc.scalar_type() == at::ScalarType::Int, "out_loc must be int32");
-  TORCH_CHECK(kvcache.dim() == 2, "kvcache must be 2D [npages, kPageBytes]");
-  TORCH_CHECK(kvcache.scalar_type() == at::ScalarType::Byte, "kvcache must be uint8");
-
-  CHECK_DEVICE(kv);
-  TORCH_CHECK(kv.stride(-1) == 1, "kv must be contiguous in its last dimension (head_dim)");
-  CHECK_DEVICE(kv_weight);
-  CHECK_CONTIGUOUS(kv_weight);
-  CHECK_DEVICE(freqs_cis);
-  CHECK_CONTIGUOUS(freqs_cis);
-  CHECK_DEVICE(positions);
-  CHECK_CONTIGUOUS(positions);
-  CHECK_DEVICE(out_loc);
-  CHECK_CONTIGUOUS(out_loc);
-  CHECK_DEVICE(kvcache);
-  TORCH_CHECK(kvcache.stride(-1) == 1, "kvcache must be contiguous in its last dimension");
-
-  const int64_t num_tokens = kv.size(0);
-  TORCH_CHECK(positions.size(0) == num_tokens, "positions size must match kv token count");
-  TORCH_CHECK(out_loc.size(0) == num_tokens, "out_loc size must match kv token count");
-
-  TORCH_CHECK(page_size > 0 && (page_size & (page_size - 1)) == 0, "page_size must be a power of 2, got ", page_size);
-
-  int32_t page_bits = 0;
-  while ((1LL << page_bits) < page_size) {
-    page_bits++;
-  }
-
-  const int64_t kPageBytes = kvcache.stride(0);
-  const int64_t nope_dim = head_dim - rope_dim;
-  const int64_t value_bytes = nope_dim + rope_dim * 2;
-  const int64_t scale_slot_bytes = divUp<int64_t>(divUp<int64_t>(nope_dim, kElementsPerScaleChunk), 8) * 8;
-  const int64_t min_page_bytes = page_size * (value_bytes + scale_slot_bytes);
-  TORCH_CHECK(
-      kPageBytes >= min_page_bytes,
-      "kvcache stride(0) (",
-      kPageBytes,
-      ") must be at least page_size * ",
-      value_bytes + scale_slot_bytes,
-      " (",
-      min_page_bytes,
-      ")");
-
-  if (num_tokens == 0) return;
-
-  const int64_t kv_stride_batch = kv.stride(0);
-  auto queue = get_current_queue();
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  SGL_KERNEL_PERF_BEGIN(perf, "fused_k_norm_rope_flashmla", queue);
-#endif
-
-  dispatchFusedQKNormRopeScalarType<false>(kv.scalar_type(), "fused_k_norm_rope_flashmla", [&](auto scalar_tag) {
-    using scalar_t = typename decltype(scalar_tag)::type;
-    dispatchFusedQKNormRopePositionsType(positions.scalar_type(), "fused_k_norm_rope_flashmla", [&](auto id_tag) {
-      using IdType = typename decltype(id_tag)::type;
-
-      const scalar_t* kv_ptr = static_cast<const scalar_t*>(kv.data_ptr());
-      const scalar_t* kv_weight_ptr = static_cast<const scalar_t*>(kv_weight.data_ptr());
-      const float* freqs_ptr = static_cast<const float*>(freqs_cis.data_ptr());
-      const IdType* pos_ptr = static_cast<const IdType*>(positions.data_ptr());
-      const int32_t* out_loc_ptr = static_cast<const int32_t*>(out_loc.data_ptr());
-      uint8_t* kvcache_ptr = static_cast<uint8_t*>(kvcache.data_ptr());
-
-      const int vec_size = get_vec_size<scalar_t>({kv, kv_weight});
-      launchFusedKNormRopeFlashMLA<scalar_t, IdType>(
-          kv_ptr,
-          kv_weight_ptr,
-          freqs_ptr,
-          pos_ptr,
-          out_loc_ptr,
-          kvcache_ptr,
-          kv_stride_batch,
-          kPageBytes,
-          page_size,
-          page_bits,
-          head_dim,
-          rope_dim,
-          num_tokens,
-          static_cast<float>(eps),
-          vec_size,
-          queue);
-    });
-  });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  // K norm+rope + fp8 store into paged cache. Norm ~4 flops per head_dim, rope ~4 per rope_dim,
-  // plus fp8 quant for nope lane values (~2 flops per elem).
-  const double flops =
-      static_cast<double>(num_tokens) *
-      (4.0 * static_cast<double>(head_dim) + 4.0 * static_cast<double>(rope_dim) + 2.0 * static_cast<double>(nope_dim));
-  const double kv_elem = static_cast<double>(kv.element_size());
-  const double freqs_elem = static_cast<double>(freqs_cis.element_size());
-  // Read kv, read kv_weight, read freqs, write kvcache page slice (value_bytes+scale_bytes per token).
-  const double bytes = static_cast<double>(num_tokens) * static_cast<double>(head_dim) * kv_elem +
-                       static_cast<double>(head_dim) * kv_elem +
-                       static_cast<double>(num_tokens) * static_cast<double>(rope_dim) * freqs_elem +
-                       static_cast<double>(num_tokens) * static_cast<double>(value_bytes + scale_slot_bytes);
-  SGL_KERNEL_PERF_END(perf, bytes, flops);
-#endif
 }
 
 SGL_KERNEL_EXPORT void fused_inplace_qknorm_rope(
@@ -2221,17 +1514,12 @@ SGL_KERNEL_EXPORT void fused_inplace_qknorm_rope(
   TORCH_CHECK(
       cos_sin_cache.scalar_type() == at::ScalarType::Float || cos_sin_cache.scalar_type() == at::ScalarType::BFloat16,
       "cos_sin_cache must be float32 or bfloat16");
-  // fp16 needs a fold-proof per-op rounding and fp32's summation order is unverified
   TORCH_CHECK(
       !round_norm_before_rope || q.scalar_type() == at::ScalarType::BFloat16,
       "round_norm_before_rope supports bfloat16 only, got ",
       q.scalar_type());
 
   CHECK_DEVICE(q);
-  // Only the last dimension (head_dim) needs to be contiguous; q/k may be
-  // views sliced out of a larger packed buffer (e.g. per-head strides that
-  // don't equal head_dim), so full tensor contiguity is not required. Token
-  // and head strides are read directly below instead of being assumed.
   TORCH_CHECK(q.stride(-1) == 1, "q must be contiguous in its last dimension (head_dim)");
   CHECK_DEVICE(k);
   TORCH_CHECK(k.stride(-1) == 1, "k must be contiguous in its last dimension (head_dim)");
@@ -2243,6 +1531,10 @@ SGL_KERNEL_EXPORT void fused_inplace_qknorm_rope(
   CHECK_CONTIGUOUS(cos_sin_cache);
   CHECK_DEVICE(positions);
   CHECK_CONTIGUOUS(positions);
+  TORCH_CHECK(
+      positions.scalar_type() == at::ScalarType::Int || positions.scalar_type() == at::ScalarType::Long,
+      "Unsupported dtype for fused_inplace_qknorm_rope positions: ",
+      positions.scalar_type());
 
   if (q.dim() == 4) {
     TORCH_CHECK(
@@ -2297,81 +1589,214 @@ SGL_KERNEL_EXPORT void fused_inplace_qknorm_rope(
   TORCH_CHECK(positions.dim() == 1, "positions must be 1D [num_tokens]");
   TORCH_CHECK(positions.size(0) == num_tokens, "positions size must match flattened q/k tokens");
 
+  if (num_tokens == 0 || (num_qo_heads + num_kv_heads) == 0) {
+    return;
+  }
+  TORCH_CHECK(
+      num_tokens * (num_qo_heads + num_kv_heads) <= static_cast<int64_t>(UINT32_MAX),
+      "fused_inplace_qknorm_rope: (num_tokens * qk_heads) exceeds uint32 range");
+
+  const bool cache_is_fp32 = (cos_sin_cache.scalar_type() == at::ScalarType::Float);
   auto queue = get_current_queue();
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  SGL_KERNEL_PERF_BEGIN(perf, "fused_inplace_qknorm_rope", queue);
-#endif
+  SGL_PERF_SCOPE(
+      "fused_inplace_qknorm_rope",
+      queue,
+      2.0 * static_cast<double>(num_tokens) * (num_qo_heads + num_kv_heads) * head_dim * q_view.element_size() +
+          2.0 * static_cast<double>(head_dim) * q_weight.element_size() +
+          static_cast<double>(num_tokens) * rope_dim * cos_sin_cache.element_size(),
+      static_cast<double>(num_tokens) * (num_qo_heads + num_kv_heads) * (4.0 * head_dim + 4.0 * rope_dim));
 
-  dispatchFusedQKNormRopeScalarType<false>(q_view.scalar_type(), "fused_inplace_qknorm_rope", [&](auto scalar_tag) {
-    using scalar_t = typename decltype(scalar_tag)::type;
-    dispatchFusedQKNormRopeCacheType(cos_sin_cache.scalar_type(), "fused_inplace_qknorm_rope", [&](auto cache_tag) {
-      using cache_t = typename decltype(cache_tag)::type;
-      dispatchFusedQKNormRopePositionsType(positions.scalar_type(), "fused_inplace_qknorm_rope", [&](auto id_tag) {
-        using IdType = typename decltype(id_tag)::type;
-        dispatchFusedQKNormRopeHeadDim(head_dim, "fused_inplace_qknorm_rope", [&](auto head_dim_tag) {
-          constexpr int64_t kHeadDimConst = decltype(head_dim_tag)::value;
-          constexpr int64_t kElemsPerThread = kHeadDimConst / NUM_REDUCE_STAGES;
-          constexpr int max_vec = std::gcd(max_vec_size<scalar_t>(), static_cast<int>(kElemsPerThread));
-          const int vec_size = get_vec_size(max_vec, {q_view, k_view, q_weight, k_weight});
-          if (is_neox) {
-            launchFusedQKNormRopeCacheImpl<kHeadDimConst, true, scalar_t, cache_t, IdType>(
-                static_cast<scalar_t*>(q_view.data_ptr()),
-                static_cast<scalar_t*>(k_view.data_ptr()),
-                static_cast<const scalar_t*>(q_weight.data_ptr()),
-                static_cast<const scalar_t*>(k_weight.data_ptr()),
-                static_cast<const cache_t*>(cos_sin_cache.data_ptr()),
-                static_cast<const IdType*>(positions.data_ptr()),
-                q_view.stride(0),
-                k_view.stride(0),
-                q_head_stride,
-                k_head_stride,
-                num_tokens,
-                num_qo_heads,
-                num_kv_heads,
-                rope_dim,
-                static_cast<float>(eps),
-                vec_size,
-                round_norm_before_rope,
-                queue);
-          } else {
-            launchFusedQKNormRopeCacheImpl<kHeadDimConst, false, scalar_t, cache_t, IdType>(
-                static_cast<scalar_t*>(q_view.data_ptr()),
-                static_cast<scalar_t*>(k_view.data_ptr()),
-                static_cast<const scalar_t*>(q_weight.data_ptr()),
-                static_cast<const scalar_t*>(k_weight.data_ptr()),
-                static_cast<const cache_t*>(cos_sin_cache.data_ptr()),
-                static_cast<const IdType*>(positions.data_ptr()),
-                q_view.stride(0),
-                k_view.stride(0),
-                q_head_stride,
-                k_head_stride,
-                num_tokens,
-                num_qo_heads,
-                num_kv_heads,
-                rope_dim,
-                static_cast<float>(eps),
-                vec_size,
-                round_norm_before_rope,
-                queue);
-          }
+  SYCL_DISPATCH_FLOATING_TYPES_V2(q_view.scalar_type(), "fused_inplace_qknorm_rope", [&] {
+    AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "fused_inplace_qknorm_rope", [&] {
+      SGL_DISPATCH_HEAD_DIM(head_dim, "fused_inplace_qknorm_rope", [&] {
+        constexpr int64_t kElemsPerThread = kHeadDim / NUM_REDUCE_STAGES;
+        constexpr int kMaxVec = max_vec_for_elems<scalar_t, kElemsPerThread>();
+        const int vec_size = get_vec_size(kMaxVec, {q_view, k_view, q_weight, k_weight});
+        const FusedQKNormRopeCacheParams<scalar_t, index_t> params{
+            static_cast<scalar_t*>(q_view.data_ptr()),
+            static_cast<scalar_t*>(k_view.data_ptr()),
+            static_cast<const scalar_t*>(q_weight.data_ptr()),
+            static_cast<const scalar_t*>(k_weight.data_ptr()),
+            cos_sin_cache.data_ptr(),
+            positions.data_ptr<index_t>(),
+            q_view.stride(0),
+            k_view.stride(0),
+            q_head_stride,
+            k_head_stride,
+            num_qo_heads,
+            num_kv_heads,
+            num_tokens,
+            rope_dim,
+            static_cast<float>(eps),
+            cache_is_fp32};
+        SGL_DISPATCH_BOOL(is_neox, IS_NEOX, [&] {
+          launchFusedQKNormRopeCacheImpl<kHeadDim, IS_NEOX>(params, vec_size, round_norm_before_rope, queue);
         });
       });
     });
   });
+}
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  const double qk_heads = static_cast<double>(num_qo_heads) + static_cast<double>(num_kv_heads);
-  const double flops = static_cast<double>(num_tokens) * qk_heads *
-                       (4.0 * static_cast<double>(head_dim) + 4.0 * static_cast<double>(rope_dim));
-  const double q_elem = static_cast<double>(q_view.element_size());
-  const double w_elem = static_cast<double>(q_weight.element_size());
-  const double cs_elem = static_cast<double>(cos_sin_cache.element_size());
-  const double bytes = 2.0 * static_cast<double>(num_tokens) * qk_heads * static_cast<double>(head_dim) * q_elem +
-                       2.0 * static_cast<double>(head_dim) * w_elem +
-                       static_cast<double>(num_tokens) * static_cast<double>(rope_dim) * cs_elem;
-  SGL_KERNEL_PERF_END(perf, bytes, flops);
-#endif
+namespace {
+
+template <bool is_neox, typename scalar_t, typename index_t>
+struct FusedRopeCacheKernel {
+  scalar_t* query;
+  scalar_t* key;
+  const void* cos_sin_cache;
+  const index_t* positions;
+  int64_t rope_dim;
+  int64_t q_stride;
+  int64_t k_stride;
+  int64_t q_head_stride;
+  int64_t k_head_stride;
+  int64_t num_tokens;
+  int64_t num_q_heads;
+  int64_t num_k_heads;
+  int64_t cache_stride;
+  bool cache_is_fp32;
+
+  template <typename CacheT>
+  inline void
+  run_row(scalar_t* base_ptr, const CacheT* cos_ptr, const CacheT* sin_ptr, int64_t lane_id, int64_t half_rope) const {
+    if constexpr (is_neox) {
+      scalar_t* x_ptr = base_ptr;
+      scalar_t* y_ptr = base_ptr + half_rope;
+      for (int64_t i = lane_id; i < half_rope; i += NUM_REDUCE_STAGES) {
+        const float c = static_cast<float>(cos_ptr[i]);
+        const float s = static_cast<float>(sin_ptr[i]);
+        float out_re, out_im;
+        ropeRotate(static_cast<float>(x_ptr[i]), static_cast<float>(y_ptr[i]), c, s, out_re, out_im);
+        x_ptr[i] = static_cast<scalar_t>(out_re);
+        y_ptr[i] = static_cast<scalar_t>(out_im);
+      }
+    } else {
+      for (int64_t i = lane_id; i < half_rope; i += NUM_REDUCE_STAGES) {
+        const float c = static_cast<float>(cos_ptr[i]);
+        const float s = static_cast<float>(sin_ptr[i]);
+        float out_re, out_im;
+        ropeRotate(static_cast<float>(base_ptr[2 * i]), static_cast<float>(base_ptr[2 * i + 1]), c, s, out_re, out_im);
+        base_ptr[2 * i] = static_cast<scalar_t>(out_re);
+        base_ptr[2 * i + 1] = static_cast<scalar_t>(out_im);
+      }
+    }
+  }
+
+  [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]]
+  void operator()(sycl::nd_item<1> item) const {
+    const uint32_t local_id = static_cast<uint32_t>(item.get_local_id(0));
+    const uint32_t worker_in_work_group = local_id / NUM_REDUCE_STAGES;
+    const int64_t lane_id = static_cast<int64_t>(local_id % NUM_REDUCE_STAGES);
+    const uint32_t workers_per_work_group = static_cast<uint32_t>(item.get_local_range(0)) / NUM_REDUCE_STAGES;
+    const uint32_t idx = static_cast<uint32_t>(item.get_group(0)) * workers_per_work_group + worker_in_work_group;
+
+    const uint32_t num_qk_heads = static_cast<uint32_t>(num_q_heads + num_k_heads);
+    const uint32_t num_works = static_cast<uint32_t>(num_tokens) * num_qk_heads;
+    if (idx >= num_works) {
+      return;
+    }
+
+    const int64_t token_id = static_cast<int64_t>(idx / num_qk_heads);
+    const int64_t head_id = static_cast<int64_t>(idx % num_qk_heads);
+    const bool is_q_head = head_id < num_q_heads;
+
+    const int64_t pos = static_cast<int64_t>(positions[token_id]);
+    scalar_t* base_ptr = is_q_head ? rowPtr(query, token_id, head_id, q_stride, q_head_stride)
+                                   : rowPtr(key, token_id, head_id - num_q_heads, k_stride, k_head_stride);
+
+    const int64_t half_rope = rope_dim / 2;
+    const int64_t cos_offset = pos * cache_stride;
+    if (cache_is_fp32) {
+      const auto* cos_ptr = static_cast<const float*>(cos_sin_cache) + cos_offset;
+      run_row(base_ptr, cos_ptr, cos_ptr + half_rope, lane_id, half_rope);
+    } else {
+      const auto* cos_ptr = static_cast<const scalar_t*>(cos_sin_cache) + cos_offset;
+      run_row(base_ptr, cos_ptr, cos_ptr + half_rope, lane_id, half_rope);
+    }
+  }
+};
+
+}  // namespace
+
+SGL_KERNEL_EXPORT void fused_qk_rope_with_cos_sin_cache_inplace(
+    at::Tensor& query,
+    at::Tensor& key,
+    at::Tensor& cos_sin_cache,
+    at::Tensor& positions,
+    int64_t rope_dim,
+    bool is_neox) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, query);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, key);
+  CHECK_DTYPES(query, at::ScalarType::Half, at::ScalarType::BFloat16, at::ScalarType::Float);
+  TORCH_CHECK(key.scalar_type() == query.scalar_type(), "query and key must have the same dtype");
+  CHECK_INPUT(2, cos_sin_cache);
+  CHECK_INPUT(1, positions);
+  CHECK_DTYPES(positions, at::ScalarType::Int, at::ScalarType::Long);
+  TORCH_CHECK(
+      cos_sin_cache.scalar_type() == at::ScalarType::Float || cos_sin_cache.scalar_type() == query.scalar_type(),
+      "cos_sin_cache must be float32 or match query dtype, got ",
+      cos_sin_cache.scalar_type());
+  TORCH_CHECK(query.size(0) == key.size(0), "query and key token count mismatch");
+  TORCH_CHECK(positions.size(0) == query.size(0), "positions size must match query token count");
+  TORCH_CHECK(
+      rope_dim > 0 && rope_dim % 2 == 0 && rope_dim <= query.size(2) && rope_dim <= key.size(2),
+      "Invalid rope_dim: ",
+      rope_dim);
+  TORCH_CHECK(cos_sin_cache.size(1) == rope_dim, "cos_sin_cache width must match rope_dim");
+
+  const int64_t num_tokens = query.size(0);
+  const int64_t num_q_heads = query.size(1);
+  const int64_t num_k_heads = key.size(1);
+  if (num_tokens == 0 || (num_q_heads + num_k_heads) == 0) {
+    return;
+  }
+  TORCH_CHECK(
+      num_tokens * (num_q_heads + num_k_heads) <= static_cast<int64_t>(UINT32_MAX),
+      "fused_qk_rope_with_cos_sin_cache_inplace: (num_tokens * qk_heads) exceeds uint32 range");
+
+  const bool cache_is_fp32 = (cos_sin_cache.scalar_type() == at::ScalarType::Float);
+  auto queue = get_current_queue();
+
+  SGL_PERF_SCOPE(
+      "fused_qk_rope_with_cos_sin_cache_inplace",
+      queue,
+      2.0 * static_cast<double>(num_tokens) * num_q_heads * rope_dim * query.element_size() +
+          2.0 * static_cast<double>(num_tokens) * num_k_heads * rope_dim * key.element_size() +
+          static_cast<double>(num_tokens) * rope_dim * cos_sin_cache.element_size(),
+      4.0 * static_cast<double>(num_tokens) * (num_q_heads + num_k_heads) * rope_dim);
+
+  constexpr int64_t kWorkGroupSize = 128;
+  constexpr int64_t kWorkersPerWg = kWorkGroupSize / NUM_REDUCE_STAGES;
+  const int64_t num_works = num_tokens * (num_q_heads + num_k_heads);
+  const int64_t num_groups = div_up(num_works, kWorkersPerWg);
+
+  SYCL_DISPATCH_FLOATING_TYPES_V2(query.scalar_type(), "fused_qk_rope_with_cos_sin_cache_inplace", [&]() {
+    AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "fused_qk_rope_with_cos_sin_cache_inplace", [&]() {
+      SGL_DISPATCH_BOOL(is_neox, IS_NEOX, [&] {
+        FusedRopeCacheKernel<IS_NEOX, scalar_t, index_t> kernel{
+            static_cast<scalar_t*>(query.data_ptr()),
+            static_cast<scalar_t*>(key.data_ptr()),
+            cos_sin_cache.data_ptr(),
+            positions.data_ptr<index_t>(),
+            rope_dim,
+            query.stride(0),
+            key.stride(0),
+            query.stride(1),
+            key.stride(1),
+            num_tokens,
+            num_q_heads,
+            num_k_heads,
+            cos_sin_cache.stride(0),
+            cache_is_fp32};
+        sycl_kernel_submit(
+            sycl::range<1>(static_cast<size_t>(num_groups * kWorkGroupSize)),
+            sycl::range<1>(static_cast<size_t>(kWorkGroupSize)),
+            queue,
+            kernel);
+      });
+    });
+  });
 }
 
 }  // namespace at::native::xpu

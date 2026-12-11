@@ -4,7 +4,7 @@ import torch
 
 from .elementwise import silu_and_mul
 from .gemm import sgl_per_token_group_quant_8bit, sgl_per_token_group_quant_fp4
-from .utils import is_xe2_arch, is_xe3_arch
+from .utils import _query_device, is_xe3_arch
 
 _MOE_SCORING_FUNC_MAP = {
     "sigmoid": 0,
@@ -542,15 +542,435 @@ def _should_use_small_moe_prepare(
     )
 
 
+_MAX_INPLACE_TRANSPOSE_BYTES = 16 << 20
+
+
+def _query_xpu_device_arch(dev_idx: int) -> Tuple[bool, bool]:
+    major, minor = _query_device(dev_idx)
+    return (major == 2), (major == 3 and minor == 5)
+
+
+def _query_tensor_xpu_arch(
+    w: torch.Tensor, *, allow_non_xpu_fallback: bool = False
+) -> Tuple[bool, bool]:
+    if w.device.type == "xpu":
+        dev_idx = (
+            torch.xpu.current_device() if w.device.index is None else w.device.index
+        )
+        return _query_xpu_device_arch(dev_idx)
+    if allow_non_xpu_fallback and torch.xpu.is_available():
+        return _query_xpu_device_arch(torch.xpu.current_device())
+    return False, False
+
+
+def _is_valid_w8a16_scale_layout(scale: torch.Tensor) -> bool:
+    if scale.is_contiguous():
+        return True
+    return (
+        scale.ndim == 3
+        and scale.stride(1) == 1
+        and scale.stride(2) >= scale.shape[1]
+        and (scale.shape[0] <= 1 or scale.stride(0) >= scale.shape[2] * scale.stride(2))
+    )
+
+
+def _is_aligned_xe2_layout_b(w: torch.Tensor) -> bool:
+    if w.ndim != 3 or w.stride(1) != 1 or w.stride(2) < w.shape[1]:
+        return False
+    if w.shape[0] > 1 and w.stride(0) < w.shape[2] * w.stride(2):
+        return False
+    elem_bytes = w.element_size()
+    if (w.data_ptr() % 64) != 0:
+        return False
+    if (w.stride(2) * elem_bytes) % 16 != 0:
+        return False
+    if w.shape[0] > 1 and (w.stride(0) * elem_bytes) % 64 != 0:
+        return False
+    return True
+
+
+def _normalize_col_major_view(
+    w: torch.Tensor, *, require_hw_alignment: bool = False
+) -> Optional[torch.Tensor]:
+    """Return a zero-copy `[E, N, K]` view with `stride(1) == 1` if `w` is already Layout B."""
+    if not (
+        w.ndim == 3
+        and w.stride(1) == 1
+        and w.stride(2) >= w.shape[1]
+        and (w.shape[0] <= 1 or w.stride(0) >= w.shape[2] * w.stride(2))
+    ):
+        return None
+    if require_hw_alignment and not _is_aligned_xe2_layout_b(w):
+        return None
+    return w
+
+
+def _can_reuse_storage_inplace(w: torch.Tensor) -> bool:
+    elem_bytes = w.element_size()
+    if not (
+        w.storage_offset() == 0
+        and w.untyped_storage().nbytes() == w.numel() * elem_bytes
+        and (w.data_ptr() % 64) == 0
+    ):
+        return False
+    # Prove exclusive StorageImpl ownership before destructive in-place set_():
+    # `st = w.untyped_storage()` holds 1 ref and `w`'s TensorImpl holds 1 ref -> 2 iff no alias exists.
+    storage_use_count = getattr(torch._C, "_storage_Use_Count", None)
+    if storage_use_count is None:
+        return False
+    st = w.untyped_storage()
+    return storage_use_count(st._cdata) == 2
+
+
+def _alloc_aligned_layout_b(
+    src: torch.Tensor, *, deinterleave_gpt_oss: bool = False
+) -> torch.Tensor:
+    """Allocate a hardware-aligned Layout-B `[E, N, K]` tensor from `[E, N, K]` `src` without extra `cat` copies."""
+    e_dim, n_dim, k_dim = src.shape
+    elem_bytes = src.element_size()
+    pitch_align = max(1, 16 // elem_bytes)
+    expert_align = max(1, 64 // elem_bytes)
+    ld_b = ((n_dim + pitch_align - 1) // pitch_align) * pitch_align
+    expert_stride = (((ld_b * k_dim) + expert_align - 1) // expert_align) * expert_align
+    if e_dim == 0:
+        return torch.empty((0, n_dim, k_dim), dtype=src.dtype, device=src.device)
+
+    if ld_b == n_dim and expert_stride == n_dim * k_dim:
+        out_kn = torch.empty((e_dim, k_dim, n_dim), dtype=src.dtype, device=src.device)
+        if deinterleave_gpt_oss:
+            half_n = n_dim // 2
+            out_kn[:, :, :half_n].copy_(src[:, 0::2, :].transpose(1, 2))
+            out_kn[:, :, half_n:].copy_(src[:, 1::2, :].transpose(1, 2))
+        else:
+            out_kn.copy_(src.transpose(1, 2))
+        return out_kn.transpose(1, 2)
+
+    total_elems = (e_dim - 1) * expert_stride + ld_b * k_dim
+    storage_buf = torch.zeros((total_elems,), dtype=src.dtype, device=src.device)
+    out = storage_buf.as_strided((e_dim, n_dim, k_dim), (expert_stride, 1, ld_b))
+    if deinterleave_gpt_oss:
+        half_n = n_dim // 2
+        out[:, :half_n, :].copy_(src[:, 0::2, :])
+        out[:, half_n:, :].copy_(src[:, 1::2, :])
+    else:
+        out.copy_(src)
+    return out
+
+
+def _ensure_xe2_col_major_weight(
+    w: torch.Tensor, *, deinterleave_gpt_oss: bool = False
+) -> torch.Tensor:
+    """Return an aligned Layout-B `[E, N, K]` tensor using `O(1/E)` temporary memory.
+
+    When `w` exclusively owns its contiguous `[E, N, K]` storage (verified via
+    `StorageImpl` refcount) and satisfies 16B/64B alignment, transposes expert
+    blocks in place using a staging buffer of size `max(16 MiB, 1 expert)`
+    (`O(1/E)` of layer weight) and updates strides via `w.set_(...)` (preserving
+    `w.untyped_storage()` and `w.data_ptr()` at 1.0x HBM). When storage is
+    shared with any alias (e.g., `w.detach()`, view, or slice) or unaligned,
+    allocates a fresh Layout-B buffer and rebinds `w.data` without mutating the
+    shared storage.
+    """
+    expected_mode = "gpt_oss" if deinterleave_gpt_oss else "standard"
+    existing_mode = getattr(w, "_sgl_moe_layout_b_mode", None)
+    if existing_mode is not None and existing_mode != expected_mode:
+        raise ValueError(
+            f"MoE weight was prepared with Layout-B mode '{existing_mode}', which "
+            f"conflicts with requested mode '{expected_mode}'. Call "
+            "prepare_moe_weights(...) with matching activation/gemm1_alpha flags."
+        )
+
+    norm = _normalize_col_major_view(w, require_hw_alignment=True)
+    if norm is not None:
+        if w.dtype == torch.bfloat16 and existing_mode is None:
+            w._sgl_moe_layout_b_mode = expected_mode
+        return norm
+
+    if w.device.type == "xpu" and torch.xpu.is_current_stream_capturing():
+        raise RuntimeError(
+            "MoE weights on XPU must be prepared via sgl_kernel.prepare_moe_weights(...) "
+            "after loading or warmed up once in eager mode before XPU Graph capture."
+        )
+
+    src = _normalize_col_major_view(w)
+    was_already_layout_b = src is not None
+    if src is None:
+        assert (
+            w.ndim == 3 and w.stride(2) == 1
+        ), f"Expected 3D MoE weight with unit N-stride or unit K-stride, got shape={w.shape}, stride={w.stride()}"
+        src = w
+
+    # Only deinterleave when transitioning from checkpoint K-major layout; an
+    # unaligned Layout-B slice already holds canonical Layout-B row ordering.
+    apply_deinterleave = deinterleave_gpt_oss and not was_already_layout_b
+    e_dim, n_dim, k_dim = src.shape
+    elem_bytes = src.element_size()
+    naturally_aligned = (n_dim * elem_bytes) % 16 == 0 and (
+        e_dim <= 1 or (n_dim * k_dim * elem_bytes) % 64 == 0
+    )
+    if (
+        src is w
+        and w.is_contiguous()
+        and naturally_aligned
+        and _can_reuse_storage_inplace(w)
+        and e_dim > 0
+    ):
+        expert_bytes = n_dim * k_dim * elem_bytes
+        chunk = max(
+            1,
+            min(e_dim, max(1, _MAX_INPLACE_TRANSPOSE_BYTES // max(1, expert_bytes))),
+        )
+        half_n = n_dim // 2
+        with torch.no_grad():
+            tmp = torch.empty((chunk, k_dim, n_dim), dtype=w.dtype, device=w.device)
+            for e0 in range(0, e_dim, chunk):
+                c = min(chunk, e_dim - e0)
+                buf = tmp[:c]
+                if apply_deinterleave:
+                    buf[:, :, :half_n].copy_(w[e0 : e0 + c, 0::2, :].transpose(1, 2))
+                    buf[:, :, half_n:].copy_(w[e0 : e0 + c, 1::2, :].transpose(1, 2))
+                else:
+                    buf.copy_(w[e0 : e0 + c].transpose(1, 2))
+                w[e0 : e0 + c].view(c, k_dim, n_dim).copy_(buf)
+            del tmp
+            w.set_(
+                w.untyped_storage(),
+                w.storage_offset(),
+                (e_dim, n_dim, k_dim),
+                (n_dim * k_dim, 1, n_dim),
+            )
+        if w.dtype == torch.bfloat16:
+            w._sgl_moe_layout_b_mode = expected_mode
+        return w
+
+    converted = _alloc_aligned_layout_b(src, deinterleave_gpt_oss=apply_deinterleave)
+    with torch.no_grad():
+        w.data = converted
+    if w.dtype == torch.bfloat16:
+        w._sgl_moe_layout_b_mode = expected_mode
+    return w
+
+
+def _canonicalize_xe2_mxfp8_zero_scales(
+    w: torch.Tensor, scale: Optional[torch.Tensor]
+) -> None:
+    """Canonicalize OCP MX all-zero weight blocks (`e8m0 == 0`) to `127` (`1.0`) async on device.
+
+    OCP MX quantizers encode all-zero 32-element weight blocks with `e8m0 = 0`
+    (`2^-127`), which falls below the Xe2 folded fast-path range `[2^-117, 2^7]`.
+    Rewriting `e8m0 = 0 -> 127` only where all 32 FP8 bytes are `±0.0` is
+    bit-exact (`±0.0 * 1.0 == ±0.0 * 2^-127`) and keeps padded/pruned checkpoints
+    on the fast path without any host-device synchronization.
+    """
+    if (
+        scale is None
+        or scale.ndim != 3
+        or scale.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+        or w.ndim != 3
+        or w.shape[0] != scale.shape[0]
+        or w.shape[1] != scale.shape[1]
+        or w.shape[2] != scale.shape[2] * 32
+    ):
+        return
+    if w.device.type == "xpu" and torch.xpu.is_current_stream_capturing():
+        return
+
+    with torch.no_grad():
+        e_dim, n_dim, k_dim = w.shape
+        kb_dim = scale.shape[2]
+        expert_bytes = n_dim * k_dim * w.element_size()
+        # Account for peak live intermediates per expert: optional contiguous
+        # chunk copy (when w is already Layout-B) + 1B/elem zero-comparison mask
+        # + 3 scale-sized bool masks.
+        per_expert_temp_bytes = (
+            2 if not w.is_contiguous() else 1
+        ) * expert_bytes + 3 * n_dim * kb_dim
+        chunk = max(
+            1,
+            min(
+                e_dim,
+                max(1, _MAX_INPLACE_TRANSPOSE_BYTES // max(1, per_expert_temp_bytes)),
+            ),
+        )
+        rebind_scale = not _can_reuse_storage_inplace(scale)
+        target_scale = scale.clone() if rebind_scale else scale
+        s_u8 = (
+            target_scale.view(torch.uint8)
+            if target_scale.dtype == torch.float8_e8m0fnu
+            else target_scale
+        )
+        for e0 in range(0, e_dim, chunk):
+            e1 = min(e_dim, e0 + chunk)
+            w_chunk = w[e0:e1]
+            if not w_chunk.is_contiguous():
+                w_chunk = w_chunk.contiguous()
+            block_all_zero = (w_chunk.view(e1 - e0, n_dim, kb_dim, 32) == 0).all(dim=-1)
+            fix_mask = (s_u8[e0:e1] == 0) & block_all_zero
+            s_u8[e0:e1].masked_fill_(fix_mask, 127)
+            del w_chunk, block_all_zero, fix_mask
+        if rebind_scale:
+            scale.data = target_scale
+
+
+def prepare_moe_weights(
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    *,
+    b1: Optional[torch.Tensor] = None,
+    b2: Optional[torch.Tensor] = None,
+    activation: str = "silu",
+    use_fp8_w8a8: bool = False,
+    use_mxfp4_w4a16: bool = False,
+    use_int4_w4a16: bool = False,
+    w1_scale: Optional[torch.Tensor] = None,
+    w2_scale: Optional[torch.Tensor] = None,
+    w1_zp: Optional[torch.Tensor] = None,
+    w2_zp: Optional[torch.Tensor] = None,
+    w1_g_idx_perm: Optional[torch.Tensor] = None,
+    w2_g_idx_perm: Optional[torch.Tensor] = None,
+    a1_scale: Optional[torch.Tensor] = None,
+    a2_scale: Optional[torch.Tensor] = None,
+    block_shape: Optional[list[int]] = None,
+    gemm1_alpha: Optional[float] = None,
+    gemm1_limit: Optional[float] = None,
+    swiglu_limit: Optional[float] = None,
+    **kwargs: Any,
+) -> None:
+    """Prepare MoE weights, scales, and biases in place for the active XPU architecture.
+
+    Mirrors the semantic parameter vocabulary of `fused_experts` so upstream
+    callers (`sglang`) invoke a single load-time hook on `nn.Parameter` tensors
+    without exposing microarchitecture or layout details:
+    - On Xe2: converts BF16 and FP8/MXFP8 weights in place (`max(16 MiB, 1 expert)`
+      = `O(1/E)` temporary memory via `set_()` when storage is exclusively owned;
+      otherwise allocates a fresh Layout-B buffer and rebinds `.data` so aliases
+      are never corrupted), canonically block-splitting `[gate, up]` for BF16
+      GPT-OSS (`gemm1_alpha` set); casts BF16 biases to FP32; for MXFP8 scales,
+      asynchronously canonicalizes all-zero weight blocks with `e8m0 == 0` to
+      `127` (`scale = 1.0`, bit-exact) so zero-padded/pruned checkpoints stay on
+      the fast path without host sync (K-major `[E, N, K/32]` MXFP8 scales are
+      preferred over N-major for L1 locality and 4x-K vectorized scale loads).
+    - On Xe3 and future XPU architectures: currently a no-op (preserving existing
+      Xe3 behavior unchanged while providing a stable entry point for future
+      architecture-specific layout optimizations).
+    - Idempotent across repeated calls and safely no-ops on unsupported dtypes
+      or non-XPU tensors.
+    """
+    del (
+        use_fp8_w8a8,
+        w1_zp,
+        w2_zp,
+        w1_g_idx_perm,
+        w2_g_idx_perm,
+        a1_scale,
+        a2_scale,
+        block_shape,
+        gemm1_limit,
+        swiglu_limit,
+        kwargs,
+    )
+    xe2, _ = _query_tensor_xpu_arch(w1)
+    if not xe2:
+        return
+
+    with torch.no_grad():
+        if b1 is not None and b1.dtype == torch.bfloat16:
+            b1.data = b1.float()
+        if b2 is not None and b2.dtype == torch.bfloat16:
+            b2.data = b2.float()
+
+    if use_int4_w4a16 or use_mxfp4_w4a16:
+        return
+
+    if w1.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        return
+
+    is_bf16_gpt_oss = (
+        w1.dtype == torch.bfloat16 and activation == "silu" and gemm1_alpha is not None
+    )
+    if w1.dtype == torch.float8_e4m3fn:
+        _canonicalize_xe2_mxfp8_zero_scales(w1, w1_scale)
+        _canonicalize_xe2_mxfp8_zero_scales(w2, w2_scale)
+    _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
+    _ensure_xe2_col_major_weight(w2, deinterleave_gpt_oss=False)
+
+
+def _resolve_moe_activation_type(
+    activation: str,
+    gemm1_alpha: Optional[float] = None,
+    gemm1_limit: Optional[float] = None,
+    swiglu_limit: Optional[float] = None,
+) -> Tuple[int, str, Optional[float]]:
+    """Map activation name and optional clamp limits to numerical activation_type.
+
+    Returns `(activation_type, activation_str, effective_gemm1_limit)`:
+      0: silu
+      1: gelu_tanh
+      2: swiglu_gpt_oss
+      3: relu2
+      4: swiglu_deepseek_v4
+    """
+    if activation == "silu":
+        if gemm1_alpha is not None:
+            assert (
+                gemm1_limit is not None
+            ), "gemm1_limit must be provided when gemm1_alpha is set for swiglu for GPT-OSS"
+            return 2, "swiglu_gpt_oss", gemm1_limit
+        if swiglu_limit is not None:
+            assert swiglu_limit == 10, "swiglu_limit only supports 10 currently"
+            return 4, "swiglu_deepseek_v4", 10.0
+        return 0, "silu", None
+    if activation in ("gelu", "gelu_tanh"):
+        return 1, "gelu_tanh", None
+    if activation == "relu2":
+        return 3, "relu2", None
+    raise ValueError(f"Unsupported activation {activation}")
+
+
+def _apply_unfused_moe_activation(
+    intermediate_cache1: torch.Tensor,
+    activation_type: int,
+    gemm1_alpha: Optional[float],
+    gemm1_limit: Optional[float],
+    swiglu_limit: Optional[float],
+    intermediate_cache2: torch.Tensor,
+) -> torch.Tensor:
+    """Apply standalone activation in the unfused GEMM1 -> activation -> GEMM2 sequence."""
+    if activation_type == 2:
+        return torch.ops.sgl_kernel.swiglu_gpt_oss_sigmoid_alpha(
+            intermediate_cache1, gemm1_alpha, gemm1_limit
+        )
+    if activation_type == 0:
+        torch.ops.sgl_kernel.silu_and_mul(intermediate_cache2, intermediate_cache1)
+    elif activation_type == 4:
+        torch.ops.sgl_kernel.silu_and_mul_clamp(
+            intermediate_cache2, intermediate_cache1, float(swiglu_limit)
+        )
+    elif activation_type == 1:
+        torch.ops.sgl_kernel.gelu_tanh_and_mul(intermediate_cache2, intermediate_cache1)
+    elif activation_type == 3:
+        torch.clamp_min(intermediate_cache1, 0, out=intermediate_cache2)
+        torch.square(intermediate_cache2, out=intermediate_cache2)
+    else:
+        raise AssertionError(f"unsupported unfused activation type: {activation_type}")
+    return intermediate_cache2
+
+
 def _validate_fp8_weight_scale(
     scale: torch.Tensor,
     weights: torch.Tensor,
     name: str,
     allow_scalar: bool,
-) -> None:
-    """Validate an FP8 expert scale tensor against its physical weight shape."""
+    block_shape: Optional[list[int]] = None,
+) -> str:
+    """Validate an FP8 expert scale tensor against logical `[E, N, K]` weights."""
     is_mxfp8 = scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
     if is_mxfp8:
+        if block_shape is not None:
+            assert list(block_shape) in (
+                [1, 32],
+                [32],
+            ), f"MXFP8 scales require block_shape=[1, 32] or [32], got {block_shape}"
         assert scale.ndim == 3, f"{name} MXFP8 scales must be 3D [E, N, K/32]"
         assert scale.shape[0] == weights.shape[0], (
             f"{name} expert dimension {scale.shape[0]} must match weights "
@@ -567,7 +987,7 @@ def _validate_fp8_weight_scale(
             f"{name} MXFP8 scale K dimension {scale.shape[2]} must equal K/32 "
             f"({weights.shape[2] // 32})"
         )
-        return
+        return "mxfp8"
 
     assert (
         scale.dtype == torch.float32
@@ -581,16 +1001,27 @@ def _validate_fp8_weight_scale(
     )
     if scale.ndim == 1:
         assert allow_scalar, f"{name} scalar scales are not supported for this FP8 path"
-        return
+        assert (
+            block_shape is None
+        ), f"block_shape is only valid for 3D block scales, got {block_shape}"
+        return "scalar"
     if scale.ndim == 2:
         assert allow_scalar, f"{name} scalar scales are not supported for this FP8 path"
+        assert (
+            block_shape is None
+        ), f"block_shape is only valid for 3D block scales, got {block_shape}"
         expected_columns = 2 if name == "w1_scale" else 1
         assert scale.shape[1] in (1, expected_columns), (
             f"{name} scalar scale shape must be [E, 1] or "
             f"[E, {expected_columns}], got {tuple(scale.shape)}"
         )
-        return
+        return "scalar"
 
+    if block_shape is not None:
+        assert list(block_shape) == [
+            128,
+            128,
+        ], f"Standard FP8 block scales require block_shape=[128, 128], got {block_shape}"
     expected_shape = (
         weights.shape[0],
         (weights.shape[1] + 127) // 128,
@@ -603,6 +1034,7 @@ def _validate_fp8_weight_scale(
     assert (
         weights.shape[2] % 128 == 0
     ), f"{name} block scales require K divisible by 128, got K={weights.shape[2]}"
+    return "block"
 
 
 def fused_experts(
@@ -646,7 +1078,8 @@ def fused_experts(
     - b1 (Optional[torch.Tensor]): Optional bias for w1.
     - b2 (Optional[torch.Tensor]): Optional bias for w2.
     - inplace (bool): If True, perform operations in-place to save memory. Defaults to False.
-    - activation (str): The activation function to use ('silu' or 'gelu'). Defaults to 'silu'.
+    - activation (str): The activation function to use ('silu', 'gelu', 'gelu_tanh',
+        or 'relu2'). Defaults to 'silu'.
     - use_fp8_w8a8 (bool): If True, use FP8 E4M3 expert weights from a W8A8
         checkpoint. Xe2 currently has no native FP8-A MoE kernel, so this
         path falls back to BF16 activations and the W8A16 operator. Defaults
@@ -712,21 +1145,22 @@ def fused_experts(
         function.
     - gemm1_limit (Optional[float]): Optional gemm1_limit for the swiglu activation
         function.
-    - swiglu_limit (Optional[float]): Optional swiglu_limit for the swiglu activation
-        function.
+    - swiglu_limit (Optional[float]): Optional positive clamp threshold for
+        clamped SwiGLU (`silu(min(gate, L)) * clamp(up, -L, L)`).
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
     """
 
+    xe2_arch, xe3_arch = _query_tensor_xpu_arch(w1, allow_non_xpu_fallback=True)
     assert (
-        is_xe2_arch() or is_xe3_arch()
+        xe2_arch or xe3_arch
     ), "Current MoE is only supported on BMG (Xe2) or CRI (Xe3)"
 
     # Automatically detect FP8 expert weights from flag or tensor dtype.
     use_fp8_weight = use_fp8_w8a8 or (w1.dtype == torch.float8_e4m3fn)
     assert not (
-        use_fp8_weight and is_xe3_arch()
+        use_fp8_weight and xe3_arch
     ), "the W8A16 grouped GEMM (moe_grouped_mm_nt_xe20_w8a16) is not yet ported to CRI (Xe3)"
     assert a1_scale is None, (
         "prequantized FP8 activation input is not supported: " "a1_scale must be None"
@@ -741,37 +1175,32 @@ def fused_experts(
             [1, 32],
             [32],
         ), "FP8 MoE currently supports block_shape=[128, 128], [1, 32], or [32] (MXFP8)"
-    if use_fp8_weight:
-        assert activation in ("silu", "gelu", "relu2"), (
-            "FP8 MoE supports silu, gelu, relu2, GPT-OSS SwiGLU, and "
-            "DeepSeek-V4 clamped SwiGLU only"
+    _SUPPORTED_ACTIVATIONS = ("silu", "gelu", "gelu_tanh", "relu2")
+    assert (
+        activation in _SUPPORTED_ACTIVATIONS
+    ), f"Only {_SUPPORTED_ACTIVATIONS} are supported, got {activation!r}"
+    if activation != "silu":
+        assert (
+            gemm1_alpha is None and gemm1_limit is None and swiglu_limit is None
+        ), f"{activation} cannot be combined with gemm1_alpha, gemm1_limit, or swiglu_limit"
+    elif gemm1_alpha is not None:
+        assert gemm1_limit is not None and swiglu_limit is None, (
+            "GPT-OSS SwiGLU requires gemm1_alpha and gemm1_limit, "
+            "and cannot be combined with swiglu_limit"
         )
+    elif swiglu_limit is not None:
+        assert (
+            swiglu_limit == 10 and gemm1_limit is None and gemm1_alpha is None
+        ), "clamped SwiGLU currently requires swiglu_limit=10 without gemm1_alpha/gemm1_limit"
+    else:
+        assert (
+            gemm1_limit is None
+        ), "gemm1_limit requires gemm1_alpha for GPT-OSS SwiGLU"
+
+    if use_fp8_weight:
         assert (
             w1_g_idx_perm is None and w2_g_idx_perm is None
         ), "w1_g_idx_perm/w2_g_idx_perm are only supported by the INT4 W4A16 path"
-        if activation == "gelu" or activation == "relu2":
-            assert (
-                gemm1_alpha is None and gemm1_limit is None and swiglu_limit is None
-            ), f"{activation} cannot be combined with a SwiGLU alpha or clamp"
-        elif gemm1_alpha is not None:
-            assert gemm1_limit is not None and swiglu_limit is None, (
-                "GPT-OSS SwiGLU requires gemm1_alpha and gemm1_limit, "
-                "and cannot use swiglu_limit"
-            )
-        elif swiglu_limit is not None:
-            assert (
-                swiglu_limit == 10 and gemm1_limit is None and gemm1_alpha is None
-            ), "FP8 DeepSeek-V4 SwiGLU currently requires swiglu_limit=10"
-        else:
-            assert (
-                gemm1_limit is None
-            ), "gemm1_limit requires gemm1_alpha for GPT-OSS SwiGLU"
-    else:
-        assert activation in (
-            "silu",
-            "gelu",
-            "relu2",
-        ), f"Only silu, gelu and relu2 are supported but got {activation}"
 
     # Unified 4-bit W4A16 MoE (mxfp4 or int4). Weights are packed int8/uint8
     # [E, N, K/2]; scales are [E, N, K/group_size] N-outer. For mxfp4 the
@@ -790,8 +1219,9 @@ def fused_experts(
         use_4bit_w4a16 and use_fp8_weight
     ), "4-bit W4A16 and FP8 paths are mutually exclusive"
     assert not (
-        use_int4_w4a16 and is_xe3_arch()
+        use_int4_w4a16 and xe3_arch
     ), "the int4 W4A16 grouped GEMM (moe_grouped_mm_nt_xe20_w4a16) is not ported to CRI (Xe3); only use_mxfp4_w4a16 is supported on Xe3"
+
     if use_4bit_w4a16:
         assert (
             w1.dtype == torch.int8 or w1.dtype == torch.uint8
@@ -825,21 +1255,20 @@ def fused_experts(
                 ), "w2_zp must have the same dtype and shape as w2_scale"
     else:
         if not use_fp8_weight:
-            assert w1_scale is None, "w1_scale is only supported for 4-bit W4A16 MoE"
-            assert w2_scale is None, "w2_scale is only supported for 4-bit W4A16 MoE"
+            assert w1_scale is None, "w1_scale is only supported for quantized MoE"
+            assert w2_scale is None, "w2_scale is only supported for quantized MoE"
         assert (
             w1_zp is None and w2_zp is None
-        ), "w1_zp/w2_zp are only supported for 4-bit W4A16 MoE"
+        ), "w1_zp/w2_zp are only supported for use_int4_w4a16"
     # GPTQ desc_act/g_idx support: the caller sorts each expert's weight
     # K-dim by g_idx at weight-load time, and passes the corresponding
     # per-expert channel permutation here so the activation can be reordered
-    # to match before the 4-bit GEMM. Only meaningful for int4 (mxfp4 weights
-    # are never g_idx-permuted).
+    # to match before the quantized GEMM.
     if w1_g_idx_perm is not None or w2_g_idx_perm is not None:
         assert (
             use_int4_w4a16
         ), "w1_g_idx_perm/w2_g_idx_perm only apply to use_int4_w4a16"
-    elif use_fp8_weight:
+    if use_fp8_weight:
         assert (
             w1.dtype == torch.float8_e4m3fn
         ), "FP8 weight-only MoE requires w1 to be float8_e4m3fn"
@@ -849,61 +1278,86 @@ def fused_experts(
         assert (
             w1_scale is not None and w2_scale is not None
         ), "w1_scale/w2_scale must be provided for FP8 weight-only MoE"
-        assert (
-            w1.is_contiguous() and w2.is_contiguous()
-        ), "FP8 weight-only MoE requires contiguous expert weights"
-        _validate_fp8_weight_scale(w1_scale, w1, "w1_scale", allow_scalar=True)
-        _validate_fp8_weight_scale(w2_scale, w2, "w2_scale", allow_scalar=True)
-        if w1_scale.ndim == 1:
-            w1_scale = w1_scale.unsqueeze(1)
-        if w2_scale.ndim == 1:
-            w2_scale = w2_scale.unsqueeze(1)
-        w1_scale_is_mxfp8 = w1_scale.ndim == 3 and w1_scale.dtype in (
-            torch.uint8,
-            torch.float8_e8m0fnu,
+        w1_kind = _validate_fp8_weight_scale(
+            w1_scale,
+            w1,
+            "w1_scale",
+            allow_scalar=True,
+            block_shape=block_shape,
         )
-        w2_scale_is_mxfp8 = w2_scale.ndim == 3 and w2_scale.dtype in (
-            torch.uint8,
-            torch.float8_e8m0fnu,
+        w2_kind = _validate_fp8_weight_scale(
+            w2_scale,
+            w2,
+            "w2_scale",
+            allow_scalar=True,
+            block_shape=block_shape,
+        )
+        assert w1_kind == w2_kind, (
+            "w1_scale and w2_scale must use the same scalar, MXFP8, or 128x128 block layout, "
+            f"got {w1_kind} vs {w2_kind}"
         )
         assert (
-            w1_scale.ndim == w2_scale.ndim and w1_scale_is_mxfp8 == w2_scale_is_mxfp8
-        ), "w1_scale and w2_scale must use the same scalar, MXFP8, or 128x128 block layout"
-        if block_shape is not None:
-            norm_block_shape = list(block_shape)
-            if w1_scale_is_mxfp8:
-                assert norm_block_shape in (
-                    [1, 32],
-                    [32],
-                ), f"MXFP8 scales require block_shape=[1, 32] or [32], got {block_shape}"
-            elif w1_scale.ndim == 3:
-                assert norm_block_shape == [
-                    128,
-                    128,
-                ], f"Standard FP8 block scales require block_shape=[128, 128], got {block_shape}"
-            else:
-                assert False, (
-                    f"block_shape is only valid for 3D block scales, got {block_shape} "
-                    f"with scalar scales (w1_scale.shape={w1_scale.shape})"
-                )
+            w1.shape[1] > 0
+            and w1.shape[2] > 0
+            and w2.shape[1] > 0
+            and w2.shape[2] > 0
+            and w1.shape[1] % 64 == 0
+            and w1.shape[2] % 32 == 0
+            and w2.shape[1] % 64 == 0
+            and w2.shape[2] % 32 == 0
+        ), (
+            "FP8 W8A16 MoE requires positive N divisible by 64 and K divisible by 32, "
+            f"got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
+        )
         assert hidden_states.dtype == torch.bfloat16, "hidden_states must be bfloat16"
+        if not _is_valid_w8a16_scale_layout(w1_scale):
+            w1_scale = w1_scale.contiguous()
+        if not _is_valid_w8a16_scale_layout(w2_scale):
+            w2_scale = w2_scale.contiguous()
+    elif not use_4bit_w4a16:
+        assert (
+            hidden_states.dtype == torch.bfloat16
+            and w1.dtype == torch.bfloat16
+            and w2.dtype == torch.bfloat16
+        ), (
+            "Unquantized MoE requires bfloat16 hidden_states, w1, and w2, got "
+            f"hidden_states={hidden_states.dtype}, w1={w1.dtype}, w2={w2.dtype}"
+        )
+        assert (
+            w1.shape[1] > 0 and w1.shape[2] > 0 and w2.shape[1] > 0 and w2.shape[2] > 0
+        ), f"MoE weights must have positive N and K, got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
+        if xe2_arch:
+            assert (
+                w1.shape[1] % 8 == 0
+                and w1.shape[2] % 8 == 0
+                and w2.shape[1] % 8 == 0
+                and w2.shape[2] % 8 == 0
+            ), (
+                "Xe2 BF16 MoE requires N and K divisible by 8 (16-byte alignment), "
+                f"got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
+            )
     if b1 is not None:
         assert (
             b1.dtype == torch.bfloat16 or b1.dtype == torch.float32
         ), "b1 must be bfloat16 or float32"
-        if (is_xe2_arch() or is_xe3_arch()) and b1.dtype == torch.bfloat16:
+        assert b1.shape == w1.shape[:2], "b1 shape must match w1 shape[:2]"
+        if (xe2_arch or xe3_arch) and b1.dtype == torch.bfloat16:
             # cast b1 to float32, since bias is accumulated in float32 in the kernel
             b1 = b1.float()
     if b2 is not None:
         assert (
             b2.dtype == torch.bfloat16 or b2.dtype == torch.float32
         ), "b2 must be bfloat16 or float32"
-        if (is_xe2_arch() or is_xe3_arch()) and b2.dtype == torch.bfloat16:
+        assert b2.shape == w2.shape[:2], "b2 shape must match w2 shape[:2]"
+        if (xe2_arch or xe3_arch) and b2.dtype == torch.bfloat16:
             # cast b2 to float32, since bias is accumulated in float32 in the kernel
             b2 = b2.float()
     # Shape check
     # For packed 4-bit weights the last dim of w1/w2 is halved (2 values per
     # byte), so compute the actual (unpacked) inner dimensions for validation.
+    assert (
+        w1.ndim == 3 and w2.ndim == 3 and w1.shape[0] == w2.shape[0] and w1.shape[0] > 0
+    ), f"w1 and w2 must be 3D with matching positive E, got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
     _w1_inner = w1.shape[-1] * 2 if use_4bit_w4a16 else w1.shape[-1]
     _w2_inner = w2.shape[-1] * 2 if use_4bit_w4a16 else w2.shape[-1]
     assert hidden_states.ndim == 2, "hidden_states must be 2D"
@@ -917,13 +1371,28 @@ def fused_experts(
         topk_ids.shape[0] == hidden_states.shape[0]
     ), f"topk_ids shape {topk_ids.shape} and topk_weights shape {topk_weights.shape} must be equal and match hidden_states shape[0] {hidden_states.shape[0]}"
 
+    assert (
+        hidden_states.is_xpu and w1.is_xpu and w2.is_xpu
+    ), "fused_experts requires hidden_states, w1, and w2 to be XPU tensors"
+
+    # Materialize Layout-B on Xe2 only after all validation passes (Xe3 is left unchanged).
+    is_bf16_gpt_oss = (
+        not use_fp8_weight
+        and not use_4bit_w4a16
+        and activation == "silu"
+        and gemm1_alpha is not None
+    )
+    if not use_4bit_w4a16 and xe2_arch:
+        w1 = _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
+        w2 = _ensure_xe2_col_major_weight(w2)
+
     num_tokens, hidden_dims = hidden_states.shape
 
     E, _, K = w1.shape
     E, OutK, N = w2.shape
     w1_group_size = 0
     w2_group_size = 0
-    use_mxfp4_xe3 = use_mxfp4_w4a16 and is_xe3_arch()
+    use_mxfp4_xe3 = use_mxfp4_w4a16 and xe3_arch
     w1_scale_xe35 = None
     w2_scale_xe35 = None
     if use_4bit_w4a16:
@@ -1031,26 +1500,12 @@ def fused_experts(
     )
 
     if use_fp8_weight:
-        if activation == "gelu":
-            activation_type = 1
-        elif activation == "relu2":
-            activation_type = 3
-        elif activation != "silu":
-            raise ValueError(
-                f"FP8 W8A16 Xe2 path does not support activation={activation!r}; "
-                "supported activations are 'silu', 'gelu', and 'relu2'"
-            )
-        elif gemm1_alpha is not None:
-            if gemm1_limit is None:
-                raise AssertionError(
-                    "gemm1_limit must be provided when gemm1_alpha is set for swiglu for GPT-OSS"
-                )
-            activation_type = 2
-        elif swiglu_limit is not None:
-            activation_type = 4
-            gemm1_limit = float(swiglu_limit)
-        else:
-            activation_type = 0
+        activation_type, _, _ = _resolve_moe_activation_type(
+            activation=activation,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_limit=gemm1_limit,
+            swiglu_limit=swiglu_limit,
+        )
 
         gemm1_output_width = N if activation_type == 3 else 2 * N
         intermediate_cache1 = _get_moe_ws(
@@ -1070,8 +1525,13 @@ def fused_experts(
         )
 
         if activation_type == 2:
-            intermediate_cache2 = torch.ops.sgl_kernel.swiglu_gpt_oss_sigmoid_alpha(
-                intermediate_cache1, gemm1_alpha, gemm1_limit
+            intermediate_cache2 = _apply_unfused_moe_activation(
+                intermediate_cache1,
+                activation_type,
+                gemm1_alpha,
+                gemm1_limit,
+                swiglu_limit,
+                intermediate_cache1,
             )
         else:
             intermediate_cache2 = _get_moe_ws(
@@ -1080,25 +1540,14 @@ def fused_experts(
                 hidden_states.dtype,
                 hidden_states.device,
             )
-            if activation_type == 0:
-                torch.ops.sgl_kernel.silu_and_mul(
-                    intermediate_cache2, intermediate_cache1
-                )
-            elif activation_type == 4:
-                torch.ops.sgl_kernel.silu_and_mul_clamp(
-                    intermediate_cache2, intermediate_cache1, swiglu_limit
-                )
-            elif activation_type == 1:
-                torch.ops.sgl_kernel.gelu_tanh_and_mul(
-                    intermediate_cache2, intermediate_cache1
-                )
-            elif activation_type == 3:
-                torch.clamp_min(intermediate_cache1, 0, out=intermediate_cache2)
-                torch.square(intermediate_cache2, out=intermediate_cache2)
-            else:
-                raise AssertionError(
-                    f"unsupported FP8 activation type: {activation_type}"
-                )
+            intermediate_cache2 = _apply_unfused_moe_activation(
+                intermediate_cache1,
+                activation_type,
+                gemm1_alpha,
+                gemm1_limit,
+                swiglu_limit,
+                intermediate_cache2,
+            )
 
         torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
             intermediate_cache3,
@@ -1118,34 +1567,12 @@ def fused_experts(
         )
         return out_hidden_states
 
-    # 0=silu, 1=gelu, 2=swiglu (silu with alpha/limit clamping for gpt-oss),
-    # 3=relu2, 4=swiglu_deepseek_v4 (clamp gate/up then plain silu * up).
-    if activation == "silu":
-        activation_type = 0
-        if gemm1_alpha is not None:
-            assert (
-                gemm1_limit is not None
-            ), "gemm1_limit must be provided when gemm1_alpha is set for swiglu for GPT-OSS"
-            activation_type = 2
-            activation = "swiglu_gpt_oss"
-        elif swiglu_limit is not None:
-            assert swiglu_limit == 10
-            # DeepSeek-V4 swiglu clamp. The 4-bit grouped GEMM no longer fuses
-            # activation, so the clamp is applied in the unfused activation path
-            # below (see activation_type == 4 handling).
-            assert (
-                use_4bit_w4a16
-            ), "swiglu_limit requires use_mxfp4_w4a16=True or use_int4_w4a16=True"
-            activation_type = 4
-            activation = "swiglu_deepseek_v4"
-            # Carry the clamp threshold in gemm1_limit (the only limit slot).
-            gemm1_limit = float(swiglu_limit)
-    elif activation == "gelu":
-        activation_type = 1
-    elif activation == "relu2":
-        activation_type = 3
-    else:
-        raise ValueError(f"Unsupported activation {activation}")
+    activation_type, activation, gemm1_limit = _resolve_moe_activation_type(
+        activation=activation,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_limit=gemm1_limit,
+        swiglu_limit=swiglu_limit,
+    )
 
     # Gated activations (silu/gelu/swiglu) split w1's output into gate+up, so
     # w1.shape[1] == 2*N; non-gated relu2 has w1.shape[1] == N. Compare against
@@ -1177,8 +1604,13 @@ def fused_experts(
     big_weight = K * N > _MOE_GROUPED_GEMM_SMALL_WEIGHT_THRESHOLD
     # The 4-bit W4A16 grouped GEMM uses a two-GEMM path. Keep GEMM1 independent
     # and apply the gated activation with its dedicated elementwise kernel.
-    # This preserves GEMM N-dimension parallelism.
-    use_unfused_act = use_4bit_w4a16 or (avg_m <= 128 and big_weight)
+    # When GPT-OSS weights have been block-split into [gate, up] halves, always
+    # use the fused kernel so interleaved bias and block-split weights stay aligned.
+    use_unfused_act = (
+        use_4bit_w4a16
+        or activation_type == 4
+        or (not (is_bf16_gpt_oss and xe2_arch) and avg_m <= 128 and big_weight)
+    )
     # Plain bf16 grouped GEMM: dispatch to the Xe3 (CRI) op when running on
     # Xe3, otherwise the Xe2 (BMG) op. use_fp8_weight and
     # use_int4_w4a16 are asserted unsupported on Xe3 above; use_mxfp4_w4a16
@@ -1186,7 +1618,7 @@ def fused_experts(
     # guards the plain bf16 path.
     moe_grouped_mm_nt = (
         torch.ops.sgl_kernel.moe_grouped_mm_nt_xe35
-        if is_xe3_arch()
+        if xe3_arch
         else torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20
     )
     if use_unfused_act:
@@ -1225,6 +1657,7 @@ def fused_experts(
                 w1_group_size,
             )
         else:
+            unfused_gemm_act_type = 0 if activation_type == 4 else activation_type
             moe_grouped_mm_nt(
                 intermediate_cache1,
                 input_A_shuffle,
@@ -1232,14 +1665,19 @@ def fused_experts(
                 b1,
                 expert_offsets,
                 E,
-                activation_type,
+                unfused_gemm_act_type,
                 fuse_act=False,
                 gemm1_alpha=float(gemm1_alpha) if gemm1_alpha is not None else 1.702,
                 gemm1_limit=float(gemm1_limit) if gemm1_limit is not None else 7.0,
             )
         if activation_type == 2:
-            intermediate_cache2 = torch.ops.sgl_kernel.swiglu_gpt_oss_sigmoid_alpha(
-                intermediate_cache1, gemm1_alpha, gemm1_limit
+            intermediate_cache2 = _apply_unfused_moe_activation(
+                intermediate_cache1,
+                activation_type,
+                gemm1_alpha,
+                gemm1_limit,
+                swiglu_limit,
+                intermediate_cache1,
             )
         else:
             intermediate_cache2 = _get_moe_ws(
@@ -1248,21 +1686,14 @@ def fused_experts(
                 hidden_states.dtype,
                 hidden_states.device,
             )
-            if activation_type == 0:
-                torch.ops.sgl_kernel.silu_and_mul(
-                    intermediate_cache2, intermediate_cache1
-                )
-            elif activation_type == 4:
-                torch.ops.sgl_kernel.silu_and_mul_clamp(
-                    intermediate_cache2, intermediate_cache1, swiglu_limit
-                )
-            elif activation_type == 1:
-                torch.ops.sgl_kernel.gelu_tanh_and_mul(
-                    intermediate_cache2, intermediate_cache1
-                )
-            elif activation_type == 3:
-                torch.clamp_min(intermediate_cache1, 0, out=intermediate_cache2)
-                torch.square(intermediate_cache2, out=intermediate_cache2)
+            intermediate_cache2 = _apply_unfused_moe_activation(
+                intermediate_cache1,
+                activation_type,
+                gemm1_alpha,
+                gemm1_limit,
+                swiglu_limit,
+                intermediate_cache2,
+            )
         if w2_g_idx_perm is not None:
             # GPTQ desc_act/g_idx: reorder each expert's activation slice to
             # match the K-dim sort applied to w2 at weight-load time.
@@ -1305,7 +1736,7 @@ def fused_experts(
                 b2,
                 expert_offsets,
                 E,
-                activation_type,
+                0 if activation_type == 4 else activation_type,
                 fuse_act=False,
                 gemm1_alpha=float(gemm1_alpha) if gemm1_alpha is not None else 1.702,
                 gemm1_limit=float(gemm1_limit) if gemm1_limit is not None else 7.0,

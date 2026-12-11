@@ -235,6 +235,7 @@ from sgl_kernel.moe import (
     paged_experts_decide,
     paged_experts_gather,
     prepare_moe_input,
+    prepare_moe_weights,
     scatter_tokens_to_experts,
     swiglu_gpt_oss_sigmoid_alpha,
     topk_sigmoid,

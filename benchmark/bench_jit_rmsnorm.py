@@ -24,8 +24,8 @@ def calculate_effective_bandwidth(batch_size, hidden_size, time_ms):
     # Bytes: input (read) + weight (read) + output (write)
     bytes_per_element = 2  # bfloat16
     total_bytes = (
-        batch_size * hidden_size * bytes_per_element * 3
-    )  # input + weight + output
+        2 * batch_size * hidden_size + hidden_size
+    ) * bytes_per_element  # input + output + 1D weight
 
     bandwidth_gbs = (total_bytes / 1e9) / (time_ms / 1000.0)
 
@@ -76,18 +76,19 @@ def benchmark(batch_size, hidden_size, provider):
 
     quantiles = [0.5, 0.2, 0.8]
 
+    output = torch.empty_like(input_tensor)
+
     if provider == "aot":
         if not HAS_AOT:
             print("Warning: sgl_kernel AOT not available, skipping")
             return 0, 0, 0
-        fn = lambda: sgl_kernel.rmsnorm(input_tensor.clone(), weight, eps)
+        fn = lambda: sgl_kernel.rmsnorm(input_tensor, weight, eps, out=output)
     elif provider == "jit":
         # Import here to allow optional dependency
         try:
             from sgl_kernel.jit import rmsnorm as jit_rmsnorm
 
-            output = torch.empty_like(input_tensor)
-            fn = lambda: jit_rmsnorm(input_tensor.clone(), weight, output, eps)
+            fn = lambda: jit_rmsnorm(input_tensor, weight, output, eps)
         except ImportError:
             print("Warning: sgl_kernel JIT module not available, skipping")
             return 0, 0, 0
@@ -129,10 +130,20 @@ if __name__ == "__main__":
         default=[2048, 4096, 8192, 12288],
         help="Hidden sizes to sweep (must be JIT-supported)",
     )
+    parser.add_argument(
+        "--providers",
+        nargs="+",
+        choices=["aot", "jit"],
+        default=["aot", "jit"],
+        help="Providers to benchmark",
+    )
     args = parser.parse_args()
     benchmark.benchmarks.x_vals = list(
         itertools.product(args.batch_sizes, args.hidden_sizes)
     )
+    benchmark.benchmarks.line_vals = args.providers
+    name_map = {"aot": "AOT (sgl_kernel)", "jit": "JIT (sglang)"}
+    benchmark.benchmarks.line_names = [name_map[p] for p in args.providers]
 
     if not HAS_AOT:
         print("ERROR: sgl_kernel (AOT) not available. Please install sgl-kernel-xpu.")

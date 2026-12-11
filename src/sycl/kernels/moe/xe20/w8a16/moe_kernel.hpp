@@ -87,7 +87,7 @@ class W8A16Kernel {
     return make_tensor(make_gmem_ptr(b_ptr), make_layout(make_shape(N, K), make_stride(_1{}, ld_b)));
   }
 
-  auto make_D_tensors(ElementD* ptr_D, int pre_rows, int M, int N) {
+  auto make_D_tensors(ElementD* ptr_D, int64_t pre_rows, int M, int N) {
     return make_tensor(
         make_gmem_ptr<ElementD>(ptr_D + pre_rows * N), make_layout(make_shape(M, N), make_stride(N, _1{})));
   }
@@ -115,12 +115,12 @@ class W8A16Kernel {
     const bool is_mxfp8 = (mode == static_cast<int32_t>(ScaleMode::BlockMXFP8));
     const int scale_elem_bytes = is_mxfp8 ? 1 : 4;
 
-    int pre_rows = 0;
+    int64_t pre_rows = 0;
     int pre_tiles = 0;
     for (int i = 0; i < num_experts; ++i) {
       int M = M_per_group[i];
       int expert_m_tiles = (M + wg_tile_m - 1) / wg_tile_m;
-      int cumsum_rows_for_experts = M + pre_rows;
+      int64_t cumsum_rows_for_experts = M + pre_rows;
       int cumsum_tiles_for_experts = expert_m_tiles + pre_tiles;
 
       if (group_m_id >= cumsum_tiles_for_experts) {

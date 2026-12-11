@@ -671,8 +671,19 @@ def _ensure_xe2_col_major_weight(
     allocates a fresh Layout-B buffer and rebinds `w.data` without mutating the
     shared storage.
     """
+    expected_mode = "gpt_oss" if deinterleave_gpt_oss else "standard"
+    existing_mode = getattr(w, "_sgl_moe_layout_b_mode", None)
+    if existing_mode is not None and existing_mode != expected_mode:
+        raise ValueError(
+            f"MoE weight was prepared with Layout-B mode '{existing_mode}', which "
+            f"conflicts with requested mode '{expected_mode}'. Call "
+            "prepare_moe_weights(...) with matching activation/gemm1_alpha flags."
+        )
+
     norm = _normalize_col_major_view(w, require_hw_alignment=True)
     if norm is not None:
+        if w.dtype == torch.bfloat16 and existing_mode is None:
+            w._sgl_moe_layout_b_mode = expected_mode
         return norm
 
     if w.device.type == "xpu" and torch.xpu.is_current_stream_capturing():
@@ -728,11 +739,15 @@ def _ensure_xe2_col_major_weight(
                 (e_dim, n_dim, k_dim),
                 (n_dim * k_dim, 1, n_dim),
             )
+        if w.dtype == torch.bfloat16:
+            w._sgl_moe_layout_b_mode = expected_mode
         return w
 
     converted = _alloc_aligned_layout_b(src, deinterleave_gpt_oss=apply_deinterleave)
     with torch.no_grad():
         w.data = converted
+    if w.dtype == torch.bfloat16:
+        w._sgl_moe_layout_b_mode = expected_mode
     return w
 
 
@@ -799,9 +814,10 @@ def _canonicalize_xe2_mxfp8_zero_scales(
 
 def _assert_xe3_row_major_weight(w: torch.Tensor) -> torch.Tensor:
     """Validate that Xe3 MoE weights remain contiguous 3D row-major `[E, N, K]`."""
-    assert (
-        w.ndim == 3 and w.is_contiguous()
-    ), f"Expected contiguous 3D row-major MoE weight on Xe3, got shape={w.shape}, stride={w.stride()}"
+    if not (w.ndim == 3 and w.is_contiguous()):
+        raise ValueError(
+            f"Expected contiguous 3D row-major MoE weight on Xe3, got shape={w.shape}, stride={w.stride()}"
+        )
     return w
 
 

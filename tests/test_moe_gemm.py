@@ -2423,7 +2423,9 @@ def test_w8a16_mixed_normal_and_extreme_scales_same_workgroup(avg_m):
         sl = slice(e * avg_m, (e + 1) * avg_m)
         w_dq = w_fp8[e].float() * s_mx_f32[e]
         ref_mx[sl] = (act[sl].float() @ w_dq.t()).to(torch.bfloat16)
-    torch.testing.assert_close(out_mx, ref_mx, rtol=1.5e-2, atol=1.5e-2)
+    torch.testing.assert_close(
+        out_mx, ref_mx, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
 
     # 2. 128x128 FP32 block scales: mix normal 0.125 with tiny 1e-22 (< 2^-53)
     #    and huge 2^74 (> 2^71) across K/N blocks.
@@ -2445,7 +2447,9 @@ def test_w8a16_mixed_normal_and_extreme_scales_same_workgroup(avg_m):
         sl = slice(e * avg_m, (e + 1) * avg_m)
         w_dq = w_fp8[e].float() * s_f32_exp[e]
         ref_f32[sl] = (act[sl].float() @ w_dq.t()).to(torch.bfloat16)
-    torch.testing.assert_close(out_f32, ref_f32, rtol=1.5e-2, atol=1.5e-2)
+    torch.testing.assert_close(
+        out_f32, ref_f32, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
 
     # Huge scale (> 2^71) mixed with normal scale across K-blocks.
     act_tiny = act * (2.0**-74)
@@ -2466,7 +2470,9 @@ def test_w8a16_mixed_normal_and_extreme_scales_same_workgroup(avg_m):
         sl = slice(e * avg_m, (e + 1) * avg_m)
         w_dq = w_fp8[e].float() * s_huge_exp[e]
         ref_huge[sl] = (act_tiny[sl].float() @ w_dq.t()).to(torch.bfloat16)
-    torch.testing.assert_close(out_huge, ref_huge, rtol=1.5e-2, atol=1.5e-2)
+    torch.testing.assert_close(
+        out_huge, ref_huge, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
 
 
 @pytest.mark.skipif(
@@ -2583,7 +2589,7 @@ def test_moe_guard_rails_and_parameter_wrapping():
     assert w_row_xe3.is_contiguous() and w_row_xe3.data_ptr() == orig_xe3_ptr
     moe_mod._ensure_xe2_col_major_weight(w_row_xe3)
     assert w_row_xe3.stride(1) == 1
-    with pytest.raises(AssertionError, match="contiguous 3D row-major"):
+    with pytest.raises(ValueError, match="contiguous 3D row-major"):
         moe_mod._assert_xe3_row_major_weight(w_row_xe3)
 
     # Un-warmed graph capture fails fast instead of locking weight copies into graph private pool
@@ -2656,7 +2662,9 @@ def test_moe_guard_rails_and_parameter_wrapping():
         x, w1_bf16_48.clone(), w2_bf16_48.clone(), topk_w, topk_i
     )
     out_bf16_48 = fused_experts(x, w1_bf16_48, w2_bf16_48, topk_w, topk_i)
-    torch.testing.assert_close(out_bf16_48, ref_bf16_48, rtol=1.5e-2, atol=1.5e-2)
+    torch.testing.assert_close(
+        out_bf16_48, ref_bf16_48, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
 
     # Corner 1b: GPT-OSS with bias and N % 64 != 0 (inter=48) matches exact FP32 GPT-OSS reference
     w1_gpt_48 = (
@@ -2718,7 +2726,9 @@ def test_moe_guard_rails_and_parameter_wrapping():
         gemm1_alpha=1.702,
         gemm1_limit=7.0,
     )
-    torch.testing.assert_close(out_gpt_48_lazy, ref_gpt_48, rtol=1.5e-2, atol=1.5e-2)
+    torch.testing.assert_close(
+        out_gpt_48_lazy, ref_gpt_48, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
     torch.testing.assert_close(out_gpt_48_prep, out_gpt_48_lazy, rtol=0, atol=0)
 
     # FP8 prepare_moe_weights on Xe2 vs Xe3
@@ -2733,7 +2743,7 @@ def test_moe_guard_rails_and_parameter_wrapping():
     prepare_moe_weights(w1_fp8_p, w2_fp8_p, use_fp8_w8a8=True, w1_scale=s1, w2_scale=s2)
     assert w1_fp8_p.stride(1) == 1 and w1_fp8_p.data_ptr() == orig_fp8_ptr
     with patch.object(moe_mod, "_query_xpu_device_arch", return_value=(False, True)):
-        with pytest.raises(AssertionError, match="contiguous 3D row-major"):
+        with pytest.raises(ValueError, match="contiguous 3D row-major"):
             prepare_moe_weights(
                 w1_fp8_p, w2_fp8_p, use_fp8_w8a8=True, w1_scale=s1, w2_scale=s2
             )
@@ -2883,12 +2893,14 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
         gemm1_alpha=1.702,
         gemm1_limit=7.0,
     )
-    torch.testing.assert_close(out_opaque, ref_gpt_big, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(
+        out_opaque, ref_gpt_big, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
 
     # Xe3 prepare_moe_weights keeps row-major BF16 weights untouched (rejecting Layout-B),
     # and pre-decodes MXFP4 scales in-place
     with patch.object(moe_mod, "_query_xpu_device_arch", return_value=(False, True)):
-        with pytest.raises(AssertionError, match="contiguous 3D row-major"):
+        with pytest.raises(ValueError, match="contiguous 3D row-major"):
             prepare_moe_weights(
                 w1_param, w2_param, activation="silu", gemm1_alpha=1.702
             )
@@ -2963,7 +2975,9 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
             x_odd, w1_t.clone(), w2_t.clone(), tw_odd, ti_odd
         )
         out_odd = fused_experts(x_odd, w1_t, w2_t, tw_odd, ti_odd)
-        torch.testing.assert_close(out_odd, ref_odd, rtol=1.5e-2, atol=1.5e-2)
+        torch.testing.assert_close(
+            out_odd, ref_odd, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+        )
 
     # 3. P1-5: E == 1 with stride(0) == 0 (.expand)
     w_e1_base = (
@@ -3331,7 +3345,7 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
     w_gapped_base = torch.randn((8, 96, 64), dtype=torch.bfloat16, device=device)
     w_gapped = w_gapped_base[:, :64, :]
     assert w_gapped.stride(2) == 1 and not w_gapped.is_contiguous()
-    with pytest.raises(AssertionError, match="contiguous 3D row-major"):
+    with pytest.raises(ValueError, match="contiguous 3D row-major"):
         moe_mod._assert_xe3_row_major_weight(w_gapped)
 
     # 12. Blocking #2: Shared storage aliases (detach() / nn.Parameter(w_raw)) are never
@@ -3593,6 +3607,24 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
         torch.isfinite(out_v4_nan[:m_v4]).all()
         and torch.isfinite(out_v4_nan[2 * m_v4 :]).all()
     )
+
+    # 17. GPT-OSS Layout-B flag-mismatch protection (prepare without gemm1_alpha then call
+    #     fused_experts with gemm1_alpha, and vice versa, must raise ValueError instead of
+    #     silently mis-reading interleaved vs block-split rows)
+    w1_mm = torch.randn((8, 128, 64), dtype=torch.bfloat16, device=device) * 0.1
+    w2_mm = torch.randn((8, 64, 64), dtype=torch.bfloat16, device=device) * 0.1
+    prepare_moe_weights(w1_mm, w2_mm, activation="silu")
+    with pytest.raises(ValueError, match="Layout-B mode"):
+        fused_experts(
+            x_al, w1_mm, w2_mm, tw_al, ti_al, gemm1_alpha=1.702, gemm1_limit=7.0
+        )
+    w1_mm2 = torch.randn((8, 128, 64), dtype=torch.bfloat16, device=device) * 0.1
+    w2_mm2 = torch.randn((8, 64, 64), dtype=torch.bfloat16, device=device) * 0.1
+    prepare_moe_weights(
+        w1_mm2, w2_mm2, activation="silu", gemm1_alpha=1.702, gemm1_limit=7.0
+    )
+    with pytest.raises(ValueError, match="Layout-B mode"):
+        fused_experts(x_al, w1_mm2, w2_mm2, tw_al, ti_al, activation="silu")
 
 
 if __name__ == "__main__":

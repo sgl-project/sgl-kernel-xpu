@@ -161,14 +161,14 @@ class MoEGEMM {
     }
   }
 
-  auto make_D_tensors(ElementD* ptr_D, int pre_rows, int M, int N) {
+  auto make_D_tensors(ElementD* ptr_D, int64_t pre_rows, int M, int N) {
     // For fused gated activations (SILU, GELU, SWIGLU), output is N/2 because gate*up fusion
     // For fused non-gated RELU2 or unfused, output is N (single GEMM or unfused)
     constexpr bool is_fused_gated = FuseAct && (ActType != ActivationType::RELU2);
 
     if constexpr (is_fused_gated) {
       auto D_tensor = make_tensor(
-          make_gmem_ptr<ElementD>(ptr_D + pre_rows * N / 2),
+          make_gmem_ptr<ElementD>(ptr_D + pre_rows * (N / 2)),
           make_layout(make_shape(M, N / 2), make_stride(N / 2, _1{})));
       return D_tensor;
     } else {
@@ -213,12 +213,12 @@ class MoEGEMM {
       atm.store(0);
     }
 
-    int pre_rows = 0;
+    int64_t pre_rows = 0;
     int pre_tiles = 0;
     for (int i = 0; i < num_experts; ++i) {
       int M = M_per_group[i];
       int expert_m_tiles = (M + wg_tile_m - 1) / wg_tile_m;
-      int cumsum_rows_for_experts = M + pre_rows;
+      int64_t cumsum_rows_for_experts = M + pre_rows;
       int cumsum_tiles_for_experts = expert_m_tiles + pre_tiles;
 
       if (group_m_id >= cumsum_tiles_for_experts) {
@@ -234,7 +234,7 @@ class MoEGEMM {
       ElementB* ptr_B_curr_batch = const_cast<ElementB*>(params.Weights) + B_offset;
       float* ptr_Bias_curr_batch = nullptr;
       if constexpr (WithBias) {
-        ptr_Bias_curr_batch = const_cast<float*>(params.Bias) + expert_id * N;
+        ptr_Bias_curr_batch = const_cast<float*>(params.Bias) + static_cast<int64_t>(expert_id) * N;
       }
 
       auto A_tensor =

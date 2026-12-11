@@ -261,7 +261,12 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   const int avg_m = static_cast<int>(total_m / n_experts);
   const bool weight_scale_blocked = moe_w8a16::is_block_scale_mode(scale_mode);
   const int64_t total_weight_bytes = static_cast<int64_t>(n_experts) * gemm_n * gemm_k;
-  const int est_tiles = ((total_m + 15) / 16) * ((gemm_n + 63) / 64);
+  // Each active expert occupies at least one M-tile; upper-bound active experts by
+  // min(total_m, n_experts) so decode (total_m <= n_experts) does not undercount tiles
+  // by up to a factor of E and mis-select static scheduling on large-footprint decode.
+  const int64_t est_m_tiles =
+      std::max(std::min<int64_t>(total_m, n_experts), static_cast<int64_t>((total_m + 15) / 16));
+  const int64_t est_tiles = est_m_tiles * ((gemm_n + 63) / 64);
   // Static round-robin scheduling avoids memset + atomic setup on single-wave
   // decode (est_tiles <= 256), short-K decode (gemm_k <= 128), and tiny matrices,
   // whereas dynamic work-stealing packs workgroups onto active experts when

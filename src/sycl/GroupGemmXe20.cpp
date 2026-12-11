@@ -210,8 +210,8 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
       (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(2))) {
     weights_b = weights;
   } else if (
-      gemm_n != gemm_k && weights.size(1) == gemm_k && weights.size(2) == gemm_n && weights.stride(2) == 1 &&
-      weights.stride(1) >= gemm_n &&
+      !is_fused_gpt_oss && gemm_n != gemm_k && weights.size(1) == gemm_k && weights.size(2) == gemm_n &&
+      weights.stride(2) == 1 && weights.stride(1) >= gemm_n &&
       (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(1))) {
     weights_b = weights.transpose(1, 2);
   } else {
@@ -267,6 +267,9 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
     // Fallback to unfused GEMM1 + standalone activation when gemm_n % 64 != 0,
     // where fused B1 base pointer (ptr_B + gemm_n / 2) would not satisfy the
     // 64-byte base alignment required by 2D block load.
+    // Canonical SWIGLU_GPT_OSS contract (matching fused make_Bias_tensors stride 2):
+    // Layout-B weights hold block-split [gate, up] columns while bias remains
+    // checkpoint-interleaved [gate0, up0, gate1, up1, ...].
     at::Tensor intermediate = at::empty({total_m, gemm_n}, activations.options());
     std::optional<at::Tensor> unfused_bias = bias;
     if (bias.has_value() && is_fused_gpt_oss) {

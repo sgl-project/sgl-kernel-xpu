@@ -820,6 +820,7 @@ def prepare_moe_weights(
     b2: Optional[torch.Tensor] = None,
     activation: str = "silu",
     use_fp8_w8a8: bool = False,
+    use_int8_w8a8: bool = False,
     use_mxfp4_w4a16: bool = False,
     use_int4_w4a16: bool = False,
     w1_scale: Optional[torch.Tensor] = None,
@@ -880,6 +881,12 @@ def prepare_moe_weights(
             b2.data = b2.float()
 
     if use_int4_w4a16 or use_mxfp4_w4a16:
+        return
+
+    if use_int8_w8a8:
+        if w1.dtype == torch.int8 and w2.dtype == torch.int8:
+            _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=False)
+            _ensure_xe2_col_major_weight(w2, deinterleave_gpt_oss=False)
         return
 
     if w1.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
@@ -1037,6 +1044,145 @@ def _validate_fp8_weight_scale(
     return "block"
 
 
+def _validate_int8_weight_scale(
+    scale: torch.Tensor,
+    weights: torch.Tensor,
+    name: str,
+    block_shape: Optional[list[int]] = None,
+) -> str:
+    """Validate an INT8 W8A8 expert scale tensor against logical `[E, N, K]` weights."""
+    n_dim, k_dim = weights.shape[1], weights.shape[2]
+    assert scale.dtype in (
+        torch.float32,
+        torch.bfloat16,
+    ), f"{name} must be float32 or bfloat16 for INT8 W8A8, got {scale.dtype}"
+    assert scale.ndim in (1, 2, 3), f"{name} must be 1D, 2D, or 3D"
+    assert scale.shape[0] == weights.shape[0], (
+        f"{name} expert dimension {scale.shape[0]} must match weights "
+        f"expert dimension {weights.shape[0]}"
+    )
+    if scale.ndim == 1:
+        assert (
+            block_shape is None
+        ), f"block_shape is only valid for 3D block scales, got {block_shape}"
+        return "scalar"
+    if scale.ndim == 2:
+        expected_columns = 2 if name == "w1_scale" else 1
+        if scale.shape[1] == n_dim:
+            assert (
+                block_shape is None
+            ), f"block_shape is only valid for 3D block scales, got {block_shape}"
+            return "channel"
+        assert (
+            block_shape is None
+        ), f"block_shape is only valid for 3D block scales, got {block_shape}"
+        assert scale.shape[1] in (1, expected_columns), (
+            f"{name} scalar scale shape must be [E, 1], [E, {expected_columns}], "
+            f"or [E, {n_dim}], got {tuple(scale.shape)}"
+        )
+        return "scalar"
+
+    s_n, s_k = scale.shape[1], scale.shape[2]
+    if block_shape is not None:
+        norm = list(block_shape)
+        if len(norm) == 1:
+            norm = [1, norm[0]]
+        assert (
+            len(norm) == 2
+        ), f"block_shape must have 1 or 2 dimensions, got {block_shape}"
+        bn, bk = int(norm[0]), int(norm[1])
+        assert (
+            bn >= 1 and (bn & (bn - 1)) == 0
+        ), f"block_shape block_n must be a power of two >= 1, got {block_shape}"
+        assert (
+            bk >= 32 and (bk & (bk - 1)) == 0
+        ), f"block_shape block_k must be a power of two >= 32, got {block_shape}"
+        assert (
+            k_dim % bk == 0
+        ), f"{name} block scales require K divisible by {bk}, got K={k_dim}"
+        expected_shape = (weights.shape[0], (n_dim + bn - 1) // bn, k_dim // bk)
+        assert tuple(scale.shape) == expected_shape, (
+            f"{name} block scales for block_shape={block_shape} must have shape "
+            f"{expected_shape}, got {tuple(scale.shape)}"
+        )
+        return "block"
+
+    if s_n == n_dim and s_k == 1:
+        return "channel"
+    assert (
+        1 <= s_n <= n_dim
+    ), f"{name} 3D scale N dimension {s_n} must be in [1, {n_dim}]"
+    assert (
+        s_k >= 1 and k_dim % s_k == 0
+    ), f"{name} K={k_dim} must be divisible by scale groups {s_k}"
+    if s_k > 1:
+        group_size = k_dim // s_k
+        assert (
+            group_size >= 32 and (group_size & (group_size - 1)) == 0
+        ), f"{name} group_size must be a power of two >= 32, got {group_size}"
+    if 2 <= s_n < n_dim:
+        matched = any(((n_dim + (1 << sh) - 1) >> sh) == s_n for sh in range(1, 21))
+        assert matched, (
+            f"{name} 3D block scales shape {tuple(scale.shape)} is incompatible "
+            f"with N={n_dim} (expected ceil(N / block_n) for a power-of-two block_n)"
+        )
+    return "block"
+
+
+def _quantize_moe_int8_activations(
+    act: torch.Tensor,
+    a_scale: Optional[torch.Tensor],
+    w_scale: torch.Tensor,
+    expert_offsets: torch.Tensor,
+    ws_tag: str,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize 2D BF16/FP16 MoE activations into workspace-backed INT8 + FP32 scales."""
+    rows, cols = act.shape
+    q_act = _get_moe_ws(f"{ws_tag}_q", (rows, cols), torch.int8, act.device)
+    num_k_groups = w_scale.shape[2] if w_scale.ndim == 3 and w_scale.shape[2] > 1 else 1
+
+    if a_scale is not None:
+        assert (
+            a_scale.dtype == torch.float32
+        ), f"static INT8 activation scale must be float32, got {a_scale.dtype}"
+        assert num_k_groups == 1, (
+            "static INT8 activation scale is only supported for scalar or per-channel "
+            "weight scales (not K-grouped block scales)"
+        )
+        num_experts = expert_offsets.numel()
+        assert a_scale.numel() in (1, num_experts), (
+            f"static INT8 activation scale must have 1 or E ({num_experts}) elements, "
+            f"got shape {tuple(a_scale.shape)}"
+        )
+        s_static = a_scale.contiguous().view(-1)
+        torch.ops.sgl_kernel.moe_quantize_int8_rows(
+            act,
+            q_act,
+            None,
+            s_static,
+            expert_offsets if s_static.numel() > 1 else None,
+        )
+        return q_act, s_static
+
+    if num_k_groups > 1:
+        group_size = cols // num_k_groups
+        s_act = _get_moe_ws(
+            f"{ws_tag}_s", (rows, num_k_groups), torch.float32, act.device
+        )
+        torch.ops.sgl_kernel.moe_quantize_int8_rows(
+            act.view(rows * num_k_groups, group_size),
+            q_act.view(rows * num_k_groups, group_size),
+            s_act.view(-1),
+            None,
+            None,
+        )
+        return q_act, s_act
+
+    s_act = _get_moe_ws(f"{ws_tag}_s", (rows,), torch.float32, act.device)
+    torch.ops.sgl_kernel.moe_quantize_int8_rows(act, q_act, s_act, None, None)
+    return q_act, s_act
+
+
 def fused_experts(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1048,6 +1194,7 @@ def fused_experts(
     inplace: bool = False,
     activation: str = "silu",
     use_fp8_w8a8: bool = False,
+    use_int8_w8a8: bool = False,
     use_mxfp4_w4a16: bool = False,
     use_int4_w4a16: bool = False,
     w1_scale: Optional[torch.Tensor] = None,
@@ -1160,21 +1307,30 @@ def fused_experts(
     # Automatically detect FP8 expert weights from flag or tensor dtype.
     use_fp8_weight = use_fp8_w8a8 or (w1.dtype == torch.float8_e4m3fn)
     assert not (
-        use_fp8_weight and xe3_arch
-    ), "the W8A16 grouped GEMM (moe_grouped_mm_nt_xe20_w8a16) is not yet ported to CRI (Xe3)"
-    assert a1_scale is None, (
-        "prequantized FP8 activation input is not supported: " "a1_scale must be None"
-    )
-    assert a2_scale is None, (
-        "prequantized FP8 activation input is not supported: " "a2_scale must be None"
-    )
+        use_fp8_weight and use_int8_w8a8
+    ), "use_fp8_w8a8 and use_int8_w8a8 are mutually exclusive"
+    assert not (
+        (use_fp8_weight or use_int8_w8a8) and xe3_arch
+    ), "Xe2 FP8 W8A16 and INT8 W8A8 MoE grouped GEMMs are not yet ported to CRI (Xe3)"
+    if not use_int8_w8a8:
+        assert a1_scale is None, (
+            "prequantized FP8 activation input is not supported: "
+            "a1_scale must be None"
+        )
+        assert a2_scale is None, (
+            "prequantized FP8 activation input is not supported: "
+            "a2_scale must be None"
+        )
     if block_shape is not None:
-        assert use_fp8_weight, "block_shape is only supported for FP8 MoE paths"
-        assert list(block_shape) in (
-            [128, 128],
-            [1, 32],
-            [32],
-        ), "FP8 MoE currently supports block_shape=[128, 128], [1, 32], or [32] (MXFP8)"
+        assert (
+            use_fp8_weight or use_int8_w8a8
+        ), "block_shape is only supported for FP8 or INT8 W8A8 MoE paths"
+        if use_fp8_weight:
+            assert list(block_shape) in (
+                [128, 128],
+                [1, 32],
+                [32],
+            ), "FP8 MoE currently supports block_shape=[128, 128], [1, 32], or [32] (MXFP8)"
     _SUPPORTED_ACTIVATIONS = ("silu", "gelu", "gelu_tanh", "relu2")
     assert (
         activation in _SUPPORTED_ACTIVATIONS
@@ -1197,7 +1353,7 @@ def fused_experts(
             gemm1_limit is None
         ), "gemm1_limit requires gemm1_alpha for GPT-OSS SwiGLU"
 
-    if use_fp8_weight:
+    if use_fp8_weight or use_int8_w8a8:
         assert (
             w1_g_idx_perm is None and w2_g_idx_perm is None
         ), "w1_g_idx_perm/w2_g_idx_perm are only supported by the INT4 W4A16 path"
@@ -1216,8 +1372,8 @@ def fused_experts(
         use_mxfp4_w4a16 and use_int4_w4a16
     ), "use_mxfp4_w4a16 and use_int4_w4a16 are mutually exclusive"
     assert not (
-        use_4bit_w4a16 and use_fp8_weight
-    ), "4-bit W4A16 and FP8 paths are mutually exclusive"
+        use_4bit_w4a16 and (use_fp8_weight or use_int8_w8a8)
+    ), "4-bit W4A16 and 8-bit W8A8/W8A16 paths are mutually exclusive"
     assert not (
         use_int4_w4a16 and xe3_arch
     ), "the int4 W4A16 grouped GEMM (moe_grouped_mm_nt_xe20_w4a16) is not ported to CRI (Xe3); only use_mxfp4_w4a16 is supported on Xe3"
@@ -1254,7 +1410,7 @@ def fused_experts(
                     w2_zp.dtype == w2_scale.dtype and w2_zp.shape == w2_scale.shape
                 ), "w2_zp must have the same dtype and shape as w2_scale"
     else:
-        if not use_fp8_weight:
+        if not (use_fp8_weight or use_int8_w8a8):
             assert w1_scale is None, "w1_scale is only supported for quantized MoE"
             assert w2_scale is None, "w2_scale is only supported for quantized MoE"
         assert (
@@ -1313,6 +1469,41 @@ def fused_experts(
         if not _is_valid_w8a16_scale_layout(w1_scale):
             w1_scale = w1_scale.contiguous()
         if not _is_valid_w8a16_scale_layout(w2_scale):
+            w2_scale = w2_scale.contiguous()
+    elif use_int8_w8a8:
+        assert (
+            w1.dtype == torch.int8 and w2.dtype == torch.int8
+        ), "INT8 W8A8 MoE requires w1 and w2 to have dtype torch.int8"
+        assert (
+            w1_scale is not None and w2_scale is not None
+        ), "w1_scale/w2_scale must be provided for INT8 W8A8 MoE"
+        w1_kind = _validate_int8_weight_scale(
+            w1_scale, w1, "w1_scale", block_shape=block_shape
+        )
+        w2_kind = _validate_int8_weight_scale(
+            w2_scale, w2, "w2_scale", block_shape=block_shape
+        )
+        assert w1_kind == w2_kind, (
+            "w1_scale and w2_scale must use the same scalar, channel, or block layout, "
+            f"got {w1_kind} vs {w2_kind}"
+        )
+        assert (
+            w1.shape[1] >= 64
+            and w1.shape[2] > 0
+            and w2.shape[1] >= 64
+            and w2.shape[2] > 0
+            and w1.shape[1] % 16 == 0
+            and w1.shape[2] % 32 == 0
+            and w2.shape[1] % 16 == 0
+            and w2.shape[2] % 32 == 0
+        ), (
+            "INT8 W8A8 MoE requires N >= 64 divisible by 16 and K divisible by 32, "
+            f"got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
+        )
+        assert hidden_states.dtype == torch.bfloat16, "hidden_states must be bfloat16"
+        if not w1_scale.is_contiguous():
+            w1_scale = w1_scale.contiguous()
+        if not w2_scale.is_contiguous():
             w2_scale = w2_scale.contiguous()
     elif not use_4bit_w4a16:
         assert (
@@ -1378,6 +1569,7 @@ def fused_experts(
     # Materialize Layout-B on Xe2 only after all validation passes (Xe3 is left unchanged).
     is_bf16_gpt_oss = (
         not use_fp8_weight
+        and not use_int8_w8a8
         and not use_4bit_w4a16
         and activation == "silu"
         and gemm1_alpha is not None
@@ -1437,8 +1629,8 @@ def fused_experts(
     expert_offsets = _get_moe_ws(
         "expert_offsets", (E,), torch.int32, hidden_states.device
     )
-    use_small_prepare = (
-        _should_use_small_moe_prepare(M, TopK, hidden_dims, E) and use_fp8_weight
+    use_small_prepare = _should_use_small_moe_prepare(M, TopK, hidden_dims, E) and (
+        use_fp8_weight or use_int8_w8a8
     )
     c_map = _get_moe_ws("c_map", (topk_ids.numel(),), torch.int32, hidden_states.device)
     input_A_shuffle = _get_moe_ws(
@@ -1499,7 +1691,7 @@ def fused_experts(
         hidden_states.device,
     )
 
-    if use_fp8_weight:
+    if use_fp8_weight or use_int8_w8a8:
         activation_type, _, _ = _resolve_moe_activation_type(
             activation=activation,
             gemm1_alpha=gemm1_alpha,
@@ -1514,15 +1706,30 @@ def fused_experts(
             hidden_states.dtype,
             hidden_states.device,
         )
-        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
-            intermediate_cache1,
-            input_A_shuffle,
-            w1,
-            w1_scale,
-            b1,
-            expert_offsets,
-            E,
-        )
+        if use_int8_w8a8:
+            q_act1, s_act1 = _quantize_moe_int8_activations(
+                input_A_shuffle, a1_scale, w1_scale, expert_offsets, "int8_act1"
+            )
+            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+                intermediate_cache1,
+                q_act1,
+                s_act1,
+                w1,
+                w1_scale,
+                b1,
+                expert_offsets,
+                E,
+            )
+        else:
+            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+                intermediate_cache1,
+                input_A_shuffle,
+                w1,
+                w1_scale,
+                b1,
+                expert_offsets,
+                E,
+            )
 
         if activation_type == 2:
             intermediate_cache2 = _apply_unfused_moe_activation(
@@ -1549,15 +1756,30 @@ def fused_experts(
                 intermediate_cache2,
             )
 
-        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
-            intermediate_cache3,
-            intermediate_cache2,
-            w2,
-            w2_scale,
-            b2,
-            expert_offsets,
-            E,
-        )
+        if use_int8_w8a8:
+            q_act2, s_act2 = _quantize_moe_int8_activations(
+                intermediate_cache2, a2_scale, w2_scale, expert_offsets, "int8_act2"
+            )
+            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+                intermediate_cache3,
+                q_act2,
+                s_act2,
+                w2,
+                w2_scale,
+                b2,
+                expert_offsets,
+                E,
+            )
+        else:
+            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+                intermediate_cache3,
+                intermediate_cache2,
+                w2,
+                w2_scale,
+                b2,
+                expert_offsets,
+                E,
+            )
 
         rsf = 1.0
         if routed_scaling_factor is not None:

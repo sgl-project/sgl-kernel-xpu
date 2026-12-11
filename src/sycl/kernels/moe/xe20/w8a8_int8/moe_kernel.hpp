@@ -198,6 +198,12 @@ class W8A8Int8Kernel {
         barrier_wait(barrier_scope);
       }
 
+      float s_a_vals[SG_M];
+      CUTLASS_PRAGMA_UNROLL
+      for (int sm = 0; sm < SG_M; ++sm) {
+        const int clamped_m = cute::min(static_cast<int>(get<0>(tCgC(sm))), M - 1);
+        s_a_vals[sm] = act_scale_curr[static_cast<int64_t>(clamped_m) * params.act_scale_row_stride];
+      }
       CUTLASS_PRAGMA_UNROLL
       for (int sn = 0; sn < N_ATOMS; ++sn) {
         const int raw_n = static_cast<int>(get<1>(tCgC(sn * SG_M)));
@@ -212,9 +218,7 @@ class W8A8Int8Kernel {
         CUTLASS_PRAGMA_UNROLL
         for (int sm = 0; sm < SG_M; ++sm) {
           const int idx = sn * SG_M + sm;
-          const int clamped_m = cute::min(static_cast<int>(get<0>(tCgC(sm))), M - 1);
-          const float s_a = act_scale_curr[static_cast<int64_t>(clamped_m) * params.act_scale_row_stride];
-          tCrC_f32(idx) = static_cast<float>(tCrC_i32(idx)) * (s_a * s_b) + bias_val;
+          tCrC_f32(idx) = static_cast<float>(tCrC_i32(idx)) * (s_a_vals[sm] * s_b) + bias_val;
         }
       }
     } else {

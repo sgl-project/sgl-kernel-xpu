@@ -537,6 +537,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
   using Tile_128_128_64 = Shape<_128, _128, _64>;
   using Tile_256_128_64 = Shape<_256, _128, _64>;
   using SG_1_4_1 = Layout<Shape<_1, _4, _1>, Stride<_4, _1, _0>>;
+  using SG_2_4_1 = Layout<Shape<_2, _4, _1>, Stride<_4, _1, _0>>;
   using SG_4_4_1 = Layout<Shape<_4, _4, _1>, Stride<_4, _1, _0>>;
   using SG_8_4_1 = Layout<Shape<_8, _4, _1>, Stride<_4, _1, _0>>;
 
@@ -574,9 +575,11 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
       dispatch_tile(Tile_32_64_32{}, SG_1_4_1{}, cute::true_type{});
     } else if (avg_m <= 16) {
       dispatch_tile(Tile_16_64_64{}, SG_1_4_1{}, cute::true_type{});
-    } else if (avg_m <= 48) {
+    } else if (avg_m <= 48 || gemm_n < 128) {
       dispatch_tile(Tile_32_64_64{}, SG_1_4_1{}, cute::true_type{});
-    } else if (avg_m < 384 || gemm_n < 128) {
+    } else if (avg_m <= 80) {
+      dispatch_tile(Tile_64_128_64{}, SG_2_4_1{}, cute::true_type{});
+    } else if (avg_m < 384) {
       dispatch_tile(Tile_128_128_64{}, SG_4_4_1{}, cute::true_type{});
     } else {
       dispatch_tile(Tile_256_128_64{}, SG_8_4_1{}, cute::true_type{});

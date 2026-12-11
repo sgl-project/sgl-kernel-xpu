@@ -34,16 +34,16 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("awq_dequantize", torch::kXPU, &awq_dequantize);
 
   m.def("silu_and_mul(Tensor! out, Tensor input) -> ()");
-  m.impl("silu_and_mul", torch::kXPU, &silu_and_mul);
+  m.impl("silu_and_mul", torch::kXPU, &at::native::xpu::silu_and_mul);
 
   m.def("silu_and_mul_clamp(Tensor! out, Tensor input, float swiglu_limit) -> ()");
-  m.impl("silu_and_mul_clamp", torch::kXPU, &silu_and_mul_clamp);
+  m.impl("silu_and_mul_clamp", torch::kXPU, &at::native::xpu::silu_and_mul_clamp);
 
   m.def("gelu_tanh_and_mul(Tensor! out, Tensor input) -> ()");
-  m.impl("gelu_tanh_and_mul", torch::kXPU, &gelu_tanh_and_mul);
+  m.impl("gelu_tanh_and_mul", torch::kXPU, &at::native::xpu::gelu_tanh_and_mul);
 
   m.def("gelu_and_mul(Tensor! out, Tensor input) -> ()");
-  m.impl("gelu_and_mul", torch::kXPU, &gelu_and_mul);
+  m.impl("gelu_and_mul", torch::kXPU, &at::native::xpu::gelu_and_mul);
 
   m.def("rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps) -> ()");
   m.impl("rmsnorm", torch::kXPU, &at::native::xpu::rmsnorm);
@@ -87,7 +87,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("qwen4_gate_reduce(Tensor! output, Tensor key, Tensor query, Tensor value) -> ()");
   m.impl("qwen4_gate_reduce", torch::kXPU, &at::native::xpu::qwen4_gate_reduce);
 
-  m.def("fused_sigmoid_mul(Tensor! output, Tensor input, Tensor gate) -> ()");
+  m.def("fused_sigmoid_mul(Tensor! output, Tensor input, Tensor gate, bool round_sigmoid=False) -> ()");
   m.impl("fused_sigmoid_mul", torch::kXPU, &at::native::xpu::fused_sigmoid_mul);
 
   m.def("qwen4_hc_silu(Tensor! output, Tensor input, int hc_count) -> ()");
@@ -256,7 +256,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("topk_transform_ragged", torch::kXPU, &topk_transform_ragged);
 
   m.def("swiglu_gpt_oss_sigmoid_alpha(Tensor x, float alpha, float limit) -> Tensor");
-  m.impl("swiglu_gpt_oss_sigmoid_alpha", torch::kXPU, &swiglu_gpt_oss_sigmoid_alpha);
+  m.impl("swiglu_gpt_oss_sigmoid_alpha", torch::kXPU, &at::native::xpu::swiglu_gpt_oss_sigmoid_alpha);
 
   m.def(
       "biased_topk(Tensor input, Tensor? bias, Tensor! output, Tensor! indices, int topk, int scoring_func, int "

@@ -17,7 +17,7 @@ except ImportError:
 
 all_results = []
 
-# AOT ops only support fp16/bf16 (see TripleOps.cpp dispatch).
+# AOT ops only support fp16/bf16 (see Activation.cpp dispatch).
 _AOT_OPS = {
     "silu": (lambda inp, out: sgl_kernel.silu_and_mul(inp, out)) if HAS_AOT else None,
     "gelu": (lambda inp, out: sgl_kernel.gelu_and_mul(inp, out)) if HAS_AOT else None,

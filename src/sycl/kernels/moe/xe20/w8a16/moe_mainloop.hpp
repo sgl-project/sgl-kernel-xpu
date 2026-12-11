@@ -222,40 +222,90 @@ struct W8A16Mainloop<
                 w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
           }
         }
-        // Single-basic-block MXFP8 K-loop: 1 scale per K-tile (BLK_K == 32),
-        // zero intra-loop branches so IGC pipelines loads, reorder, and DPAS.
-        for (int k_tile = 0, k_tile_prefetch = Stages; k_tile < k_tile_count; ++k_tile, ++k_tile_prefetch) {
-          barrier_arrive(barrier_scope);
-          copy(tiled_copy_a, tAgA(_, _, _, k_tile), tArA_packed);
-          copy(tiled_copy_b, tBgBp(_, _, _, k_tile), tBrB_packed);
-
-          CUTLASS_PRAGMA_UNROLL
-          for (int n = 0; n < thr_N; ++n) {
+        const bool can_vec4_mxfp8 = (w_scale_k_stride == 1) && ((k_tile_count & 3) == 0) &&
+                                    ((reinterpret_cast<uintptr_t>(w_scale_bytes) & 3u) == 0u) &&
+                                    ((w_scale_n_stride & 3) == 0);
+        if (can_vec4_mxfp8) {
+          // Vectorized K-major MXFP8 K-loop: load 4 consecutive K-tile scale bytes
+          // per `(n, c)` as a single 32-bit word every 4 K-tiles and defer the
+          // fast-range check (`[10, 134]`, letting 0xFF NaN fall back cleanly) to
+          // a single post-loop `min/max` test.
+          uint32_t min_e8m0 = 255u;
+          uint32_t max_e8m0 = 0u;
+          for (int k_base = 0, k_tile_prefetch = Stages; k_base < k_tile_count; k_base += 4) {
+            uint32_t packed_s[thr_N * channel_num];
             CUTLASS_PRAGMA_UNROLL
-            for (int c = 0; c < channel_num; ++c) {
-              const int slot = n * channel_num + c;
+            for (int slot = 0; slot < thr_N * channel_num; ++slot) {
               const uint8_t* sp = scale_ptr[slot];
-              scale_ptr[slot] = sp + scale_k_step_bytes;
-              const uint32_t e8m0 = static_cast<uint32_t>(sp[0]);
-              out_of_fast_range |= static_cast<uint32_t>(e8m0 != 0xFFu && (e8m0 - 10u) > 124u);
-              const uint32_t bits = (e8m0 == 0xFFu) ? 0x7FC00000u : ((e8m0 + 120u) << 23);
-              mul_pairs[n][c] = sycl::bit_cast<float>(bits);
+              scale_ptr[slot] = sp + 4;
+              packed_s[slot] = *reinterpret_cast<const uint32_t*>(sp);
+            }
+            CUTLASS_PRAGMA_UNROLL
+            for (int step = 0; step < 4; ++step, ++k_tile_prefetch) {
+              const int k_tile = k_base + step;
+              barrier_arrive(barrier_scope);
+              copy(tiled_copy_a, tAgA(_, _, _, k_tile), tArA_packed);
+              copy(tiled_copy_b, tBgBp(_, _, _, k_tile), tBrB_packed);
+
+              CUTLASS_PRAGMA_UNROLL
+              for (int n = 0; n < thr_N; ++n) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int c = 0; c < channel_num; ++c) {
+                  const uint32_t e8m0 = (packed_s[n * channel_num + c] >> (step * 8)) & 0xFFu;
+                  min_e8m0 = cute::min(min_e8m0, e8m0);
+                  max_e8m0 = cute::max(max_e8m0, e8m0);
+                  mul_pairs[n][c] = sycl::bit_cast<float>((e8m0 + 120u) << 23);
+                }
+              }
+
+              if (k_tile_prefetch < k_tile_count) {
+                prefetch(prefetch_a, pAgA(_, _, _, k_tile_prefetch));
+                prefetch(prefetch_b, pBgBp(_, _, _, k_tile_prefetch));
+              }
+
+              reorder(tArA_packed, tSrA);
+              e4m3_reorder_dequant(tBrB_packed, tSrB, mul_of);
+              cute::gemm(mma, tSrA, tSrB, tCrC);
+              barrier_wait(barrier_scope);
             }
           }
+          out_of_fast_range = static_cast<uint32_t>(min_e8m0 < 10u || max_e8m0 > 134u);
+        } else {
+          // Single-basic-block scalar-byte MXFP8 K-loop for N-major or non-4x-K scales.
+          for (int k_tile = 0, k_tile_prefetch = Stages; k_tile < k_tile_count; ++k_tile, ++k_tile_prefetch) {
+            barrier_arrive(barrier_scope);
+            copy(tiled_copy_a, tAgA(_, _, _, k_tile), tArA_packed);
+            copy(tiled_copy_b, tBgBp(_, _, _, k_tile), tBrB_packed);
 
-          if (k_tile_prefetch < k_tile_count) {
-            prefetch(prefetch_a, pAgA(_, _, _, k_tile_prefetch));
-            prefetch(prefetch_b, pBgBp(_, _, _, k_tile_prefetch));
+            CUTLASS_PRAGMA_UNROLL
+            for (int n = 0; n < thr_N; ++n) {
+              CUTLASS_PRAGMA_UNROLL
+              for (int c = 0; c < channel_num; ++c) {
+                const int slot = n * channel_num + c;
+                const uint8_t* sp = scale_ptr[slot];
+                scale_ptr[slot] = sp + scale_k_step_bytes;
+                const uint32_t e8m0 = static_cast<uint32_t>(sp[0]);
+                out_of_fast_range |= static_cast<uint32_t>(e8m0 != 0xFFu && (e8m0 - 10u) > 124u);
+                const uint32_t bits = (e8m0 == 0xFFu) ? 0x7FC00000u : ((e8m0 + 120u) << 23);
+                mul_pairs[n][c] = sycl::bit_cast<float>(bits);
+              }
+            }
+
+            if (k_tile_prefetch < k_tile_count) {
+              prefetch(prefetch_a, pAgA(_, _, _, k_tile_prefetch));
+              prefetch(prefetch_b, pBgBp(_, _, _, k_tile_prefetch));
+            }
+
+            reorder(tArA_packed, tSrA);
+            e4m3_reorder_dequant(tBrB_packed, tSrB, mul_of);
+            cute::gemm(mma, tSrA, tSrB, tCrC);
+            barrier_wait(barrier_scope);
           }
-
-          reorder(tArA_packed, tSrA);
-          e4m3_reorder_dequant(tBrB_packed, tSrB, mul_of);
-          cute::gemm(mma, tSrA, tSrB, tCrC);
-          barrier_wait(barrier_scope);
         }
       } else {
         // 128x128 BlockFP32: BLK_N <= 128 and every N-tile stays within a single
-        // 128-column scale block, so one uniform scalar load serves all lanes.
+        // 128-column scale block, so one uniform scalar load serves all lanes via
+        // hardware `<0;1,0>` scalar broadcast (`e4m3_reorder_dequant_scalar`).
         const int scale_row = (n_tile_start >> 7);
         const uint8_t* blk_scale_ptr =
             w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
@@ -267,11 +317,6 @@ struct W8A16Mainloop<
           out_of_fast_range |=
               static_cast<uint32_t>(((s_bits & 0x7FFFFFFFu) != 0u) && (exp_b != 0xFFu) && ((exp_b - 10u) > 124u));
           const float m_val = s * 0x1p120f;
-          CUTLASS_PRAGMA_UNROLL
-          for (int n = 0; n < thr_N; ++n) {
-            mul_pairs[n][0] = m_val;
-            mul_pairs[n][1] = m_val;
-          }
 
           CUTLASS_PRAGMA_UNROLL
           for (int step = 0; step < 4; ++step, ++k_tile_prefetch) {
@@ -284,7 +329,7 @@ struct W8A16Mainloop<
               prefetch(prefetch_b, pBgBp(_, _, _, k_tile_prefetch));
             }
             reorder(tArA_packed, tSrA);
-            e4m3_reorder_dequant(tBrB_packed, tSrB, mul_of);
+            e4m3_reorder_dequant_scalar(tBrB_packed, tSrB, m_val);
             cute::gemm(mma, tSrA, tSrB, tCrC);
             barrier_wait(barrier_scope);
           }

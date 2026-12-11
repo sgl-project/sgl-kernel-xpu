@@ -263,10 +263,12 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   const int64_t total_weight_bytes = static_cast<int64_t>(n_experts) * gemm_n * gemm_k;
   const int est_tiles = ((total_m + 15) / 16) * ((gemm_n + 63) / 64);
   // Static round-robin scheduling avoids memset + atomic setup on single-wave
-  // decode (est_tiles <= 256) and tiny matrices, whereas dynamic work-stealing
-  // packs workgroups onto active experts when multi-wave decode exceeds DTLB reach.
-  const bool static_scheduler = (!weight_scale_blocked && gemm_k <= 128) ||
-                                (total_m <= n_experts && (est_tiles <= 256 || total_weight_bytes <= (4LL << 20)));
+  // decode (est_tiles <= 256), short-K decode (gemm_k <= 128), and tiny matrices,
+  // whereas dynamic work-stealing packs workgroups onto active experts when
+  // multi-wave decode exceeds DTLB reach.
+  const bool static_scheduler =
+      (!weight_scale_blocked && gemm_k <= 128) ||
+      (total_m <= n_experts && (gemm_k <= 128 || est_tiles <= 256 || total_weight_bytes <= (4LL << 20)));
 
   auto stream = at::xpu::getCurrentXPUStream();
   auto queue = stream.queue();

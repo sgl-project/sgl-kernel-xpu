@@ -840,7 +840,9 @@ def prepare_moe_weights(
       are never corrupted), canonically block-splitting `[gate, up]` for BF16
       GPT-OSS (`gemm1_alpha` set); for MXFP8 scales, asynchronously canonicalizes
       all-zero weight blocks with `e8m0 == 0` to `127` (`scale = 1.0`, bit-exact)
-      so zero-padded/pruned checkpoints stay on the fast path without host sync.
+      so zero-padded/pruned checkpoints stay on the fast path without host sync
+      (K-major `[E, N, K/32]` MXFP8 scales are preferred over N-major for L1
+      locality and 4x-K vectorized scale loads).
     - On Xe3: leaves BF16 weights untouched (asserting contiguous row-major
       `[E, N, K]`) and pre-decodes MXFP4 E8M0 `uint8` scales into `float32`
       in place (`w_scale.data = ...`).
@@ -970,9 +972,6 @@ def _validate_fp8_weight_scale(
     block_shape: Optional[list[int]] = None,
 ) -> str:
     """Validate an FP8 expert scale tensor against logical `[E, N, K]` weights."""
-    norm = _normalize_col_major_view(weights)
-    if norm is not None:
-        weights = norm
     is_mxfp8 = scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
     if is_mxfp8:
         if block_shape is not None:
@@ -1231,16 +1230,6 @@ def fused_experts(
         use_int4_w4a16 and xe3_arch
     ), "the int4 W4A16 grouped GEMM (moe_grouped_mm_nt_xe20_w4a16) is not ported to CRI (Xe3); only use_mxfp4_w4a16 is supported on Xe3"
 
-    # Clean up original caller references before dispatch.
-    w1_orig, w2_orig = w1, w2
-    if not use_4bit_w4a16:
-        w1_norm = _normalize_col_major_view(w1)
-        w2_norm = _normalize_col_major_view(w2)
-        if w1_norm is not None:
-            w1 = w1_norm
-        if w2_norm is not None:
-            w2 = w2_norm
-
     if use_4bit_w4a16:
         assert (
             w1.dtype == torch.int8 or w1.dtype == torch.uint8
@@ -1407,13 +1396,11 @@ def fused_experts(
     )
     if not use_4bit_w4a16:
         if xe2_arch:
-            w1 = _ensure_xe2_col_major_weight(
-                w1_orig, deinterleave_gpt_oss=is_bf16_gpt_oss
-            )
-            w2 = _ensure_xe2_col_major_weight(w2_orig)
+            w1 = _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
+            w2 = _ensure_xe2_col_major_weight(w2)
         elif xe3_arch:
-            w1 = _assert_xe3_row_major_weight(w1_orig)
-            w2 = _assert_xe3_row_major_weight(w2_orig)
+            w1 = _assert_xe3_row_major_weight(w1)
+            w2 = _assert_xe3_row_major_weight(w2)
 
     num_tokens, hidden_dims = hidden_states.shape
 

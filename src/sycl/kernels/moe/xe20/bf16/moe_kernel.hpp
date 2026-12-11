@@ -199,6 +199,7 @@ class MoEGEMM {
     } else {
       N_pad = ceil_div(N, wg_tile_n) * wg_tile_n;
     }
+    int n_tiles = N_pad / wg_tile_n;
     int group_m_id = (group_id * wg_tile_n) / N_pad;
     int group_range = item.get_group_range(1);
     int32_t thr_id = int32_t(item.get_local_linear_id());
@@ -216,8 +217,9 @@ class MoEGEMM {
     int pre_tiles = 0;
     for (int i = 0; i < num_experts; ++i) {
       int M = M_per_group[i];
+      int expert_m_tiles = (M + wg_tile_m - 1) / wg_tile_m;
       int cumsum_rows_for_experts = M + pre_rows;
-      int cumsum_tiles_for_experts = (M + wg_tile_m - 1) / wg_tile_m + pre_tiles;
+      int cumsum_tiles_for_experts = expert_m_tiles + pre_tiles;
 
       if (group_m_id >= cumsum_tiles_for_experts) {
         pre_rows = cumsum_rows_for_experts;
@@ -242,8 +244,11 @@ class MoEGEMM {
       auto Bias_tensor = make_Bias_tensors(ptr_Bias_curr_batch, N);
 
       while (group_m_id < cumsum_tiles_for_experts) {
-        int n_coord = (group_id * wg_tile_n) % N_pad / wg_tile_n;
-        int m_coord = (group_m_id - pre_tiles);
+        // M-inner (B-stationary) tile ordering within each expert keeps concurrent
+        // WGs hitting L2 on the same N-strip of weights when expert_m_tiles > 1.
+        int local_tile = group_id - pre_tiles * n_tiles;
+        int n_coord = (expert_m_tiles > 1) ? (local_tile / expert_m_tiles) : local_tile;
+        int m_coord = (expert_m_tiles > 1) ? (local_tile % expert_m_tiles) : 0;
 
         CollectiveMainloop mainloop;
         // Fused gated activations use dual-GEMM mainloop

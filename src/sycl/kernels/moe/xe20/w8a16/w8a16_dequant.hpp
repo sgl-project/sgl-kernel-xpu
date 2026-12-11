@@ -57,6 +57,24 @@ CUTE_DEVICE float ue8m0_to_float32(uint8_t byte) {
   "(NZ_PRED0) mov (M1_NM, 32) OUT_UW(0,0)<1> 0x7FC0:uw\n"                  \
   "(NZ_PRED1) mov (M1_NM, 32) OUT_UW(1,0)<1> 0x7FC0:uw\n"
 
+#define MOE_E4M3_BF16_FOLDED_TAIL_SCALAR                                  \
+  ".decl OUT_W v_type=G type=W num_elts=64 alias=<%0,0>\n"                \
+  ".decl OUT_UD v_type=G type=UD num_elts=32 alias=<%0,0>\n"              \
+  ".decl OUT_HF v_type=G type=HF num_elts=64 alias=<%0,0>\n"              \
+  ".decl OUT_BF v_type=G type=BF num_elts=64 alias=<%0,0>\n"              \
+  ".decl MUL_F v_type=G type=F num_elts=1 alias=<%2,0>\n"                 \
+  ".decl NZ_PRED0 v_type=P num_elts=32\n"                                 \
+  ".decl NZ_PRED1 v_type=P num_elts=32\n"                                 \
+  "asr (M1_NM, 32) OUT_W(0,0)<1> OUT_W(0,0)<1;1,0> 4:uw\n"                \
+  "asr (M1_NM, 32) OUT_W(1,0)<1> OUT_W(1,0)<1;1,0> 4:uw\n"                \
+  "and (M1_NM, 32) OUT_UD(0,0)<1> OUT_UD(0,0)<1;1,0> 0x87FF87FF:ud\n"     \
+  "cmp.ge (M1_NM, 32) NZ_PRED0 (abs)OUT_HF(0,0)<1;1,0> 0x07F0:hf\n"       \
+  "cmp.ge (M1_NM, 32) NZ_PRED1 (abs)OUT_HF(1,0)<1;1,0> 0x07F0:hf\n"       \
+  "mul (M1_NM, 32) OUT_BF(0,0)<1> OUT_BF(0,0)<1;1,0> MUL_F(0,0)<0;1,0>\n" \
+  "mul (M1_NM, 32) OUT_BF(1,0)<1> OUT_BF(1,0)<1;1,0> MUL_F(0,0)<0;1,0>\n" \
+  "(NZ_PRED0) mov (M1_NM, 32) OUT_UW(0,0)<1> 0x7FC0:uw\n"                 \
+  "(NZ_PRED1) mov (M1_NM, 32) OUT_UW(1,0)<1> 0x7FC0:uw\n"
+
 // Note: Following upstream CUTLASS-SYCL (`reorder_xe.hpp`, `quantize_xe.hpp`),
 // use `"=rw"(dst0)` rather than `"+rw"(dst0)` (and `ocloc` rejects GCC's `"=&rw"`).
 // In IGC, inline vISA blocks are parsed into individual vISA instructions prior
@@ -87,6 +105,35 @@ CUTE_DEVICE void e4m3_reorder_folded(
         "shl (M1_NM, 32) OUT_UW(1,0)<1> IN_UB(0,2)<4;2,1> 8:uw\n" MOE_E4M3_BF16_FOLDED_TAIL "}\n"
         : "=rw"(dst0)
         : "rw"(src0), "rw"(muls));
+  }
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+#error "W8A16 folded reorder is only supported on SYCL_INTEL_TARGET 20 (BMG/Xe20)"
+#endif
+}
+
+// Scalar-broadcast overload for uniform 128x128 BlockFP32 scales: uses hardware
+// `<0;1,0>` scalar broadcast instead of splatting into a 2-float per-lane vector.
+template <ReorderKind Kind>
+CUTE_DEVICE void e4m3_reorder_folded_scalar(
+    [[maybe_unused]] intel::uchar4 const& src0, [[maybe_unused]] intel::ushort4& dst0, [[maybe_unused]] float mul) {
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET) && SYCL_INTEL_TARGET == 20
+  if constexpr (Kind == ReorderKind::UU) {
+    asm("{\n"
+        ".decl IN_UB v_type=G type=UB num_elts=64 alias=<%1,0>\n"
+        ".decl OUT_UW v_type=G type=UW num_elts=64 alias=<%0,0>\n"
+        "shl (M1_NM, 32) OUT_UW(0,0)<1> IN_UB(0,0)<1;1,0> 8:uw\n"
+        "shl (M1_NM, 32) OUT_UW(1,0)<1> IN_UB(0,32)<1;1,0> 8:uw\n" MOE_E4M3_BF16_FOLDED_TAIL_SCALAR "}\n"
+        : "=rw"(dst0)
+        : "rw"(src0), "rw.u"(mul));
+  } else {
+    static_assert(Kind == ReorderKind::VV, "unsupported E4M3 -> BF16 reorder kind for folded dequant");
+    asm("{\n"
+        ".decl IN_UB v_type=G type=UB num_elts=64 alias=<%1,0>\n"
+        ".decl OUT_UW v_type=G type=UW num_elts=64 alias=<%0,0>\n"
+        "shl (M1_NM, 32) OUT_UW(0,0)<1> IN_UB(0,0)<4;2,1> 8:uw\n"
+        "shl (M1_NM, 32) OUT_UW(1,0)<1> IN_UB(0,2)<4;2,1> 8:uw\n" MOE_E4M3_BF16_FOLDED_TAIL_SCALAR "}\n"
+        : "=rw"(dst0)
+        : "rw"(src0), "rw.u"(mul));
   }
 #elif defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
 #error "W8A16 folded reorder is only supported on SYCL_INTEL_TARGET 20 (BMG/Xe20)"
@@ -141,6 +188,16 @@ CUTE_DEVICE void e4m3_reorder_dequant(
     MulOf const& mul_of) {
   w8a16_visit_reorder_chunks(src, dst, [&](auto kind_c, auto dv_c, auto const& s_reg, auto& d_reg) {
     e4m3_reorder_folded<static_cast<ReorderKind>(decltype(kind_c)::value)>(s_reg, d_reg, mul_of(dv_c));
+  });
+}
+
+template <class SEngine, class SLayoutWI, class SLayout, class DEngine, class DLayoutWI, class DLayout>
+CUTE_DEVICE void e4m3_reorder_dequant_scalar(
+    SubgroupTensor<SEngine, SLayoutWI, SLayout> const& src,
+    SubgroupTensor<DEngine, DLayoutWI, DLayout>& dst,
+    float mul) {
+  w8a16_visit_reorder_chunks(src, dst, [&](auto kind_c, auto /*dv_c*/, auto const& s_reg, auto& d_reg) {
+    e4m3_reorder_folded_scalar<static_cast<ReorderKind>(decltype(kind_c)::value)>(s_reg, d_reg, mul);
   });
 }
 

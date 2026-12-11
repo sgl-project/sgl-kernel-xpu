@@ -3550,6 +3550,50 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
         )
     assert (s1_mx_big_p == 127).all() and (s2_mx_big_p == 127).all()
 
+    # 16. Vectorized 4x-K K-major MXFP8 (K=128) + M-inner multi-M-tile (avg_m=256)
+    #     accuracy and isolated 0xFF NaN propagation via deferred min/max fallback
+    e_v4, m_v4, n_v4, k_v4 = 4, 256, 256, 128
+    rows_v4 = torch.full((e_v4,), m_v4, dtype=torch.int32, device=device)
+    a_v4 = torch.randn((e_v4 * m_v4, k_v4), dtype=torch.bfloat16, device=device) * 0.2
+    w_v4 = (
+        torch.randn((e_v4, n_v4, k_v4), dtype=torch.bfloat16, device=device) * 0.2
+    ).to(torch.float8_e4m3fn)
+    w_v4_b = w_v4.transpose(1, 2).contiguous().transpose(1, 2)
+    s_v4 = torch.randint(
+        120, 130, (e_v4, n_v4, k_v4 // 32), dtype=torch.uint8, device=device
+    )
+    out_v4 = torch.empty((e_v4 * m_v4, n_v4), dtype=torch.bfloat16, device=device)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_v4, a_v4, w_v4_b, s_v4, None, rows_v4, e_v4
+    )
+    s_v4_f = torch.ldexp(
+        torch.ones_like(s_v4, dtype=torch.float32), s_v4.to(torch.int32) - 127
+    )
+    w_v4_ref = (
+        w_v4.float().view(e_v4, n_v4, k_v4 // 32, 32) * s_v4_f.unsqueeze(-1)
+    ).view(e_v4, n_v4, k_v4)
+    ref_v4 = torch.cat(
+        [
+            a_v4[e * m_v4 : (e + 1) * m_v4].float() @ w_v4_ref[e].t()
+            for e in range(e_v4)
+        ],
+        dim=0,
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(
+        out_v4, ref_v4, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
+    s_v4_nan = s_v4.clone()
+    s_v4_nan[1, :, 2] = 255
+    out_v4_nan = torch.empty_like(out_v4)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+        out_v4_nan, a_v4, w_v4_b, s_v4_nan, None, rows_v4, e_v4
+    )
+    assert torch.isnan(out_v4_nan[m_v4 : 2 * m_v4]).all()
+    assert (
+        torch.isfinite(out_v4_nan[:m_v4]).all()
+        and torch.isfinite(out_v4_nan[2 * m_v4 :]).all()
+    )
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

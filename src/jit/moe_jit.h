@@ -86,6 +86,9 @@ bool w8a16_grouped_gemm_launch(
     int64_t expert_stride_s,
     int64_t scale_n_stride,
     int64_t scale_k_stride,
+    int group_size,
+    int n_block_shift,
+    bool scale_is_bf16,
     bool static_scheduler,
     int arch = 0,
     std::string* err = nullptr);

@@ -297,6 +297,9 @@ using W8A16Fn = void (*)(
     int64_t,
     int64_t,
     int,
+    int,
+    int,
+    bool,
     bool);
 
 struct W8A16TileCfg {
@@ -369,6 +372,9 @@ bool w8a16_grouped_gemm_launch(
     int64_t expert_stride_s,
     int64_t scale_n_stride,
     int64_t scale_k_stride,
+    int group_size,
+    int n_block_shift,
+    bool scale_is_bf16,
     bool static_scheduler,
     int arch,
     std::string* err) {
@@ -392,6 +398,9 @@ bool w8a16_grouped_gemm_launch(
      scale_n_stride,
      scale_k_stride,
      scale_mode,
+     group_size,
+     n_block_shift,
+     scale_is_bf16,
      static_scheduler);
   return true;
 }

@@ -1,1017 +1,362 @@
 #include <ATen/ATen.h>
-#include <ATen/MemoryOverlap.h>
-#include <ATen/OpMathType.h>
-#include <ATen/Parallel.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
-#include <cmath>
+#include <algorithm>
 #include <cstdint>
-#include <iostream>
 #include <limits>
-#include <numeric>
 #include <sycl/sycl.hpp>
-#include <vector>
+#include <type_traits>
 
 #include "Norm.h"
+#include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
 #include "VecUtils.h"
+#include "comm/AccumulateType.h"
+#include "comm/Numerics.h"
 #include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-#include <cutlass/util/GPU_Clock.hpp>
-#endif
+namespace {
 
-namespace at::native::xpu {
-// Flatten tensor to 2D (M, N) for the kernel.  If the tensor is already 2D it
-// is returned unchanged; 3D tensors are viewed as 2D.  Uses view() so that the
-// returned tensor always shares storage with the original (no copy).
-static inline Tensor flatten_to_2d(const Tensor& t, int64_t M, int64_t N) {
-  if (t.dim() == 2) {
-    return t;
+// [NB]: Unified 3D-grid row params
+//   - maps 2D/3D/4D leading dims onto SYCL nd_range<3>
+//   - groups (d0, d1, d2) so row offsets are pure int64 multiply-adds with zero
+//     device integer division.
+//   - flat tensors fold to (rows, 1, 1) with stride1 and stride2 of 0.
+struct RowParams {
+  int64_t plane;
+  int64_t in_stride0, in_stride1, in_stride2;
+  int64_t aux_stride0, aux_stride1, aux_stride2;
+};
+
+struct RowLayout {
+  int64_t grid_d0, grid_d1, grid_d2;
+  RowParams params;
+
+  static RowLayout from_tensors(const at::Tensor& input, const at::Tensor& aux) {
+    const int64_t ndim = input.dim();
+    const int64_t plane = input.size(-1);
+    if (ndim == 2) {
+      return {input.size(0), 1, 1, {plane, input.stride(0), 0, 0, aux.stride(0), 0, 0}};
+    }
+    const int64_t d0 = input.size(0), d1 = input.size(1), d2 = (ndim == 4) ? input.size(2) : 1;
+    const int64_t rows = d0 * d1 * d2;
+    auto is_flat = [&](const at::Tensor& t) {
+      if (ndim == 3) {
+        return (d0 == 1) || (t.stride(0) == d1 * t.stride(1));
+      }
+      return ((d0 == 1) || (t.stride(0) == d1 * d2 * t.stride(2))) && ((d1 == 1) || (t.stride(1) == d2 * t.stride(2)));
+    };
+    if (is_flat(input) && is_flat(aux)) {
+      return {rows, 1, 1, {plane, input.stride(ndim - 2), 0, 0, aux.stride(ndim - 2), 0, 0}};
+    }
+    const int64_t in_s2 = (ndim == 4) ? input.stride(2) : 0;
+    const int64_t aux_s2 = (ndim == 4) ? aux.stride(2) : 0;
+    return {d0, d1, d2, {plane, input.stride(0), input.stride(1), in_s2, aux.stride(0), aux.stride(1), aux_s2}};
   }
-  return t.view({M, N});
+};
+
+enum class NormKind {
+  kRMSNorm,
+  kGemmaRMSNorm,
+  kFusedAddRMSNorm,
+  kGemmaFusedAddRMSNorm,
+};
+
+template <NormKind Kind>
+struct NormOp;
+
+template <>
+struct NormOp<NormKind::kRMSNorm> {
+  static constexpr const char* name = "rmsnorm";
+  static constexpr bool add_residual = false;
+  static constexpr float weight_offset = 0.0f;
+  static constexpr double flops_per_elem = 4.0;
+};
+
+template <>
+struct NormOp<NormKind::kGemmaRMSNorm> {
+  static constexpr const char* name = "gemma_rmsnorm";
+  static constexpr bool add_residual = false;
+  static constexpr float weight_offset = 1.0f;
+  static constexpr double flops_per_elem = 5.0;
+};
+
+template <>
+struct NormOp<NormKind::kFusedAddRMSNorm> {
+  static constexpr const char* name = "fused_add_rmsnorm";
+  static constexpr bool add_residual = true;
+  static constexpr float weight_offset = 0.0f;
+  static constexpr double flops_per_elem = 5.0;
+};
+
+template <>
+struct NormOp<NormKind::kGemmaFusedAddRMSNorm> {
+  static constexpr const char* name = "gemma_fused_add_rmsnorm";
+  static constexpr bool add_residual = true;
+  static constexpr float weight_offset = 1.0f;
+  static constexpr double flops_per_elem = 6.0;
+};
+
+template <typename scalar_t, typename accscalar_t>
+inline scalar_t apply_norm_weight(accscalar_t x, accscalar_t rstd, accscalar_t gamma, accscalar_t weight_offset) {
+  return static_cast<scalar_t>(x * rstd * (gamma + weight_offset));
 }
 
-// Describes how a flattened row index (0 .. M-1) maps to a byte offset on a
-// 2D/3D/4D tensor without requiring a contiguous copy.  A row is decomposed
-// into up to 3 nested indices (outer, inner0, inner1), from outermost to
-// innermost:
-//
-//   outer  = r / (inner0_size * inner1_size)
-//   inner0 = (r % (inner0_size * inner1_size)) / inner1_size
-//   inner1 = r % inner1_size
-//   offset(r) = outer * batch_stride + inner0 * inner0_stride + inner1 * inner1_stride
-//
-// For 2D and flattenable 3D tensors, inner0_size == inner1_size == 1 so the
-// formula collapses to `offset(r) = r * batch_stride`.  For non-flattenable
-// 3D tensors (e.g. a per-head slice of a packed QKV buffer reshaped to
-// (tokens, heads, head_dim)) inner0_size/inner0_stride describe the second
-// dim, with inner1_size == 1.  4D tensors additionally use inner1 when the
-// leading dim (dim 0) is independent of dim 1 (e.g. a batched QKV slice),
-// otherwise dim 0 folds away and only the 2-level form is needed.
-struct RowStrides {
-  int64_t batch_stride;
-  int64_t inner0_size;
-  int64_t inner0_stride;
-  int64_t inner1_size;
-  int64_t inner1_stride;
-};
-
-static inline RowStrides get_row_strides(const Tensor& t) {
-  TORCH_CHECK(
-      t.dim() == 2 || t.dim() == 3 || t.dim() == 4, "get_row_strides: expected a 2D/3D/4D tensor, got ", t.dim(), "D");
-  if (t.dim() == 2) {
-    return {t.stride(0), 1, 0, 1, 0};
-  }
-
-  // dim0/dim1 always participate in both the 3D and 4D shapes, so the fold
-  // check between them is shared; dim2 only exists for 4D.
-  int64_t d0_size = t.size(0);
-  int64_t d0_stride = t.stride(0);
-  int64_t d1_size = t.size(1);
-  int64_t d1_stride = t.stride(1);
-  bool d0_folds_into_d1 = (d0_size == 1) || (d0_stride == d1_size * d1_stride);
-
-  if (t.dim() == 3) {
-    if (d0_folds_into_d1) {
-      return {d1_stride, 1, 0, 1, 0};
-    }
-    return {d0_stride, d1_size, d1_stride, 1, 0};
-  }
-
-  // t.dim() == 4: shape (d0, d1, d2, plane); row = d0*d1*d2.
-  int64_t d2_size = t.size(2);
-  int64_t d2_stride = t.stride(2);
-  bool d1_folds_into_d2 = (d1_size == 1) || (d1_stride == d2_size * d2_stride);
-
-  if (d0_folds_into_d1 && d1_folds_into_d2) {
-    // Everything collapses into a single stride.
-    return {d2_stride, 1, 0, 1, 0};
-  }
-  if (d0_folds_into_d1) {
-    // dim0 contributes nothing; (d1, d2) alone need the 2-level form.
-    return {d1_stride, d2_size, d2_stride, 1, 0};
-  }
-  // Fully independent: need the full 3-level (d0, d1, d2) decomposition.
-  return {d0_stride, d1_size, d1_stride, d2_size, d2_stride};
-}
-
-// Shared 3-level row-offset computation used by every kernel site below; see
-// the RowStrides comment for the (outer, inner0, inner1) decomposition.
-template <typename index_t>
-static inline index_t compute_row_offset(
-    index_t row,
-    index_t batch_stride,
-    index_t inner0_size,
-    index_t inner0_stride,
-    index_t inner1_size,
-    index_t inner1_stride) {
-  index_t combined_inner = inner0_size * inner1_size;
-  index_t outer_idx = row / combined_inner;
-  index_t rem = row % combined_inner;
-  index_t inner0_idx = rem / inner1_size;
-  index_t inner1_idx = rem % inner1_size;
-  return outer_idx * batch_stride + inner0_idx * inner0_stride + inner1_idx * inner1_stride;
-}
-
-template <typename scalar_t>
-class NormNoRstdForward {
- public:
-  using accscalar_t = acc_type<scalar_t>;
-  NormNoRstdForward() = delete;
-  NormNoRstdForward(scalar_t* X_data, scalar_t* Y_data, accscalar_t eps) : X_data(X_data), Y_data(Y_data), eps(eps) {}
-
- public:
-  scalar_t* X_data;
-  scalar_t* Y_data;
-  accscalar_t eps;
-};
-
-template <typename scalar_t, typename weight_t>
-class RMSNormNoRstdForward : public NormNoRstdForward<scalar_t> {
- public:
-  using accscalar_t = acc_type<scalar_t>;
-  typedef NormNoRstdForward<scalar_t> NF;
-  RMSNormNoRstdForward() = delete;
-  RMSNormNoRstdForward(scalar_t* X_data, scalar_t* Y_data, weight_t* gamma_data, accscalar_t eps)
-      : NormNoRstdForward<scalar_t>(X_data, Y_data, eps), gamma_data(gamma_data) {}
-
-  // Per-element weight application, the single place the normalized value meets
-  // gamma.  Shared by the cached and non-cached update() loops and by the
-  // AddNoRstdForward mixin; GemmaRMSNormNoRstdForward hides it with the
-  // `1 + gamma` variant.
-  static inline scalar_t apply_weight(accscalar_t x, accscalar_t rstd, accscalar_t gamma) {
-    return static_cast<scalar_t>(x * rstd * gamma);
-  }
-
-  template <int vec_size, int ITERS, bool cache_inputs, typename vec_t, typename index_t, typename Cfg>
-  void reduce_combine(
-      sycl::nd_item<1> item_id,
-      const Cfg& cfg,
-      index_t x_group_offset,
-      accscalar_t& sum_value,
-      vec_t (&reg)[cache_inputs ? ITERS : 1]) const {
-    const index_t lid = item_id.get_local_id(0);
-
-    if constexpr (cache_inputs) {
-#pragma unroll
-      for (int it = 0; it < ITERS; ++it) {
-        const index_t plane_offset = (static_cast<index_t>(it) * cfg.workgroup_size + lid) * vec_size;
-        if (plane_offset < cfg.Plane) {
-          vec_t x_val = *(reinterpret_cast<vec_t*>(NF::X_data + x_group_offset + plane_offset));
-          reg[it] = x_val;
-#pragma unroll
-          for (int v = 0; v < vec_size; ++v) {
-            const accscalar_t x = static_cast<accscalar_t>(x_val[v]);
-            sum_value += x * x;
-          }
-        }
-      }
-    } else {
-      for (index_t plane_offset = lid * vec_size; plane_offset < cfg.Plane;
-           plane_offset += cfg.workgroup_size * vec_size) {
-        vec_t x_val = *(reinterpret_cast<vec_t*>(NF::X_data + x_group_offset + plane_offset));
-#pragma unroll
-        for (int v = 0; v < vec_size; ++v) {
-          const accscalar_t x = static_cast<accscalar_t>(x_val[v]);
-          sum_value += x * x;
-        }
-      }
-    }
-  }
-
-  template <typename Cfg>
-  accscalar_t reduce_project(sycl::nd_item<1> item_id, const Cfg& cfg, accscalar_t sum_value) const {
-    sum_value = sycl::reduce_over_group(item_id.get_group(), sum_value, sycl::plus<accscalar_t>());
-    sum_value = sum_value < static_cast<accscalar_t>(0) ? static_cast<accscalar_t>(0) : sum_value;
-    return Numerics<accscalar_t>::rsqrt(
-        sum_value / static_cast<accscalar_t>(cfg.Plane) + static_cast<accscalar_t>(NF::eps));
-  }
-
-  template <
-      int vec_size,
-      int ITERS,
-      bool cache_inputs,
-      typename vec_t,
-      typename weight_vec_t,
-      typename index_t,
-      typename Cfg>
-  void update(
-      sycl::nd_item<1> item_id,
-      const Cfg& cfg,
-      index_t x_group_offset,
-      index_t y_group_offset,
-      accscalar_t rstd,
-      const vec_t (&reg)[cache_inputs ? ITERS : 1]) const {
-    const index_t lid = item_id.get_local_id(0);
-
-    if constexpr (cache_inputs) {
-#pragma unroll
-      for (int it = 0; it < ITERS; ++it) {
-        const index_t plane_offset = (static_cast<index_t>(it) * cfg.workgroup_size + lid) * vec_size;
-        if (plane_offset < cfg.Plane) {
-          vec_t x_val = reg[it];
-          weight_vec_t gamma_val = *(reinterpret_cast<weight_vec_t*>(gamma_data + plane_offset));
-          vec_t y_val;
-#pragma unroll
-          for (int v = 0; v < vec_size; ++v) {
-            y_val[v] = apply_weight(static_cast<accscalar_t>(x_val[v]), rstd, static_cast<accscalar_t>(gamma_val[v]));
-          }
-          *(reinterpret_cast<vec_t*>(NF::Y_data + y_group_offset + plane_offset)) = y_val;
-        }
-      }
-    } else {
-      for (index_t plane_offset = lid * vec_size; plane_offset < cfg.Plane;
-           plane_offset += cfg.workgroup_size * vec_size) {
-        vec_t x_val = *(reinterpret_cast<vec_t*>(NF::X_data + x_group_offset + plane_offset));
-        weight_vec_t gamma_val = *(reinterpret_cast<weight_vec_t*>(gamma_data + plane_offset));
-        vec_t y_val;
-#pragma unroll
-        for (int v = 0; v < vec_size; ++v) {
-          y_val[v] = apply_weight(static_cast<accscalar_t>(x_val[v]), rstd, static_cast<accscalar_t>(gamma_val[v]));
-        }
-        *(reinterpret_cast<vec_t*>(NF::Y_data + y_group_offset + plane_offset)) = y_val;
-      }
-    }
-  }
-
- public:
-  weight_t* gamma_data;
-};
-
-// Residual-add mixin for the register-cached no-rstd norms.  `BaseNorm` supplies
-// reduce_project() and the per-element weight application (apply_weight); this
-// only adds `x += add` in front of the reduction, so the llama-style and the
-// Gemma-style fused-add norms share one implementation.
-//
-// reduce_combine() never stores the sum back to X_data: it goes to add_data,
-// plus reg[] when the inputs are cached.  The only write to the x buffer is
-// update()'s store through Y_data (which for the in-place export *is* x, after
-// the reduction).  So the non-cached update() must re-read the sum from
-// add_data and NOT from X_data, which still holds the original, un-summed x.
-template <typename BaseNorm, typename scalar_t, typename weight_t>
-class AddNoRstdForward : public BaseNorm {
- public:
-  using accscalar_t = acc_type<scalar_t>;
-  typedef BaseNorm Base;
-  typedef NormNoRstdForward<scalar_t> NF;
-  AddNoRstdForward() = delete;
-  AddNoRstdForward(scalar_t* X_data, scalar_t* Y_data, weight_t* gamma_data, accscalar_t eps, scalar_t* add_data)
-      : BaseNorm(X_data, Y_data, gamma_data, eps), add_data(add_data) {}
-
-  template <int vec_size, int ITERS, bool cache_inputs, typename vec_t, typename index_t, typename Cfg>
-  void reduce_combine(
-      sycl::nd_item<1> item_id,
-      const Cfg& cfg,
-      index_t x_group_offset,
-      accscalar_t& sum_value,
-      vec_t (&reg)[cache_inputs ? ITERS : 1]) const {
-    const index_t lid = item_id.get_local_id(0);
-
-    if constexpr (cache_inputs) {
-#pragma unroll
-      for (int it = 0; it < ITERS; ++it) {
-        const index_t plane_offset = (static_cast<index_t>(it) * cfg.workgroup_size + lid) * vec_size;
-        if (plane_offset < cfg.Plane) {
-          vec_t x_val = *(reinterpret_cast<vec_t*>(NF::X_data + x_group_offset + plane_offset));
-          vec_t add_val = *(reinterpret_cast<vec_t*>(add_data + x_group_offset + plane_offset));
-#pragma unroll
-          for (int v = 0; v < vec_size; ++v) {
-            x_val[v] = static_cast<scalar_t>(static_cast<accscalar_t>(x_val[v]) + static_cast<accscalar_t>(add_val[v]));
-          }
-          *(reinterpret_cast<vec_t*>(add_data + x_group_offset + plane_offset)) = x_val;
-          reg[it] = x_val;
-#pragma unroll
-          for (int v = 0; v < vec_size; ++v) {
-            const accscalar_t x = static_cast<accscalar_t>(x_val[v]);
-            sum_value += x * x;
-          }
-        }
-      }
-    } else {
-      for (index_t plane_offset = lid * vec_size; plane_offset < cfg.Plane;
-           plane_offset += cfg.workgroup_size * vec_size) {
-        vec_t x_val = *(reinterpret_cast<vec_t*>(NF::X_data + x_group_offset + plane_offset));
-        vec_t add_val = *(reinterpret_cast<vec_t*>(add_data + x_group_offset + plane_offset));
-#pragma unroll
-        for (int v = 0; v < vec_size; ++v) {
-          x_val[v] = static_cast<scalar_t>(static_cast<accscalar_t>(x_val[v]) + static_cast<accscalar_t>(add_val[v]));
-        }
-        *(reinterpret_cast<vec_t*>(add_data + x_group_offset + plane_offset)) = x_val;
-#pragma unroll
-        for (int v = 0; v < vec_size; ++v) {
-          const accscalar_t x = static_cast<accscalar_t>(x_val[v]);
-          sum_value += x * x;
-        }
-      }
-    }
-  }
-
-  template <
-      int vec_size,
-      int ITERS,
-      bool cache_inputs,
-      typename vec_t,
-      typename weight_vec_t,
-      typename index_t,
-      typename Cfg>
-  void update(
-      sycl::nd_item<1> item_id,
-      const Cfg& cfg,
-      index_t x_group_offset,
-      index_t y_group_offset,
-      accscalar_t rstd,
-      const vec_t (&reg)[cache_inputs ? ITERS : 1]) const {
-    if constexpr (cache_inputs) {
-      Base::template update<vec_size, ITERS, cache_inputs, vec_t, weight_vec_t, index_t>(
-          item_id, cfg, x_group_offset, y_group_offset, rstd, reg);
-    } else {
-      const index_t lid = item_id.get_local_id(0);
-      for (index_t plane_offset = lid * vec_size; plane_offset < cfg.Plane;
-           plane_offset += cfg.workgroup_size * vec_size) {
-        // add_data, not X_data: the residual sum was stored there by
-        // reduce_combine, while X_data still holds the un-summed x.
-        vec_t x_val = *(reinterpret_cast<vec_t*>(add_data + x_group_offset + plane_offset));
-        weight_vec_t gamma_val = *(reinterpret_cast<weight_vec_t*>(Base::gamma_data + plane_offset));
-        vec_t y_val;
-#pragma unroll
-        for (int v = 0; v < vec_size; ++v) {
-          y_val[v] =
-              Base::apply_weight(static_cast<accscalar_t>(x_val[v]), rstd, static_cast<accscalar_t>(gamma_val[v]));
-        }
-        *(reinterpret_cast<vec_t*>(NF::Y_data + y_group_offset + plane_offset)) = y_val;
-      }
-    }
-  }
-
- public:
-  scalar_t* add_data;
-};
-
-template <typename scalar_t, typename weight_t>
-using AddRMSNormNoRstdForward = AddNoRstdForward<RMSNormNoRstdForward<scalar_t, weight_t>, scalar_t, weight_t>;
-
-template <typename scalar_t, typename weight_t>
-class GemmaRMSNormNoRstdForward : public RMSNormNoRstdForward<scalar_t, weight_t> {
- public:
-  using accscalar_t = acc_type<scalar_t>;
-  typedef RMSNormNoRstdForward<scalar_t, weight_t> RNF;
-  GemmaRMSNormNoRstdForward() = delete;
-  using RNF::RNF;
-
-  // Hides RMSNormNoRstdForward::apply_weight: Gemma stores gamma - 1.
-  static inline scalar_t apply_weight(accscalar_t x, accscalar_t rstd, accscalar_t gamma) {
-    return static_cast<scalar_t>(x * rstd * (static_cast<accscalar_t>(1.0) + gamma));
-  }
-
-  template <
-      int vec_size,
-      int ITERS,
-      bool cache_inputs,
-      typename vec_t,
-      typename weight_vec_t,
-      typename index_t,
-      typename Cfg>
-  void update(
-      sycl::nd_item<1> item_id,
-      const Cfg& cfg,
-      index_t x_group_offset,
-      index_t y_group_offset,
-      accscalar_t rstd,
-      const vec_t (&reg)[cache_inputs ? ITERS : 1]) const {
-    const index_t lid = item_id.get_local_id(0);
-
-    if constexpr (cache_inputs) {
-#pragma unroll
-      for (int it = 0; it < ITERS; ++it) {
-        const index_t plane_offset = (static_cast<index_t>(it) * cfg.workgroup_size + lid) * vec_size;
-        if (plane_offset < cfg.Plane) {
-          vec_t x_val = reg[it];
-          weight_vec_t gamma_val = *(reinterpret_cast<weight_vec_t*>(RNF::gamma_data + plane_offset));
-          vec_t y_val;
-#pragma unroll
-          for (int v = 0; v < vec_size; ++v) {
-            y_val[v] = apply_weight(static_cast<accscalar_t>(x_val[v]), rstd, static_cast<accscalar_t>(gamma_val[v]));
-          }
-          *(reinterpret_cast<vec_t*>(RNF::Y_data + y_group_offset + plane_offset)) = y_val;
-        }
-      }
-    } else {
-      for (index_t plane_offset = lid * vec_size; plane_offset < cfg.Plane;
-           plane_offset += cfg.workgroup_size * vec_size) {
-        vec_t x_val = *(reinterpret_cast<vec_t*>(RNF::X_data + x_group_offset + plane_offset));
-        weight_vec_t gamma_val = *(reinterpret_cast<weight_vec_t*>(RNF::gamma_data + plane_offset));
-        vec_t y_val;
-#pragma unroll
-        for (int v = 0; v < vec_size; ++v) {
-          y_val[v] = apply_weight(static_cast<accscalar_t>(x_val[v]), rstd, static_cast<accscalar_t>(gamma_val[v]));
-        }
-        *(reinterpret_cast<vec_t*>(RNF::Y_data + y_group_offset + plane_offset)) = y_val;
-      }
-    }
-  }
-};
-
-template <typename scalar_t, typename weight_t>
-using GemmaAddRMSNormNoRstdForward =
-    AddNoRstdForward<GemmaRMSNormNoRstdForward<scalar_t, weight_t>, scalar_t, weight_t>;
-
-template <
-    typename scalar_t,
-    typename weight_t,
-    int vec_size,
-    int ITERS,
-    typename Norm,
-    bool cache_inputs,
-    typename index_t = uint32_t,
-    typename Cfg = NormConfig>
-struct RMSNormNoRstdKernelFunctor {
+// Unified RMSNorm kernel:
+// - `!AddResidual`: `x` is read-only input, `aux` is output.
+// - `AddResidual`:  `x` is input overwritten in-place with normalized output, `aux` is in-place residual.
+// - `ITERS == 0`:   uncached two-pass fallback for large/unbounded rows; `ITERS > 0` caches `ITERS` vectors in
+// registers.
+// - `weight_offset`: runtime scalar (0.0 for RMSNorm, 1.0 for Gemma) to avoid 2x AOT binaries.
+template <typename scalar_t, typename weight_t, int vec_size, int ITERS, bool AddResidual>
+struct RMSNormKernel {
+  static constexpr bool kCacheInputs = ITERS > 0;
   using accscalar_t = acc_type<scalar_t>;
   using vec_t = aligned_vec<scalar_t, vec_size>;
   using weight_vec_t = aligned_vec<weight_t, vec_size>;
 
-  [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item_id) const {
-    const index_t row = item_id.get_group(0);
-    const index_t x_group_offset = compute_row_offset<index_t>(
-        row,
-        cfg.input_batch_stride,
-        cfg.input_inner0_size,
-        cfg.input_inner0_stride,
-        cfg.input_inner1_size,
-        cfg.input_inner1_stride);
-    const index_t y_group_offset = compute_row_offset<index_t>(
-        row,
-        cfg.output_batch_stride,
-        cfg.output_inner0_size,
-        cfg.output_inner0_stride,
-        cfg.output_inner1_size,
-        cfg.output_inner1_stride);
+  scalar_t* x;
+  scalar_t* aux;
+  const weight_t* weight;
+  accscalar_t eps;
+  accscalar_t weight_offset;
+  RowParams params;
 
-    accscalar_t sum_value = 0;
-    vec_t reg[cache_inputs ? ITERS : 1];
-    norm.template reduce_combine<vec_size, ITERS, cache_inputs, vec_t, index_t>(
-        item_id, cfg, x_group_offset, sum_value, reg);
-    const accscalar_t rstd = norm.reduce_project(item_id, cfg, sum_value);
-    norm.template update<vec_size, ITERS, cache_inputs, vec_t, weight_vec_t, index_t>(
-        item_id, cfg, x_group_offset, y_group_offset, rstd, reg);
-  }
+  [[sycl::reqd_sub_group_size(at::native::xpu::NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<3> item) const {
+    const int64_t d0 = static_cast<int64_t>(item.get_group(0));
+    const int64_t d1 = static_cast<int64_t>(item.get_group(1));
+    const int64_t d2 = static_cast<int64_t>(item.get_group(2));
+    const int64_t x_off = d0 * params.in_stride0 + d1 * params.in_stride1 + d2 * params.in_stride2;
+    const int64_t aux_off = d0 * params.aux_stride0 + d1 * params.aux_stride1 + d2 * params.aux_stride2;
 
-  RMSNormNoRstdKernelFunctor(Norm norm_, Cfg cfg_) : norm(norm_), cfg(cfg_) {}
+    const int64_t lid = static_cast<int64_t>(item.get_local_id(2));
+    const int64_t wg_size = static_cast<int64_t>(item.get_local_range(2));
+    const int64_t plane = params.plane;
+    scalar_t* out_base = AddResidual ? (x + x_off) : (aux + aux_off);
 
- private:
-  Norm norm;
-  const Cfg cfg;
-};
+    auto load_and_acc = [&](int64_t plane_offset, accscalar_t& sum_sq) -> vec_t {
+      vec_t x_val = *reinterpret_cast<const vec_t*>(x + x_off + plane_offset);
+      if constexpr (AddResidual) {
+        vec_t res_val = *reinterpret_cast<const vec_t*>(aux + aux_off + plane_offset);
+#pragma unroll
+        for (int v = 0; v < vec_size; ++v) {
+          x_val[v] = static_cast<scalar_t>(static_cast<accscalar_t>(x_val[v]) + static_cast<accscalar_t>(res_val[v]));
+        }
+        *reinterpret_cast<vec_t*>(aux + aux_off + plane_offset) = x_val;
+      }
+#pragma unroll
+      for (int v = 0; v < vec_size; ++v) {
+        const accscalar_t f = static_cast<accscalar_t>(x_val[v]);
+        sum_sq += f * f;
+      }
+      return x_val;
+    };
 
-template <typename scalar_t, typename weight_t, int vec_size, int ITERS, typename Norm, bool cache_inputs>
-void rmsnorm_no_rstd_kernel(Norm& norm, const NormConfig& config) {
-  auto stream = at::xpu::getCurrentXPUStream();
-  auto queue = stream.queue();
+    auto scale_and_store = [&](int64_t plane_offset, const vec_t& x_val, accscalar_t rstd) {
+      const weight_vec_t gamma_val = *reinterpret_cast<const weight_vec_t*>(weight + plane_offset);
+      vec_t y_val;
+#pragma unroll
+      for (int v = 0; v < vec_size; ++v) {
+        y_val[v] = apply_norm_weight<scalar_t>(
+            static_cast<accscalar_t>(x_val[v]), rstd, static_cast<accscalar_t>(gamma_val[v]), weight_offset);
+      }
+      *reinterpret_cast<vec_t*>(out_base + plane_offset) = y_val;
+    };
 
-  using KernelFunctor = RMSNormNoRstdKernelFunctor<scalar_t, weight_t, vec_size, ITERS, Norm, cache_inputs>;
+    accscalar_t sum_sq = 0;
+    vec_t reg[kCacheInputs ? ITERS : 1];
 
-  KernelFunctor kfn(norm, config);
-  sycl::range<1> local_range{static_cast<size_t>(config.workgroup_size)};
-  sycl::range<1> global_range{static_cast<size_t>(config.workgroup_num * config.workgroup_size)};
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
-}
+    if constexpr (kCacheInputs) {
+#pragma unroll
+      for (int it = 0; it < ITERS; ++it) {
+        const int64_t plane_offset = (static_cast<int64_t>(it) * wg_size + lid) * vec_size;
+        if (plane_offset < plane) {
+          reg[it] = load_and_acc(plane_offset, sum_sq);
+        }
+      }
+    } else {
+      for (int64_t plane_offset = lid * vec_size; plane_offset < plane; plane_offset += wg_size * vec_size) {
+        load_and_acc(plane_offset, sum_sq);
+      }
+    }
 
-template <typename scalar_t, typename weight_t, int vec_size, typename Norm>
-void dispatch_rmsnorm_no_rstd_iters(int iters, Norm& norm, const NormConfig& config) {
-#define RMSNORM_NO_RSTD_CACHED_CASE(ITERS) \
-  rmsnorm_no_rstd_kernel<scalar_t, weight_t, vec_size, ITERS, Norm, true>(norm, config)
+    sum_sq = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<accscalar_t>());
+    sum_sq = sum_sq < static_cast<accscalar_t>(0) ? static_cast<accscalar_t>(0) : sum_sq;
+    const accscalar_t rstd =
+        Numerics<accscalar_t>::rsqrt(sum_sq / static_cast<accscalar_t>(plane) + static_cast<accscalar_t>(eps));
 
-  if (iters <= 1) {
-    RMSNORM_NO_RSTD_CACHED_CASE(1);
-  } else if (iters == 2) {
-    RMSNORM_NO_RSTD_CACHED_CASE(2);
-  } else if (iters == 3) {
-    RMSNORM_NO_RSTD_CACHED_CASE(3);
-  } else if (iters == 4) {
-    RMSNORM_NO_RSTD_CACHED_CASE(4);
-  } else if (iters == 5) {
-    RMSNORM_NO_RSTD_CACHED_CASE(5);
-  } else if (iters == 6) {
-    RMSNORM_NO_RSTD_CACHED_CASE(6);
-  } else if (iters == 7) {
-    RMSNORM_NO_RSTD_CACHED_CASE(7);
-  } else if (iters == 8) {
-    RMSNORM_NO_RSTD_CACHED_CASE(8);
-  } else {
-    rmsnorm_no_rstd_kernel<scalar_t, weight_t, vec_size, 1, Norm, false>(norm, config);
-  }
-#undef RMSNORM_NO_RSTD_CACHED_CASE
-}
-
-template <typename scalar_t, typename weight_t, typename Norm>
-void launch_vectorized_rmsnorm_no_rstd_kernel(Norm& norm, const NormConfig& config) {
-  const int vec_size = config.update_vec_size;
-  const int iters = (config.WGPlane + config.workgroup_size * vec_size - 1) / (config.workgroup_size * vec_size);
-
-  DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<scalar_t>(), vec_size, [&] {
-    dispatch_rmsnorm_no_rstd_iters<scalar_t, weight_t, VEC_SIZE>(iters, norm, config);
-  });
-}
-
-// Launch for contiguous rows built with NormConfig(FastRowTag): NormFastParams makes every inner
-// size/stride a compile-time constant, so compute_row_offset folds its integer div/mod (Xe has no
-// hardware divide) to row * batch_stride. 1, 2, 4 or 8 passes per row are instantiated; any other
-// count takes the general launcher.
-template <typename scalar_t, typename weight_t, int vec_size, typename Norm>
-void launch_fast_rmsnorm_no_rstd_kernel(Norm& norm, const NormConfig& config) {
-  const int iters = (config.WGPlane + config.workgroup_size * vec_size - 1) / (config.workgroup_size * vec_size);
-  auto launch = [&](auto iters_tag) {
-    using KernelFunctor = RMSNormNoRstdKernelFunctor<
-        scalar_t,
-        weight_t,
-        vec_size,
-        decltype(iters_tag)::value,
-        Norm,
-        /*cache_inputs=*/true,
-        uint32_t,
-        NormFastParams>;
-    const NormFastParams fast_config{
-        config.Plane, config.workgroup_size, config.input_batch_stride, config.output_batch_stride};
-    const sycl::range<1> local_range{static_cast<size_t>(config.workgroup_size)};
-    const sycl::range<1> global_range{
-        static_cast<size_t>(config.workgroup_num) * static_cast<size_t>(config.workgroup_size)};
-    sycl_kernel_submit(
-        global_range, local_range, at::xpu::getCurrentXPUStream().queue(), KernelFunctor(norm, fast_config));
-  };
-  if (iters == 1) {
-    launch(std::integral_constant<int, 1>{});
-  } else if (iters == 2) {
-    launch(std::integral_constant<int, 2>{});
-  } else if (iters == 4) {
-    launch(std::integral_constant<int, 4>{});
-  } else if (iters == 8) {
-    launch(std::integral_constant<int, 8>{});
-  } else {
-    launch_vectorized_rmsnorm_no_rstd_kernel<scalar_t, weight_t>(norm, config);
-  }
-}
-
-template <typename scalar_t, typename weight_t>
-void RMSNormKernelImplInternal(
-    const Tensor& X,
-    const Tensor& gemma,
-    int64_t M,
-    int64_t N,
-    acc_type<scalar_t> eps,
-    Tensor& Y,
-    int64_t input_batch_stride,
-    int64_t output_batch_stride,
-    int64_t input_inner0_size,
-    int64_t input_inner0_stride,
-    int64_t output_inner0_size,
-    int64_t output_inner0_stride,
-    int64_t input_inner1_size,
-    int64_t input_inner1_stride,
-    int64_t output_inner1_size,
-    int64_t output_inner1_stride) {
-  scalar_t* X_data = X.data_ptr<scalar_t>();
-  scalar_t* Y_data = Y.data_ptr<scalar_t>();
-  weight_t* gemma_data = gemma.data_ptr<weight_t>();
-  RMSNormNoRstdForward<scalar_t, weight_t> rms_norm_no_rstd_forward(X_data, Y_data, gemma_data, eps);
-
-  auto config = NormConfig(
-      M,
-      N,
-      1,
-      sizeof(scalar_t),
-      input_batch_stride,
-      output_batch_stride,
-      [&](int plane, int max_vec_size) { return get_vec_size(std::gcd(max_vec_size, plane), {X, Y, gemma}); },
-      input_inner0_size,
-      input_inner0_stride,
-      output_inner0_size,
-      output_inner0_stride,
-      input_inner1_size,
-      input_inner1_stride,
-      output_inner1_size,
-      output_inner1_stride);
-  launch_vectorized_rmsnorm_no_rstd_kernel<scalar_t, weight_t>(rms_norm_no_rstd_forward, config);
-}
-
-template <typename scalar_t, typename weight_t>
-void FusedAddRMSNormKernelImplInternal(
-    const Tensor& X, const Tensor& gemma, int64_t M, int64_t N, acc_type<scalar_t> eps, Tensor& residual) {
-  scalar_t* X_data = X.data_ptr<scalar_t>();
-  weight_t* gemma_data = gemma.data_ptr<weight_t>();
-  scalar_t* residual_data = residual.data_ptr<scalar_t>();
-  AddRMSNormNoRstdForward<scalar_t, weight_t> add_rms_norm_no_rstd_forward(
-      X_data, X_data, gemma_data, eps, residual_data);
-
-  // A 2-byte dtype with a same-dtype weight whose rows split into full 16-byte vectors takes the
-  // fast launch: FastRowTag caches the workgroup-sizing device properties (this op is host-bound
-  // at decode sizes) and NormFastParams drops the per-row div/mod.
-  if constexpr (std::is_same_v<scalar_t, weight_t> && sizeof(scalar_t) == 2) {
-    // Alignment is tested directly to keep this host-bound fast path minimal.
-    constexpr std::uintptr_t kAlignBytes = 16;
-    constexpr int kVec = kAlignBytes / sizeof(scalar_t);
-    const auto aligned = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % kAlignBytes == 0; };
-    if (N % kVec == 0 && aligned(X_data) && aligned(gemma_data) && aligned(residual_data)) {
-      const NormConfig config(
-          NormConfig::FastRowTag{},
-          static_cast<int>(M),
-          static_cast<int>(N),
-          static_cast<int>(sizeof(scalar_t)),
-          kVec,
-          static_cast<int>(N));
-      launch_fast_rmsnorm_no_rstd_kernel<scalar_t, weight_t, kVec>(add_rms_norm_no_rstd_forward, config);
-      return;
+    if constexpr (kCacheInputs) {
+#pragma unroll
+      for (int it = 0; it < ITERS; ++it) {
+        const int64_t plane_offset = (static_cast<int64_t>(it) * wg_size + lid) * vec_size;
+        if (plane_offset < plane) {
+          scale_and_store(plane_offset, reg[it], rstd);
+        }
+      }
+    } else {
+      // Uncached AddResidual reloads the updated sum from `aux` (residual), since `x` still holds the un-summed input.
+      const scalar_t* src_base = AddResidual ? (aux + aux_off) : (x + x_off);
+      for (int64_t plane_offset = lid * vec_size; plane_offset < plane; plane_offset += wg_size * vec_size) {
+        const vec_t x_val = *reinterpret_cast<const vec_t*>(src_base + plane_offset);
+        scale_and_store(plane_offset, x_val, rstd);
+      }
     }
   }
+};
 
-  auto config = NormConfig(
-      M,
-      N,
-      1,
-      sizeof(scalar_t),
-      N,
-      N,
-      [&](int plane, int max_vec_size) { return get_vec_size(std::gcd(max_vec_size, plane), {X, gemma, residual}); },
-      1,
-      0,
-      1,
-      0);
+constexpr int kMaxNormCachedIters = 4;
 
-  launch_vectorized_rmsnorm_no_rstd_kernel<scalar_t, weight_t>(add_rms_norm_no_rstd_forward, config);
+// Cached one-WG-per-row sizing shared across all 4 main RMSNorm entries.
+inline int32_t compute_row_wg_size(int64_t batch, int64_t plane, int vec_size) {
+  constexpr int kSgSize = at::native::xpu::NUM_REDUCE_STAGES;
+  const DeviceId dev_id = current_device_id();
+  const auto& info = get_device_info(dev_id);
+  const int device_max_wg = static_cast<int>(info.max_work_group_size);
+  const int total_resource =
+      static_cast<int>(info.max_work_items_per_tile) / static_cast<int>(info.max_sub_group_size) * kSgSize;
+
+  const int64_t plane_vecs = (plane + vec_size - 1) / vec_size;
+  const int rows_per_wave = at::native::xpu::wide_rows_per_wave(info);
+
+  const int clamped_vecs = static_cast<int>(std::min<int64_t>(plane_vecs, std::numeric_limits<int>::max()));
+  const int clamped_batch = static_cast<int>(std::min<int64_t>(batch, std::numeric_limits<int>::max()));
+  const int clamped_plane = static_cast<int>(std::min<int64_t>(plane, std::numeric_limits<int>::max()));
+
+  const int max_wg = at::native::xpu::max_workgroup_for_row(device_max_wg, clamped_vecs, clamped_batch, rows_per_wave);
+  const int wg = static_cast<int>(std::min<int64_t>(((plane_vecs + kSgSize - 1) / kSgSize) * kSgSize, max_wg));
+  // Defined in Norm.h: halves `wg` to fit >= batch/2 concurrent WGs on device for better
+  // occupancy, while keeping per-item passes <= kMaxNormCachedIters and wg >= 4 sub-groups (64).
+  return at::native::xpu::occupancy_limited_workgroup(
+      wg, clamped_plane, vec_size, clamped_batch, total_resource, kMaxNormCachedIters);
 }
 
-template <typename scalar_t, typename weight_t>
-void GemmaRMSNormKernelImplInternal(
-    const Tensor& X,
-    const Tensor& gemma,
-    int64_t M,
-    int64_t N,
+template <typename scalar_t, typename weight_t, bool AddResidual>
+void submit_rmsnorm(
+    sycl::queue& queue,
+    int vec_size,
+    int32_t wg_size,
+    scalar_t* x,
+    scalar_t* aux,
+    const weight_t* weight,
     acc_type<scalar_t> eps,
-    Tensor& Y,
-    int64_t input_batch_stride,
-    int64_t output_batch_stride,
-    int64_t input_inner0_size,
-    int64_t input_inner0_stride,
-    int64_t output_inner0_size,
-    int64_t output_inner0_stride,
-    int64_t input_inner1_size,
-    int64_t input_inner1_stride,
-    int64_t output_inner1_size,
-    int64_t output_inner1_stride) {
-  scalar_t* X_data = X.data_ptr<scalar_t>();
-  scalar_t* Y_data = Y.data_ptr<scalar_t>();
-  weight_t* gemma_data = gemma.data_ptr<weight_t>();
-  GemmaRMSNormNoRstdForward<scalar_t, weight_t> gemma_rms_norm_no_rstd_forward(X_data, Y_data, gemma_data, eps);
+    acc_type<scalar_t> weight_offset,
+    const RowLayout& layout) {
+  constexpr int kMaxVec = std::min(max_vec_size<scalar_t>(), max_vec_size<weight_t>());
+  const int64_t plane = layout.params.plane;
+  const int64_t iters =
+      (plane + static_cast<int64_t>(wg_size) * vec_size - 1) / (static_cast<int64_t>(wg_size) * vec_size);
+  const sycl::range<3> local_range{1, 1, static_cast<size_t>(wg_size)};
+  const sycl::range<3> global_range{
+      static_cast<size_t>(layout.grid_d0),
+      static_cast<size_t>(layout.grid_d1),
+      static_cast<size_t>(layout.grid_d2) * static_cast<size_t>(wg_size)};
 
-  auto config = NormConfig(
-      M,
-      N,
-      1,
-      sizeof(scalar_t),
-      input_batch_stride,
-      output_batch_stride,
-      [&](int plane, int max_vec_size) { return get_vec_size(std::gcd(max_vec_size, plane), {X, Y, gemma}); },
-      input_inner0_size,
-      input_inner0_stride,
-      output_inner0_size,
-      output_inner0_stride,
-      input_inner1_size,
-      input_inner1_stride,
-      output_inner1_size,
-      output_inner1_stride);
-  launch_vectorized_rmsnorm_no_rstd_kernel<scalar_t, weight_t>(gemma_rms_norm_no_rstd_forward, config);
+#define SUBMIT_RMSNORM_CASE(VEC, ITERS) \
+  sycl_kernel_submit(                   \
+      global_range,                     \
+      local_range,                      \
+      queue,                            \
+      RMSNormKernel<scalar_t, weight_t, VEC, ITERS, AddResidual>{x, aux, weight, eps, weight_offset, layout.params})
+
+#define DISPATCH_RMSNORM_ITERS(VEC)                  \
+  do {                                               \
+    if (iters <= 1) {                                \
+      SUBMIT_RMSNORM_CASE(VEC, 1);                   \
+    } else if (iters <= kMaxNormCachedIters) {       \
+      SUBMIT_RMSNORM_CASE(VEC, kMaxNormCachedIters); \
+    } else {                                         \
+      SUBMIT_RMSNORM_CASE(VEC, 0);                   \
+    }                                                \
+  } while (0)
+
+  DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2(kMaxVec, vec_size, [&] { DISPATCH_RMSNORM_ITERS(VEC_SIZE); });
+
+#undef DISPATCH_RMSNORM_ITERS
+#undef SUBMIT_RMSNORM_CASE
 }
 
-template <typename scalar_t, typename weight_t>
-void GemmaFusedAddRMSNormKernelImplInternal(
-    Tensor& X, const Tensor& gemma, int64_t M, int64_t N, acc_type<scalar_t> eps, Tensor& residual) {
-  scalar_t* X_data = X.data_ptr<scalar_t>();
-  weight_t* gemma_data = gemma.data_ptr<weight_t>();
-  scalar_t* residual_data = residual.data_ptr<scalar_t>();
-  GemmaAddRMSNormNoRstdForward<scalar_t, weight_t> gemma_add_rms_norm_no_rstd_forward(
-      X_data, X_data, gemma_data, eps, residual_data);
+template <NormKind Kind>
+void launch_norm(at::Tensor& x, at::Tensor& aux, const at::Tensor& weight, double eps) {
+  constexpr const char* kOpName = NormOp<Kind>::name;
 
-  auto config = NormConfig(
-      M,
-      N,
-      1,
-      sizeof(scalar_t),
-      N,
-      N,
-      [&](int plane, int max_vec_size) { return get_vec_size(std::gcd(max_vec_size, plane), {X, gemma, residual}); },
-      1,
-      0,
-      1,
-      0);
+  TORCH_CHECK(x.dim() >= 2 && x.dim() <= 4, kOpName, ": input must be 2D, 3D, or 4D, got ", x.dim(), "D");
+  CHECK_DIM(1, weight);
+  CHECK_EQ(weight.size(0), x.size(-1));
+  CHECK_LAST_DIM_CONTIGUOUS(weight);
+  CHECK_LAST_DIM_CONTIGUOUS(x);
+  CHECK_LAST_DIM_CONTIGUOUS(aux);
+  TORCH_CHECK(weight.device() == x.device() && aux.device() == x.device(), kOpName, ": tensors must be on same device");
+  CHECK_SAME_SHAPE(aux, x);
+  TORCH_CHECK(aux.scalar_type() == x.scalar_type(), kOpName, ": tensor dtypes must match input");
 
-  launch_vectorized_rmsnorm_no_rstd_kernel<scalar_t, weight_t>(gemma_add_rms_norm_no_rstd_forward, config);
-}
+  if (x.numel() == 0) {
+    return;
+  }
 
-SGL_KERNEL_EXPORT void rmsnorm(torch::Tensor& output, torch::Tensor& input, torch::Tensor& weight, double eps) {
-  std::optional<torch::Tensor> opt_weight = weight;
-  std::optional<torch::Tensor> opt_bias;
-  auto [M, N] = _check_layer_norm_inputs(input, c10::IntArrayRef({input.size(-1)}), opt_weight, opt_bias);
-
-  // Derive row-stride info directly from input/output so the kernel can
-  // handle non-flattenable 3D tensors (e.g. QKV slices) natively.
-  RowStrides in_strides = get_row_strides(input);
-  RowStrides out_strides = get_row_strides(output);
-  Tensor weight_ = (weight.dim() == 1) ? weight.reshape({N}) : weight;
+  const int64_t N = x.size(-1);
+  const int64_t M = x.numel() / N;
+  c10::DeviceGuard guard(x.device());
+  auto queue = at::xpu::getCurrentXPUStream().queue();
+  const RowLayout layout = RowLayout::from_tensors(x, aux);
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  // Follows the PR#269 flash_attentionXe35_common.hpp GPU_Clock pattern. The
-  // sycl_kernel_submit helper returns void so we cannot forward the event to
-  // EventManager here -- host-side timing + queue.wait() is the meaningful
-  // subset for this launcher.
-  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
-  GPU_Clock timer;
-  timer.start();
+  const double flops = NormOp<Kind>::flops_per_elem * static_cast<double>(M) * static_cast<double>(N);
+  const double row_bytes = static_cast<double>(M) * static_cast<double>(N) *
+                           (static_cast<double>(x.element_size()) + static_cast<double>(aux.element_size()));
+  const double bytes = (NormOp<Kind>::add_residual ? 2.0 : 1.0) * row_bytes +
+                       static_cast<double>(N) * static_cast<double>(weight.element_size());
+  SGL_KERNEL_PERF_SCOPE(kOpName, queue, bytes, flops);
 #endif
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input.scalar_type(), "RMSNormKernelImpl", [&]() {
+  AT_DISPATCH_FLOATING_TYPES_V2(x.scalar_type(), kOpName, [&]() {
     using input_t = scalar_t;
-    AT_DISPATCH_WEIGHT_TYPES(input_t, weight_.scalar_type(), "RMSNormKernelImpl", [&]() {
-      RMSNormKernelImplInternal<input_t, weight_t>(
-          input,
-          weight_,
-          M,
-          N,
-          static_cast<acc_type<input_t>>(eps),
-          output,
-          in_strides.batch_stride,
-          out_strides.batch_stride,
-          in_strides.inner0_size,
-          in_strides.inner0_stride,
-          out_strides.inner0_size,
-          out_strides.inner0_stride,
-          in_strides.inner1_size,
-          in_strides.inner1_stride,
-          out_strides.inner1_size,
-          out_strides.inner1_stride);
+    using acc_t = acc_type<input_t>;
+    AT_DISPATCH_WEIGHT_TYPES(input_t, weight.scalar_type(), kOpName, [&]() {
+      input_t* x_ptr = x.data_ptr<input_t>();
+      input_t* aux_ptr = aux.data_ptr<input_t>();
+      const weight_t* w_ptr = weight.data_ptr<weight_t>();
+      const acc_t weight_offset = static_cast<acc_t>(NormOp<Kind>::weight_offset);
+      constexpr int kMaxVec = std::min(max_vec_size<input_t>(), max_vec_size<weight_t>());
+      int vec_size = get_vec_size(kMaxVec, {x, aux, weight});
+      // VEC = 2 is pruned to reduce AOT .so size; keep {1, 4, 8}.
+      if (vec_size == 2) {
+        vec_size = 1;
+      }
+      while (vec_size > 1 && (N / vec_size) < at::native::xpu::NUM_REDUCE_STAGES) {
+        vec_size = (vec_size == 4) ? 1 : (vec_size >> 1);
+      }
+      const int32_t wg_size = compute_row_wg_size(M, N, vec_size);
+      submit_rmsnorm<input_t, weight_t, NormOp<Kind>::add_residual>(
+          queue, vec_size, wg_size, x_ptr, aux_ptr, w_ptr, static_cast<acc_t>(eps), weight_offset, layout);
     });
   });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  profiling_queue.wait();
-  const double elapsed_s = timer.seconds();
-
-  // RMSNorm per-row work: N muls + N adds for sum-of-squares, one rsqrt, then
-  // N muls (scale) + N muls (weight). ~= 4 * M * N flops end-to-end.
-  const double flops = 4.0 * static_cast<double>(M) * static_cast<double>(N);
-  const double tflops = elapsed_s > 0.0 ? (flops * 1e-12) / elapsed_s : 0.0;
-
-  const double in_elem = static_cast<double>(input.element_size());
-  const double w_elem = static_cast<double>(weight_.element_size());
-  const double out_elem = static_cast<double>(output.element_size());
-  const double bytes = static_cast<double>(M) * static_cast<double>(N) * in_elem + static_cast<double>(N) * w_elem +
-                       static_cast<double>(M) * static_cast<double>(N) * out_elem;
-  const double gbps = elapsed_s > 0.0 ? (bytes * 1e-9) / elapsed_s : 0.0;
-
-  const double elapsed_ms = elapsed_s * 1000.0;
-  const double elapsed_us = elapsed_s * 1e6;
-  const double gflops = tflops * 1e3;
-
-  ::printf(
-      "rmsnorm perf(gpu_clock): time=%.9f ms (%.3f us), bandwidth=%.6f GB/s, "
-      "compute=%.6f TFLOPS (%.3f GFLOPS)\n",
-      elapsed_ms,
-      elapsed_us,
-      gbps,
-      tflops,
-      gflops);
-
-  if (elapsed_s <= 0.0) {
-    ::printf(
-        "rmsnorm perf(gpu_clock): unavailable (reported 0). Check SYCL profiling event path and "
-        "CUTLASS_SYCL_PROFILING_ENABLED build flag.\n");
-  }
-#endif
-}
-
-SGL_KERNEL_EXPORT void
-fused_add_rmsnorm(torch::Tensor input, torch::Tensor residual, torch::Tensor weight, double eps) {
-  TORCH_CHECK(input.is_contiguous(), "fused_add_rmsnorm: input must be contiguous");
-  TORCH_CHECK(residual.is_contiguous(), "fused_add_rmsnorm: residual must be contiguous");
-
-  TORCH_CHECK(
-      residual.sizes() == input.sizes(),
-      "fused_add_rmsnorm: residual shape ",
-      residual.sizes(),
-      " must match input shape ",
-      input.sizes());
-  std::optional<torch::Tensor> opt_weight = weight;
-  std::optional<torch::Tensor> opt_bias;
-  auto [M, N] = _check_layer_norm_inputs(input, c10::IntArrayRef({input.size(-1)}), opt_weight, opt_bias);
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
-  GPU_Clock timer;
-  timer.start();
-#endif
-
-  // input and residual are contiguous and the same shape, so the kernel indexes them as M rows of N.
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input.scalar_type(), "FusedAddRMSNormKernelImpl", [&]() {
-    using input_t = scalar_t;
-    AT_DISPATCH_WEIGHT_TYPES(input_t, weight.scalar_type(), "FusedAddRMSNormKernelImpl", [&]() {
-      FusedAddRMSNormKernelImplInternal<input_t, weight_t>(
-          input, weight, M, N, static_cast<acc_type<input_t>>(eps), residual);
-    });
-  });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  profiling_queue.wait();
-  const double elapsed_s = timer.seconds();
-
-  // Residual add (1 flop/elem) + RMSNorm (4 flop/elem) = 5 * M * N.
-  const double flops = 5.0 * static_cast<double>(M) * static_cast<double>(N);
-  const double tflops = elapsed_s > 0.0 ? (flops * 1e-12) / elapsed_s : 0.0;
-
-  const double in_elem = static_cast<double>(input.element_size());
-  const double res_elem = static_cast<double>(residual.element_size());
-  const double w_elem = static_cast<double>(weight.element_size());
-  // read input, read+write residual, write normalized output back to input, read weight.
-  const double bytes = 2.0 * static_cast<double>(M) * static_cast<double>(N) * in_elem +
-                       2.0 * static_cast<double>(M) * static_cast<double>(N) * res_elem +
-                       static_cast<double>(N) * w_elem;
-  const double gbps = elapsed_s > 0.0 ? (bytes * 1e-9) / elapsed_s : 0.0;
-
-  const double elapsed_ms = elapsed_s * 1000.0;
-  const double elapsed_us = elapsed_s * 1e6;
-  const double gflops = tflops * 1e3;
-
-  ::printf(
-      "fused_add_rmsnorm perf(gpu_clock): time=%.9f ms (%.3f us), bandwidth=%.6f GB/s, "
-      "compute=%.6f TFLOPS (%.3f GFLOPS)\n",
-      elapsed_ms,
-      elapsed_us,
-      gbps,
-      tflops,
-      gflops);
-
-  if (elapsed_s <= 0.0) {
-    ::printf(
-        "fused_add_rmsnorm perf(gpu_clock): unavailable (reported 0). Check SYCL profiling event path and "
-        "CUTLASS_SYCL_PROFILING_ENABLED build flag.\n");
-  }
-#endif
-}
-
-SGL_KERNEL_EXPORT void gemma_rmsnorm(torch::Tensor& output, torch::Tensor& input, torch::Tensor& weight, double eps) {
-  std::optional<torch::Tensor> opt_weight = weight;
-  std::optional<torch::Tensor> opt_bias;
-  auto [M, N] = _check_layer_norm_inputs(input, c10::IntArrayRef({input.size(-1)}), opt_weight, opt_bias);
-
-  RowStrides in_strides = get_row_strides(input);
-  RowStrides out_strides = get_row_strides(output);
-  Tensor weight_ = (weight.dim() == 1) ? weight.reshape({N}) : weight;
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
-  GPU_Clock timer;
-  timer.start();
-#endif
-
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input.scalar_type(), "GemmaRMSNormKernelImpl", [&]() {
-    using input_t = scalar_t;
-    AT_DISPATCH_WEIGHT_TYPES(input_t, weight_.scalar_type(), "GemmaRMSNormKernelImpl", [&]() {
-      GemmaRMSNormKernelImplInternal<input_t, weight_t>(
-          input,
-          weight_,
-          M,
-          N,
-          static_cast<acc_type<input_t>>(eps),
-          output,
-          in_strides.batch_stride,
-          out_strides.batch_stride,
-          in_strides.inner0_size,
-          in_strides.inner0_stride,
-          out_strides.inner0_size,
-          out_strides.inner0_stride,
-          in_strides.inner1_size,
-          in_strides.inner1_stride,
-          out_strides.inner1_size,
-          out_strides.inner1_stride);
-    });
-  });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  profiling_queue.wait();
-  const double elapsed_s = timer.seconds();
-
-  // Gemma RMSNorm: sum-of-squares (2N) + rsqrt/scale + (1+weight) mul (~3N) = ~5 * M * N.
-  const double flops = 5.0 * static_cast<double>(M) * static_cast<double>(N);
-  const double tflops = elapsed_s > 0.0 ? (flops * 1e-12) / elapsed_s : 0.0;
-
-  const double in_elem = static_cast<double>(input.element_size());
-  const double w_elem = static_cast<double>(weight_.element_size());
-  const double out_elem = static_cast<double>(output.element_size());
-  const double bytes = static_cast<double>(M) * static_cast<double>(N) * in_elem + static_cast<double>(N) * w_elem +
-                       static_cast<double>(M) * static_cast<double>(N) * out_elem;
-  const double gbps = elapsed_s > 0.0 ? (bytes * 1e-9) / elapsed_s : 0.0;
-
-  const double elapsed_ms = elapsed_s * 1000.0;
-  const double elapsed_us = elapsed_s * 1e6;
-  const double gflops = tflops * 1e3;
-
-  ::printf(
-      "gemma_rmsnorm perf(gpu_clock): time=%.9f ms (%.3f us), bandwidth=%.6f GB/s, "
-      "compute=%.6f TFLOPS (%.3f GFLOPS)\n",
-      elapsed_ms,
-      elapsed_us,
-      gbps,
-      tflops,
-      gflops);
-
-  if (elapsed_s <= 0.0) {
-    ::printf(
-        "gemma_rmsnorm perf(gpu_clock): unavailable (reported 0). Check SYCL profiling event path and "
-        "CUTLASS_SYCL_PROFILING_ENABLED build flag.\n");
-  }
-#endif
-}
-
-SGL_KERNEL_EXPORT void
-gemma_fused_add_rmsnorm(torch::Tensor& input, torch::Tensor& residual, torch::Tensor& weight, double eps) {
-  TORCH_CHECK(input.is_contiguous(), "gemma_fused_add_rmsnorm: input must be contiguous");
-  TORCH_CHECK(residual.is_contiguous(), "gemma_fused_add_rmsnorm: residual must be contiguous");
-  std::optional<torch::Tensor> opt_weight = weight;
-  std::optional<torch::Tensor> opt_bias;
-  auto [M, N] = _check_layer_norm_inputs(input, c10::IntArrayRef({input.size(-1)}), opt_weight, opt_bias);
-
-  // Flatten leading dimensions to 2D for the kernel
-  Tensor input_ = flatten_to_2d(input, M, N);
-  Tensor residual_ = flatten_to_2d(residual, M, N);
-  Tensor weight_ = (weight.dim() == 1) ? weight.reshape({N}) : weight;
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
-  GPU_Clock timer;
-  timer.start();
-#endif
-
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::kHalf, at::kBFloat16, input_.scalar_type(), "GemmaFusedAddRMSNormKernelImpl", [&]() {
-        using input_t = scalar_t;
-        AT_DISPATCH_WEIGHT_TYPES(input_t, weight_.scalar_type(), "GemmaFusedAddRMSNormKernelImpl", [&]() {
-          GemmaFusedAddRMSNormKernelImplInternal<input_t, weight_t>(
-              input_, weight_, M, N, static_cast<acc_type<input_t>>(eps), residual_);
-        });
-      });
-
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  profiling_queue.wait();
-  const double elapsed_s = timer.seconds();
-
-  // Residual add (1N) + Gemma RMSNorm (~5N with (1+weight) mul) = ~6 * M * N.
-  const double flops = 6.0 * static_cast<double>(M) * static_cast<double>(N);
-  const double tflops = elapsed_s > 0.0 ? (flops * 1e-12) / elapsed_s : 0.0;
-
-  const double in_elem = static_cast<double>(input_.element_size());
-  const double res_elem = static_cast<double>(residual_.element_size());
-  const double w_elem = static_cast<double>(weight_.element_size());
-  const double bytes = 2.0 * static_cast<double>(M) * static_cast<double>(N) * in_elem +
-                       2.0 * static_cast<double>(M) * static_cast<double>(N) * res_elem +
-                       static_cast<double>(N) * w_elem;
-  const double gbps = elapsed_s > 0.0 ? (bytes * 1e-9) / elapsed_s : 0.0;
-
-  const double elapsed_ms = elapsed_s * 1000.0;
-  const double elapsed_us = elapsed_s * 1e6;
-  const double gflops = tflops * 1e3;
-
-  ::printf(
-      "gemma_fused_add_rmsnorm perf(gpu_clock): time=%.9f ms (%.3f us), bandwidth=%.6f GB/s, "
-      "compute=%.6f TFLOPS (%.3f GFLOPS)\n",
-      elapsed_ms,
-      elapsed_us,
-      gbps,
-      tflops,
-      gflops);
-
-  if (elapsed_s <= 0.0) {
-    ::printf(
-        "gemma_fused_add_rmsnorm perf(gpu_clock): unavailable (reported 0). Check SYCL profiling event path and "
-        "CUTLASS_SYCL_PROFILING_ENABLED build flag.\n");
-  }
-#endif
 }
 
 // One work-group per (row, group) pair of group_size elements; weights are loaded together with the input so their
 // latency overlaps the reduction.
 template <typename scalar_t, int vec_size, int ITERS>
-struct GroupedGemmaRMSNormFunctor {
+struct GroupedGemmaRMSNormKernel {
   using accscalar_t = acc_type<scalar_t>;
   using vec_t = aligned_vec<scalar_t, vec_size>;
 
-  [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
+  const scalar_t* input;
+  const scalar_t* weight;
+  scalar_t* output;
+  uint32_t group_size;
+  uint32_t num_groups;
+  accscalar_t eps;
+
+  [[sycl::reqd_sub_group_size(at::native::xpu::NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
     const uint32_t wg = item.get_group(0);
     const uint32_t lid = item.get_local_id(0);
     const uint32_t wg_size = item.get_local_range(0);
     const uint32_t num_vecs = group_size / vec_size;
     const vec_t* x = reinterpret_cast<const vec_t*>(input + static_cast<int64_t>(wg) * group_size);
     vec_t* y = reinterpret_cast<vec_t*>(output + static_cast<int64_t>(wg) * group_size);
-    const vec_t* w = reinterpret_cast<const vec_t*>(weight + (wg % num_groups) * group_size);
+    const vec_t* w = reinterpret_cast<const vec_t*>(weight + static_cast<int64_t>(wg % num_groups) * group_size);
 
     vec_t reg[ITERS];
     vec_t wreg[ITERS];
@@ -1038,71 +383,96 @@ struct GroupedGemmaRMSNormFunctor {
         vec_t out;
 #pragma unroll
         for (int i = 0; i < vec_size; ++i) {
-          out[i] = GemmaRMSNormNoRstdForward<scalar_t, scalar_t>::apply_weight(
-              static_cast<accscalar_t>(reg[it][i]), rstd, static_cast<accscalar_t>(wreg[it][i]));
+          out[i] = apply_norm_weight<scalar_t>(
+              static_cast<accscalar_t>(reg[it][i]), rstd, static_cast<accscalar_t>(wreg[it][i]), accscalar_t{1.0});
         }
         y[idx] = out;
       }
     }
   }
-
-  const scalar_t* input;
-  const scalar_t* weight;
-  scalar_t* output;
-  uint32_t group_size;
-  uint32_t num_groups;
-  accscalar_t eps;
 };
 
 // Past 4 register-cached passes a wider work-group is faster than more passes per thread.
-constexpr int kMaxIters = 4;
-constexpr int64_t kMaxWorkGroupSize = 512;
-
-template <typename scalar_t, int vec_size, int ITERS>
-void launch_grouped_gemma_rmsnorm(
-    const scalar_t* x, const scalar_t* w, scalar_t* y, int64_t rows, int64_t N, int64_t num_groups, double eps) {
-  const int64_t vecs = N / vec_size;
-  const int64_t wg_size = std::min<int64_t>(kMaxWorkGroupSize, div_up(div_up(vecs, int64_t{ITERS}), int64_t{16}) * 16);
-  GroupedGemmaRMSNormFunctor<scalar_t, vec_size, ITERS> fn{
-      x, w, y, static_cast<uint32_t>(N), static_cast<uint32_t>(num_groups), static_cast<acc_type<scalar_t>>(eps)};
-  sycl_kernel_submit(
-      sycl::range<1>(rows * wg_size), sycl::range<1>(wg_size), at::xpu::getCurrentXPUStream().queue(), fn);
-}
+constexpr int kMaxGroupedIters = 4;
+constexpr int64_t kMaxGroupedWorkGroupSize = 512;
 
 template <typename scalar_t>
-void GroupedGemmaRMSNormKernelImplInternal(
-    const Tensor& X, const Tensor& gemma, int64_t M, int64_t N, int64_t num_groups, double eps, Tensor& Y) {
+void launch_grouped_gemma_rmsnorm(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    at::Tensor& output,
+    int64_t rows,
+    int64_t group_size,
+    int64_t num_groups,
+    double eps) {
   constexpr int kVec = 16 / sizeof(scalar_t);
-  const int64_t min_iters = div_up<int64_t>(N / kVec, 256);
-  scalar_t* x = X.data_ptr<scalar_t>();
-  scalar_t* w = gemma.data_ptr<scalar_t>();
-  scalar_t* y = Y.data_ptr<scalar_t>();
+  const int64_t vecs = group_size / kVec;
+  const int64_t min_iters = div_up<int64_t>(vecs, 256);
+  auto queue = at::xpu::getCurrentXPUStream().queue();
+
+#define SUBMIT_GROUPED_GEMMA(ITERS)                                                                          \
+  do {                                                                                                       \
+    const int64_t wg_size =                                                                                  \
+        std::min<int64_t>(kMaxGroupedWorkGroupSize, div_up(div_up(vecs, int64_t{ITERS}), int64_t{16}) * 16); \
+    const sycl::range<1> local_range{static_cast<size_t>(wg_size)};                                          \
+    const sycl::range<1> global_range{static_cast<size_t>(rows) * static_cast<size_t>(wg_size)};             \
+    GroupedGemmaRMSNormKernel<scalar_t, kVec, ITERS> kfn{                                                    \
+        input.data_ptr<scalar_t>(),                                                                          \
+        weight.data_ptr<scalar_t>(),                                                                         \
+        output.data_ptr<scalar_t>(),                                                                         \
+        static_cast<uint32_t>(group_size),                                                                   \
+        static_cast<uint32_t>(num_groups),                                                                   \
+        static_cast<acc_type<scalar_t>>(eps)};                                                               \
+    sycl_kernel_submit(global_range, local_range, queue, kfn);                                               \
+  } while (0)
+
   if (min_iters <= 1) {
-    launch_grouped_gemma_rmsnorm<scalar_t, kVec, 1>(x, w, y, M, N, num_groups, eps);
+    SUBMIT_GROUPED_GEMMA(1);
   } else if (min_iters <= 2) {
-    launch_grouped_gemma_rmsnorm<scalar_t, kVec, 2>(x, w, y, M, N, num_groups, eps);
+    SUBMIT_GROUPED_GEMMA(2);
   } else {
-    launch_grouped_gemma_rmsnorm<scalar_t, kVec, kMaxIters>(x, w, y, M, N, num_groups, eps);
+    SUBMIT_GROUPED_GEMMA(kMaxGroupedIters);
   }
+
+#undef SUBMIT_GROUPED_GEMMA
 }
 
-// Gemma RMSNorm with the variance computed per group_size slice of the last dim. weight has the full hidden size.
-SGL_KERNEL_EXPORT void grouped_gemma_rmsnorm(
-    torch::Tensor& output, torch::Tensor& input, torch::Tensor& weight, double eps, int64_t group_size) {
+}  // namespace
+
+namespace at::native::xpu {
+
+SGL_KERNEL_EXPORT void rmsnorm(at::Tensor& output, at::Tensor& input, at::Tensor& weight, double eps) {
+  launch_norm<NormKind::kRMSNorm>(input, output, weight, eps);
+}
+
+SGL_KERNEL_EXPORT void fused_add_rmsnorm(at::Tensor input, at::Tensor residual, at::Tensor weight, double eps) {
+  launch_norm<NormKind::kFusedAddRMSNorm>(input, residual, weight, eps);
+}
+
+SGL_KERNEL_EXPORT void gemma_rmsnorm(at::Tensor& output, at::Tensor& input, at::Tensor& weight, double eps) {
+  launch_norm<NormKind::kGemmaRMSNorm>(input, output, weight, eps);
+}
+
+SGL_KERNEL_EXPORT void
+gemma_fused_add_rmsnorm(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps) {
+  launch_norm<NormKind::kGemmaFusedAddRMSNorm>(input, residual, weight, eps);
+}
+
+// Gemma RMSNorm with the variance computed per group_size slice of the last dim.
+SGL_KERNEL_EXPORT void
+grouped_gemma_rmsnorm(at::Tensor& output, at::Tensor& input, at::Tensor& weight, double eps, int64_t group_size) {
   CHECK_INPUT(input);
   CHECK_INPUT(weight);
   CHECK_INPUT(output);
   TORCH_CHECK(input.dim() >= 1, "input must have at least 1 dim");
   CHECK_SAME_SHAPE(output, input);
-  TORCH_CHECK(
-      input.scalar_type() == at::kBFloat16 || input.scalar_type() == at::kHalf,
-      "grouped_gemma_rmsnorm supports bfloat16 and float16, got ",
-      input.scalar_type());
-  TORCH_CHECK(output.scalar_type() == input.scalar_type(), "output dtype must match input");
-  TORCH_CHECK(weight.scalar_type() == input.scalar_type(), "weight dtype must match input");
+  const auto st = input.scalar_type();
+  TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "grouped_gemma_rmsnorm supports bfloat16 and float16, got ", st);
+  TORCH_CHECK(output.scalar_type() == st, "output dtype must match input");
+  TORCH_CHECK(weight.scalar_type() == st, "weight dtype must match input");
   constexpr int64_t kVecElems = 8;
   TORCH_CHECK(group_size > 0 && group_size % kVecElems == 0, "group_size must be a positive multiple of ", kVecElems);
-  constexpr int64_t kMaxGroupSize = kMaxIters * kMaxWorkGroupSize * kVecElems;
+  constexpr int64_t kMaxGroupSize = kMaxGroupedIters * kMaxGroupedWorkGroupSize * kVecElems;
   TORCH_CHECK(
       group_size <= kMaxGroupSize,
       "grouped_gemma_rmsnorm: group_size ",
@@ -1134,8 +504,8 @@ SGL_KERNEL_EXPORT void grouped_gemma_rmsnorm(
 
   const int64_t M = input.numel() / group_size;
   c10::DeviceGuard guard(input.device());
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "grouped_gemma_rmsnorm", [&]() {
-    GroupedGemmaRMSNormKernelImplInternal<scalar_t>(input, weight, M, group_size, hidden / group_size, eps, output);
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "grouped_gemma_rmsnorm", [&]() {
+    launch_grouped_gemma_rmsnorm<scalar_t>(input, weight, output, M, group_size, hidden / group_size, eps);
   });
 }
 

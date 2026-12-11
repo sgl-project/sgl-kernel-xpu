@@ -339,27 +339,41 @@ def _make_non_contiguous(batch_size, hidden_size, dtype, extra=64):
 @pytest.mark.parametrize("batch_size", [1, 19, 99])
 @pytest.mark.parametrize("hidden_size", [512, 1024, 3072])
 @pytest.mark.parametrize("dtype", [torch.float16])
-def test_norm_non_contiguous(batch_size, hidden_size, dtype):
+@pytest.mark.parametrize("fused_add", [False, True])
+def test_norm_non_contiguous(batch_size, hidden_size, dtype, fused_add):
     x_nc = _make_non_contiguous(batch_size, hidden_size, dtype)
     w = torch.randn(hidden_size, device=device, dtype=dtype)
 
-    y_ref = llama_rms_norm(x_nc.clone(), w)
-    y = sgl_kernel.rmsnorm(x_nc, w)
-
-    torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
+    if fused_add:
+        r_nc = _make_non_contiguous(batch_size, hidden_size, dtype, extra=128)
+        x_ref, r_ref = fused_add_rms_norm(x_nc.clone(), r_nc.clone(), w, 1e-6)
+        sgl_kernel.fused_add_rmsnorm(x_nc, r_nc, w, 1e-6)
+        torch.testing.assert_close(x_nc, x_ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(r_nc, r_ref, rtol=1e-3, atol=1e-3)
+    else:
+        y_ref = llama_rms_norm(x_nc.clone(), w)
+        y = sgl_kernel.rmsnorm(x_nc, w)
+        torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize("batch_size", [1, 19, 99])
 @pytest.mark.parametrize("hidden_size", [512, 1024, 3072])
 @pytest.mark.parametrize("dtype", [torch.float16])
-def test_gemma_norm_non_contiguous(batch_size, hidden_size, dtype):
+@pytest.mark.parametrize("fused_add", [False, True])
+def test_gemma_norm_non_contiguous(batch_size, hidden_size, dtype, fused_add):
     x_nc = _make_non_contiguous(batch_size, hidden_size, dtype)
     w = torch.randn(hidden_size, device=device, dtype=dtype)
 
-    y_ref = gemma_rms_norm(x_nc.clone(), w)
-    y = sgl_kernel.gemma_rmsnorm(x_nc, w)
-
-    torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
+    if fused_add:
+        r_nc = _make_non_contiguous(batch_size, hidden_size, dtype, extra=128)
+        x_ref, r_ref = gemma_fused_add_rms_norm(x_nc.clone(), r_nc.clone(), w, 1e-6)
+        sgl_kernel.gemma_fused_add_rmsnorm(x_nc, r_nc, w, 1e-6)
+        torch.testing.assert_close(x_nc, x_ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(r_nc, r_ref, rtol=1e-3, atol=1e-3)
+    else:
+        y_ref = gemma_rms_norm(x_nc.clone(), w)
+        y = sgl_kernel.gemma_rmsnorm(x_nc, w)
+        torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
 
 
 ###############################################################################
@@ -505,28 +519,48 @@ def _make_non_contiguous_3d(batch_size, seq_len, hidden_size, dtype, extra=64):
 @pytest.mark.parametrize("seq_len", [1, 7])
 @pytest.mark.parametrize("hidden_size", [512, 1024])
 @pytest.mark.parametrize("dtype", [torch.float16])
-def test_norm_3d_non_contiguous(batch_size, seq_len, hidden_size, dtype):
+@pytest.mark.parametrize("fused_add", [False, True])
+def test_norm_3d_non_contiguous(batch_size, seq_len, hidden_size, dtype, fused_add):
     x_nc = _make_non_contiguous_3d(batch_size, seq_len, hidden_size, dtype)
     w = torch.randn(hidden_size, device=device, dtype=dtype)
 
-    y_ref = llama_rms_norm(x_nc.clone(), w)
-    y = sgl_kernel.rmsnorm(x_nc, w)
-
-    torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
+    if fused_add:
+        r_nc = _make_non_contiguous_3d(
+            batch_size, seq_len, hidden_size, dtype, extra=128
+        )
+        x_ref, r_ref = fused_add_rms_norm(x_nc.clone(), r_nc.clone(), w, 1e-6)
+        sgl_kernel.fused_add_rmsnorm(x_nc, r_nc, w, 1e-6)
+        torch.testing.assert_close(x_nc, x_ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(r_nc, r_ref, rtol=1e-3, atol=1e-3)
+    else:
+        y_ref = llama_rms_norm(x_nc.clone(), w)
+        y = sgl_kernel.rmsnorm(x_nc, w)
+        torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize("seq_len", [1, 7])
 @pytest.mark.parametrize("hidden_size", [512, 1024])
 @pytest.mark.parametrize("dtype", [torch.float16])
-def test_gemma_norm_3d_non_contiguous(batch_size, seq_len, hidden_size, dtype):
+@pytest.mark.parametrize("fused_add", [False, True])
+def test_gemma_norm_3d_non_contiguous(
+    batch_size, seq_len, hidden_size, dtype, fused_add
+):
     x_nc = _make_non_contiguous_3d(batch_size, seq_len, hidden_size, dtype)
     w = torch.randn(hidden_size, device=device, dtype=dtype)
 
-    y_ref = gemma_rms_norm(x_nc.clone(), w)
-    y = sgl_kernel.gemma_rmsnorm(x_nc, w)
-
-    torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
+    if fused_add:
+        r_nc = _make_non_contiguous_3d(
+            batch_size, seq_len, hidden_size, dtype, extra=128
+        )
+        x_ref, r_ref = gemma_fused_add_rms_norm(x_nc.clone(), r_nc.clone(), w, 1e-6)
+        sgl_kernel.gemma_fused_add_rmsnorm(x_nc, r_nc, w, 1e-6)
+        torch.testing.assert_close(x_nc, x_ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(r_nc, r_ref, rtol=1e-3, atol=1e-3)
+    else:
+        y_ref = gemma_rms_norm(x_nc.clone(), w)
+        y = sgl_kernel.gemma_rmsnorm(x_nc, w)
+        torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
 
 
 ###############################################################################
@@ -793,6 +827,61 @@ def test_gemma_norm_4d_non_flattenable(
     torch.testing.assert_close(y_ref, y, **norm_tolerances(dtype))
 
 
+@pytest.mark.parametrize(
+    "op_name,ref_fn",
+    [
+        ("fused_add_rmsnorm", fused_add_rms_norm),
+        ("gemma_fused_add_rmsnorm", gemma_fused_add_rms_norm),
+    ],
+)
+@pytest.mark.parametrize("pair_mode", ["both_non_flat", "flat_input", "flat_residual"])
+def test_fused_add_norm_3d_non_flattenable(op_name, ref_fn, pair_mode):
+    dtype = torch.float16
+    x = _make_non_flattenable_3d(7, 4, 128, dtype, extra_heads=4)
+    r = _make_non_flattenable_3d(7, 4, 128, dtype, extra_heads=2)
+    if pair_mode == "flat_input":
+        x = x.contiguous()
+    elif pair_mode == "flat_residual":
+        r = r.contiguous()
+    w = torch.randn(128, device=device, dtype=dtype)
+
+    x_ref, r_ref = ref_fn(x.clone(), r.clone(), w, 1e-6)
+    getattr(sgl_kernel, op_name)(x, r, w, 1e-6)
+
+    torch.testing.assert_close(x, x_ref, **norm_tolerances(dtype))
+    torch.testing.assert_close(r, r_ref, **norm_tolerances(dtype))
+
+
+@pytest.mark.parametrize(
+    "op_name,ref_fn",
+    [
+        ("fused_add_rmsnorm", fused_add_rms_norm),
+        ("gemma_fused_add_rmsnorm", gemma_fused_add_rms_norm),
+    ],
+)
+@pytest.mark.parametrize("break_d0_d1", [False, True])
+@pytest.mark.parametrize("pair_mode", ["both_non_flat", "flat_input", "flat_residual"])
+def test_fused_add_norm_4d_non_flattenable(op_name, ref_fn, break_d0_d1, pair_mode):
+    dtype = torch.float16
+    x = _make_non_flattenable_4d(
+        3, 7, 4, 128, dtype, break_d0_d1=break_d0_d1, extra_tokens=3, extra_heads=4
+    )
+    r = _make_non_flattenable_4d(
+        3, 7, 4, 128, dtype, break_d0_d1=break_d0_d1, extra_tokens=2, extra_heads=2
+    )
+    if pair_mode == "flat_input":
+        x = x.contiguous()
+    elif pair_mode == "flat_residual":
+        r = r.contiguous()
+    w = torch.randn(128, device=device, dtype=dtype)
+
+    x_ref, r_ref = ref_fn(x.clone(), r.clone(), w, 1e-6)
+    getattr(sgl_kernel, op_name)(x, r, w, 1e-6)
+
+    torch.testing.assert_close(x, x_ref, **norm_tolerances(dtype))
+    torch.testing.assert_close(r, r_ref, **norm_tolerances(dtype))
+
+
 ###############################################################################
 # Mixed input/weight dtype tests
 ###############################################################################
@@ -922,6 +1011,123 @@ def test_norm_rejects_unsupported_weight_dtype(op, input_dtype, weight_dtype):
             getattr(sgl_kernel, op)(x, torch.zeros_like(x), weight)
         else:
             getattr(sgl_kernel, op)(x, weight)
+
+
+@pytest.mark.parametrize(
+    "op", ["rmsnorm", "fused_add_rmsnorm", "gemma_rmsnorm", "gemma_fused_add_rmsnorm"]
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "rank_1d",
+        "rank_5d",
+        "aux_shape_mismatch",
+        "aux_dtype_mismatch",
+        "x_non_contiguous_last_dim",
+        "aux_non_contiguous_last_dim",
+        "weight_wrong_shape",
+        "weight_non_contiguous",
+        "fp64_input",
+    ],
+)
+def test_norm_rejects_invalid_inputs(op, case):
+    x = torch.randn(2, 128, device=device, dtype=torch.bfloat16)
+    aux = torch.randn(2, 128, device=device, dtype=torch.bfloat16)
+    w = torch.randn(128, device=device, dtype=torch.bfloat16)
+
+    if case == "rank_1d":
+        x = torch.randn(128, device=device, dtype=torch.bfloat16)
+        aux = torch.randn(128, device=device, dtype=torch.bfloat16)
+    elif case == "rank_5d":
+        x = torch.randn(1, 2, 2, 2, 128, device=device, dtype=torch.bfloat16)
+        aux = torch.randn(1, 2, 2, 2, 128, device=device, dtype=torch.bfloat16)
+    elif case == "aux_shape_mismatch":
+        aux = torch.randn(2, 64, device=device, dtype=torch.bfloat16)
+    elif case == "aux_dtype_mismatch":
+        aux = torch.randn(2, 128, device=device, dtype=torch.float16)
+    elif case == "x_non_contiguous_last_dim":
+        x = torch.randn(2, 256, device=device, dtype=torch.bfloat16)[:, ::2]
+    elif case == "aux_non_contiguous_last_dim":
+        aux = torch.randn(2, 256, device=device, dtype=torch.bfloat16)[:, ::2]
+    elif case == "weight_wrong_shape":
+        w = torch.randn(64, device=device, dtype=torch.bfloat16)
+    elif case == "weight_non_contiguous":
+        w = torch.randn(256, device=device, dtype=torch.bfloat16)[::2]
+    elif case == "fp64_input":
+        x = x.double()
+        aux = aux.double()
+        w = w.double()
+
+    with pytest.raises(RuntimeError):
+        if "fused_add" in op:
+            getattr(sgl_kernel, op)(x, aux, w)
+        else:
+            getattr(sgl_kernel, op)(x, w, out=aux)
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize(
+    "op", ["rmsnorm", "gemma_rmsnorm", "fused_add_rmsnorm", "gemma_fused_add_rmsnorm"]
+)
+@pytest.mark.parametrize("mode", ["cached_flat", "non_flattenable_3d", "uncached_wide"])
+def test_norm_xpu_graph_capture_replay(op, mode):
+    dtype = torch.bfloat16
+    eps = 1e-6
+    torch.manual_seed(0)
+
+    if mode == "cached_flat":
+        x = torch.randn(8, 1024, device=device, dtype=dtype)
+        aux = torch.randn(8, 1024, device=device, dtype=dtype)
+        hidden = 1024
+    elif mode == "non_flattenable_3d":
+        x = _make_non_flattenable_3d(4, 3, 128, dtype, extra_heads=2)
+        aux = _make_non_flattenable_3d(4, 3, 128, dtype, extra_heads=4)
+        hidden = 128
+    else:
+        # > kMaxNormCachedIters * max_wg * vec = 4 * 512 * 8 = 16384 -> uncached path
+        x = torch.randn(4, 24576, device=device, dtype=dtype)
+        aux = torch.randn(4, 24576, device=device, dtype=dtype)
+        hidden = 24576
+
+    w = torch.randn(hidden, device=device, dtype=dtype)
+
+    def run_op(x_in, aux_in):
+        if "fused_add" in op:
+            getattr(sgl_kernel, op)(x_in, aux_in, w, eps)
+        else:
+            getattr(sgl_kernel, op)(x_in, w, eps, out=aux_in)
+
+    # Warm up before graph capture
+    run_op(x.clone(), aux.clone())
+    torch.xpu.synchronize()
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        run_op(x, aux)
+
+    for scale in (0.7, 1.3):
+        new_x = torch.randn(x.shape, device=device, dtype=dtype) * scale
+        new_aux = torch.randn(aux.shape, device=device, dtype=dtype) * scale
+        x.copy_(new_x)
+        aux.copy_(new_aux)
+
+        ref_x = x.clone()
+        ref_aux = aux.clone()
+        if op == "rmsnorm":
+            ref_aux = llama_rms_norm(ref_x, w, eps)
+        elif op == "gemma_rmsnorm":
+            ref_aux = gemma_rms_norm(ref_x, w, eps)
+        elif op == "fused_add_rmsnorm":
+            ref_x, ref_aux = fused_add_rms_norm(ref_x, ref_aux, w, eps)
+        else:
+            ref_x, ref_aux = gemma_fused_add_rms_norm(ref_x, ref_aux, w, eps)
+
+        graph.replay()
+        torch.xpu.synchronize()
+
+        if "fused_add" in op:
+            torch.testing.assert_close(x, ref_x, **norm_tolerances(dtype))
+        torch.testing.assert_close(aux, ref_aux, **norm_tolerances(dtype))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

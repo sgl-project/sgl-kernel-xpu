@@ -169,3 +169,12 @@ def qwen4_verify_conv(
         dilation,
     )
     return output
+
+
+def prepack_causal_conv1d_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Pack a ``[dim, W]`` conv weight tap-major, ``[W, dim]``, once at weight-load
+    time; pack again whenever ``weight`` changes."""
+    # TODO(deepklox): torch implementation; will be implemented with DeepKlox
+    # prepack_causal_conv1d_weight for the DeepKlox causal conv1d kernels.
+    assert weight.dim() == 2, weight.shape
+    return weight.t().contiguous()

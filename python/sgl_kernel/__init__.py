@@ -48,6 +48,7 @@ except ImportError:
     from sgl_kernel._arch import load_backend
 
     common_ops = load_backend()
+from sgl_kernel import ccl
 from sgl_kernel.allreduce import *
 from sgl_kernel.attention import (
     flash_mla_decode,
@@ -73,6 +74,7 @@ from sgl_kernel.elementwise import (
     apply_rope_with_cos_sin_cache_inplace,
     can_use_fused_inplace_qknorm_rope,
     fused_add_rmsnorm,
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
     fused_inplace_qknorm_rope,
     fused_k_norm_rope_flashmla,
     fused_q_norm_rope,
@@ -134,6 +136,9 @@ from sgl_kernel.gemm import (
     fp8_linear_supported,
     fp8_scaled_mm,
     int8_scaled_mm,
+    mxfp8_linear,
+    mxfp8_linear_supported,
+    prepack_mxfp8_linear_weight,
     qserve_w4a8_per_chn_gemm,
     qserve_w4a8_per_group_gemm,
     scaled_fp4_experts_quant,
@@ -204,6 +209,7 @@ from sgl_kernel.mamba import (
     causal_conv1d_fn_xpu,
     causal_conv1d_update_verify_xpu,
     causal_conv1d_update_xpu,
+    prepack_causal_conv1d_weight,
     qwen4_short_conv_state,
     qwen4_verify_conv,
 )
@@ -213,13 +219,19 @@ from sgl_kernel.mhc import (
     hc_pre_big_fuse,
     hc_pre_gemm_sqr_sum,
     hc_split_sinkhorn,
+    mhc_fused_post_pre_delayed,
+    mhc_post,
     mhc_pre,
+    mhc_pre_delayed,
 )
 
 fused_hc_head = torch.ops.sgl_kernel.fused_hc_head.default
 mhc_fused_post_pre = torch.ops.sgl_kernel.mhc_fused_post_pre.default
 from sgl_kernel.minimax import minimax_decode_topk, minimax_decode_topk_page_table
 from sgl_kernel.moe import (
+    MoeWeightLayout,
+    MoeWeightPlan,
+    MoeWeightQuantization,
     apply_shuffle_mul_sum,
     biased_topk,
     cutlass_fp4_group_mm,
@@ -227,6 +239,7 @@ from sgl_kernel.moe import (
     cutlass_fused_experts_mxfp4,
     fp8_blockwise_scaled_grouped_mm,
     fused_experts,
+    get_moe_weight_plan,
     hash_topk,
     moe_align_block_size,
     moe_fused_gate,
@@ -235,6 +248,8 @@ from sgl_kernel.moe import (
     mxfp4_blockwise_scaled_grouped_mm,
     paged_experts_decide,
     paged_experts_gather,
+    prepack_moe_weight_scales_xe3,
+    prepack_moe_weights_xe3,
     prepare_moe_input,
     prepare_moe_weights,
     scatter_tokens_to_experts,
@@ -242,7 +257,12 @@ from sgl_kernel.moe import (
     topk_sigmoid,
     topk_softmax,
 )
-from sgl_kernel.nsa import fp4_paged_mqa_logits, fp8_mqa_logits, fp8_paged_mqa_logits
+from sgl_kernel.nsa import (
+    fp4_paged_mqa_logits,
+    fp4_paged_sparse_mqa_logits,
+    fp8_mqa_logits,
+    fp8_paged_mqa_logits,
+)
 from sgl_kernel.qsa_prepare import (
     qsa_index_k_compress_store,
     qsa_index_q_norm_rope_store,

@@ -123,6 +123,87 @@ def fp8_linear(
     return out
 
 
+_MXFP8_GROUP = 32
+
+
+def mxfp8_linear_supported(n: Optional[int] = None, k: Optional[int] = None) -> bool:
+    """Whether ``mxfp8_linear`` can run here and, given a weight shape, take that
+    layer.
+
+    Args:
+        n, k: optional [N, K] weight shape (per rank). Without them, only the
+            backend is checked.
+    """
+    # TODO(deepklox): with DeepKlox moe_gemm this also needs deepklox installed
+    # and N % 64 == 0 (its B-scale N padding).
+    if n is None or k is None:
+        return True
+    return k % _MXFP8_GROUP == 0
+
+
+def prepack_mxfp8_linear_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Pack an [N, K] float8_e4m3fn weight for ``mxfp8_linear``, once at load
+    time, as one expert: [1, N, K]."""
+    from sgl_kernel.moe import prepack_moe_weights_xe3
+
+    assert weight.dim() == 2 and weight.dtype == torch.float8_e4m3fn, (
+        weight.shape,
+        weight.dtype,
+    )
+    return prepack_moe_weights_xe3(weight.unsqueeze(0))
+
+
+def _dequant_mxfp8(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """e4m3 ``[R, K]`` with E8M0 ``[R, K / 32]`` group scales as fp32."""
+    exp = scale.view(torch.uint8).float() - 127.0
+    return (
+        q.float().unflatten(-1, (-1, _MXFP8_GROUP)) * torch.exp2(exp)[..., None]
+    ).flatten(-2)
+
+
+def mxfp8_linear(
+    input,
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    """MXFP8 (W8A8, 1x32 E8M0 groups) dense linear:
+    ``out = dequant(input) @ dequant(weight).T`` in bfloat16.
+
+    Args:
+        input: [..., K] bfloat16 / float16 activations, quantized here, or an
+            already quantized ``(e4m3 [M, K], e8m0 [M, K / 32])`` tuple with
+            row-major scales.
+        weight_packed: ``prepack_mxfp8_linear_weight`` of the [N, K] weight.
+        weight_scale: contiguous [K / 32, N] float8_e8m0fnu weight scales.
+
+    Returns:
+        [..., N] bfloat16 ([M, N] for a tuple input).
+    """
+    # TODO(deepklox): torch reference implementation; will be implemented with
+    # DeepKlox moe_gemm run as one expert (A scales packed by
+    # deepklox_scale_layout.pack_single_expert_a_scales).
+    from sgl_kernel.mxfp8_act_quant import mxfp8_quantize
+
+    n, k_w = weight_packed.shape[1], weight_packed.shape[2]
+    # [N, K / 32] has as many entries as [K / 32, N], so check the orientation.
+    assert weight_scale.shape == (k_w // _MXFP8_GROUP, n), weight_scale.shape
+    assert weight_scale.dtype == torch.float8_e8m0fnu, weight_scale.dtype
+    if isinstance(input, tuple):
+        q_input, x_scale = input
+        m, k = q_input.shape
+        assert x_scale.shape == (m, k // _MXFP8_GROUP), x_scale.shape
+        lead = q_input.shape[:-1]
+    else:
+        lead = input.shape[:-1]
+        x = input.reshape(-1, input.shape[-1])
+        if x.dtype != torch.bfloat16:
+            x = x.to(torch.bfloat16)
+        q_input, x_scale = mxfp8_quantize(x.contiguous())
+    a = _dequant_mxfp8(q_input, x_scale)
+    w = _dequant_mxfp8(weight_packed[0], weight_scale.t())
+    return (a @ w.t()).to(torch.bfloat16).view(*lead, n)
+
+
 def _bmm_fp8_internal(
     workspace_buffer: torch.Tensor,
     A: torch.Tensor,

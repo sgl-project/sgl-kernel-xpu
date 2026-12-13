@@ -1,0 +1,229 @@
+"""DeepSeek-V4.1 APIs whose kernels will come from DeepKlox; until then they run
+torch implementations, checked here against independent references."""
+
+import pytest
+import torch
+from sgl_kernel import (
+    MoeWeightLayout,
+    fp4_paged_mqa_logits,
+    fp4_paged_sparse_mqa_logits,
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+    get_moe_weight_plan,
+    mhc_fused_post_pre,
+    mhc_fused_post_pre_delayed,
+    mhc_pre,
+    mhc_pre_delayed,
+    mxfp8_linear,
+    mxfp8_linear_supported,
+    prepack_causal_conv1d_weight,
+    prepack_mxfp8_linear_weight,
+    prepare_moe_weights,
+)
+from sgl_kernel.deepklox_scale_layout import (
+    CURRENT_LAYOUT,
+    deepklox_pack_a_scales,
+    pack_single_expert_a_scales,
+)
+
+DEVICE = "xpu"
+HC = 4
+
+
+def _mhc_inputs(num_tokens, hidden_size, seed=0):
+    torch.manual_seed(seed)
+    hc3 = HC * 2 + HC * HC
+    residual = torch.randn(num_tokens, HC, hidden_size, device=DEVICE).bfloat16()
+    fn = torch.randn(hc3, HC * hidden_size, device=DEVICE) * 1e-3
+    hc_scale = torch.randn(3, device=DEVICE)
+    hc_base = torch.randn(hc3, device=DEVICE)
+    return residual, fn, hc_scale, hc_base
+
+
+def _collapse(residual, pre_mix):
+    x = residual.float()
+    if pre_mix is None:
+        return x[:, 0].bfloat16()
+    return (pre_mix.unsqueeze(-1) * x).sum(1).bfloat16()
+
+
+@pytest.mark.parametrize("carried", [False, True])
+@pytest.mark.parametrize("num_tokens", [1, 33])
+def test_mhc_pre_delayed(num_tokens, carried):
+    hidden = 1024
+    residual, fn, hc_scale, hc_base = _mhc_inputs(num_tokens, hidden)
+    common = (residual, fn, hc_scale, hc_base, 1e-6, 1e-3, 1e-3, 2.0, 20)
+    pre_mix = torch.rand(num_tokens, HC, device=DEVICE) if carried else None
+    post, comb, layer_input, next_pre = mhc_pre_delayed(*common, pre_mix)
+    ref_post, ref_comb, _ = mhc_pre(*common)
+    assert post.shape == (num_tokens, HC, 1) and next_pre.shape == (num_tokens, HC)
+    torch.testing.assert_close(post.squeeze(-1), ref_post, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(comb, ref_comb, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(layer_input, _collapse(residual, pre_mix))
+    # Without the delay, the block's own pre-mix gives mhc_pre's layer input.
+    _, _, own_input = mhc_pre(*common)
+    torch.testing.assert_close(
+        _collapse(residual, next_pre), own_input, atol=2e-2, rtol=2e-2
+    )
+
+
+def test_mhc_fused_post_pre_delayed():
+    num_tokens, hidden = 17, 1024
+    residual, fn, hc_scale, hc_base = _mhc_inputs(num_tokens, hidden, seed=1)
+    x = torch.randn(num_tokens, hidden, device=DEVICE).bfloat16()
+    post_layer_mix = torch.rand(num_tokens, HC, 1, device=DEVICE)
+    comb_res_mix = torch.rand(num_tokens, HC, HC, device=DEVICE)
+    args = (x, residual, post_layer_mix, comb_res_mix, fn, hc_scale, hc_base)
+    args += (1e-6, 1e-3, 1e-3, 2.0, 20)
+    pre_mix = torch.rand(num_tokens, HC, device=DEVICE)
+    res, post, comb, layer_input, _ = mhc_fused_post_pre_delayed(*args, pre_mix)
+    ref_res, ref_post, ref_comb, _ = mhc_fused_post_pre(*args, 0, None, None)
+    torch.testing.assert_close(res, ref_res, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        post.reshape(ref_post.shape), ref_post, atol=5e-3, rtol=5e-3
+    )
+    torch.testing.assert_close(comb, ref_comb, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(layer_input, _collapse(res, pre_mix))
+
+
+def test_qnorm_rope_kv_insert_mxfp8_records():
+    tokens, heads, padded, block = 9, 4, 8, 16
+    torch.manual_seed(0)
+    q = torch.randn(tokens, heads, 512, device=DEVICE).bfloat16()
+    kv = torch.randn(tokens, 512, device=DEVICE).bfloat16()
+    cos_sin = torch.randn(64, 64, device=DEVICE)
+    pos = torch.randint(0, 64, (tokens,), device=DEVICE)
+    slots = torch.randperm(4 * block, device=DEVICE)[:tokens]
+    slots[3] = -1
+    cache = torch.zeros(4, block * 528 + 64, dtype=torch.uint8, device=DEVICE)
+    q_out = fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+        q, kv, cache, slots, pos, cos_sin, padded, 1e-6, block,
+        False, True, False, False,
+    )  # fmt: skip
+    assert q_out.shape == (tokens, padded, 512)
+    torch.testing.assert_close(q_out[:, :heads], q, atol=0, rtol=0)
+    assert int(q_out[:, heads:].count_nonzero()) == 0
+    # Dequantized records match the RoPE'd KV rows to e4m3 precision.
+    c, s = cos_sin[pos, :32], cos_sin[pos, 32:]
+    k = kv.float()
+    k0, k1 = k[:, 448::2], k[:, 449::2]
+    k[:, 448:] = torch.stack((k0 * c - k1 * s, k0 * s + k1 * c), -1).flatten(1)
+    for t in range(tokens):
+        slot = int(slots[t])
+        if slot < 0:
+            continue
+        rec = cache[slot // block, (slot % block) * 528 :][:528]
+        data = rec[:512].view(torch.float8_e4m3fn).float().view(16, 32)
+        scale = torch.exp2(rec[512:].float() - 127)
+        torch.testing.assert_close(
+            (data * scale[:, None]).flatten(), k[t], atol=1e-1, rtol=7e-2
+        )
+
+
+def _fp4_cache(pages, page_size, seed):
+    g = torch.Generator().manual_seed(seed)
+    payload = torch.randint(0, 256, (pages, page_size * 64), generator=g)
+    scales = torch.randint(125, 129, (pages, page_size * 4), generator=g)
+    flat = torch.cat((payload, scales), 1).to(torch.uint8)
+    return flat.view(pages, page_size, 1, 68).to(DEVICE)
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops.sgl_kernel, "fp4_paged_mqa_logits"),
+    reason="compares the torch implementation with the native kernel",
+)
+def test_fp4_paged_mqa_logits_torch_matches_native(monkeypatch):
+    from sgl_kernel import nsa
+
+    batch, heads, page_size, pages = 3, 32, 64, 6
+    kv_cache = _fp4_cache(pages, page_size, 1)
+    torch.manual_seed(1)
+    q = torch.randint(0, 256, (batch, heads, 64), dtype=torch.uint8, device=DEVICE)
+    q_scale = torch.randint(125, 129, (batch, heads, 4), dtype=torch.uint8)
+    q_scale = q_scale.view(torch.int32).squeeze(-1).to(DEVICE)
+    weights = torch.randn(batch, heads, device=DEVICE)
+    seq_lens = torch.tensor([100, 64, 384], dtype=torch.int32, device=DEVICE)
+    block_tables = torch.randperm(pages, device=DEVICE).int().repeat(batch, 1)
+    args = (kv_cache, weights, seq_lens, block_tables, None, pages * page_size)
+    native = fp4_paged_mqa_logits((q, q_scale), *args)
+    monkeypatch.setattr(nsa, "_native_op_available", lambda name: False)
+    torch_impl = fp4_paged_mqa_logits((q, q_scale), *args)
+    torch.testing.assert_close(torch_impl, native, atol=1e-3, rtol=1e-3)
+
+
+def test_fp4_paged_sparse_mqa_logits_matches_dense():
+    rows, heads, page_size, pages, block_size, n = 3, 32, 64, 8, 64, 4
+    kv_cache = _fp4_cache(pages, page_size, 0)
+    torch.manual_seed(0)
+    q = torch.randint(0, 256, (rows, heads, 64), dtype=torch.uint8, device=DEVICE)
+    q_scale = torch.randint(125, 129, (rows, heads, 4), dtype=torch.uint8)
+    q_scale = q_scale.view(torch.int32).squeeze(-1).to(DEVICE)
+    weights = torch.randn(rows, heads, device=DEVICE).bfloat16().float()
+    seq_lens = torch.tensor([300, 64, 512], dtype=torch.int32, device=DEVICE)
+    block_tables = torch.randperm(pages, device=DEVICE).int().repeat(rows, 1)
+    max_len = pages * page_size
+    dense = fp4_paged_mqa_logits(
+        (q, q_scale), kv_cache, weights, seq_lens, block_tables, None, max_len
+    )
+    ids = torch.tensor([[4, 0, 2, 1], [0, 1, 2, 3], [7, 6, 5, 4]], device=DEVICE)
+    sparse = fp4_paged_sparse_mqa_logits(
+        (q, q_scale), kv_cache, weights, seq_lens, block_tables, ids.int(), block_size
+    )
+    assert sparse.dtype == torch.bfloat16 and sparse.shape == (rows, n * block_size)
+    for r in range(rows):
+        for j in range(n):
+            start = int(ids[r, j]) * block_size
+            stop = min(start + block_size, int(seq_lens[r]))
+            if stop <= start:
+                continue
+            got = sparse[r, j * block_size : j * block_size + stop - start].float()
+            ref = dense[r, start:stop].bfloat16().float()
+            torch.testing.assert_close(got, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("m", [1, 37])
+def test_mxfp8_linear(m):
+    n, k = 128, 256
+    assert mxfp8_linear_supported() and mxfp8_linear_supported(n, k)
+    torch.manual_seed(m)
+    x = torch.randn(m, k, device=DEVICE).bfloat16()
+    w = (torch.randn(n, k, device=DEVICE) * 0.1).to(torch.float8_e4m3fn)
+    w_scale = torch.randint(124, 130, (k // 32, n), dtype=torch.uint8, device=DEVICE)
+    w_scale = w_scale.view(torch.float8_e8m0fnu)
+    out = mxfp8_linear(x, prepack_mxfp8_linear_weight(w), w_scale)
+    w_ref = w.float() * torch.exp2(
+        w_scale.view(torch.uint8).float().t() - 127
+    ).repeat_interleave(32, 1)
+    ref = x.float() @ w_ref.t()
+    assert out.dtype == torch.bfloat16 and out.shape == (m, n)
+    cos = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.flatten(), 0)
+    assert cos > 0.999
+
+
+def test_deepklox_pack_a_scales_single_expert():
+    s = torch.randint(0, 255, (37, 8), dtype=torch.uint8, device=DEVICE)
+    s = s.view(torch.float8_e8m0fnu)
+    counts = torch.tensor([37], dtype=torch.int32, device=DEVICE)
+    packed = deepklox_pack_a_scales(s, counts, CURRENT_LAYOUT)
+    single = pack_single_expert_a_scales(s, CURRENT_LAYOUT)
+    n = single.numel()
+    assert torch.equal(packed.view(torch.uint8)[0, :n], single.view(torch.uint8)[0])
+    assert int(packed.view(torch.uint8)[0, n:].count_nonzero()) == 0
+
+
+def test_moe_weight_plan_standard_roundtrip():
+    w1 = torch.zeros(2, 64, 128, device=DEVICE).to(torch.float8_e4m3fn)
+    w2 = torch.zeros(2, 128, 32, device=DEVICE).to(torch.float8_e4m3fn)
+    s1 = torch.zeros(2, 64, 4, dtype=torch.uint8, device=DEVICE)
+    s2 = torch.zeros(2, 128, 1, dtype=torch.uint8, device=DEVICE)
+    plan = get_moe_weight_plan("mxfp8", (w1, w2), (s1, s2))
+    assert plan.weight_layout == plan.scale_layout == MoeWeightLayout.STANDARD
+    weights, scales = prepare_moe_weights(plan, (w1, w2), (s1, s2))
+    assert weights[0] is w1 and scales[1] is s2
+    with pytest.raises(ValueError):
+        get_moe_weight_plan("int4", (w1, w2), (s1, s2))
+
+
+def test_prepack_causal_conv1d_weight():
+    w = torch.randn(96, 4, device=DEVICE)
+    packed = prepack_causal_conv1d_weight(w)
+    assert packed.is_contiguous() and torch.equal(packed, w.t())

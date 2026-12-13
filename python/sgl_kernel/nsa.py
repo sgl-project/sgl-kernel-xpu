@@ -142,6 +142,137 @@ def fp8_mqa_logits(
     return _fp8_mqa_logits_impl(q_fp8, k_fp8, k_scale, weights, ks, ke)
 
 
+def _native_op_available(name: str) -> bool:
+    """Whether this build registered the native kernel ``name`` (the paged MQA
+    logits kernels are registered per architecture)."""
+    return hasattr(torch.ops.sgl_kernel, name)
+
+
+def _valid_logit_limits(seq_lens: torch.Tensor, next_n: int) -> torch.Tensor:
+    """Per output row, the first position without a valid logit: row
+    ``i * next_n + j`` is causally limited to ``seq_lens[i] - next_n + j + 1``."""
+    if next_n == 1:
+        return seq_lens
+    steps = torch.arange(1, next_n + 1, device=seq_lens.device, dtype=seq_lens.dtype)
+    return (seq_lens.unsqueeze(1) - next_n + steps).flatten()
+
+
+def _normalize_seq_lens(seq_lens: torch.Tensor) -> torch.Tensor:
+    if seq_lens.ndim == 2 and seq_lens.shape[1] == 1:
+        seq_lens = seq_lens.squeeze(-1)
+    if seq_lens.ndim != 1:
+        raise ValueError("seq_lens must have shape [batch] or [batch, 1]")
+    return seq_lens.to(dtype=torch.int32)
+
+
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _dequant_mxfp4(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """``[..., D / 2]`` E2M1 bytes (low nibble first) and ``[..., D / 32]`` UE8M0
+    exponents as ``[..., D]`` fp32."""
+    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=packed.device)
+    lut = torch.cat((lut, -lut))
+    packed = packed.view(torch.uint8).long()
+    values = torch.stack((lut[packed & 0xF], lut[packed >> 4]), dim=-1).flatten(-2)
+    scale = torch.exp2(scales.view(torch.uint8).float() - 127.0)
+    return (values.unflatten(-1, (scale.shape[-1], -1)) * scale.unsqueeze(-1)).flatten(
+        -2
+    )
+
+
+def _paged_mqa_logits_torch(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+) -> torch.Tensor:
+    """``q`` ``[B, next_n, H, D]`` and per-row keys ``k`` ``[B, L, D]`` (fp32) as
+    ``[B * next_n, L]`` logits ``sum_h relu(q . k) * weights (* k_scale)``, zero
+    at positions without a valid logit."""
+    batch, next_n, heads, _ = q.shape
+    dots = torch.einsum("bnhd,bld->bnhl", q, k).relu_()
+    logits = (dots * weights.view(batch, next_n, heads, 1).float()).sum(dim=2)
+    if k_scale is not None:
+        logits = logits * k_scale.unsqueeze(1)
+    logits = logits.reshape(batch * next_n, -1)
+    limits = _valid_logit_limits(seq_lens, next_n)
+    positions = torch.arange(logits.shape[-1], device=logits.device)
+    return logits.masked_fill_(positions.unsqueeze(0) >= limits.unsqueeze(1), 0)
+
+
+def _paged_token_slots(
+    block_tables: torch.Tensor, page_size: int, max_seq_len: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Page id and in-page offset ``[B, max_seq_len]`` of every context position."""
+    positions = torch.arange(max_seq_len, device=block_tables.device)
+    pages = block_tables.long()[:, positions // page_size]
+    return pages, (positions % page_size).expand_as(pages)
+
+
+def _fp8_paged_mqa_logits_torch(
+    q_fp8: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_seq_len: int,
+) -> torch.Tensor:
+    # TODO(deepklox): torch reference implementation for builds without the
+    # native kernel (Xe35); will be implemented with DeepKlox
+    # fp8_fp4_paged_mqa_logits.
+    if q_fp8.ndim == 3:
+        q_fp8 = q_fp8.unsqueeze(1)
+    elif q_fp8.ndim != 4:
+        raise ValueError(
+            "q_fp8 must have shape [batch, heads, dim] or [batch, next_n, heads, dim]"
+        )
+    seq_lens = _normalize_seq_lens(seq_lens)
+    head_dim = q_fp8.shape[-1]
+    page_size = kv_cache.shape[1]
+    # Each token record is D e4m3 bytes followed by one fp32 scale.
+    records = kv_cache.view(torch.uint8).reshape(kv_cache.shape[0], page_size, -1)
+    pages, offsets = _paged_token_slots(block_tables, page_size, max_seq_len)
+    tokens = records[pages, offsets]
+    k = tokens[..., :head_dim].view(torch.float8_e4m3fn).float()
+    k_scale = tokens[..., head_dim : head_dim + 4].contiguous().view(torch.float32)
+    q = q_fp8.view(torch.float8_e4m3fn).float()
+    return _paged_mqa_logits_torch(q, k, k_scale.squeeze(-1), weights, seq_lens)
+
+
+def _fp4_paged_k(
+    kv_cache: torch.Tensor, block_tables: torch.Tensor, max_seq_len: int
+) -> torch.Tensor:
+    """Dequantized keys ``[B, max_seq_len, 128]`` of an FP4 paged cache whose pages
+    hold ``page_size * 64`` E2M1 bytes followed by ``page_size * 4`` UE8M0 bytes."""
+    num_pages, page_size = kv_cache.shape[0], kv_cache.shape[1]
+    page_bytes = kv_cache.view(torch.uint8).as_strided(
+        (num_pages, page_size * 68), (kv_cache.stride(0) * kv_cache.element_size(), 1)
+    )
+    payload = page_bytes[:, : page_size * 64].reshape(num_pages, page_size, 64)
+    scales = page_bytes[:, page_size * 64 :].reshape(num_pages, page_size, 4)
+    pages, offsets = _paged_token_slots(block_tables, page_size, max_seq_len)
+    return _dequant_mxfp4(payload[pages, offsets], scales[pages, offsets])
+
+
+def _fp4_query(q_fp4: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """``(payload [B, (next_n,) H, 64], scales [B, (next_n,) H(, 4)])`` as fp32
+    ``[B, next_n, H, 128]``."""
+    q_packed, q_scale = q_fp4
+    if q_packed.ndim == 3:
+        q_packed = q_packed.unsqueeze(1)
+        q_scale = q_scale.unsqueeze(1)
+    elif q_packed.ndim != 4:
+        raise ValueError(
+            "q_fp4 payload must have shape [batch, heads, dim/2] or "
+            "[batch, next_n, heads, dim/2]"
+        )
+    # int32 scales pack the 4 UE8M0 bytes of a head.
+    q_scale = q_scale.contiguous().view(torch.uint8).reshape(*q_packed.shape[:-1], 4)
+    return _dequant_mxfp4(q_packed, q_scale)
+
+
 def fp8_paged_mqa_logits(
     q_fp8: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -164,10 +295,16 @@ def fp8_paged_mqa_logits(
         max_seq_len: maximum sequence length
         clean_logits: unused on XPU (output is always zero-initialized), kept for API compatibility
 
+    Builds without the native kernel (Xe35) take a torch implementation.
+
     Returns:
         logits: (B, max_seq_len) float32
     """
     _check_fp8_dtype(q_fp8, "q_fp8")
+    if not _native_op_available("fp8_paged_mqa_logits"):
+        return _fp8_paged_mqa_logits_torch(
+            q_fp8, kv_cache, weights, seq_lens, block_tables, max_seq_len
+        )
     # The SYCL kernel expects q_fp8 to be 4D (B, 1, H, D). Add the next_n=1 dimension
     # if a 3D tensor (B, H, D) is passed (e.g. from _get_topk_paged in decode mode).
     if q_fp8.dim() == 3:
@@ -194,8 +331,28 @@ def fp4_paged_mqa_logits(
     schedule_metadata: Optional[torch.Tensor],
     max_seq_len: int,
     clean_logits: bool = False,
+    *,
+    zero_invalid_logits: bool = True,
 ) -> torch.Tensor:
-    """FP4 E2M1/UE8M0 paged MQA logits on XPU."""
+    """FP4 E2M1/UE8M0 paged MQA logits on XPU.
+
+    Positions without a valid logit are zero and ``q_fp4`` may be 3D (next_n=1)
+    or 4D, with uint8 or int8 payload. Builds without the native kernel take a
+    torch implementation.
+
+    zero_invalid_logits=False allows invalid positions to be left unspecified,
+    skipping a pass over the logits on backends that do not zero them. Row
+    i*next_n+j is valid only below seq_lens[i] - next_n + j + 1 (seq_lens[i]
+    when next_n == 1), so the consumer must read only those positions: e.g.
+    topk_transform* / topk_among_blocks with per-row lengths.
+    """
+    del zero_invalid_logits  # both implementations below always zero them
+    if not _native_op_available("fp4_paged_mqa_logits"):
+        # TODO(deepklox): torch reference implementation; will be implemented
+        # with DeepKlox fp8_fp4_paged_mqa_logits.
+        seq_lens = _normalize_seq_lens(seq_lens)
+        k = _fp4_paged_k(kv_cache, block_tables, max_seq_len)
+        return _paged_mqa_logits_torch(_fp4_query(q_fp4), k, None, weights, seq_lens)
 
     q_fp4, q_scale = q_fp4
     return torch.ops.sgl_kernel.fp4_paged_mqa_logits.default(
@@ -209,3 +366,48 @@ def fp4_paged_mqa_logits(
         max_seq_len,
         clean_logits,
     )
+
+
+def fp4_paged_sparse_mqa_logits(
+    q_fp4: tuple[torch.Tensor, torch.Tensor],
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    sparse_block_ids: torch.Tensor,
+    sparse_block_size: int,
+) -> torch.Tensor:
+    """FP4 paged MQA logits of each row's sparse blocks only.
+
+    q_fp4: ``([rows, heads, 64] or [rows, 1, heads, 64]`` int8/uint8 payload,
+    the matching int32 packed UE8M0 scales); 32 heads, or 4.
+    kv_cache: uint8 ``[pages, page_size, 1, 68]``, page stride a multiple of
+    512 bytes. weights: ``[rows, heads]``, scored in bf16. seq_lens: ``[rows]``
+    KV length of each row; block_tables: ``[rows, pages]``.
+    sparse_block_ids: int32 ``[rows, n]`` context-relative block ids, n a
+    positive multiple of 4; each row lists its first
+    ``min(n, ceil(seq_len / sparse_block_size))`` entries as valid blocks.
+
+    Returns bf16 ``[rows, n * sparse_block_size]``: column
+    ``j * sparse_block_size + o`` scores token
+    ``sparse_block_ids[:, j] * sparse_block_size + o``. Columns of invalid
+    entries and of tokens >= seq_len in a row's last block are unspecified.
+    """
+    # TODO(deepklox): torch reference implementation; will be implemented with
+    # DeepKlox fp8_fp4_paged_sparse_mqa_logits (Xe3P).
+    rows, num_blocks = sparse_block_ids.shape
+    seq_lens = _normalize_seq_lens(seq_lens)
+    q = _fp4_query(q_fp4)
+    if q.shape[1] != 1:
+        raise ValueError("fp4_paged_sparse_mqa_logits takes one query per row")
+    page_size = kv_cache.shape[1]
+    max_seq_len = block_tables.shape[1] * page_size
+    k = _fp4_paged_k(kv_cache, block_tables, max_seq_len)
+    weights = weights.to(torch.bfloat16)
+    dense = _paged_mqa_logits_torch(q, k, None, weights, seq_lens)
+    offsets = torch.arange(sparse_block_size, device=dense.device)
+    tokens = sparse_block_ids.long().unsqueeze(-1) * sparse_block_size + offsets
+    tokens = tokens.reshape(rows, num_blocks * sparse_block_size)
+    valid = (tokens >= 0) & (tokens < max_seq_len)
+    logits = dense.gather(1, tokens.clamp(0, max_seq_len - 1))
+    return logits.masked_fill_(~valid, 0).to(torch.bfloat16)

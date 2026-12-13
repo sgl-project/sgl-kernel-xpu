@@ -274,6 +274,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor indices) -> ()");
   m.impl("store_cache", torch::kXPU, &at::native::xpu::store_cache);
 
+  m.def(
+      "fused_store_cache_flashmla(Tensor input, Tensor(a!) cache, Tensor indices, int page_size, "
+      "str layout) -> ()");
+  m.impl("fused_store_cache_flashmla", torch::kXPU, &at::native::xpu::fused_store_cache_flashmla);
+
   // KV cache transfer ops
   m.def(
       "transfer_kv_per_layer(Tensor src_k, Tensor(a!) dst_k, Tensor src_v, Tensor(b!) dst_v, "
@@ -695,11 +700,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("fused_inplace_qknorm_rope", torch::kXPU, &at::native::xpu::fused_inplace_qknorm_rope);
   m.def(
       "fused_q_norm_rope(Tensor q_input, Tensor! q_output, Tensor freqs_cis, Tensor positions, "
-      "float eps) -> ()");
+      "float eps, bool apply_norm=True) -> ()");
   m.impl("fused_q_norm_rope", torch::kXPU, &at::native::xpu::fused_q_norm_rope);
   m.def(
       "fused_k_norm_rope_flashmla(Tensor kv, Tensor kv_weight, Tensor freqs_cis, Tensor positions, "
-      "Tensor out_loc, Tensor! kvcache, float eps, int page_size) -> ()");
+      "Tensor out_loc, Tensor! kvcache, float eps, int page_size, str layout=\"v4\") -> ()");
   m.impl("fused_k_norm_rope_flashmla", torch::kXPU, &at::native::xpu::fused_k_norm_rope_flashmla);
   /*
    * Fused QK RoPE (no RMS_Norm)

@@ -941,6 +941,7 @@ def fused_q_norm_rope(
     freqs_cis: torch.Tensor,  # (max_pos, rope_dim) fp32, interleaved re/im
     positions: torch.Tensor,  # (B,) int32 or int64
     eps: float,
+    apply_norm: bool = True,
 ) -> None:
     r"""Fused unweighted RMSNorm-self + RoPE for the DeepSeek-V4 Q path.
 
@@ -969,12 +970,18 @@ def fused_q_norm_rope(
         Shape ``(B,)``, int32 or int64.
     eps: float
         RMSNorm epsilon.
+    apply_norm: bool
+        ``False`` skips step 1 (DeepSeek-V4.1, whose query has no per-head norm):
+        the NoPE dims are copied and the RoPE dims rotated. ``q_output`` may then
+        be ``q_input`` itself, in which case only the RoPE dims are written.
 
     Note
     ----
     This is an in-place operation that writes into ``q_output`` directly.
     """
-    torch.ops.sgl_kernel.fused_q_norm_rope(q_input, q_output, freqs_cis, positions, eps)
+    torch.ops.sgl_kernel.fused_q_norm_rope(
+        q_input, q_output, freqs_cis, positions, eps, apply_norm
+    )
 
 
 def fused_k_norm_rope_flashmla(
@@ -986,6 +993,7 @@ def fused_k_norm_rope_flashmla(
     kvcache: torch.Tensor,
     eps: float,
     page_size: int,
+    layout="v4",
 ) -> None:
     r"""Fused K-norm + RoPE + FlashMLA paged cache store for DeepSeek-V4.
 
@@ -1007,9 +1015,15 @@ def fused_k_norm_rope_flashmla(
         RMSNorm epsilon.
     page_size: int
         Page size (must be a power of 2).
+    layout: str or KVLayout
+        ``"v4"`` (584 B/token: 448 e4m3 + 64 bf16, 7 ue8m0 scales per 64 values) or
+        ``"v41"`` (528 B/token: 512 e4m3, 16 ue8m0 scales per 32 values; needs
+        ``(B, 512)`` kv, rope dim 64 and a ``ceil(528 * page_size / 512) * 512``
+        byte page stride).
     """
+    layout = str(getattr(layout, "value", layout)).lower()
     torch.ops.sgl_kernel.fused_k_norm_rope_flashmla(
-        kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, page_size
+        kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, page_size, layout
     )
 
 
@@ -1088,3 +1102,39 @@ def indexed_gate_bf16_(
     """
     torch.ops.sgl_kernel.indexed_gate_bf16_(x, gate, other, indices)
     return x
+
+
+def fused_store_cache_flashmla(
+    input: torch.Tensor,
+    cache: torch.Tensor,
+    indices: torch.Tensor,
+    page_size: int,
+    layout="v4",
+) -> None:
+    r"""Quantize already normed and rotated K rows into a DeepSeek-V4 FlashMLA paged cache.
+
+    Counterpart of sglang's ``fused_store_cache(..., type="flashmla")``; the
+    norm + RoPE + store variant is :func:`fused_k_norm_rope_flashmla`.
+
+    Parameters
+    ----------
+    input : torch.Tensor
+        ``(num_tokens, 512)`` bf16 / fp16 / fp32; rows may be strided, the last
+        dimension must be contiguous.
+    cache : torch.Tensor
+        ``(num_pages, page_bytes)`` byte tensor (uint8 / int8 / fp8), written in place.
+        ``page_bytes`` is ``ceil(584 * page_size / 576) * 576`` for ``"v4"`` and
+        ``ceil(528 * page_size / 512) * 512`` for ``"v41"``.
+    indices : torch.Tensor
+        ``(num_tokens,)`` int32 / int64 cache slots; negative slots and slots past
+        the cache are skipped.
+    page_size : int
+        Tokens per page, a power of two.
+    layout : str or KVLayout
+        ``"v4"`` (584 B/token: 448 e4m3 + 64 bf16, 7 ue8m0 scales per 64 values) or
+        ``"v41"`` (528 B/token: 512 e4m3, 16 ue8m0 scales per 32 values).
+    """
+    layout = str(getattr(layout, "value", layout)).lower()
+    torch.ops.sgl_kernel.fused_store_cache_flashmla.default(
+        input, cache, indices, page_size, layout
+    )

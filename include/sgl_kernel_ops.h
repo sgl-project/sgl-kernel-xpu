@@ -22,6 +22,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <optional>
+#include <string_view>
 #include <sycl/sycl.hpp>
 #include <tuple>
 #include <vector>
@@ -181,7 +182,12 @@ std::tuple<torch::Tensor, torch::Tensor> fused_scale_residual_norm_scale_shift(
     double eps);
 at::Tensor hadamard_transform(const at::Tensor& input, double scale);
 void fused_q_norm_rope(
-    torch::Tensor& q_input, torch::Tensor& q_output, torch::Tensor& freqs_cis, torch::Tensor& positions, double eps);
+    torch::Tensor& q_input,
+    torch::Tensor& q_output,
+    torch::Tensor& freqs_cis,
+    torch::Tensor& positions,
+    double eps,
+    bool apply_norm);
 void fused_k_norm_rope_flashmla(
     torch::Tensor& kv,
     torch::Tensor& kv_weight,
@@ -190,7 +196,8 @@ void fused_k_norm_rope_flashmla(
     torch::Tensor& out_loc,
     torch::Tensor& kvcache,
     double eps,
-    int64_t page_size);
+    int64_t page_size,
+    std::string_view layout);
 void fused_inplace_qknorm_rope(
     torch::Tensor& q,
     torch::Tensor& k,
@@ -307,6 +314,9 @@ void sgl_per_token_group_quant_fp4(
     double eps,
     std::optional<at::Tensor> input_secondary = std::nullopt);
 void store_cache(at::Tensor& k, at::Tensor& v, at::Tensor& k_cache, at::Tensor& v_cache, at::Tensor& indices);
+// DeepSeek-V4 FlashMLA paged K cache store; layout is "v4" (584 B/token) or "v41" (528 B/token).
+void fused_store_cache_flashmla(
+    const at::Tensor& input, at::Tensor& cache, const at::Tensor& indices, int64_t page_size, std::string_view layout);
 void biased_topk(
     const at::Tensor& input,
     const std::optional<at::Tensor>& bias,

@@ -900,7 +900,6 @@ def _resolve_moe_activation_type(
     gemm1_alpha: Optional[float] = None,
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
-    allow_arbitrary_swiglu_limit: bool = True,
 ) -> Tuple[int, str, Optional[float]]:
     """Map activation name and optional clamp limits to numerical activation_type.
 
@@ -920,8 +919,6 @@ def _resolve_moe_activation_type(
             return 2, "swiglu_gpt_oss", gemm1_limit
         if swiglu_limit is not None:
             assert swiglu_limit > 0, "swiglu_limit must be > 0"
-            if not allow_arbitrary_swiglu_limit:
-                assert swiglu_limit == 10, "swiglu_limit only supports 10 on Xe3"
             return 4, "swiglu_deepseek_v4", float(swiglu_limit)
         return 0, "silu", None
     if activation in ("gelu", "gelu_tanh"):
@@ -1644,7 +1641,6 @@ def fused_experts(
         gemm1_alpha=gemm1_alpha,
         gemm1_limit=gemm1_limit,
         swiglu_limit=swiglu_limit,
-        allow_arbitrary_swiglu_limit=xe2_arch,
     )
 
     # Gated activations (silu/gelu/swiglu) split w1's output into gate+up, so

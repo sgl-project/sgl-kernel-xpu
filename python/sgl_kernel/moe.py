@@ -1038,19 +1038,13 @@ def _validate_fp8_weight_scale(
         ), f"block_shape is only valid for 3D block scales, got {raw_block_shape}"
         return "scalar"
     if scale.ndim == 2:
-        expected_columns = 2 if name == "w1_scale" else 1
-        if scale.shape[1] == n_dim:
-            assert (
-                allow_scalar
-            ), f"{name} per-channel scales are not supported for this FP8 path"
-            assert (
-                block_shape is None
-            ), f"block_shape is only valid for 3D block scales, got {raw_block_shape}"
-            return "channel"
-        assert allow_scalar, f"{name} scalar scales are not supported for this FP8 path"
+        assert allow_scalar, f"{name} 2D scales are not supported for this FP8 path"
         assert (
             block_shape is None
         ), f"block_shape is only valid for 3D block scales, got {raw_block_shape}"
+        expected_columns = 2 if name == "w1_scale" else 1
+        if scale.shape[1] == n_dim:
+            return "channel"
         assert scale.shape[1] in (1, expected_columns), (
             f"{name} scalar scale shape must be [E, 1] or "
             f"[E, {expected_columns}], got {tuple(scale.shape)}"

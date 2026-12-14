@@ -7,11 +7,13 @@
 // (BMG).
 //
 // Supports all FP8/MXFP8 W8A16 weight scale layouts in a single unified mainloop:
-//   - ScalarSingle ([E, 1]) / ScalarGateUp ([E, 2]):
-//     unscaled K-loop + FP32 epilogue scaling.
-//   - BlockFP32 ([E, ceil(N/128), K/128]) and BlockMXFP8 ([E, N, K/32] UE8M0):
+//   - ScalarSingle ([E] / [E, 1]) / ScalarGateUp ([E, 2]):
+//     unscaled K-loop + epilogue scaling.
+//   - PerChannelN ([E, N] / [E, N, 1]), BlockFP32 ([E, ceil(N/block_n), K/block_k]),
+//     GroupNK ([E, N, K/G]), and BlockMXFP8 ([E, N, K/32] UE8M0):
 //     scales folded directly into the E4M3 -> BF16 VISA subgroup reorder using
-//     a single FP32 accumulator `tCrC`.
+//     a single FP32 accumulator `tCrC` (with an 8-GRF 3-regime range-safe fallback
+//     for extreme scales outside [2^-117, 2^8)).
 
 #pragma once
 
@@ -214,6 +216,9 @@ struct W8A16Mainloop<
       const int scale_elem_bytes = is_mxfp8 ? 1 : (scale_is_bf16 ? 2 : 4);
       const int64_t scale_k_step_bytes = w_scale_k_stride * scale_elem_bytes;
       const int tiles_per_group = cute::max(1, cute::min(k_tile_count, group_size / BLK_K));
+      // When s_k == 1 (e.g., PerChannelN or [E, 1, 1]), group_size == K may not be a
+      // power of two (e.g., K = 288 -> 9 K-tiles), so (tiles_per_group - 1) is not a
+      // valid bitmask; 0x7FFFFFFF ensures reload fires only at k_tile == 0.
       const int reload_mask = (group_size >= k_tile_count * BLK_K) ? 0x7FFFFFFF : (tiles_per_group - 1);
 
       auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
@@ -311,10 +316,10 @@ struct W8A16Mainloop<
             barrier_wait(barrier_scope);
           }
         }
-      } else if (n_block_shift >= 7 && group_size == 128 && !scale_is_bf16 && ((k_tile_count & 3) == 0)) {
+      } else if (n_block_shift >= 7 && group_size == 128 && !scale_is_bf16) {
         // Uniform 128x128+ FP32 block scale fast path: BLK_N <= 128 and block_n >= 128,
-        // so every N-tile stays within a single scale row and one uniform scalar load
-        // serves all lanes via hardware `<0;1,0>` broadcast (`e4m3_reorder_dequant_scalar`).
+        // and K % 128 == 0 implies k_tile_count % 4 == 0 (4 K-tiles per 128-K group),
+        // so one uniform scalar load serves all lanes via hardware `<0;1,0>` broadcast.
         const int scale_row = (n_tile_start >> n_block_shift);
         const uint8_t* blk_scale_ptr =
             w_scale_bytes + static_cast<int64_t>(scale_row) * w_scale_n_stride * scale_elem_bytes;
@@ -418,6 +423,7 @@ struct W8A16Mainloop<
         constexpr int M_atoms = decltype(size<1>(tCrC.shape()))::value;
         constexpr int N_atoms = decltype(size<2>(tCrC.shape()))::value;
         constexpr int K_atoms = decltype(size<2>(tSrA.shape()))::value;
+        static_assert(N_atoms == thr_N, "Fallback mul_pairs indexing assumes N_atoms == thr_N");
         for (int group_base = 0; group_base < k_tile_count; group_base += tiles_per_group) {
           const int group_end = cute::min(group_base + tiles_per_group, k_tile_count);
           CUTE_UNROLL

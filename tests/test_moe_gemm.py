@@ -1,7 +1,7 @@
 import itertools
 import sys
 from functools import lru_cache
-from typing import Callable
+from typing import Callable, Optional
 
 import pytest
 import torch
@@ -2389,7 +2389,7 @@ def _reference_moe_general(
     topk_w: torch.Tensor,
     topk_i: torch.Tensor,
     activation: str = "silu",
-    swiglu_limit: float = None,
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     out = torch.zeros_like(x, dtype=torch.float32)
     inter = w2_bf16.shape[2]
@@ -2641,24 +2641,6 @@ def test_fused_experts_gelu_erf_and_arbitrary_swiglu_limit():
             out_bf16_clamp, ref_clamp, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
         )
 
-    # Verify extreme-scale 3-regime fallback on general 2D block (64x64) and PerChannelN
-    # ([E, N] and [E, N, 1]) with both float32 and bfloat16 scales (must return 2048.0, not inf)
-    rows4 = torch.ones((4,), dtype=torch.int32, device="xpu")
-    a_g64 = torch.zeros((4, 128), dtype=torch.bfloat16, device="xpu")
-    a_g64[:, 0] = 2.0**126
-    w_g64 = torch.zeros((4, 128, 128), dtype=torch.bfloat16, device="xpu")
-    w_g64[:, :, 0] = 8.0
-    w_g64_b = w_g64.to(torch.float8_e4m3fn).transpose(1, 2).contiguous().transpose(1, 2)
-    expected_2048 = torch.full((4, 128), 2048.0, dtype=torch.bfloat16, device="xpu")
-    for scale_dt in (torch.float32, torch.bfloat16):
-        for scale_shape in ((4, 2, 2), (4, 128), (4, 128, 1)):
-            s_ext = torch.full(scale_shape, 2.0**-118, dtype=scale_dt, device="xpu")
-            out_ext = torch.empty((4, 128), dtype=torch.bfloat16, device="xpu")
-            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
-                out_ext, a_g64, w_g64_b, s_ext, None, rows4, 4
-            )
-            torch.testing.assert_close(out_ext, expected_2048, rtol=0, atol=0)
-
     # Verify positional `no_combine` argument order is preserved (w2_block_shape appended at end)
     out_pos = fused_experts(
         x,
@@ -2702,6 +2684,37 @@ def test_fused_experts_gelu_erf_and_arbitrary_swiglu_limit():
                 activation="silu",
                 swiglu_limit=5.0,
             )
+
+
+@pytest.mark.skipif(
+    not utils.is_xe2_device(), reason="W8A16 extreme-scale tests require Xe2"
+)
+@pytest.mark.parametrize("avg_m", [1, 64])
+def test_w8a16_general_block_and_channel_extreme_scales(avg_m):
+    """Verify 3-regime range-safe fallback on general 2D block (64x64) and PerChannelN ([E, N], [E, N, 1]) across FP32/BF16 scales."""
+    num_experts = 4
+    total_m = num_experts * avg_m
+    rows = torch.full((num_experts,), avg_m, dtype=torch.int32, device="xpu")
+    a_ext = torch.zeros((total_m, 128), dtype=torch.bfloat16, device="xpu")
+    a_ext[:, 0] = 2.0**126
+    w_ext = torch.zeros((num_experts, 128, 128), dtype=torch.bfloat16, device="xpu")
+    w_ext[:, :, 0] = 8.0
+    w_ext_b = w_ext.to(torch.float8_e4m3fn).transpose(1, 2).contiguous().transpose(1, 2)
+    expected_2048 = torch.full(
+        (total_m, 128), 2048.0, dtype=torch.bfloat16, device="xpu"
+    )
+    for scale_dt in (torch.float32, torch.bfloat16):
+        for scale_shape in (
+            (num_experts, 2, 2),
+            (num_experts, 128),
+            (num_experts, 128, 1),
+        ):
+            s_ext = torch.full(scale_shape, 2.0**-118, dtype=scale_dt, device="xpu")
+            out_ext = torch.empty((total_m, 128), dtype=torch.bfloat16, device="xpu")
+            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+                out_ext, a_ext, w_ext_b, s_ext, None, rows, num_experts
+            )
+            torch.testing.assert_close(out_ext, expected_2048, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(

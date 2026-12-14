@@ -1132,6 +1132,41 @@ def test_norm_xpu_graph_capture_replay(op, mode):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
+    "op", ["rmsnorm", "gemma_rmsnorm", "fused_add_rmsnorm", "gemma_fused_add_rmsnorm"]
+)
+@pytest.mark.parametrize("w_offset", [1, 2, 4])
+def test_norm_mixed_dtype_weight_alignment(dtype, op, w_offset):
+    # w_offset=4 floats (16B) exercises VEC=8 input + split 16B float4 weight loads;
+    # w_offset=1,2 (4B/8B) exercise the VEC=1 scalar fallback.
+    torch.manual_seed(0)
+    m, n = 4, 256
+    eps = 1e-6
+    x = torch.randn(m, n, device=device, dtype=dtype)
+    aux = torch.randn(m, n, device=device, dtype=dtype)
+    w_buf = torch.randn(n + 8, device=device, dtype=torch.float32)
+    w = w_buf[w_offset : w_offset + n]
+
+    ref_x = x.clone()
+    ref_aux = aux.clone()
+    if op == "rmsnorm":
+        ref_aux = llama_rms_norm(ref_x, w, eps)
+        getattr(sgl_kernel, op)(x, w, eps, out=aux)
+    elif op == "gemma_rmsnorm":
+        ref_aux = gemma_rms_norm(ref_x, w, eps)
+        getattr(sgl_kernel, op)(x, w, eps, out=aux)
+    elif op == "fused_add_rmsnorm":
+        ref_x, ref_aux = fused_add_rms_norm(ref_x, ref_aux, w, eps)
+        getattr(sgl_kernel, op)(x, aux, w, eps)
+        torch.testing.assert_close(x, ref_x, **norm_tolerances(dtype))
+    else:
+        ref_x, ref_aux = gemma_fused_add_rms_norm(ref_x, ref_aux, w, eps)
+        getattr(sgl_kernel, op)(x, aux, w, eps)
+        torch.testing.assert_close(x, ref_x, **norm_tolerances(dtype))
+    torch.testing.assert_close(aux, ref_aux, **norm_tolerances(dtype))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
     "batch_size, hidden_size, group_size",
     [
         (1, 10240, 2560),  # Qwen3.8 PLE: 4 groups of 2560

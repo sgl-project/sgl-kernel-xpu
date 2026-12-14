@@ -1,4 +1,5 @@
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
@@ -114,7 +115,9 @@ struct RMSNormKernel {
   static constexpr bool kCacheInputs = ITERS > 0;
   using accscalar_t = acc_type<scalar_t>;
   using vec_t = aligned_vec<scalar_t, vec_size>;
-  using weight_vec_t = aligned_vec<weight_t, vec_size>;
+  static constexpr int kWeightLoadVec =
+      (sizeof(weight_t) * vec_size > 16 && vec_size % 2 == 0) ? (vec_size / 2) : vec_size;
+  using weight_vec_t = aligned_vec<weight_t, kWeightLoadVec>;
 
   scalar_t* x;
   scalar_t* aux;
@@ -154,12 +157,27 @@ struct RMSNormKernel {
     };
 
     auto scale_and_store = [&](int64_t plane_offset, const vec_t& x_val, accscalar_t rstd) {
-      const weight_vec_t gamma_val = *reinterpret_cast<const weight_vec_t*>(weight + plane_offset);
       vec_t y_val;
+      if constexpr (kWeightLoadVec == vec_size) {
+        const weight_vec_t gamma_val = *reinterpret_cast<const weight_vec_t*>(weight + plane_offset);
 #pragma unroll
-      for (int v = 0; v < vec_size; ++v) {
-        y_val[v] = apply_norm_weight<scalar_t>(
-            static_cast<accscalar_t>(x_val[v]), rstd, static_cast<accscalar_t>(gamma_val[v]), weight_offset);
+        for (int v = 0; v < vec_size; ++v) {
+          y_val[v] = apply_norm_weight<scalar_t>(
+              static_cast<accscalar_t>(x_val[v]), rstd, static_cast<accscalar_t>(gamma_val[v]), weight_offset);
+        }
+      } else {
+        const weight_vec_t gamma0 = *reinterpret_cast<const weight_vec_t*>(weight + plane_offset);
+        const weight_vec_t gamma1 = *reinterpret_cast<const weight_vec_t*>(weight + plane_offset + kWeightLoadVec);
+#pragma unroll
+        for (int v = 0; v < kWeightLoadVec; ++v) {
+          y_val[v] = apply_norm_weight<scalar_t>(
+              static_cast<accscalar_t>(x_val[v]), rstd, static_cast<accscalar_t>(gamma0[v]), weight_offset);
+          y_val[v + kWeightLoadVec] = apply_norm_weight<scalar_t>(
+              static_cast<accscalar_t>(x_val[v + kWeightLoadVec]),
+              rstd,
+              static_cast<accscalar_t>(gamma1[v]),
+              weight_offset);
+        }
       }
       *reinterpret_cast<vec_t*>(out_base + plane_offset) = y_val;
     };
@@ -219,16 +237,27 @@ inline int32_t compute_row_wg_size(int64_t batch, int64_t plane, int vec_size) {
   const int64_t plane_vecs = (plane + vec_size - 1) / vec_size;
   const int rows_per_wave = at::native::xpu::wide_rows_per_wave(info);
 
+  // Clamp only for WG sizing heuristic; kernel offsets/strides stay 64-bit (int64_t).
   const int clamped_vecs = static_cast<int>(std::min<int64_t>(plane_vecs, std::numeric_limits<int>::max()));
   const int clamped_batch = static_cast<int>(std::min<int64_t>(batch, std::numeric_limits<int>::max()));
   const int clamped_plane = static_cast<int>(std::min<int64_t>(plane, std::numeric_limits<int>::max()));
 
   const int max_wg = at::native::xpu::max_workgroup_for_row(device_max_wg, clamped_vecs, clamped_batch, rows_per_wave);
   const int wg = static_cast<int>(std::min<int64_t>(((plane_vecs + kSgSize - 1) / kSgSize) * kSgSize, max_wg));
-  // Defined in Norm.h: halves `wg` to fit >= batch/2 concurrent WGs on device for better
-  // occupancy, while keeping per-item passes <= kMaxNormCachedIters and wg >= 4 sub-groups (64).
-  return at::native::xpu::NormConfig::occupancy_limited_workgroup(
+  // Defined in Norm.h: halves `wg` to fit >= batch/2 concurrent WGs on device while keeping
+  // per-item passes <= kMaxNormCachedIters; additionally allow one 512->256 step when iters <= 4
+  // so wide-hidden medium batches (e.g. 128x10240/16384) double WG occupancy via ITERS=0 reload
+  // without halving 256->128 on 512/1024x8192.
+  int out_wg = at::native::xpu::NormConfig::occupancy_limited_workgroup(
       wg, clamped_plane, vec_size, clamped_batch, total_resource, kMaxNormCachedIters);
+  if (out_wg == 512 && (total_resource / out_wg) < (clamped_batch >> 1)) {
+    const int64_t iters =
+        (plane + static_cast<int64_t>(out_wg) * vec_size - 1) / (static_cast<int64_t>(out_wg) * vec_size);
+    if (iters <= kMaxNormCachedIters) {
+      out_wg >>= 1;
+    }
+  }
+  return out_wg;
 }
 
 template <typename scalar_t, typename weight_t, bool AddResidual>
@@ -242,7 +271,7 @@ void submit_rmsnorm(
     acc_type<scalar_t> eps,
     acc_type<scalar_t> weight_offset,
     const RowLayout& layout) {
-  constexpr int kMaxVec = std::min(max_vec_size<scalar_t>(), max_vec_size<weight_t>());
+  constexpr int kMaxVec = max_vec_size<scalar_t>();
   const int64_t plane = layout.params.plane;
   const int64_t iters =
       (plane + static_cast<int64_t>(wg_size) * vec_size - 1) / (static_cast<int64_t>(wg_size) * vec_size);
@@ -282,6 +311,10 @@ void submit_rmsnorm(
 #undef SUBMIT_RMSNORM_CASE
 }
 
+// Preconditions: x/aux are 2D–4D last-dim contiguous on the same XPU device/dtype, weight is 1D
+// last-dim contiguous of size x.size(-1) in x's dtype or fp32. Writable `aux` (output/residual)
+// must not contain broadcast/stride-0 internal overlap and `x`/`aux` must not partially overlap
+// (unchecked at host to match FlashInfer/SGLang CUDA).
 template <NormKind Kind>
 void launch_norm(at::Tensor& x, at::Tensor& aux, const at::Tensor& weight, double eps) {
   constexpr const char* kOpName = NormOp<Kind>::name;
@@ -323,8 +356,16 @@ void launch_norm(at::Tensor& x, at::Tensor& aux, const at::Tensor& weight, doubl
       input_t* aux_ptr = aux.data_ptr<input_t>();
       const weight_t* w_ptr = weight.data_ptr<weight_t>();
       const acc_t weight_offset = static_cast<acc_t>(NormOp<Kind>::weight_offset);
-      constexpr int kMaxVec = std::min(max_vec_size<input_t>(), max_vec_size<weight_t>());
-      int vec_size = get_vec_size(kMaxVec, {x, aux, weight});
+      constexpr int kMaxVec = max_vec_size<input_t>();
+      int vec_size = get_vec_size(kMaxVec, {x, aux});
+      if constexpr (sizeof(weight_t) > sizeof(input_t)) {
+        const int w_vec = get_vec_size<weight_t>({weight});
+        if (w_vec < max_vec_size<weight_t>()) {
+          vec_size = std::min(vec_size, w_vec);
+        }
+      } else {
+        vec_size = std::min(vec_size, get_vec_size(kMaxVec, {weight}));
+      }
       // VEC = 2 is pruned to reduce AOT .so size; keep {1, 4, 8}.
       if (vec_size == 2) {
         vec_size = 1;

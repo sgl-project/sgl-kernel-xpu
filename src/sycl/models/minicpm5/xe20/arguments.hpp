@@ -47,24 +47,20 @@ struct WorkspacePointers {
   int* experts;
 };
 
-enum class Part : int { Full, Attention, FeedForward, AttentionPartial, FeedForwardPartial };
-
 template <typename Scalar>
 struct StepPointers {
   const Scalar *hidden, *residual;
   Scalar *output, *res_out, *key_cache, *value_cache;
   const int64_t *positions, *slots;
   const int *blocks, *lengths;
-  int block_size, block_table_stride;
-  int64_t cache_blocks, block_table_cols;
+  int block_size;
+  int64_t block_table_stride, cache_blocks, block_table_cols;
   int64_t cache_block_stride, cache_head_stride, cache_token_stride;
   uint32_t* control;
   uint64_t *mailbox, *peer;
   uint32_t* health = nullptr;
   const Scalar* rope_cache = nullptr;
   int64_t rope_cache_rows = 0;
-  Part part = Part::Full;
-  float* ar = nullptr;
 };
 
 }  // namespace sgl_kernel::minicpm5::xe20

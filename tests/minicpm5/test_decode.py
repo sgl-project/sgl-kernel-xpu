@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from sgl_kernel import minicpm5_decode as mono
+from sgl_kernel import prepare_moe_weights
 
 pytestmark = pytest.mark.skipif(
     not torch.xpu.is_available() or not mono.is_available(),
@@ -63,6 +64,7 @@ class Inputs:
         if not dense:
             self.experts_gate_up = self.fp8((EXPERTS, 2 * self.i, HIDDEN))
             self.experts_down = self.fp8((EXPERTS, HIDDEN, self.i))
+            prepare_moe_weights(self.experts_gate_up, self.experts_down)
             self.expert_scales = torch.linspace(
                 0.00002, 0.00004, EXPERTS, device=self.device
             )
@@ -188,7 +190,7 @@ class Inputs:
             out = out_cpu.to(device=self.device)
         return out, res_out, ids
 
-    def step(self, workspace, table, mode=0, rows=None):
+    def step(self, workspace, table, rows=None):
         rows = self.rows if rows is None else rows
         return workspace.decode_step(
             table,
@@ -203,11 +205,9 @@ class Inputs:
             rope=self.rope,
             keys=[self.keys],
             values=[self.values],
-            mode=mode,
-            all_reduce=reduce_fp32 if mode == 2 and self.tp == 2 else None,
         )
 
-    def compare(self, groups=None, capture=False, split=False):
+    def compare(self, groups=None, capture=False):
         if not mono.work_groups(self.device):
             pytest.skip("requires a supported Xe2 grid")
         if groups == 32 and mono.work_groups(self.device) < 32:
@@ -256,20 +256,6 @@ class Inputs:
         bank = self.rows if self.tp == 2 else 0
         calls = 3 if capture else 1
         assert ws.counters[0, bank, EPOCH].item() == calls
-        if split:
-            keys = self.keys.clone()
-            values = self.values.clone()
-            for mode in (1, 2):
-                split_out, split_res = self.step(ws, table, mode)
-                torch.xpu.synchronize()
-                ws.check_health()
-                assert torch.equal(split_out, out)
-                assert torch.equal(split_res, res)
-                assert torch.equal(self.keys, keys)
-                assert torch.equal(self.values, values)
-            assert ws.counters[0, bank, EPOCH].item() == (
-                calls if self.tp == 2 else calls + 4
-            )
         if self.tp == 2:
             cpu_out = out.cpu().contiguous()
             pair = [torch.empty_like(cpu_out) for _ in range(2)]
@@ -288,16 +274,14 @@ def test_dense(rows, groups):
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 7, 8])
 def test_moe(rows, groups):
     Inputs(1, 0, dense=False, channelwise=True, rows=rows).compare(
-        groups, capture=rows == 4, split=True
+        groups, capture=rows == 4
     )
 
 
 @pytest.mark.parametrize("groups", [20, 32])
 def test_verify_causal(groups):
     rows = 8
-    Inputs(1, 0, dense=False, channelwise=True, rows=rows, verify=True).compare(
-        groups, split=True
-    )
+    Inputs(1, 0, dense=False, channelwise=True, rows=rows, verify=True).compare(groups)
 
 
 @pytest.mark.parametrize("groups", [20, 32])
@@ -362,9 +346,17 @@ def check_mailbox_wrap(rank):
     data.step(workspace, table, rows=1)
     data.hidden[1:].mul_(0.5)
     out, residual = data.step(workspace, table)
-    ref, ref_residual = data.step(workspace, table, mode=2)
+    fresh = mono.Workspace(
+        device=data.device,
+        dtype=data.dtype,
+        layers=1,
+        tp=2,
+        group=dist.group.WORLD,
+    )
+    ref, ref_residual = data.step(fresh, table)
     torch.xpu.synchronize()
     workspace.check_health()
+    fresh.check_health()
     assert workspace.counters[0, 1, EPOCH].item() == 0x10000
     assert workspace.counters[0, 4, EPOCH].item() == 2
     assert torch.equal(out, ref)
@@ -428,12 +420,6 @@ def check_final_mailbox_timeout(rank):
     expected = (1 << 8) | 0x21
     codes = [None, None]
     dist.all_gather_object(codes, int(ws.host_health[0]))
-    if rank == 0:
-        print(
-            " | ".join(
-                mono.format_failure(code, rank) for rank, code in enumerate(codes)
-            )
-        )
     assert codes == [expected, expected]
     old_keys, old_values = data.keys.clone(), data.values.clone()
     data.hidden.fill_(7.0)
@@ -486,7 +472,50 @@ def set_long_shared_history(data, start):
 def test_verify_shared_history(start):
     data = Inputs(1, 0, dense=False, channelwise=True, rows=8, verify=True)
     set_long_shared_history(data, start)
-    data.compare(groups=32, capture=True, split=True)
+    data.compare(groups=32, capture=True)
+
+
+def test_verify_wide_kv_offsets():
+    device = torch.device("xpu", 0)
+    if mono.work_groups(device) < 32:
+        pytest.skip("32-group path requires at least 32 Xe cores")
+    if torch.xpu.mem_get_info(device)[0] < 12 * 2**30:
+        pytest.skip("needs two 4 GiB KV tensors and workspace headroom")
+
+    data = Inputs(1, 0, dense=False, channelwise=True, rows=8, verify=True)
+    set_long_shared_history(data, 32763)
+    table = mono.LayerTable([data.weights], [False], 1)
+
+    def replay():
+        workspace = mono.Workspace(device=device, dtype=data.dtype, layers=1, tp=1)
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(graph):
+            outputs = data.step(workspace, table)
+        graph.replay()
+        graph.replay()
+        torch.xpu.synchronize()
+        workspace.check_health()
+        return outputs
+
+    compact_outputs = replay()
+    compact_kv = [cache.flatten(0, 1)[data.slots] for cache in (data.keys, data.values)]
+    page_stride = data.keys.stride(0)
+    shift = 2**31 // page_stride + 1
+    assert shift * page_stride > 2**31
+    # Only the referenced pages need initializing.
+    for name in ("keys", "values"):
+        compact = getattr(data, name)
+        shape = (shift + compact.size(0), *compact.shape[1:])
+        wide = torch.empty(shape, device=device, dtype=data.dtype)
+        wide[shift:].copy_(compact)
+        setattr(data, name, wide)
+    data.blocks += shift
+    data.slots += shift * data.keys.size(1)
+
+    for expected, actual in zip(compact_outputs, replay(), strict=True):
+        assert torch.equal(expected, actual)
+    for expected, cache in zip(compact_kv, (data.keys, data.values), strict=True):
+        assert torch.equal(expected, cache.flatten(0, 1)[data.slots])
 
 
 def check_independent_long_history(tp, rank, rows):
@@ -526,7 +555,7 @@ def test_layer_desc_rejects_nonfinite_fp8(dense, index, encoding):
     if not mono.work_groups(data.device):
         pytest.skip("requires a supported Xe2 grid")
     weight = data.weights[index]
-    storage = weight if weight.is_contiguous() else weight.t()
+    storage = weight if weight.is_contiguous() else weight.transpose(-1, -2)
     storage.view(torch.uint8).view(-1)[-65] = encoding
     with pytest.raises(RuntimeError, match="cannot bind non-finite E4M3 weights"):
         mono.LayerTable([data.weights], [dense], 1)
@@ -545,6 +574,15 @@ def test_layer_desc_rejects_invalid_tensor(index, dtype, message):
         mono.LayerTable([data.weights], [True], 1)
 
 
+def test_layer_desc_rejects_k_contiguous_experts():
+    data = Inputs(1, 0, dense=False, channelwise=True)
+    if not mono.work_groups(data.device):
+        pytest.skip("requires a supported Xe2 grid")
+    data.weights[8] = data.experts_gate_up.contiguous()
+    with pytest.raises(RuntimeError, match="expert weights in Layout-B"):
+        mono.LayerTable([data.weights], [False], 1)
+
+
 @pytest.mark.parametrize("rows", [0, 9])
 def test_decode_step_rejects_invalid_row_count(rows):
     data = Inputs(1, 0, dense=True, channelwise=True, rows=9)
@@ -554,47 +592,6 @@ def test_decode_step_rejects_invalid_row_count(rows):
     workspace = mono.Workspace(device=data.device, dtype=data.dtype, layers=1, tp=1)
     with pytest.raises(RuntimeError, match="requires 1–8 rows"):
         data.step(workspace, table, rows=rows)
-
-
-def test_partial_reduce_bounds():
-    data = Inputs(1, 0, dense=True, channelwise=True)
-    if not mono.work_groups(data.device):
-        pytest.skip("requires a supported Xe2 grid")
-    table = mono.LayerTable([data.weights], [True], 1)
-    workspace = mono.Workspace(device=data.device, dtype=data.dtype, layers=1, tp=1)
-    output = data.hidden.new_zeros((2, 1, HIDDEN))
-    residual = torch.zeros_like(output)
-    guarded = torch.full((8, HIDDEN), -1.0, dtype=torch.float32, device=data.device)
-    for part in (mono._Part.ATTENTION_PARTIAL, mono._Part.FEED_FORWARD_PARTIAL):
-        torch.ops.sgl_kernel.minicpm5_decode_step(
-            workspace.groups,
-            1,
-            0,
-            1,
-            table.descriptors,
-            data.hidden,
-            data.residual,
-            data.positions,
-            data.slots,
-            data.blocks,
-            data.lengths,
-            data.rope,
-            [data.keys],
-            [data.values],
-            workspace.scratch,
-            workspace.counters,
-            workspace.health,
-            workspace.host_health,
-            None,
-            None,
-            output,
-            residual,
-            part,
-            guarded[:1],
-        )
-        torch.xpu.synchronize()
-        workspace.check_health()
-        assert torch.all(guarded[1:] == -1)
 
 
 def test_tp2():
@@ -622,9 +619,7 @@ def test_tp2():
                 (4, False, False),
                 (8, False, True),
             ):
-                Inputs(2, rank, dense, True, verify=verify, rows=rows).compare(
-                    groups, split=True
-                )
+                Inputs(2, rank, dense, True, verify=verify, rows=rows).compare(groups)
 
         if max_groups == 32:
             for start in (32763, 32769):
@@ -637,7 +632,7 @@ def test_tp2():
                     verify=True,
                 )
                 set_long_shared_history(data, start)
-                data.compare(32, capture=True, split=True)
+                data.compare(32, capture=True)
             for rows in (3, 4, 6, 8):
                 check_independent_long_history(2, rank, rows)
 

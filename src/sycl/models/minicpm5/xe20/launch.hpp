@@ -119,7 +119,7 @@ inline void finish_launch(sycl::nd_item<1> item, const Step& step, uint32_t call
   if (lid == 0) Flag(step.control[Epoch]).store(call, sycl::memory_order::release);
 }
 
-#include "reference_norm.hpp"
+#include "stage_norm.hpp"
 
 template <int LocalWriters = Local>
 inline void grid_signal(
@@ -316,12 +316,12 @@ projection(sycl::sub_group sg, const uint8_t* weight, const scalar_t* input, int
 }
 
 // clang-format off
-#include "reference_gemv.hpp"
-#include "reference_projection.hpp"
-#include "reference_attention.hpp"
-#include "reference_moe.hpp"
+#include "stage_gemv.hpp"
+#include "stage_projection.hpp"
+#include "stage_attention.hpp"
+#include "stage_moe.hpp"
 #ifdef MINICPM5_MONO_REFERENCE_MOE_ENABLED
-#include "reference_router.hpp"
+#include "stage_router.hpp"
 #endif
 // clang-format on
 
@@ -545,13 +545,9 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
       TP == 1 && Rows == 1 && LocalSelection && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
   // Publish Top16 from one WG per row on the intermediate TP2 widths.
   // Keep the fused Rows4 fallback's register-heavy projection independent.
-#ifdef MINICPM5_MONO_SPLIT
-  static constexpr bool DistributedRouter = false;
-#else
   static constexpr bool DistributedRouter = TP == 2 && Rows >= 2 && Rows < 8 && !Dense && LocalSelection &&
                                             (Rows != 4 || OrdinaryTail) && Groups == FullGrid::NWG &&
                                             std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
-#endif
   static constexpr bool RowRouter = VerifyBatch || WideRows || SingleRowRouter || DistributedRouter;
   static constexpr bool InlineKV = Rows == 1 || VerifyBatch || WideRows || DistributedRouter;
   static constexpr bool B1Tail = TP == 2 && Rows == 1 && LocalProjection;
@@ -570,13 +566,9 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
   static_assert(!B1Prt || Groups * (E + 512) <= MaxRows * Groups * Q * (D + 2));
   static constexpr int QkvTilesPerGroup = (QKV / 16 + Groups - 1) / Groups;
   static constexpr int QkvParts =
-#if defined(MINICPM5_MONO_SPLIT)
-      8;
-#else
       TP == 2 && Rows == 1 && !Dense && Groups == FullGrid::NWG && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>
           ? 16
           : 8;
-#endif
   // Balanced QKV reuses normalization storage for FP32 K partials.
   static constexpr int CanonicalQkvExtra = Rows == 1 && LocalProjection ? QkvTilesPerGroup * QkvParts * 16 * 2 - H : 0;
   static constexpr bool ShareVerifyKv = VerifyFront;
@@ -696,130 +688,125 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
 #ifdef MINICPM5_MONO_REFERENCE_MOE_ENABLED
           UInt8 router_first[2];
 #endif
-#ifdef MINICPM5_MONO_SPLIT
-          const bool ffn = step.part == Part::FeedForward || step.part == Part::FeedForwardPartial;
-          if (!ffn) {
-#endif
-            if constexpr (FromPreO || FromPostO || TailOnly) {
-              // The attention front already checked the input metadata.
-              if constexpr (!AttentionTail) {
-                // Other split inputs use slots as padding masks.
-                if (global < Rows && step.slots[global] < -1)
-                  fail(step.control, 3, TailOnly ? 6 : 5, call, global, step.health);
+          if constexpr (FromPreO || FromPostO || TailOnly) {
+            // The attention front already checked the input metadata.
+            if constexpr (!AttentionTail) {
+              // Other split inputs use slots as padding masks.
+              if (global < Rows && step.slots[global] < -1)
+                fail(step.control, 3, TailOnly ? 6 : 5, call, global, step.health);
+            }
+          } else {
+            for (int r = global; r < Rows; r += Groups * Local) {
+              const int64_t slot = step.slots[r];
+              const int length = step.lengths[r];
+              if (!row_metadata_valid(
+                      length,
+                      step.positions[r],
+                      slot,
+                      step.block_size,
+                      step.cache_blocks,
+                      step.block_table_cols,
+                      step.rope_cache_rows)) {
+                fail(step.control, 3, 12, call, global, step.health);
+                continue;
               }
-            } else {
-              for (int r = global; r < Rows; r += Groups * Local) {
-                const int64_t slot = step.slots[r];
-                const int length = step.lengths[r];
-                if (!row_metadata_valid(
-                        length,
-                        step.positions[r],
-                        slot,
-                        step.block_size,
-                        step.cache_blocks,
-                        step.block_table_cols,
-                        step.rope_cache_rows)) {
-                  fail(step.control, 3, 12, call, global, step.health);
-                  continue;
-                }
-                if (slot < 0) continue;
+              if (slot < 0) continue;
 #ifndef MINICPM5_MONO_REFERENCE_RUNTIME_ENABLED
-                for (int b = 0; b < (length + step.block_size - 1) / step.block_size; ++b) {
-                  const int block = step.blocks[r * step.block_table_stride + b];
-                  if (block < 0 || block >= step.cache_blocks) fail(step.control, 3, 12, call, global, step.health);
-                }
-#endif
-                const int current = step.blocks[r * step.block_table_stride + (length - 1) / step.block_size];
-                if (slot != int64_t(current) * step.block_size + (length - 1) % step.block_size)
-                  fail(step.control, 3, 12, call, global, step.health);
-                for (int other = 0; other < r; ++other)
-                  if (step.slots[other] == slot) fail(step.control, 3, 12, call, global, step.health);
+              for (int b = 0; b < (length + step.block_size - 1) / step.block_size; ++b) {
+                const int block = step.blocks[r * step.block_table_stride + b];
+                if (block < 0 || block >= step.cache_blocks) fail(step.control, 3, 12, call, global, step.health);
               }
+#endif
+              const int current = step.blocks[r * step.block_table_stride + (length - 1) / step.block_size];
+              if (slot != int64_t(current) * step.block_size + (length - 1) % step.block_size)
+                fail(step.control, 3, 12, call, global, step.health);
+              for (int other = 0; other < r; ++other)
+                if (step.slots[other] == slot) fail(step.control, 3, 12, call, global, step.health);
+            }
 #ifdef MINICPM5_MONO_REFERENCE_RUNTIME_ENABLED
-              // Page entries are independent. Keep row/slot checks above, and
-              // distribute the table scan instead of serializing it on each row.
-              constexpr bool VerifySharedPages = FixedVerifyPages && TP == 1 && !CombinedOrdinaryM8 &&
-                                                 Groups == FullGrid::NWG &&
-                                                 std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
-              const bool shared_pages = (VerifyBatch || VerifySharedPages) && step.block_table_stride == 0;
-              for (int r = 0; r < (shared_pages ? 1 : Rows); ++r) {
-                int length = step.lengths[r];
-                if (shared_pages) {
-                  // Row validation has its own checks above. Bound this read
-                  // even while another work-group is reporting a bad row.
-                  length = 0;
+            // Page entries are independent. Keep row/slot checks above, and
+            // distribute the table scan instead of serializing it on each row.
+            constexpr bool VerifySharedPages = FixedVerifyPages && TP == 1 && !CombinedOrdinaryM8 &&
+                                               Groups == FullGrid::NWG &&
+                                               std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
+            const bool shared_pages = (VerifyBatch || VerifySharedPages) && step.block_table_stride == 0;
+            for (int r = 0; r < (shared_pages ? 1 : Rows); ++r) {
+              int length = step.lengths[r];
+              if (shared_pages) {
+                // Row validation has its own checks above. Bound this read
+                // even while another work-group is reporting a bad row.
+                length = 0;
 #pragma unroll
-                  for (int i = 0; i < Rows; ++i)
-                    if (step.slots[i] >= 0) length = sycl::max(length, step.lengths[i]);
-                } else if (
-                    step.slots[r] < 0 || !row_metadata_valid(
-                                             length,
-                                             step.positions[r],
-                                             step.slots[r],
-                                             step.block_size,
-                                             step.cache_blocks,
-                                             step.block_table_cols,
-                                             step.rope_cache_rows)) {
-                  continue;
-                }
-                const int pages =
-                    shared_pages
-                        ? int(sycl::min(
-                              (int64_t(length) + step.block_size - 1) / step.block_size, step.block_table_cols))
-                        : (length + step.block_size - 1) / step.block_size;
-                for (int b = global; b < pages; b += Groups * Local) {
-                  const int block = step.blocks[r * step.block_table_stride + b];
-                  if (block < 0 || block >= step.cache_blocks) fail(step.control, 3, 12, call, global, step.health);
-                }
+                for (int i = 0; i < Rows; ++i)
+                  if (step.slots[i] >= 0) length = sycl::max(length, step.lengths[i]);
+              } else if (
+                  step.slots[r] < 0 || !row_metadata_valid(
+                                           length,
+                                           step.positions[r],
+                                           step.slots[r],
+                                           step.block_size,
+                                           step.cache_blocks,
+                                           step.block_table_cols,
+                                           step.rope_cache_rows)) {
+                continue;
               }
+              const int pages =
+                  shared_pages
+                      ? int(sycl::min((int64_t(length) + step.block_size - 1) / step.block_size, step.block_table_cols))
+                      : (length + step.block_size - 1) / step.block_size;
+              for (int b = global; b < pages; b += Groups * Local) {
+                const int block = step.blocks[r * step.block_table_stride + b];
+                if (block < 0 || block >= step.cache_blocks) fail(step.control, 3, 12, call, global, step.health);
+              }
+            }
 #endif
-              // QKV only uses activations and weights. Phase 0 publishes
-              // validation before any WG uses rotary or KV addresses.
-              if constexpr (!(LocalProjection && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>)) {
-                if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 12, call, step.health)) return;
-              }
+            // QKV only uses activations and weights. Phase 0 publishes
+            // validation before any WG uses rotary or KV addresses.
+            if constexpr (!(LocalProjection && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>)) {
+              if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 12, call, step.health)) return;
+            }
 #ifdef MINICPM5_MONO_REFERENCE_ATTENTION_ENABLED
-              if (wg == 0 && lid < Rows * KV * 2) Flag(step.control[Epoch + 16 + lid]).store(0);
+            if (wg == 0 && lid < Rows * KV * 2) Flag(step.control[Epoch + 16 + lid]).store(0);
 #endif
-              sycl::uint4 batched_qkv_raw[BatchedQkvPreload ? BatchedProjectionChunks : 1];
-              if constexpr (BatchedQkvPreload) reference_batched_projection_preload(item, weights.qkv, batched_qkv_raw);
-              reference_norm<Rows, true, TP == 2>(
-                  item,
-                  step.hidden,
-                  step.residual,
-                  weights.input_norm,
-                  norm_data,
-                  norms.template get_multi_ptr<sycl::access::decorated::no>().get(),
-                  step.slots);
-              wg_bar(item.get_group());
-              {
-                if constexpr (Matrix) {
+            sycl::uint4 batched_qkv_raw[BatchedQkvPreload ? BatchedProjectionChunks : 1];
+            if constexpr (BatchedQkvPreload) reference_batched_projection_preload(item, weights.qkv, batched_qkv_raw);
+            reference_norm<Rows, true, TP == 2>(
+                item,
+                step.hidden,
+                step.residual,
+                weights.input_norm,
+                norm_data,
+                norms.template get_multi_ptr<sycl::access::decorated::no>().get(),
+                step.slots);
+            wg_bar(item.get_group());
+            {
+              if constexpr (Matrix) {
 #ifdef MINICPM5_MONO_REFERENCE_PROJECTION_ENABLED
-                  reference_projection_nk<
-                      Rows,
-                      H,
-                      QKV,
-                      H,
-                      -1,
-                      false,
-                      BatchedQkvPreload,
-                      BatchedQkvPreload,
-                      Rows == 1,
-                      TiledQkv,
-                      QkvParts>(
-                      item,
-                      weights.qkv,
-                      x,
-                      H,
-                      work.qkv,
-                      QKV,
-                      weights.qkv_scale,
-                      reference_storage,
-                      reduction_storage,
-                      nullptr,
-                      0,
-                      nullptr,
-                      batched_qkv_raw);
+                reference_projection_nk<
+                    Rows,
+                    H,
+                    QKV,
+                    H,
+                    -1,
+                    false,
+                    BatchedQkvPreload,
+                    BatchedQkvPreload,
+                    Rows == 1,
+                    TiledQkv,
+                    QkvParts>(
+                    item,
+                    weights.qkv,
+                    x,
+                    H,
+                    work.qkv,
+                    QKV,
+                    weights.qkv_scale,
+                    reference_storage,
+                    reduction_storage,
+                    nullptr,
+                    0,
+                    nullptr,
+                    batched_qkv_raw);
 #else
                 int offsets[Rows];
                 for (int r = 0; r < Rows; ++r)
@@ -830,9 +817,9 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                     work.qkv[r * QKV + tile * 16 + lane] = scalar_t(out[r] * weights.qkv_scale[tile * 16 + lane]);
                 }
 #endif
-                } else {
+              } else {
 #ifdef MINICPM5_MONO_REFERENCE_PROJECTION_ENABLED
-                  reference_gemv_nk<H, QKV>(item, weights.qkv, x, work.qkv, weights.qkv_scale);
+                reference_gemv_nk<H, QKV>(item, weights.qkv, x, work.qkv, weights.qkv_scale);
 #else
                 for (int n = sid; n < QKV; n += Groups * Subgroups) {
                   float out[Rows];
@@ -842,85 +829,84 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                       work.qkv[r * QKV + n] = scalar_t(out[r] * weights.qkv_scale[n]);
                 }
 #endif
-                }
-                if constexpr (Rows == 1) {
-                  grid_signal(item, step.control, 0, call, step.health);
-                  // Only rotary owners need this WG-local table. Its construction
-                  // does not consume QKV and can overlap the global hand-off.
-                  if (wg * Local < (Q + KV) * (D / 2) && lid < D / 2) {
-                    scalar_t cs, sn;
-                    rotary_pair(step, 0, lid, cs, sn);
-                    norms[lid] = float(cs);
-                    norms[D / 2 + lid] = float(sn);
-                  }
-                  if (!grid_wait<(Q + KV) * (D / 2), GroupAcquire>(item, step.control, 0, call, step.health)) return;
-                } else {
-                  if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 0, call, step.health)) return;
-                }
-
-                // One thread owns both halves of a NeoX rotary pair.
-                for (int pair = global; pair < Rows * (Q + KV) * (D / 2); pair += Groups * Local) {
-                  const int r = pair / ((Q + KV) * (D / 2));
-                  const int h = pair / (D / 2) % (Q + KV), d = pair % (D / 2);
-                  const int base = r * QKV + (h < Q ? h * 2 * D : 2 * QDim + (h - Q) * D);
+              }
+              if constexpr (Rows == 1) {
+                grid_signal(item, step.control, 0, call, step.health);
+                // Only rotary owners need this WG-local table. Its construction
+                // does not consume QKV and can overlap the global hand-off.
+                if (wg * Local < (Q + KV) * (D / 2) && lid < D / 2) {
                   scalar_t cs, sn;
-                  if constexpr (Rows == 1) {
-                    cs = scalar_t(norms[d]);
-                    sn = scalar_t(norms[D / 2 + d]);
-                  } else {
-                    rotary_pair(step, r, d, cs, sn);
-                  }
-                  const float a = float(work.qkv[base + d]);
-                  const float b = float(work.qkv[base + d + D / 2]);
-                  const scalar_t first = scalar_t(a * float(cs) - b * float(sn));
-                  const scalar_t second = scalar_t(b * float(cs) + a * float(sn));
-                  work.qkv[base + d] = first;
-                  work.qkv[base + d + D / 2] = second;
-                  if constexpr (InlineKV) {
-                    // The K-pair owner also owns these cache elements. V is ready
-                    // from phase0; no cross-WG rotary-to-cache wait is needed.
-                    const int64_t slot = step.slots[r];
-                    if (h >= Q && slot >= 0) {
-                      const int kvh = h - Q;
-                      const int64_t offset = (slot / step.block_size) * step.cache_block_stride +
-                                             kvh * step.cache_head_stride +
-                                             (slot % step.block_size) * step.cache_token_stride;
-                      step.key_cache[offset + d] = first;
-                      step.key_cache[offset + d + D / 2] = second;
-                      const int value = r * QKV + 2 * QDim + KV * D + kvh * D + d;
-                      step.value_cache[offset + d] = work.qkv[value];
-                      step.value_cache[offset + d + D / 2] = work.qkv[value + D / 2];
-                    }
-                  }
+                  rotary_pair(step, 0, lid, cs, sn);
+                  norms[lid] = float(cs);
+                  norms[D / 2 + lid] = float(sn);
                 }
-                if constexpr (!InlineKV) {
-                  if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 1, call, step.health)) return;
-                  for (int v = global; v < Rows * KV * D; v += Groups * Local) {
-                    const int r = v / (KV * D), h = v / D % KV, d = v % D;
-                    const int64_t slot = step.slots[r];
-                    if (slot < 0) continue;
+                if (!grid_wait<(Q + KV) * (D / 2), GroupAcquire>(item, step.control, 0, call, step.health)) return;
+              } else {
+                if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 0, call, step.health)) return;
+              }
+
+              // One thread owns both halves of a NeoX rotary pair.
+              for (int pair = global; pair < Rows * (Q + KV) * (D / 2); pair += Groups * Local) {
+                const int r = pair / ((Q + KV) * (D / 2));
+                const int h = pair / (D / 2) % (Q + KV), d = pair % (D / 2);
+                const int base = r * QKV + (h < Q ? h * 2 * D : 2 * QDim + (h - Q) * D);
+                scalar_t cs, sn;
+                if constexpr (Rows == 1) {
+                  cs = scalar_t(norms[d]);
+                  sn = scalar_t(norms[D / 2 + d]);
+                } else {
+                  rotary_pair(step, r, d, cs, sn);
+                }
+                const float a = float(work.qkv[base + d]);
+                const float b = float(work.qkv[base + d + D / 2]);
+                const scalar_t first = scalar_t(a * float(cs) - b * float(sn));
+                const scalar_t second = scalar_t(b * float(cs) + a * float(sn));
+                work.qkv[base + d] = first;
+                work.qkv[base + d + D / 2] = second;
+                if constexpr (InlineKV) {
+                  // The K-pair owner also owns these cache elements. V is ready
+                  // from phase0; no cross-WG rotary-to-cache wait is needed.
+                  const int64_t slot = step.slots[r];
+                  if (h >= Q && slot >= 0) {
+                    const int kvh = h - Q;
                     const int64_t offset = (slot / step.block_size) * step.cache_block_stride +
-                                           h * step.cache_head_stride +
+                                           kvh * step.cache_head_stride +
                                            (slot % step.block_size) * step.cache_token_stride;
-                    step.key_cache[offset + d] = work.qkv[r * QKV + 2 * QDim + h * D + d];
-                    step.value_cache[offset + d] = work.qkv[r * QKV + 2 * QDim + KV * D + h * D + d];
+                    step.key_cache[offset + d] = first;
+                    step.key_cache[offset + d + D / 2] = second;
+                    const int value = r * QKV + 2 * QDim + KV * D + kvh * D + d;
+                    step.value_cache[offset + d] = work.qkv[value];
+                    step.value_cache[offset + d + D / 2] = work.qkv[value + D / 2];
                   }
                 }
-                if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 2, call, step.health)) return;
+              }
+              if constexpr (!InlineKV) {
+                if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 1, call, step.health)) return;
+                for (int v = global; v < Rows * KV * D; v += Groups * Local) {
+                  const int r = v / (KV * D), h = v / D % KV, d = v % D;
+                  const int64_t slot = step.slots[r];
+                  if (slot < 0) continue;
+                  const int64_t offset = (slot / step.block_size) * step.cache_block_stride +
+                                         h * step.cache_head_stride +
+                                         (slot % step.block_size) * step.cache_token_stride;
+                  step.key_cache[offset + d] = work.qkv[r * QKV + 2 * QDim + h * D + d];
+                  step.value_cache[offset + d] = work.qkv[r * QKV + 2 * QDim + KV * D + h * D + d];
+                }
+              }
+              if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 2, call, step.health)) return;
 
 #ifdef MINICPM5_MONO_DPAS_ENABLED
 #ifdef MINICPM5_MONO_REFERENCE_ATTENTION_ENABLED
-                auto* chunk_plan =
-                    reinterpret_cast<int*>(norms.template get_multi_ptr<sycl::access::decorated::no>().get());
-                constexpr bool VerifyProbabilityPack = FixedVerifyPages && !CombinedOrdinaryM8 &&
-                                                       Groups == FullGrid::NWG &&
-                                                       std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
-                static_assert(
-                    !ShareVerifyKv || Rows * H * sizeof(scalar_t) >= 2 * SharedKvTileWords * sizeof(uint32_t));
-                reference_attention<TP, Rows, true, FixedVerifyPages, VerifyProbabilityPack, ShareVerifyKv>(
-                    item, work, step, reference_storage, chunk_plan, reinterpret_cast<uint32_t*>(norm_data));
+              auto* chunk_plan =
+                  reinterpret_cast<int*>(norms.template get_multi_ptr<sycl::access::decorated::no>().get());
+              constexpr bool VerifyProbabilityPack = FixedVerifyPages && !CombinedOrdinaryM8 &&
+                                                     Groups == FullGrid::NWG &&
+                                                     std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
+              static_assert(!ShareVerifyKv || Rows * H * sizeof(scalar_t) >= 2 * SharedKvTileWords * sizeof(uint32_t));
+              reference_attention<TP, Rows, true, FixedVerifyPages, VerifyProbabilityPack, ShareVerifyKv>(
+                  item, work, step, reference_storage, chunk_plan, reinterpret_cast<uint32_t*>(norm_data));
 #else
-                matrix_attention<TP, Rows>(item, work, step);
+              matrix_attention<TP, Rows>(item, work, step);
 #endif
 #else
               // Context partitions are independent across all resident groups.
@@ -961,25 +947,25 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                 }
               }
 #endif
-                if constexpr (B1Tail) {
-                  // Signal attention, preload O weights, then wait for the merge.
-                  // merge.
-                  grid_signal(item, step.control, 3, call, step.health);
-                  reference_b1_output_preload(item, weights.out, b1_output_raw);
-                  if (!grid_wait<Groups * Local, GroupAcquire>(item, step.control, 3, call, step.health)) return;
-                } else if constexpr (BatchedPrPreload && !CombinedOrdinaryM8) {
-                  // PR signal -> full O preload -> wait -> attention merge.
-                  grid_signal(item, step.control, 3, call, step.health);
-                  reference_batched_projection_preload<OutputProjectionChunks, QDim>(
-                      item, weights.out, batched_output_raw);
-                  if (!grid_wait<Groups * Local, GroupAcquire>(item, step.control, 3, call, step.health)) return;
-                } else if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 3, call, step.health)) {
-                  return;
-                }
+              if constexpr (B1Tail) {
+                // Signal attention, preload O weights, then wait for the merge.
+                // merge.
+                grid_signal(item, step.control, 3, call, step.health);
+                reference_b1_output_preload(item, weights.out, b1_output_raw);
+                if (!grid_wait<Groups * Local, GroupAcquire>(item, step.control, 3, call, step.health)) return;
+              } else if constexpr (BatchedPrPreload && !CombinedOrdinaryM8) {
+                // PR signal -> full O preload -> wait -> attention merge.
+                grid_signal(item, step.control, 3, call, step.health);
+                reference_batched_projection_preload<OutputProjectionChunks, QDim>(
+                    item, weights.out, batched_output_raw);
+                if (!grid_wait<Groups * Local, GroupAcquire>(item, step.control, 3, call, step.health)) return;
+              } else if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 3, call, step.health)) {
+                return;
+              }
 #ifdef MINICPM5_MONO_REFERENCE_ATTENTION_ENABLED
-                constexpr bool ParallelFixedPageMerge = VerifyProbabilityPack && TP == 1;
-                reference_attention_merge<TP, Rows, true, ParallelFixedPageMerge>(
-                    item, work, step, reinterpret_cast<float*>(reference_storage), chunk_plan);
+              constexpr bool ParallelFixedPageMerge = VerifyProbabilityPack && TP == 1;
+              reference_attention_merge<TP, Rows, true, ParallelFixedPageMerge>(
+                  item, work, step, reinterpret_cast<float*>(reference_storage), chunk_plan);
 #else
               for (int v = global; v < Rows * QDim; v += Groups * Local) {
                 const int r = v / QDim, h = v / D % Q, d = v % D;
@@ -998,75 +984,69 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                 work.attention[v] = scalar_t(float(value) * float(scalar_t(1.f / (1.f + sycl::exp(-gate)))));
               }
 #endif
-              }
-              // A separate tail consumes the attention output after the front completes.
-              if constexpr (AttentionFront) return;
-              // Output weights are independent of the attention merge. Load them
-              // after publishing this WG, before waiting for the other producers.
-              if constexpr (LocalProjection)
-                grid_signal(item, step.control, 4, call, step.health);
-              else if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 4, call, step.health))
-                return;
             }
-#ifdef MINICPM5_MONO_SPLIT
+            // A separate tail consumes the attention output after the front completes.
+            if constexpr (AttentionFront) return;
+            // Output weights are independent of the attention merge. Load them
+            // after publishing this WG, before waiting for the other producers.
+            if constexpr (LocalProjection)
+              grid_signal(item, step.control, 4, call, step.health);
+            else if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 4, call, step.health))
+              return;
           }
-#endif
           if constexpr (TailOnly) {
 #ifdef MINICPM5_MONO_REFERENCE_MOE_ENABLED
             reference_router_preload<Rows>(item, weights, router_first);
 #endif
           } else {
-#ifdef MINICPM5_MONO_SPLIT
-            if (!ffn) {
-#endif
-              if constexpr (!FromPostO) {
-                const auto* attention = FromPreO && !AttentionTail ? step.hidden : work.attention;
-                if constexpr (B1Prt) {
-                  reference_b1_router_preload(item, weights, b1_router_raw);
-                  reference_b1_shared_preload(item, weights, b1_shared_raw);
-                }
+            if constexpr (!FromPostO) {
+              const auto* attention = FromPreO && !AttentionTail ? step.hidden : work.attention;
+              if constexpr (B1Prt) {
+                reference_b1_router_preload(item, weights, b1_router_raw);
+                reference_b1_shared_preload(item, weights, b1_shared_raw);
+              }
 #ifdef MINICPM5_MONO_REFERENCE_PROJECTION_ENABLED
-                if constexpr (CombinedOrdinaryM8 || (FromPreO && !AttentionTail)) {
-                  // Weight prefetch precedes input packing and the optional wait.
-                  reference_batched_projection_preload<OutputProjectionChunks, QDim>(
-                      item, weights.out, batched_output_raw);
-                }
-                if constexpr (B1Tail) {
-                  if (!reference_b1_output_gemv(
-                          item,
-                          b1_output_raw,
-                          attention,
-                          weights.out_scale,
-                          reference_storage,
-                          norms.template get_multi_ptr<sycl::access::decorated::no>().get(),
-                          step,
-                          call))
-                    return;
-                } else if constexpr (Matrix) {
-                  if (!reference_projection_nk < Rows,
-                      QDim,
-                      H,
-                      QDim,
-                      FromPreO ? -1 : 4,
-                      false,
-                      BatchedPrPreload,
-                      BatchedPrPreload > (item,
-                                          weights.out,
-                                          attention,
-                                          QDim,
-                                          step.res_out,
-                                          H,
-                                          weights.out_scale,
-                                          reference_storage,
-                                          reduction_storage,
-                                          step.control,
-                                          call,
-                                          step.health,
-                                          batched_output_raw))
-                    return;
-                } else {
-                  reference_gemv_nk<QDim, H>(item, weights.out, attention, step.res_out, weights.out_scale);
-                }
+              if constexpr (CombinedOrdinaryM8 || (FromPreO && !AttentionTail)) {
+                // Weight prefetch precedes input packing and the optional wait.
+                reference_batched_projection_preload<OutputProjectionChunks, QDim>(
+                    item, weights.out, batched_output_raw);
+              }
+              if constexpr (B1Tail) {
+                if (!reference_b1_output_gemv(
+                        item,
+                        b1_output_raw,
+                        attention,
+                        weights.out_scale,
+                        reference_storage,
+                        norms.template get_multi_ptr<sycl::access::decorated::no>().get(),
+                        step,
+                        call))
+                  return;
+              } else if constexpr (Matrix) {
+                if (!reference_projection_nk < Rows,
+                    QDim,
+                    H,
+                    QDim,
+                    FromPreO ? -1 : 4,
+                    false,
+                    BatchedPrPreload,
+                    BatchedPrPreload > (item,
+                                        weights.out,
+                                        attention,
+                                        QDim,
+                                        step.res_out,
+                                        H,
+                                        weights.out_scale,
+                                        reference_storage,
+                                        reduction_storage,
+                                        step.control,
+                                        call,
+                                        step.health,
+                                        batched_output_raw))
+                  return;
+              } else {
+                reference_gemv_nk<QDim, H>(item, weights.out, attention, step.res_out, weights.out_scale);
+              }
 #else
               for (int job = sid; job < H / (Matrix ? 16 : 1); job += Groups * Subgroups) {
                 const int n = Matrix ? job * 16 + lane : job;
@@ -1088,109 +1068,75 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                   }
               }
 #endif
-                // Pair consumers read columns produced by other work-items. The
-                // reference assigns all 64 columns to this WG; fallback
-                // projections scatter ownership across WGs and still require a
-                // grid hand-off.
-                if constexpr (LocalProjection) {
-                  if constexpr (B1Tail)
-                    wg_bar(item.get_group());
-                  else
-                    sycl::group_barrier(item.get_group());
-                } else {
-                  if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 13, call, step.health)) return;
-                }
+              // Pair consumers read columns produced by other work-items. The
+              // reference assigns all 64 columns to this WG; fallback
+              // projections scatter ownership across WGs and still require a
+              // grid hand-off.
+              if constexpr (LocalProjection) {
+                if constexpr (B1Tail)
+                  wg_bar(item.get_group());
+                else
+                  sycl::group_barrier(item.get_group());
+              } else {
+                if (!grid_barrier_handoff<GroupAcquire>(item, step.control, 13, call, step.health)) return;
               }
-#ifdef MINICPM5_MONO_SPLIT
-              if (step.part == Part::AttentionPartial) {
-                if (owns_pair) {
-                  const int index = pair_row * H + pair_col;
-                  if (step.slots[pair_row] < 0) {
-                    step.ar[index] = step.ar[index + 1] = 0.f;
-                  } else if constexpr (B1Tail) {
-                    step.ar[index] = norms[2 * lid];
-                    step.ar[index + 1] = norms[2 * lid + 1];
-                  } else {
-                    step.ar[index] = float(step.res_out[index]);
-                    step.ar[index + 1] = float(step.res_out[index + 1]);
-                  }
-                }
-                finish_launch(item, step, call);
-                return;
-              }
-#endif
-              // The reference projection assigns this WG its contiguous 64
-              // columns. Each producer exchanges them directly with its peer WG.
-              if constexpr (VerifyBatch && TP == 2) {
-                const int r = pair_row, col = pair_col;
-                const int n = r * H + col;
-                float first = 0.f, second = 0.f;
-                if (owns_pair && step.slots[r] >= 0) {
-                  const auto* projection = FromPostO ? step.hidden : step.res_out;
-                  first = float(projection[n]);
-                  second = float(projection[n + 1]);
-                }
-                if (!reduce_pairs<Rows>(item, first, second, 0, call, step)) return;
-                if (owns_pair && step.slots[r] >= 0) {
-                  const float values[2] = {first, second};
-#pragma unroll
-                  for (int j = 0; j < 2; ++j) {
-                    const float residual =
-                        FromPreO || FromPostO
-                            ? float(step.residual[n + j])
-                            : float(scalar_t(
-                                  float(step.hidden[n + j]) + (step.residual ? float(step.residual[n + j]) : 0.f)));
-                    step.res_out[n + j] = scalar_t(float(scalar_t(values[j])) + residual);
-                  }
-                }
-              } else if (owns_pair) {
-                const int r = pair_row, col = pair_col;
-                const int n = r * H + col;
-                float first, second;
-                if constexpr (B1Tail) {
-                  first = norms[2 * lid];
-                  second = norms[2 * lid + 1];
-                } else {
-                  first = float(step.res_out[n]);
-                  second = float(step.res_out[n + 1]);
-                }
-                if (reduce_pair<TP, Rows>(first, second, 0, r, col, call, step)) {
-                  const bool active = step.slots[r] >= 0;
-                  const float values[2] = {first, second};
-#pragma unroll
-                  for (int j = 0; j < 2; ++j) {
-                    const float residual =
-                        active ? float(scalar_t(
-                                     float(step.hidden[n + j]) + (step.residual ? float(step.residual[n + j]) : 0.f)))
-                               : 0.f;
-                    step.res_out[n + j] = scalar_t(float(scalar_t(values[j])) + residual);
-                  }
-                }
-              }
-              if constexpr (B1Tail || (LocalProjection && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>))
-                grid_signal<PairLanes>(item, step.control, 5, call, step.health);
-              else
-                grid_signal(item, step.control, 5, call, step.health);
-#ifdef MINICPM5_MONO_REFERENCE_MOE_ENABLED
-              if constexpr (!Dense && Matrix && !B1Prt) reference_router_preload<Rows>(item, weights, router_first);
-#endif
-              if (!grid_wait<Groups * Local, GroupAcquire>(item, step.control, 5, call, step.health)) return;
-#ifdef MINICPM5_MONO_SPLIT
-              if (step.part == Part::Attention) {
-                finish_launch(item, step, call);
-                return;
-              }
-            } else {
-#ifdef MINICPM5_MONO_REFERENCE_MOE_ENABLED
-              if constexpr (B1Prt) {
-                reference_b1_router_preload(item, weights, b1_router_raw);
-                reference_b1_shared_preload(item, weights, b1_shared_raw);
-              } else if constexpr (!Dense && Matrix) {
-                reference_router_preload<Rows>(item, weights, router_first);
-              }
-#endif
             }
+            // The reference projection assigns this WG its contiguous 64
+            // columns. Each producer exchanges them directly with its peer WG.
+            if constexpr (VerifyBatch && TP == 2) {
+              const int r = pair_row, col = pair_col;
+              const int n = r * H + col;
+              float first = 0.f, second = 0.f;
+              if (owns_pair && step.slots[r] >= 0) {
+                const auto* projection = FromPostO ? step.hidden : step.res_out;
+                first = float(projection[n]);
+                second = float(projection[n + 1]);
+              }
+              if (!reduce_pairs<Rows>(item, first, second, 0, call, step)) return;
+              if (owns_pair && step.slots[r] >= 0) {
+                const float values[2] = {first, second};
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                  const float residual =
+                      FromPreO || FromPostO
+                          ? float(step.residual[n + j])
+                          : float(scalar_t(
+                                float(step.hidden[n + j]) + (step.residual ? float(step.residual[n + j]) : 0.f)));
+                  step.res_out[n + j] = scalar_t(float(scalar_t(values[j])) + residual);
+                }
+              }
+            } else if (owns_pair) {
+              const int r = pair_row, col = pair_col;
+              const int n = r * H + col;
+              float first, second;
+              if constexpr (B1Tail) {
+                first = norms[2 * lid];
+                second = norms[2 * lid + 1];
+              } else {
+                first = float(step.res_out[n]);
+                second = float(step.res_out[n + 1]);
+              }
+              if (reduce_pair<TP, Rows>(first, second, 0, r, col, call, step)) {
+                const bool active = step.slots[r] >= 0;
+                const float values[2] = {first, second};
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                  const float residual =
+                      active ? float(scalar_t(
+                                   float(step.hidden[n + j]) + (step.residual ? float(step.residual[n + j]) : 0.f)))
+                             : 0.f;
+                  step.res_out[n + j] = scalar_t(float(scalar_t(values[j])) + residual);
+                }
+              }
+            }
+            if constexpr (B1Tail || (LocalProjection && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>))
+              grid_signal<PairLanes>(item, step.control, 5, call, step.health);
+            else
+              grid_signal(item, step.control, 5, call, step.health);
+#ifdef MINICPM5_MONO_REFERENCE_MOE_ENABLED
+            if constexpr (!Dense && Matrix && !B1Prt) reference_router_preload<Rows>(item, weights, router_first);
 #endif
+            if (!grid_wait<Groups * Local, GroupAcquire>(item, step.control, 5, call, step.health)) return;
             reference_norm<Rows, false, TP == 2>(
                 item,
                 step.res_out,
@@ -1453,7 +1399,7 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                     item, work, local_selected, local_experts, local_choices, local_count, step.slots);
               }
               if constexpr (WideMoeGateUp<TP, Rows>) {
-                constexpr int GateUpColumns = 16;
+                constexpr int GateUpColumns = 64;
                 static_assert(TemporaryWords >= Subgroups * Rows * GateUpColumns);
                 reference_moe_gateup_wide<TP, Rows, GateUpColumns, TailRows4>(
                     item,
@@ -1477,9 +1423,7 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                     local_count[0]);
               }
               grid_signal(item, step.control, 9, call, step.health);
-              constexpr bool NarrowDown =
-                  Rows == 1 || (FixedVerifyPages && !CombinedOrdinaryM8) || (TP == 2 && Rows == 8);
-              if (!reference_moe_down<TP, Rows, IgnorePadding, CompactExperts, NarrowDown>(
+              if (!reference_moe_down<TP, Rows, IgnorePadding, CompactExperts>(
                       item,
                       weights,
                       work,
@@ -1513,20 +1457,10 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                 for (int r = 0; r < Rows; ++r)
                   offsets[r] = r * H;
                 const auto* weight = weights.w13 + size_t(expert) * H * 2 * I;
-                const auto gate = projection_nk<Rows, H>(
-                    sg,
-                    weight + size_t(tile * 16) * H,
-                    work.normed,
-                    offsets,
-                    part * (H / KParts),
-                    (part + 1) * (H / KParts));
-                const auto up = projection_nk<Rows, H>(
-                    sg,
-                    weight + size_t(I + tile * 16) * H,
-                    work.normed,
-                    offsets,
-                    part * (H / KParts),
-                    (part + 1) * (H / KParts));
+                const auto gate = projection_layout_b<Rows, H, 2 * I>(
+                    sg, weight, tile * 16, work.normed, offsets, part * (H / KParts), (part + 1) * (H / KParts));
+                const auto up = projection_layout_b<Rows, H, 2 * I>(
+                    sg, weight, I + tile * 16, work.normed, offsets, part * (H / KParts), (part + 1) * (H / KParts));
                 for (int r = 0; r < Rows; ++r) {
                   const int chosen = expert_choice(work.experts, r, expert);
                   if (chosen < 0) continue;
@@ -1545,12 +1479,12 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                   const int expert = work.experts[r * Top + chosen];
                   float gate[4] = {}, up[4] = {};
                   for (int n = part * (H / KParts); n < (part + 1) * (H / KParts); ++n) {
-                    const size_t base = (size_t(expert) * (2 * I) + col) * H + n;
+                    const size_t base = (size_t(expert) * H + n) * (2 * I) + col;
                     const float value = float(work.normed[r * H + n]);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                      gate[j] += fp8(weights.w13[base + j * H]) * value;
-                      up[j] += fp8(weights.w13[base + (I + j) * H]) * value;
+                      gate[j] += fp8(weights.w13[base + j]) * value;
+                      up[j] += fp8(weights.w13[base + I + j]) * value;
                     }
                   }
 #pragma unroll
@@ -1589,8 +1523,8 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                   choices[r] = expert_choice(work.experts, r, expert);
                   offsets[r] = choices[r] < 0 ? -1 : r * IS + choices[r] * I;
                 }
-                const auto result = projection_nk<Rows, I>(
-                    sg, weights.w2 + (size_t(expert) * H + column) * I, work.intermediate, offsets, 0, I);
+                const auto result = projection_layout_b<Rows, I, H>(
+                    sg, weights.w2 + size_t(expert) * I * H, column, work.intermediate, offsets);
                 for (int r = 0; r < Rows; ++r)
                   if (choices[r] >= 0)
                     work.expert_out[(r * (Top + 1) + choices[r]) * H + column + lane] =
@@ -1603,11 +1537,11 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
                   const int expert = work.experts[r * Top + k];
                   float result[4] = {};
                   for (int n = 0; n < I; ++n) {
-                    const size_t off = (size_t(expert) * H + col) * I + n;
+                    const size_t off = (size_t(expert) * I + n) * H + col;
                     const float value = float(work.intermediate[r * IS + k * I + n]);
 #pragma unroll
                     for (int j = 0; j < 4; ++j)
-                      result[j] += fp8(weights.w2[off + j * I]) * value;
+                      result[j] += fp8(weights.w2[off + j]) * value;
                   }
 #pragma unroll
                   for (int j = 0; j < 4; ++j)
@@ -1690,16 +1624,6 @@ void launch(sycl::queue& queue, Weights weights, Workspace work, Step step) {
               values[j] = local;
             }
           }
-#ifdef MINICPM5_MONO_SPLIT
-          if (step.part == Part::FeedForwardPartial) {
-            if (owns_pair) {
-              step.ar[r * H + col] = values[0];
-              step.ar[r * H + col + 1] = values[1];
-            }
-            finish_launch(item, step, call);
-            return;
-          }
-#endif
           bool reduced = true;
           if constexpr (VerifyBatch && TP == 2) {
             if (!reduce_pairs<Rows>(item, values[0], values[1], 1, call, step)) return;

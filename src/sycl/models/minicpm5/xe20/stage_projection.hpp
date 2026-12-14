@@ -110,7 +110,7 @@ constexpr bool ProjectionPermuted = false;
 #endif
 
 template <int Rows, int K, bool Permuted = false>
-inline void pack_projection_input(sycl::nd_item<1> item, const scalar_t* input, int stride, uint32_t* packed) {
+inline void pack_projection_input(sycl::nd_item<1> item, const scalar_t* input, int64_t stride, uint32_t* packed) {
   for (int index = item.get_local_linear_id(); index < (K / 16) * Rows * 8; index += Local) {
     const int row = index / 8 % Rows, tile = index / (Rows * 8);
     const int pair = 2 * (index % 8);
@@ -220,9 +220,9 @@ inline bool reference_projection_nk(
     sycl::nd_item<1> item,
     const uint8_t* weight,
     const scalar_t* input,
-    int input_stride,
+    int64_t input_stride,
     scalar_t* output,
-    int output_stride,
+    int64_t output_stride,
     ProjectionScale scale,
     uint32_t* packed,
     float* partial,
@@ -385,9 +385,9 @@ inline void reference_shared_gateup(
     sycl::nd_item<1> item,
     const uint8_t* weight,
     const scalar_t* input,
-    int input_stride,
+    int64_t input_stride,
     scalar_t* output,
-    int output_stride,
+    int64_t output_stride,
     ProjectionScale scale,
     uint32_t* packed,
     float* partial) {

@@ -19,9 +19,9 @@ struct Shape {
   static constexpr int draft_rows = 7;
   static constexpr int phases = 16;
   static constexpr int control_words = phases * 16 + 16 + max_rows * 4;
-  static constexpr int tp2_control_banks = 1 + 3 * max_rows;
+  static constexpr int tp2_control_banks = 1 + max_rows;
   static constexpr std::size_t mailbox_rows = max_rows * (max_rows + 1) / 2;
-  static constexpr std::size_t mailbox_words = 2 * mailbox_rows * hidden;
+  static constexpr std::size_t mailbox_words = mailbox_rows * hidden;
 };
 
 using FullGrid = stage::xe20::Launch<32, 512, Shape::max_rows>;

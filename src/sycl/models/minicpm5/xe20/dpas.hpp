@@ -2,8 +2,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cute/tensor.hpp>
 #include <sycl/ext/oneapi/bfloat16.hpp>
 #include <sycl/sycl.hpp>
+#include <type_traits>
 
 namespace sgl_kernel::minicpm5::xe20::MINICPM5_MONO_NAMESPACE {
 using scalar_t = sycl::ext::oneapi::bfloat16;
@@ -203,6 +205,9 @@ using ProjectionAccumulator = sycl::vec<float, Rows>;
 // Projection rows are batch items, unlike the eight simultaneous Q heads in
 // attention. Use the smallest supported physical repeat; non-power-of-two
 // batches ignore the extra physical rows and store only real request rows.
+// The inline form consumes the existing lane-packed operands directly and
+// pins the physical repeat and FP32 accumulator. The CuTe MMA atoms expose a
+// separate A fragment for each repeat, which needs a matching lane packing.
 template <int Rows, bool Half = false>
 inline void dpas_rows(Float8& out, const UInt4& a, const UInt8& b) {
   static_assert(Rows >= 1 && Rows <= 8);
@@ -295,6 +300,45 @@ inline Float8 projection_nk(
     }
     dpas_rows<Rows>(result, input_tile<Rows>(lane, input, k, offsets), b);
     if (k + 16 < end) current = next;
+  }
+  return result;
+}
+
+// Layout-B stores contiguous N columns per K row. The VNNI copy gives
+// each lane four consecutive K bytes per dword for its output column.
+template <int Columns, int N, int K>
+inline void load_expert_tile(uint32_t (&out)[Columns / 2], const uint8_t* weight, int column, int k) {
+  static_assert(Columns == 16 || Columns == 32 || Columns == 64);
+  static_assert(N % Columns == 0 && K % 32 == 0);
+  using Copy = std::conditional_t<
+      Columns == 16,
+      cute::XE_2D_U8x32x16_LD_V,
+      std::conditional_t<Columns == 32, cute::XE_2D_U8x32x32_LD_V, cute::XE_2D_U8x32x64_LD_V>>;
+  Copy::copy(weight, N, K, N, cute::intel::coord_t{column, k}, reinterpret_cast<uint8_t*>(out));
+}
+
+template <int Rows, int K, int N>
+inline Float8 projection_layout_b(
+    sycl::sub_group sg,
+    const uint8_t* weight,
+    int column,
+    const scalar_t* input,
+    const int (&offsets)[Rows],
+    int begin = 0,
+    int end = K) {
+  const int lane = sg.get_local_linear_id();
+  Float8 result{};
+  for (int k = begin; k < end; k += 32) {
+    uint32_t tile[8];
+    load_expert_tile<16, N, K>(tile, weight, column, k);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      UInt8 b;
+#pragma unroll
+      for (int pair = 0; pair < 8; ++pair)
+        b[pair] = fp8_pair_rows<Rows>(tile[half * 4 + pair / 2] >> (16 * (pair % 2)));
+      dpas_rows<Rows>(result, input_tile<Rows>(lane, input, k + half * 16, offsets), b);
+    }
   }
   return result;
 }

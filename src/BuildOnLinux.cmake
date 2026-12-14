@@ -271,9 +271,7 @@ if(TARGET sgl-ops-sycl-minicpm5_decode)
   target_link_libraries(sgl-ops-sycl-minicpm5_decode PRIVATE
     sgl-ops-sycl-minicpm5_bf16
     sgl-ops-sycl-minicpm5_draft_bf16
-    sgl-ops-sycl-minicpm5_b60_bf16
-    sgl-ops-sycl-minicpm5_bf16_split
-    sgl-ops-sycl-minicpm5_b60_bf16_split)
+    sgl-ops-sycl-minicpm5_b60_bf16)
   target_compile_definitions(common_ops PRIVATE USE_MINICPM5_MONO_DECODE)
 endif()
 

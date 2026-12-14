@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Caller-owned state for the MiniCPM5 Xe2 decode kernel."""
 
-from collections.abc import Callable, Sequence
-from enum import IntEnum
+from collections.abc import Sequence
 
 import torch
 from torch.distributed import _symmetric_memory as symm_mem
@@ -11,17 +10,9 @@ _HIDDEN, _HEAD_DIM, _ROWS, _EXPERTS, _TOPK = 2048, 128, 8, 160, 16
 _CONTROL_WORDS = 16 * 16 + 16 + _ROWS * 4
 _DEADLINE_MILLIS_WORD = 16 * 16 + 6
 _FAILURE_LAYER_WORD = 16 * 16 + 7
-_TP2_CONTROL_BANKS = 1 + 3 * _ROWS
-_MAILBOX_WORDS = 2 * (_ROWS * (_ROWS + 1) // 2) * _HIDDEN
+_TP2_CONTROL_BANKS = 1 + _ROWS
+_MAILBOX_WORDS = (_ROWS * (_ROWS + 1) // 2) * _HIDDEN
 _MAILBOX_NEVER = 0x00000000FFFF0000
-
-
-class _Part(IntEnum):
-    FULL = 0
-    ATTENTION = 1
-    FEED_FORWARD = 2
-    ATTENTION_PARTIAL = 3
-    FEED_FORWARD_PARTIAL = 4
 
 
 def is_available() -> bool:
@@ -175,116 +166,35 @@ class Workspace:
         rope: torch.Tensor,
         keys: Sequence[torch.Tensor],
         values: Sequence[torch.Tensor],
-        mode: int = 0,
-        all_reduce: Callable[[torch.Tensor], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run [l0, l1) with fused layers, split layers or external FP32 reduction.
-
-        With mode 1, attention and feed-forward launch separately. With mode 2,
-        the caller's in-place all_reduce operates on each TP2 FP32 partial.
-        Each TP2 row width and launch part has its own mailbox epoch.
-        """
-        if mode not in (0, 1, 2) or not 0 <= l0 < l1 <= len(table.weights):
-            raise ValueError("Invalid MiniCPM5 decode mode or layer interval")
-        if mode == 2 and self.tp == 2 and all_reduce is None:
-            raise ValueError("TP2 split mode 2 requires an in-place FP32 all-reduce")
+        """Run fused layers [l0, l1) with a TP2 epoch per token width."""
+        if not 0 <= l0 < l1 <= len(table.weights):
+            raise ValueError("Invalid MiniCPM5 decode layer interval")
         buffers = hidden.new_empty((2, *hidden.shape))
         residuals = torch.empty_like(buffers)
-
-        def launch(first, last, hidden, residual, output, res_out, part, ar=None):
-            torch.ops.sgl_kernel.minicpm5_decode_step(
-                self.groups,
-                self.tp,
-                first,
-                last,
-                table.descriptors,
-                hidden,
-                residual,
-                positions,
-                slots,
-                blocks,
-                lengths,
-                rope,
-                keys,
-                values,
-                self.scratch,
-                self.counters,
-                self.health,
-                self.host_health,
-                self.local_mailbox,
-                self.peer_mailbox,
-                output,
-                res_out,
-                part,
-                ar,
-            )
-
-        if mode == 0:
-            launch(l0, l1, hidden, residual, buffers, residuals, _Part.FULL)
-            index = (l1 - l0 - 1) % 2
-            return buffers[index], residuals[index]
-
-        # A separate pair avoids aliasing the saved residual of the preceding
-        # layer with the output of the next attention kernel.
-        next_buffers = torch.empty_like(buffers)
-        next_residuals = torch.empty_like(residuals)
-        use_external = mode == 2 and self.tp == 2
-        ar = (
-            hidden.new_empty(hidden.shape, dtype=torch.float32)
-            if use_external
-            else None
+        torch.ops.sgl_kernel.minicpm5_decode_step(
+            self.groups,
+            self.tp,
+            l0,
+            l1,
+            table.descriptors,
+            hidden,
+            residual,
+            positions,
+            slots,
+            blocks,
+            lengths,
+            rope,
+            keys,
+            values,
+            self.scratch,
+            self.counters,
+            self.health,
+            self.host_health,
+            self.local_mailbox,
+            self.peer_mailbox,
+            buffers,
+            residuals,
         )
-        for layer in range(l0, l1):
-            if use_external:
-                launch(
-                    layer,
-                    layer + 1,
-                    hidden,
-                    residual,
-                    buffers,
-                    residuals,
-                    _Part.ATTENTION_PARTIAL,
-                    ar,
-                )
-                all_reduce(ar)
-                summed = (
-                    hidden
-                    if residual is None
-                    else (hidden.float() + residual.float()).to(hidden.dtype)
-                )
-                residuals[0].copy_(summed.float() + ar.to(hidden.dtype).float())
-                launch(
-                    layer,
-                    layer + 1,
-                    hidden,
-                    residual,
-                    buffers,
-                    residuals,
-                    _Part.FEED_FORWARD_PARTIAL,
-                    ar,
-                )
-                all_reduce(ar)
-                buffers[0].copy_(ar)
-            else:
-                launch(
-                    layer,
-                    layer + 1,
-                    hidden,
-                    residual,
-                    buffers,
-                    residuals,
-                    _Part.ATTENTION,
-                )
-                launch(
-                    layer,
-                    layer + 1,
-                    hidden,
-                    residual,
-                    buffers,
-                    residuals,
-                    _Part.FEED_FORWARD,
-                )
-            hidden, residual = buffers[0], residuals[0]
-            buffers, next_buffers = next_buffers, buffers
-            residuals, next_residuals = next_residuals, residuals
-        return hidden, residual
+        index = (l1 - l0 - 1) % 2
+        return buffers[index], residuals[index]

@@ -27,9 +27,7 @@ using Step = StepPointers<Bf16>;
   SGL_KERNEL_EXPORT void dispatch(sycl::queue&, Weights, Workspace, Step, int rows, int tp, bool dense); \
   }
 DECLARE_LAUNCHER(bf16_target)
-DECLARE_LAUNCHER(bf16_target_split)
 DECLARE_LAUNCHER(b60_bf16)
-DECLARE_LAUNCHER(b60_bf16_split)
 #undef DECLARE_LAUNCHER
 
 namespace bf16_draft {
@@ -70,6 +68,15 @@ const uint8_t* nk(const Tensor& t, int n, int k, int device) {
           t.sizes() == at::IntArrayRef({k, n}) && t.strides() == at::IntArrayRef({1, k}) &&
           reinterpret_cast<uintptr_t>(t.const_data_ptr()) % 16 == 0,
       "MiniCPM5 mono needs an aligned FP8 [K,N] view of contiguous [N,K] storage");
+  return static_cast<const uint8_t*>(t.const_data_ptr());
+}
+
+const uint8_t* expert_weight(const Tensor& t, int64_t n, int64_t k, int device) {
+  TORCH_CHECK(
+      t.is_xpu() && t.get_device() == device && t.scalar_type() == at::kFloat8_e4m3fn &&
+          t.sizes() == at::IntArrayRef({E, n, k}) && t.strides() == at::IntArrayRef({n * k, 1, n}) &&
+          reinterpret_cast<uintptr_t>(t.const_data_ptr()) % 64 == 0,
+      "MiniCPM5 mono needs aligned FP8 expert weights in Layout-B [E,N,K]");
   return static_cast<const uint8_t*>(t.const_data_ptr());
 }
 
@@ -131,7 +138,7 @@ void check_finite_fp8(const std::vector<Tensor>& t, int device, std::span<const 
   TORCH_INTERNAL_ASSERT(span_count <= spans.size());
   for (size_t index = 0; index < span_count; ++index) {
     const auto& weight = t[indices[index]];
-    // Binding has already checked the exact shape and contiguous storage,
+    // Binding has already checked the exact shape and packed storage,
     // including [K,N] views of the contiguous linear projection weights.
     TORCH_INTERNAL_ASSERT(weight.numel() % 4 == 0);
     spans[index] = {static_cast<const uint32_t*>(weight.const_data_ptr()), size_t(weight.numel()) / 4};
@@ -191,17 +198,11 @@ Tensor layer_desc(const std::vector<Tensor>& t, int64_t tp, bool dense) {
     const int inter = Shape::expert_intermediate / tp;
     check(t[6], device, dtype, {E, H}, "router");
     check(t[7], device, at::kFloat, {E}, "router bias");
-    check(t[8], device, at::kFloat8_e4m3fn, {E, 2 * inter, H}, "expert gate-up");
-    check(t[10], device, at::kFloat8_e4m3fn, {E, H, inter}, "expert down");
-    TORCH_CHECK(
-        reinterpret_cast<uintptr_t>(t[8].const_data_ptr()) % 16 == 0 &&
-            reinterpret_cast<uintptr_t>(t[10].const_data_ptr()) % 16 == 0,
-        "MiniCPM5 FP8 expert weights must be 16-byte aligned");
     w.router = ptr(t[6]);
     w.bias = t[7].const_data_ptr<float>();
-    w.w13 = static_cast<const uint8_t*>(t[8].const_data_ptr());
+    w.w13 = expert_weight(t[8], 2 * inter, H, device);
     w.w13_scale = fp32_scale(t[9], E, device);
-    w.w2 = static_cast<const uint8_t*>(t[10].const_data_ptr());
+    w.w2 = expert_weight(t[10], H, inter, device);
     w.w2_scale = fp32_scale(t[11], E, device);
     w.shared13 = nk(t[12], 2 * inter, H, device);
     w.shared13_scale = projection_scale(t[13], 2 * inter, device);
@@ -308,9 +309,7 @@ void decode_step(
     const std::optional<Tensor>& local_mailbox,
     const std::optional<Tensor>& peer_mailbox,
     Tensor output,
-    Tensor res_out,
-    int64_t part_id,
-    const std::optional<Tensor>& ar) {
+    Tensor res_out) {
   TORCH_CHECK(hidden.dim() == 2 && (tp == 1 || tp == 2), "Invalid MiniCPM5 mono input or TP");
   const auto rows = hidden.size(0);
   const auto device = hidden.get_device();
@@ -325,14 +324,7 @@ void decode_step(
           table.size(1) == sizeof(Layer) && 0 <= l0 && l0 < l1 && l1 <= table.size(0) && keys.size() == table.size(0) &&
           values.size() == keys.size(),
       "Invalid MiniCPM5 mono layer table or bounds");
-  TORCH_CHECK(0 <= part_id && part_id <= static_cast<int>(Part::FeedForwardPartial), "Invalid MiniCPM5 launch part");
-  const auto part = static_cast<Part>(part_id);
-  const bool split = part != Part::Full;
-  const bool external = part == Part::AttentionPartial || part == Part::FeedForwardPartial;
-  const bool use_mailbox = tp == 2 && !external;
-  TORCH_CHECK(!split || l1 == l0 + 1, "Reference launch parts require a single layer");
-  TORCH_CHECK(ar.has_value() == external, "Reference partial launch requires an FP32 all-reduce buffer");
-  if (ar) check(*ar, device, at::kFloat, {rows, H}, "external all-reduce buffer");
+  const bool use_mailbox = tp == 2;
   check(hidden, device, dtype, {rows, H}, "input");
   if (residual) check(*residual, device, dtype, {rows, H}, "residual");
   check(output, device, dtype, {2, rows, H}, "output buffers");
@@ -362,12 +354,10 @@ void decode_step(
             peer_mailbox->is_contiguous(),
         "Invalid MiniCPM5 peer mailbox");
   }
-  // Each mailbox word is rewritten once per epoch in its bank. A different
-  // row width or launch part can therefore never age a word across tag wrap.
-  // Fused launches use both phases. Split launches have separate phase
-  // storage, with an independent epoch for each of their two launch parts.
-  const auto control_bank = use_mailbox ? 1 + part_id * R + (rows - 1) : 0;
-  const auto mailbox_offset = (rows * (rows - 1) / 2 + (split ? Shape::mailbox_rows : 0)) * H;
+  // A separate mailbox slice and epoch per width prevent a stalled width
+  // from aging another width's tags through their wraparound.
+  const auto control_bank = use_mailbox ? rows : 0;
+  const auto mailbox_offset = rows * (rows - 1) / 2 * H;
   auto work = workspace_of(scratch, device, dtype, tp);
   auto& queue = c10::xpu::getCurrentXPUStream(device).queue();
   std::vector<Layer> layers;
@@ -378,7 +368,7 @@ void decode_step(
     TORCH_CHECK(layer.device == device && layer.tp == tp, "Incompatible MiniCPM5 descriptor");
     TORCH_CHECK(lengths.size(0) == (layer.draft ? 1 : rows), "Wrong number of MiniCPM5 sequence lengths");
     TORCH_CHECK(
-        !layer.draft || (work_groups == FullGrid::NWG && !split && rows == Shape::draft_rows && blocks.size(0) == 1),
+        !layer.draft || (work_groups == FullGrid::NWG && rows == Shape::draft_rows && blocks.size(0) == 1),
         "MiniCPM5 DSpark draft requires seven queries of one request and the full BF16 kernel");
     const auto& k = keys[index];
     const auto& v = values[index];
@@ -408,7 +398,7 @@ void decode_step(
         blocks.const_data_ptr<int>(),
         lengths.const_data_ptr<int>(),
         int(page),
-        blocks.size(0) == 1 ? 0 : int(blocks.stride(0)),
+        blocks.size(0) == 1 ? 0 : blocks.stride(0),
         k.size(0),
         blocks.size(1),
         k.stride(0),
@@ -419,15 +409,12 @@ void decode_step(
         use_mailbox ? mailbox(*peer_mailbox) + index * Shape::mailbox_words + mailbox_offset : nullptr,
         words(health),
         ptr(rope),
-        rope.size(0),
-        part,
-        ar ? ar->data_ptr<float>() : nullptr};
+        rope.size(0)};
     const bool b60 = work_groups == ReducedGrid::NWG;
     if (layer.draft) {
       bf16_draft::dispatch(queue, layer.draft_weights, work, step, tp);
     } else {
-      const auto dispatch = split ? (b60 ? b60_bf16_split::dispatch : bf16_target_split::dispatch)
-                                  : (b60 ? b60_bf16::dispatch : bf16_target::dispatch);
+      const auto dispatch = b60 ? b60_bf16::dispatch : bf16_target::dispatch;
       dispatch(queue, layer.weights, work, step, rows, tp, layer.dense);
     }
   }
@@ -443,8 +430,7 @@ SGL_KERNEL_EXPORT void register_ops(torch::Library& m) {
       "minicpm5_decode_step(int work_groups, int tp, int l0, int l1, Tensor layers, Tensor hidden, Tensor? residual, "
       "Tensor positions, Tensor slots, Tensor blocks, Tensor lengths, Tensor rope, Tensor(a!)[] keys, "
       "Tensor(b!)[] values, Tensor(c!)[] scratch, Tensor(d!) counters, Tensor(e!) health, Tensor(f!) host_health, "
-      "Tensor(g!)? local_mailbox, Tensor(h!)? peer_mailbox, Tensor(i!) output, Tensor(j!) res_out, "
-      "int part=0, Tensor(k!)? ar=None) -> ()",
+      "Tensor(g!)? local_mailbox, Tensor(h!)? peer_mailbox, Tensor(i!) output, Tensor(j!) res_out) -> ()",
       decode_step);
 }
 }  // namespace sgl_kernel::minicpm5::xe20

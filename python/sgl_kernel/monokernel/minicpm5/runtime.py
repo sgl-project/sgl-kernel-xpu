@@ -9,6 +9,7 @@ import weakref
 
 import torch
 from sgl_kernel.minicpm5_decode import LayerTable, Workspace, format_failure
+from sgl_kernel.moe import prepare_moe_weights
 
 from sglang.srt.distributed import get_tp_group
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -33,6 +34,9 @@ def _layer_weights(layer):
             weights + _linear_weights(mlp.gate_up_proj) + _linear_weights(mlp.down_proj)
         )
     experts, shared = mlp.experts, mlp.shared_experts
+    # Establish the shared Xe2 layout before the descriptor snapshots the
+    # pointers. The standard experts path can then reuse the same storage.
+    prepare_moe_weights(experts.w13_weight, experts.w2_weight)
     weights += [
         mlp.gate.weight,
         mlp.gate.e_score_correction_bias,

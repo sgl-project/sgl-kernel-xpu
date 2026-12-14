@@ -1,24 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// Preserve the standard [N,K] rows and load both DPAS halves together.
-using ExpertCacheLine = uint64_t __attribute__((vector_size(64), aligned(16)));
-using ExpertWords = uint32_t __attribute__((vector_size(64)));
-
-template <int Columns>
-inline void load_expert_cacheline(uint32_t (&out)[2][Columns / 2], const uint8_t* weight, int stride, int col, int k) {
-  static_assert(Columns == 16 || Columns == 32 || Columns == 64);
-  const int lane = sycl::ext::oneapi::this_work_item::get_sub_group().get_local_linear_id();
-#pragma unroll
-  for (int tile = 0; tile < Columns / 16; ++tile) {
-    const auto* source = weight + size_t(col + tile * 16 + lane) * stride + k;
-    const auto words = __builtin_bit_cast(ExpertWords, *reinterpret_cast<const ExpertCacheLine*>(source));
-#pragma unroll
-    for (int word = 0; word < 8; ++word) {
-      out[0][tile * 8 + word] = words[word];
-      out[1][tile * 8 + word] = words[word + 8];
-    }
-  }
+template <int Columns, int N, int K>
+inline void load_expert_chunk(uint32_t (&out)[2][Columns / 2], const uint8_t* weight, int column, int k) {
+  load_expert_tile<Columns, N, K>(out[0], weight, column, k);
+  load_expert_tile<Columns, N, K>(out[1], weight, column, k + 32);
 }
 
 template <int Rows, bool Half>
@@ -285,7 +271,7 @@ inline void reference_moe_gateup_wide(
   auto source = [&](int task) { return weights.w13 + size_t(experts[task / Columns]) * H * 2 * I; };
   auto column = [&](int task) { return gu * I + task % Columns * GroupColumns + tile_group * TileColumns; };
   uint32_t registers[2][TileColumns / 2];
-  if (wg < tasks) load_expert_cacheline<TileColumns>(registers, source(wg), H, column(wg), ks * Span);
+  if (wg < tasks) load_expert_chunk<TileColumns, 2 * I, H>(registers, source(wg), column(wg), ks * Span);
   const auto run = [&]<bool Half>() {
     for (int task = wg; task < tasks; task += Groups) {
       const int u = task / Columns, n0 = task % Columns * GroupColumns, e = experts[u];
@@ -302,9 +288,9 @@ inline void reference_moe_gateup_wide(
             reference_mm_kn32<Rows, Half>(out[col], registers[k] + col * 8, packed, ks * Span + offset * 32, lane);
         }
         if (block + 2 < Blocks)
-          load_expert_cacheline<TileColumns>(registers, source(task), H, column(task), ks * Span + (block + 2) * 32);
+          load_expert_chunk<TileColumns, 2 * I, H>(registers, source(task), column(task), ks * Span + (block + 2) * 32);
         else if (task + Groups < tasks)
-          load_expert_cacheline<TileColumns>(registers, source(task + Groups), H, column(task + Groups), ks * Span);
+          load_expert_chunk<TileColumns, 2 * I, H>(registers, source(task + Groups), column(task + Groups), ks * Span);
       }
 #pragma unroll
       for (int tile = 0; tile < Outputs; ++tile)
@@ -375,56 +361,6 @@ inline void reference_moe_gateup_wide(
   run.template operator()<false>();
 }
 
-template <int TP>
-inline void reference_expert_gateup_row(
-    sycl::nd_item<1> item,
-    Weights weights,
-    Workspace work,
-    uint32_t* packed,
-    float* partial,
-    const int* experts,
-    int count) {
-  constexpr int I = 512 / TP, OutputCols = 64;
-  constexpr int TasksPerExpert = I / OutputCols;
-  static_assert(Subgroups == 32 && I % OutputCols == 0 && H % 256 == 0);
-  const int wg = item.get_group_linear_id(), lid = item.get_local_linear_id();
-  const auto sg = item.get_sub_group();
-  const int s = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
-  auto group = item.get_group();
-  pack_projection_input<1, H>(item, work.normed, H, packed);
-  wg_bar(group);
-  const auto* input = reinterpret_cast<const scalar_t*>(packed);
-  auto* output = reinterpret_cast<scalar_t*>(work.gate_up_partial);
-  for (int task = wg; task < count * TasksPerExpert; task += Groups) {
-    const int u = task / TasksPerExpert, n0 = task % TasksPerExpert * OutputCols;
-    const int e = experts[u], out = s * 4;
-    const int col = (s / 16) * I + (s % 16) * 4 + n0;
-    const auto* weight = weights.w13 + size_t(e) * 2 * I * H;
-#pragma unroll 1
-    for (int n = 0; n < 4; ++n) {
-      // Each subgroup reads contiguous 256-byte K stripes of one output row.
-      sycl::uint4 raw[H / 256];
-#pragma unroll
-      for (int stripe = 0; stripe < H / 256; ++stripe)
-        raw[stripe] = *reinterpret_cast<const sycl::uint4*>(weight + size_t(col + n) * H + stripe * 256 + lane * 16);
-      float sum = 0.f;
-#pragma unroll
-      for (int stripe = 0; stripe < H / 256; ++stripe)
-        sum += reference_b1_dot16(raw[stripe], input + stripe * 256 + lane * 16);
-      sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
-      if (lane == 0) partial[out + n] = sum;
-    }
-    wg_bar(group);
-    if (lid < OutputCols) {
-      const float scale = weights.w13_scale[e];
-      const float gate = float(scalar_t(partial[lid] * scale));
-      const float up = float(scalar_t(partial[lid + OutputCols] * scale));
-      output[size_t(u) * I + n0 + lid] = scalar_t(gate / (1.f + sycl::exp(-gate)) * up);
-    }
-    wg_bar(group);
-  }
-}
-
 template <int TP, int Rows, bool AlternatePartial = false>
 inline void reference_moe_gateup(
     sycl::nd_item<1> item,
@@ -435,15 +371,13 @@ inline void reference_moe_gateup(
     const int* experts,
     const int* choices,
     int count) {
-  if constexpr (TP == 2 && Rows == 1 && Subgroups == 32) {
-    reference_expert_gateup_row<TP>(item, weights, work, packed, partial, experts, count);
-    return;
-  }
   constexpr int I = 512 / TP;
   constexpr bool ScaleRows = Rows == 1 || (TP == 2 && Rows == 2);
   constexpr int KParts = Rows <= 2 ? 8 : 16;
+  constexpr bool PipeWeightTiles = TP == 1 && Rows == 1 && Groups == FullGrid::NWG;
   constexpr int Span = H / KParts, Blocks = Span / 32;
-  constexpr int TileColumns = 16;
+  // Wider Layout-B tiles reuse the N cache line and amortize the K-part reduction.
+  constexpr int TileColumns = Rows <= 2 ? 64 : 32;
   constexpr int Outputs = TileColumns / 16;
   constexpr int TileGroups = Subgroups / (2 * KParts);
   constexpr int GroupColumns = TileGroups * TileColumns, Columns = I / GroupColumns;
@@ -473,7 +407,7 @@ inline void reference_moe_gateup(
   auto source = [&](int task) { return weights.w13 + size_t(experts[task / Columns]) * H * 2 * I; };
   auto column = [&](int task) { return gu * I + task % Columns * GroupColumns + tile_group * TileColumns; };
   uint32_t registers[2][TileColumns / 2];
-  if (wg < tasks) load_expert_cacheline<TileColumns>(registers, source(wg), H, column(wg), ks * Span);
+  if (wg < tasks) load_expert_chunk<TileColumns, 2 * I, H>(registers, source(wg), column(wg), ks * Span);
   if constexpr (PrefetchWeights) pack_input();
   const auto run = [&]<bool Half>() {
     for (int task = wg; task < tasks; task += Groups) {
@@ -489,11 +423,24 @@ inline void reference_moe_gateup(
 #pragma unroll
           for (int col = 0; col < Outputs; ++col)
             reference_mm_kn32<Rows, Half>(out[col], registers[k] + col * 8, packed, ks * Span + offset * 32, lane);
+          if constexpr (PipeWeightTiles) {
+            // Reload the consumed tile while the other tile feeds DPAS.
+            if (block + 2 < Blocks)
+              load_expert_tile<TileColumns, 2 * I, H>(
+                  registers[k], source(task), column(task), ks * Span + (block + 2 + k) * 32);
+            else if (task + Groups < tasks)
+              load_expert_tile<TileColumns, 2 * I, H>(
+                  registers[k], source(task + Groups), column(task + Groups), ks * Span + k * 32);
+          }
         }
-        if (block + 2 < Blocks)
-          load_expert_cacheline<TileColumns>(registers, source(task), H, column(task), ks * Span + (block + 2) * 32);
-        else if (task + Groups < tasks)
-          load_expert_cacheline<TileColumns>(registers, source(task + Groups), H, column(task + Groups), ks * Span);
+        if constexpr (!PipeWeightTiles) {
+          if (block + 2 < Blocks)
+            load_expert_chunk<TileColumns, 2 * I, H>(
+                registers, source(task), column(task), ks * Span + (block + 2) * 32);
+          else if (task + Groups < tasks)
+            load_expert_chunk<TileColumns, 2 * I, H>(
+                registers, source(task + Groups), column(task + Groups), ks * Span);
+        }
       }
 #pragma unroll
       for (int tile = 0; tile < Outputs; ++tile)
@@ -581,7 +528,7 @@ inline void reference_moe_down_two_rows(
         reference_mm_kn32_a<2, Half>(out[col], blocks[t] + col * 8, a0, a1);
       }
     }
-    if (first + 64 < I) load_expert_cacheline<TileColumns>(blocks, weight, I, column, first + 64);
+    if (first + 64 < I) load_expert_chunk<TileColumns, H, I>(blocks, weight, column, first + 64);
   }
   // This only compacts independent DPAS rows. Keep the original K order,
   // scale, per-expert rounding and original row/top-k output locations.
@@ -596,19 +543,7 @@ inline void reference_moe_down_two_rows(
     }
 }
 
-template <int Span>
-inline void read_expert_row(sycl::uint4 (&raw)[Span / 16], const uint8_t* base) {
-  static_assert(Span % 64 == 0);
-#pragma unroll
-  for (int line = 0; line < Span / 64; ++line) {
-    const auto words = __builtin_bit_cast(ExpertWords, *reinterpret_cast<const ExpertCacheLine*>(base + 64 * line));
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-      raw[line * 4 + i] = sycl::uint4(words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]);
-  }
-}
-
-template <int TP, int Rows, bool IgnorePadding, bool CompactExperts, bool NarrowDown>
+template <int TP, int Rows, bool IgnorePadding, bool CompactExperts>
 inline bool reference_moe_down(
     sycl::nd_item<1> item,
     Weights weights,
@@ -637,25 +572,16 @@ inline bool reference_moe_down(
 #else
   constexpr int CacheLines = 2;
 #endif
-  constexpr int WgColumns = 64, TileColumns = NarrowDown ? 16 : 32;
+  constexpr int WgColumns = 64, TileColumns = WgColumns;
   constexpr int Outputs = TileColumns / 16;
   uint32_t blocks[CacheLines][2][TileColumns / 2];
   const auto down_weight = [&](int u) { return weights.w2 + size_t(experts[u]) * I * H; };
-  constexpr bool RowDown = Rows == 1 && Subgroups == 32 && TP == 2;
-  sycl::uint4 raw[RowDown ? Span / 16 : 1];
-  const uint8_t* row_weight = nullptr;
-  if (initial < count) {
-    if constexpr (RowDown) {
-      row_weight = down_weight(initial) + size_t(wg * WgColumns + lane) * I + begin;
-      read_expert_row<Span>(raw, row_weight);
-    } else {
-      load_expert_cacheline<TileColumns>(blocks[0], down_weight(initial), I, wg * WgColumns, begin);
-    }
-  }
+  if (initial < count) load_expert_chunk<TileColumns, H, I>(blocks[0], down_weight(initial), wg * WgColumns, begin);
   constexpr bool LeaderAcquire = true;
   constexpr bool CompactRows = CompactExperts && Rows > 4;
   if (!grid_wait<Groups * Local, LeaderAcquire>(item, step.control, 9, call, step.health)) return false;
 
+  constexpr bool PipeDownTiles = TP == 1 && Rows == 1 && Groups == FullGrid::NWG;
   const auto run_tile = [&]<bool Half>(
                             Float8(&out)[Outputs],
                             const uint8_t* weight,
@@ -666,7 +592,7 @@ inline bool reference_moe_down(
                             const Float8& scales) {
 #pragma unroll
     for (int line = 1; line < CacheLines; ++line)
-      load_expert_cacheline<TileColumns>(blocks[line], weight, I, column, first_k + line * 64);
+      load_expert_chunk<TileColumns, H, I>(blocks[line], weight, column, first_k + line * 64);
     for (int first = first_k; first < last_k; first += 64 * CacheLines) {
 #pragma unroll
       for (int line = 0; line < CacheLines; ++line) {
@@ -679,43 +605,35 @@ inline bool reference_moe_down(
 #pragma unroll
           for (int col = 0; col < Outputs; ++col)
             reference_mm_kn32_a<Rows, Half>(out[col], blocks[line][slice] + col * 8, a0, a1);
+          if constexpr (PipeDownTiles)
+            if (k + 64 * CacheLines < last_k)
+              load_expert_tile<TileColumns, H, I>(
+                  blocks[line][slice], weight, column, k + 64 * CacheLines + slice * 32);
         }
-        if (k + 64 * CacheLines < last_k)
-          load_expert_cacheline<TileColumns>(blocks[line], weight, I, column, k + 64 * CacheLines);
+        if constexpr (!PipeDownTiles)
+          if (k + 64 * CacheLines < last_k)
+            load_expert_chunk<TileColumns, H, I>(blocks[line], weight, column, k + 64 * CacheLines);
       }
     }
   };
   if constexpr (Rows == 1) {
-    if constexpr (RowDown) {
-      const auto* input = reinterpret_cast<const scalar_t*>(activations) + size_t(initial) * I + begin;
+    const auto* weight = down_weight(initial);
+    const auto* input = activations + size_t(initial) * (I / 16) * Rows * 8;
+    Float8 scales{};
+    const bool use_half = expert_down_scales<Rows, I>(sg, ranges + size_t(initial) * Rows * (I / 32), scales);
+    const float restore = use_half ? fp8_restore(scales[0]) : 1.f;
 #pragma unroll 1
-      for (int col = 0; col < 4; ++col) {
-        float sum = 0.f;
+    for (int offset = 0; offset < WgColumns; offset += TileColumns) {
+      const int column = wg * WgColumns + offset;
+      if (offset) load_expert_chunk<TileColumns, H, I>(blocks[0], weight, column, begin);
+      Float8 out[Outputs]{};
+      if (use_half)
+        run_tile.template operator()<true>(out, weight, input, column, begin, begin + Span, scales);
+      else
+        run_tile.template operator()<false>(out, weight, input, column, begin, begin + Span, scales);
 #pragma unroll
-        for (int k = 0; k < Span / 16; ++k)
-          sum += reference_b1_dot16(raw[k], input + k * 16);
-        partial[s * 64 + col * 16 + lane] = sum;
-        if (col + 1 < 4) read_expert_row<Span>(raw, row_weight + (col + 1) * 16 * I);
-      }
-    } else {
-      const auto* weight = down_weight(initial);
-      const auto* input = activations + size_t(initial) * (I / 16) * Rows * 8;
-      Float8 scales{};
-      const bool use_half = expert_down_scales<Rows, I>(sg, ranges + size_t(initial) * Rows * (I / 32), scales);
-      const float restore = use_half ? fp8_restore(scales[0]) : 1.f;
-#pragma unroll 1
-      for (int offset = 0; offset < WgColumns; offset += TileColumns) {
-        const int column = wg * WgColumns + offset;
-        if (offset) load_expert_cacheline<TileColumns>(blocks[0], weight, I, column, begin);
-        Float8 out[Outputs]{};
-        if (use_half)
-          run_tile.template operator()<true>(out, weight, input, column, begin, begin + Span, scales);
-        else
-          run_tile.template operator()<false>(out, weight, input, column, begin, begin + Span, scales);
-#pragma unroll
-        for (int col = 0; col < Outputs; ++col)
-          partial[s * WgColumns + offset + col * 16 + lane] = out[col][0] * restore;
-      }
+      for (int col = 0; col < Outputs; ++col)
+        partial[s * WgColumns + offset + col * 16 + lane] = out[col][0] * restore;
     }
     wg_bar(item.get_group());
     for (int index = item.get_local_linear_id(); index < Top * WgColumns; index += Local) {
@@ -740,7 +658,7 @@ inline bool reference_moe_down(
 #pragma unroll 1
       for (int offset = 0; offset < WgColumns; offset += TileColumns) {
         const int column = wg * WgColumns + offset;
-        if (offset) load_expert_cacheline<TileColumns>(blocks[0], weight, I, column, 0);
+        if (offset) load_expert_chunk<TileColumns, H, I>(blocks[0], weight, column, 0);
         if constexpr (CompactRows) {
           const int live = sycl::popcount(mask);
           if (live <= 2) {
@@ -792,7 +710,7 @@ inline bool reference_moe_down(
                   scalar_t((use_half ? out[col][r] * fp8_restore(scales[r]) : out[col][r]) * weights.w2_scale[e]);
       }
       if (u + Subgroups < count)
-        load_expert_cacheline<TileColumns>(blocks[0], down_weight(u + Subgroups), I, wg * WgColumns, 0);
+        load_expert_chunk<TileColumns, H, I>(blocks[0], down_weight(u + Subgroups), wg * WgColumns, 0);
     }
   }
   // Reuse norm SLM after expert GEMMs. Preserve each expert's BF16 output

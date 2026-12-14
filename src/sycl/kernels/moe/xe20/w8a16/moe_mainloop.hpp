@@ -184,9 +184,7 @@ struct W8A16Mainloop<
         const int global_n = n_tile_start + n_sg_start + sn * SUBGROUP_SIZE + sg_local_id;
         const int clamped_n = cute::min(global_n, gemm_n - 1);
         const int scale_idx =
-            (scale_mode == static_cast<int>(ScaleMode::PerChannelN))
-                ? clamped_n
-                : ((scale_mode == static_cast<int>(ScaleMode::ScalarGateUp) && clamped_n >= gemm_n / 2) ? 1 : 0);
+            (scale_mode == static_cast<int>(ScaleMode::ScalarGateUp) && clamped_n >= gemm_n / 2) ? 1 : 0;
         const float weight_scale = read_fp_scale(w_scale_bytes, scale_idx, scale_is_bf16);
         CUTLASS_PRAGMA_UNROLL
         for (int sm = 0; sm < SG_M; ++sm) {

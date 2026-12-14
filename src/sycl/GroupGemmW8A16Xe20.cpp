@@ -314,6 +314,10 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
     scale_n_stride = 1;
     scale_k_stride = weight_scales.stride(2);
   }
+  if (scale_mode == static_cast<int>(ScaleMode::PerChannelN)) {
+    scale_n_stride = 1;
+    scale_k_stride = 0;
+  }
 
   if (bias.has_value()) {
     TORCH_CHECK(bias->size(0) == n_experts && bias->size(1) == gemm_n, "bias shape must be [E, N]");

@@ -2393,12 +2393,13 @@ def _reference_moe_general(
 ) -> torch.Tensor:
     out = torch.zeros_like(x, dtype=torch.float32)
     inter = w2_bf16.shape[2]
-    for tok in range(x.shape[0]):
-        a_tok = x[tok : tok + 1].float()
-        for slot in range(topk_i.shape[1]):
-            exp_id = int(topk_i[tok, slot].item())
-            weight = float(topk_w[tok, slot].item())
-            gu = a_tok @ w1_bf16[exp_id].float().t()
+    num_experts = w1_bf16.shape[0]
+    for slot in range(topk_i.shape[1]):
+        for exp_id in range(num_experts):
+            mask = topk_i[:, slot] == exp_id
+            if not mask.any():
+                continue
+            gu = x[mask].float() @ w1_bf16[exp_id].float().t()
             gate, up = gu[:, :inter], gu[:, inter:]
             if activation == "silu" and swiglu_limit is not None:
                 gate_c = gate.clamp(max=swiglu_limit).to(torch.bfloat16).float()
@@ -2417,7 +2418,7 @@ def _reference_moe_general(
             else:
                 raise ValueError(activation)
             down = act @ w2_bf16[exp_id].float().t()
-            out[tok : tok + 1] += down * weight
+            out[mask] += down * topk_w[mask, slot : slot + 1]
     return out.to(torch.bfloat16)
 
 
@@ -2433,12 +2434,13 @@ def _reference_moe_general(
         (256, 128, [1, 64], [1, 64]),
     ],
 )
+@pytest.mark.parametrize("num_tokens", [19, 48, 192, 384])
 def test_fused_experts_general_block_and_channel_scales(
-    hidden, inter, w1_block, w2_block
+    hidden, inter, w1_block, w2_block, num_tokens
 ):
     torch.manual_seed(517)
     torch.xpu.manual_seed_all(517)
-    num_experts, num_tokens, topk = 6, 19, 2
+    num_experts, topk = 6, 2
     x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="xpu") * 0.3
     scores = torch.softmax(
         torch.randn((num_tokens, num_experts), dtype=torch.float32, device="xpu"),
@@ -2639,24 +2641,67 @@ def test_fused_experts_gelu_erf_and_arbitrary_swiglu_limit():
             out_bf16_clamp, ref_clamp, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
         )
 
-    # Verify extreme-scale 3-regime fallback on general 2D block (64x64) with BF16/FP32 scales
+    # Verify extreme-scale 3-regime fallback on general 2D block (64x64) and PerChannelN
+    # ([E, N] and [E, N, 1]) with both float32 and bfloat16 scales (must return 2048.0, not inf)
     rows4 = torch.ones((4,), dtype=torch.int32, device="xpu")
     a_g64 = torch.zeros((4, 128), dtype=torch.bfloat16, device="xpu")
     a_g64[:, 0] = 2.0**126
     w_g64 = torch.zeros((4, 128, 128), dtype=torch.bfloat16, device="xpu")
     w_g64[:, :, 0] = 8.0
     w_g64_b = w_g64.to(torch.float8_e4m3fn).transpose(1, 2).contiguous().transpose(1, 2)
-    s_g64 = torch.full((4, 2, 2), 2.0**-118, dtype=torch.float32, device="xpu")
-    out_g64 = torch.empty((4, 128), dtype=torch.bfloat16, device="xpu")
-    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
-        out_g64, a_g64, w_g64_b, s_g64, None, rows4, 4
+    expected_2048 = torch.full((4, 128), 2048.0, dtype=torch.bfloat16, device="xpu")
+    for scale_dt in (torch.float32, torch.bfloat16):
+        for scale_shape in ((4, 2, 2), (4, 128), (4, 128, 1)):
+            s_ext = torch.full(scale_shape, 2.0**-118, dtype=scale_dt, device="xpu")
+            out_ext = torch.empty((4, 128), dtype=torch.bfloat16, device="xpu")
+            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+                out_ext, a_g64, w_g64_b, s_ext, None, rows4, 4
+            )
+            torch.testing.assert_close(out_ext, expected_2048, rtol=0, atol=0)
+
+    # Verify positional `no_combine` argument order is preserved (w2_block_shape appended at end)
+    out_pos = fused_experts(
+        x,
+        w1_bf16.clone(),
+        w2_bf16.clone(),
+        topk_w,
+        topk_i,
+        None,
+        None,
+        False,
+        "silu",
+        False,
+        False,
+        False,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,  # positional no_combine
     )
-    torch.testing.assert_close(
-        out_g64,
-        torch.full((4, 128), 2048.0, dtype=torch.bfloat16, device="xpu"),
-        rtol=0,
-        atol=0,
-    )
+    assert out_pos.shape == x.shape
+
+    # Verify relaxed swiglu_limit != 10 remains restricted to Xe2 (Xe3 BF16 still enforces 10)
+    from unittest.mock import patch
+
+    import sgl_kernel.moe as moe_mod
+
+    with patch.object(moe_mod, "_query_xpu_device_arch", return_value=(False, True)):
+        with pytest.raises(AssertionError, match="swiglu_limit=10 on Xe3"):
+            fused_experts(
+                x,
+                w1_bf16.clone(),
+                w2_bf16.clone(),
+                topk_w,
+                topk_i,
+                activation="silu",
+                swiglu_limit=5.0,
+            )
 
 
 @pytest.mark.skipif(

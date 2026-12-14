@@ -20,12 +20,11 @@ enum class ScaleMode : int32_t {
 
 inline constexpr bool is_block_scale_mode(int32_t mode) {
   return mode == static_cast<int32_t>(ScaleMode::BlockFP32) || mode == static_cast<int32_t>(ScaleMode::BlockMXFP8) ||
-         mode == static_cast<int32_t>(ScaleMode::GroupNK);
+         mode == static_cast<int32_t>(ScaleMode::GroupNK) || mode == static_cast<int32_t>(ScaleMode::PerChannelN);
 }
 
 inline constexpr bool is_epilogue_scale_mode(int32_t mode) {
-  return mode == static_cast<int32_t>(ScaleMode::ScalarSingle) ||
-         mode == static_cast<int32_t>(ScaleMode::ScalarGateUp) || mode == static_cast<int32_t>(ScaleMode::PerChannelN);
+  return mode == static_cast<int32_t>(ScaleMode::ScalarSingle) || mode == static_cast<int32_t>(ScaleMode::ScalarGateUp);
 }
 
 inline bool is_block_scale_mode(ScaleMode mode) {

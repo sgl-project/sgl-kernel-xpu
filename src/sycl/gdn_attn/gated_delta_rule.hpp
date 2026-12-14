@@ -597,7 +597,7 @@ struct gated_delta_rule_spec_kernel {
 //     position's own snapshot (within the same request's scratch row)
 //     instead of carried forward sequentially. `nullptr` selects the fast
 //     chain-only path (register-carried state, no extra scratch reload).
-template <typename T, typename StateT, typename index_t, int k_bucket_size>
+template <typename T, typename StateT, typename index_t, int k_bucket_size, bool use_strided_inputs>
 struct gated_delta_rule_verify_kernel {
  public:
   static constexpr int group_size = 32;
@@ -609,10 +609,23 @@ struct gated_delta_rule_verify_kernel {
   gated_delta_rule_verify_kernel(
       T* core_attn_out,
       const T* q,
+      const int64_t q_stride_0,
+      const int64_t q_stride_1,
+      const int64_t q_stride_2,
       const T* k,
+      const int64_t k_stride_0,
+      const int64_t k_stride_1,
+      const int64_t k_stride_2,
       const T* v,
+      const int64_t v_stride_0,
+      const int64_t v_stride_1,
+      const int64_t v_stride_2,
       const T* b,
+      const int64_t b_stride_0,
+      const int64_t b_stride_1,
       const T* a,
+      const int64_t a_stride_0,
+      const int64_t a_stride_1,
       const float* A_log,
       const T* dt_bias,
       const StateT* ssm_state,
@@ -631,10 +644,23 @@ struct gated_delta_rule_verify_kernel {
       const int head_v_dim)
       : core_attn_out(core_attn_out),
         q(q),
+        q_stride_0(q_stride_0),
+        q_stride_1(q_stride_1),
+        q_stride_2(q_stride_2),
         k(k),
+        k_stride_0(k_stride_0),
+        k_stride_1(k_stride_1),
+        k_stride_2(k_stride_2),
         v(v),
+        v_stride_0(v_stride_0),
+        v_stride_1(v_stride_1),
+        v_stride_2(v_stride_2),
         b(b),
+        b_stride_0(b_stride_0),
+        b_stride_1(b_stride_1),
         a(a),
+        a_stride_0(a_stride_0),
+        a_stride_1(a_stride_1),
         A_log(A_log),
         dt_bias(dt_bias),
         ssm_state(ssm_state),
@@ -739,21 +765,32 @@ struct gated_delta_rule_verify_kernel {
 
       const int t = batch_id * num_spec_tokens + t_local;
 
-      float b_local = b[t * num_v_heads + num_v_heads_id];
+      float b_local;
+      float a_local;
+      if constexpr (use_strided_inputs) {
+        b_local = b[t * b_stride_0 + num_v_heads_id * b_stride_1];
+        a_local = a[t * a_stride_0 + num_v_heads_id * a_stride_1];
+      } else {
+        b_local = b[t * num_v_heads + num_v_heads_id];
+        a_local = a[t * num_v_heads + num_v_heads_id];
+      }
       float beta = act_sigmoid(b_local);
-      float a_local = a[t * num_v_heads + num_v_heads_id] + dt_bias_local;
+      a_local += dt_bias_local;
       float g = sycl::exp(A_log_local * act_softplus(a_local));
 
       float q_sum = 0.0f;
       float k_sum = 0.0f;
+      const int k_head = num_v_heads_id / kv_ratio;
 #pragma unroll
       for (int i = 0; i < k_bucket_size; ++i) {
-        q_local[i] =
-            q[t * num_k_heads * head_k_dim + (num_v_heads_id / kv_ratio) * head_k_dim +
-              (k_bucket_size * sg_local_id + i)];
-        k_local[i] =
-            k[t * num_k_heads * head_k_dim + (num_v_heads_id / kv_ratio) * head_k_dim +
-              (k_bucket_size * sg_local_id + i)];
+        const int k_dim = k_bucket_size * sg_local_id + i;
+        if constexpr (use_strided_inputs) {
+          q_local[i] = q[t * q_stride_0 + k_head * q_stride_1 + k_dim * q_stride_2];
+          k_local[i] = k[t * k_stride_0 + k_head * k_stride_1 + k_dim * k_stride_2];
+        } else {
+          q_local[i] = q[t * num_k_heads * head_k_dim + k_head * head_k_dim + k_dim];
+          k_local[i] = k[t * num_k_heads * head_k_dim + k_head * head_k_dim + k_dim];
+        }
         q_sum += q_local[i] * q_local[i];
         k_sum += k_local[i] * k_local[i];
       }
@@ -788,7 +825,11 @@ struct gated_delta_rule_verify_kernel {
 
 #pragma unroll
       for (int i = 0; i < v_dim_per_sg; ++i) {
-        v_local[i] = v[t * num_v_heads * head_v_dim + num_v_heads_id * head_v_dim + head_v_dim_id + i];
+        if constexpr (use_strided_inputs) {
+          v_local[i] = v[t * v_stride_0 + num_v_heads_id * v_stride_1 + (head_v_dim_id + i) * v_stride_2];
+        } else {
+          v_local[i] = v[t * num_v_heads * head_v_dim + num_v_heads_id * head_v_dim + head_v_dim_id + i];
+        }
       }
       float delta[v_dim_per_sg];
 #pragma unroll
@@ -841,10 +882,23 @@ struct gated_delta_rule_verify_kernel {
  private:
   T* core_attn_out;
   const T* q;
+  const int64_t q_stride_0;
+  const int64_t q_stride_1;
+  const int64_t q_stride_2;
   const T* k;
+  const int64_t k_stride_0;
+  const int64_t k_stride_1;
+  const int64_t k_stride_2;
   const T* v;
+  const int64_t v_stride_0;
+  const int64_t v_stride_1;
+  const int64_t v_stride_2;
   const T* b;
+  const int64_t b_stride_0;
+  const int64_t b_stride_1;
   const T* a;
+  const int64_t a_stride_0;
+  const int64_t a_stride_1;
   const float* A_log;
   const T* dt_bias;
   const StateT* ssm_state;
@@ -863,15 +917,28 @@ struct gated_delta_rule_verify_kernel {
   const int head_v_dim;
 };
 
-template <typename T, typename StateT, typename index_t, int k_bucket_size>
+template <typename T, typename StateT, typename index_t, int k_bucket_size, bool use_strided_inputs>
 void kernel_launcher_verify(
     sycl::queue& queue,
     T* core_attn_out,
     const T* q,
+    const int64_t q_stride_0,
+    const int64_t q_stride_1,
+    const int64_t q_stride_2,
     const T* k,
+    const int64_t k_stride_0,
+    const int64_t k_stride_1,
+    const int64_t k_stride_2,
     const T* v,
+    const int64_t v_stride_0,
+    const int64_t v_stride_1,
+    const int64_t v_stride_2,
     const T* b,
+    const int64_t b_stride_0,
+    const int64_t b_stride_1,
     const T* a,
+    const int64_t a_stride_0,
+    const int64_t a_stride_1,
     const float* A_log,
     const T* dt_bias,
     const StateT* ssm_state,
@@ -888,17 +955,30 @@ void kernel_launcher_verify(
     const int head_k_dim,
     const int num_v_heads,
     const int head_v_dim) {
-  using KERNEL = gated_delta_rule_verify_kernel<T, StateT, index_t, k_bucket_size>;
+  using KERNEL = gated_delta_rule_verify_kernel<T, StateT, index_t, k_bucket_size, use_strided_inputs>;
   auto range = KERNEL::get_nd_range(num_spec_decodes, num_v_heads, head_v_dim);
   assert(head_v_dim % KERNEL::v_dim_per_group == 0);
   queue.submit([&](sycl::handler& cgh) {
     KERNEL task(
         core_attn_out,
         q,
+        q_stride_0,
+        q_stride_1,
+        q_stride_2,
         k,
+        k_stride_0,
+        k_stride_1,
+        k_stride_2,
         v,
+        v_stride_0,
+        v_stride_1,
+        v_stride_2,
         b,
+        b_stride_0,
+        b_stride_1,
         a,
+        a_stride_0,
+        a_stride_1,
         A_log,
         dt_bias,
         ssm_state,
@@ -1053,26 +1133,33 @@ void gated_delta_rule_verify(
   TORCH_CHECK(head_k_dim > 0 && head_k_dim % sub_group_size == 0, "head_k_dim must be positive and divisible by 32");
   const int k_bucket_size = head_k_dim / sub_group_size;
 
-  // The verify kernel indexes activations and weights as packed arrays.
-  const auto q_in = q.contiguous();
-  const auto k_in = k.contiguous();
-  const auto v_in = v.contiguous();
-  const auto b_in = b.contiguous();
-  const auto a_in = a.contiguous();
   const auto A_log_in = A_log.contiguous();
   const auto dt_bias_in = dt_bias.contiguous();
   std::optional<torch::Tensor> token_indx_in =
       token_indx.has_value() ? std::optional<torch::Tensor>(token_indx->contiguous()) : std::nullopt;
 
-#define VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size)                                \
-  kernel_launcher_verify<scalar_t, state_scalar_t, index_scalar_t, k_bucket_size>(                     \
+#define VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size, use_strided_inputs)            \
+  kernel_launcher_verify<scalar_t, state_scalar_t, index_scalar_t, k_bucket_size, use_strided_inputs>( \
       queue,                                                                                           \
       reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),                                           \
-      reinterpret_cast<scalar_t*>(q_in.data_ptr()),                                                    \
-      reinterpret_cast<scalar_t*>(k_in.data_ptr()),                                                    \
-      reinterpret_cast<scalar_t*>(v_in.data_ptr()),                                                    \
-      reinterpret_cast<scalar_t*>(b_in.data_ptr()),                                                    \
-      reinterpret_cast<scalar_t*>(a_in.data_ptr()),                                                    \
+      reinterpret_cast<scalar_t*>(q.data_ptr()),                                                       \
+      q.stride(0),                                                                                     \
+      q.stride(1),                                                                                     \
+      q.stride(2),                                                                                     \
+      reinterpret_cast<scalar_t*>(k.data_ptr()),                                                       \
+      k.stride(0),                                                                                     \
+      k.stride(1),                                                                                     \
+      k.stride(2),                                                                                     \
+      reinterpret_cast<scalar_t*>(v.data_ptr()),                                                       \
+      v.stride(0),                                                                                     \
+      v.stride(1),                                                                                     \
+      v.stride(2),                                                                                     \
+      reinterpret_cast<scalar_t*>(b.data_ptr()),                                                       \
+      b.stride(0),                                                                                     \
+      b.stride(1),                                                                                     \
+      reinterpret_cast<scalar_t*>(a.data_ptr()),                                                       \
+      a.stride(0),                                                                                     \
+      a.stride(1),                                                                                     \
       reinterpret_cast<float*>(A_log_in.data_ptr()),                                                   \
       reinterpret_cast<scalar_t*>(dt_bias_in.data_ptr()),                                              \
       reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),                                         \
@@ -1090,51 +1177,62 @@ void gated_delta_rule_verify(
       num_v_heads,                                                                                     \
       head_v_dim);
 
-#define VERIFY_BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size) \
-  switch (k_bucket_size) {                                              \
-    case 1:                                                             \
-      VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, 1)               \
-      break;                                                            \
-    case 2:                                                             \
-      VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, 2)               \
-      break;                                                            \
-    case 4:                                                             \
-      VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, 4)               \
-      break;                                                            \
-    case 8:                                                             \
-      VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, 8)               \
-      break;                                                            \
-    default:                                                            \
-      TORCH_CHECK(false);                                               \
+#define VERIFY_BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size, use_strided_inputs) \
+  switch (k_bucket_size) {                                                                  \
+    case 1:                                                                                 \
+      VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, 1, use_strided_inputs)               \
+      break;                                                                                \
+    case 2:                                                                                 \
+      VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, 2, use_strided_inputs)               \
+      break;                                                                                \
+    case 4:                                                                                 \
+      VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, 4, use_strided_inputs)               \
+      break;                                                                                \
+    case 8:                                                                                 \
+      VERIFY_KERNEL_LAUNCHER(scalar_t, state_scalar_t, 8, use_strided_inputs)               \
+      break;                                                                                \
+    default:                                                                                \
+      TORCH_CHECK(false);                                                                   \
   }
 
-#define VERIFY_DISPATCH_STATE_DTYPE(scalar_t)                                                                    \
+#define VERIFY_DISPATCH_STATE_DTYPE(scalar_t, use_strided_inputs)                                                \
   do {                                                                                                           \
     if (ssm_state.scalar_type() == at::kFloat) {                                                                 \
       using state_scalar_t = float;                                                                              \
-      VERIFY_BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size)                                            \
+      VERIFY_BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size, use_strided_inputs)                        \
     } else if (ssm_state.scalar_type() == at::kBFloat16) {                                                       \
       using state_scalar_t = sycl::ext::oneapi::bfloat16;                                                        \
-      VERIFY_BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size)                                            \
+      VERIFY_BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size, use_strided_inputs)                        \
     } else if (ssm_state.scalar_type() == at::kHalf) {                                                           \
       using state_scalar_t = sycl::half;                                                                         \
-      VERIFY_BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size)                                            \
+      VERIFY_BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size, use_strided_inputs)                        \
     } else {                                                                                                     \
       TORCH_CHECK(false, "ssm_state dtype must be float32/float16/bfloat16, but got ", ssm_state.scalar_type()); \
     }                                                                                                            \
   } while (0)
 
+  const bool has_strided_inputs =
+      !q.is_contiguous() || !k.is_contiguous() || !v.is_contiguous() || !b.is_contiguous() || !a.is_contiguous();
   auto launch_for_index = [&](auto index_value) {
     using index_scalar_t = decltype(index_value);
     if (core_attn_out.scalar_type() == at::kBFloat16) {
       using scalar_t = sycl::ext::oneapi::bfloat16;
-      VERIFY_DISPATCH_STATE_DTYPE(scalar_t);
+      if (has_strided_inputs)
+        VERIFY_DISPATCH_STATE_DTYPE(scalar_t, true);
+      else
+        VERIFY_DISPATCH_STATE_DTYPE(scalar_t, false);
     } else if (core_attn_out.scalar_type() == at::kHalf) {
       using scalar_t = sycl::half;
-      VERIFY_DISPATCH_STATE_DTYPE(scalar_t);
+      if (has_strided_inputs)
+        VERIFY_DISPATCH_STATE_DTYPE(scalar_t, true);
+      else
+        VERIFY_DISPATCH_STATE_DTYPE(scalar_t, false);
     } else {
       using scalar_t = float;
-      VERIFY_DISPATCH_STATE_DTYPE(scalar_t);
+      if (has_strided_inputs)
+        VERIFY_DISPATCH_STATE_DTYPE(scalar_t, true);
+      else
+        VERIFY_DISPATCH_STATE_DTYPE(scalar_t, false);
     }
   };
   if (retrieve_parent_token.has_value() && retrieve_parent_token->scalar_type() == at::kLong) {

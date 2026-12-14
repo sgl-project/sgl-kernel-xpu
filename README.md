@@ -185,7 +185,9 @@ Use an SGLang checkout with native MiniCPM5 support and
 
 The target decoder accepts BF16 activations and one to eight physical token rows.
 SGLang uses online FP8 weights, with per-output-channel linear scales and one
-scale per expert matrix.
+scale per expert matrix. The provider uses `prepare_moe_weights` before binding
+the layer descriptors so decode and grouped GEMM share the same Xe2 Layout-B
+expert weights. The logical shape is `[E,N,K]` with contiguous N columns.
 Decode and DSpark target verification share the layer entry point. The optional
 DSpark draft accelerates seven-query steps with BF16 activations and
 BF16 or scaled FP8 projections. Other draft configurations use the standard
@@ -194,11 +196,20 @@ SGLang path.
 SGLang enables the provider on devices with at least 32 Xe cores. Set
 `SGLANG_XPU_MONO_WORK_GROUPS=20` on such a device to exercise the 20-work-group
 B60 target for functional testing. This mode uses SGLang's standard DSpark draft.
+On physical B60, the serving provider stays disabled. The reduced grid uses a
+scalar single-row expert path. The [physical B60 review] measured about 4.39 ms
+per MoE layer for a one-row graph replay on the preceding revision.
+
+[physical B60 review]: https://github.com/sgl-project/sgl-kernel-xpu/pull/635#issuecomment-7638279601
 
 ```bash
 python -m pytest -q tests/minicpm5 -k 'not test_tp2'
-FI_TCP_IFACE=lo torchrun --standalone --nproc-per-node=2 -m pytest -q tests/minicpm5 -k test_tp2
+FI_TCP_IFACE=lo torchrun --standalone --nproc-per-node=2 -m pytest -q tests/minicpm5/test_decode.py -k test_tp2
+FI_TCP_IFACE=lo torchrun --standalone --nproc-per-node=2 -m pytest -q tests/minicpm5/test_draft.py
 python benchmark/bench_minicpm5_w8a16.py --tp 1
 ```
 
-The tests generate weights locally. They compare both reference modes against the fused layer. Mode 1 launches attention and feed-forward separately. Mode 2 uses a caller-provided FP32 all-reduce for each TP2 partial.
+The tests generate weights locally and compare the fused output and KV updates
+with an independent PyTorch FP32 reference. The 32-work-group target and draft
+coverage requires 32 Xe cores per device. Run the two distributed commands on
+two such devices for full-grid TP2 coverage.

@@ -16,21 +16,15 @@ void launch_rows(sycl::queue& queue, Weights weights, Workspace work, Step step,
     // A long single-request verify block has a common 64-token page table.
     if (step.block_table_stride == 0 && step.block_size == 64 &&
         step.block_table_cols * 64 * Rows >= DynamicAttentionTokens) {
-#if !defined(MINICPM5_MONO_SPLIT)
-      if constexpr (TP == 1 || TP == 2) {
-        launch<TP, Rows, false, false, false, false, true, false, LayerInput::VerifyAttentionFront>(
-            queue, weights, work, step);
-        launch<TP, Rows, false, false, false, false, true, false, LayerInput::VerifyAttentionTail>(
-            queue, weights, work, step);
-        return;
-      }
-#endif
-      launch<TP, Rows, false, false, false, false, true>(queue, weights, work, step);
+      launch<TP, Rows, false, false, false, false, true, false, LayerInput::VerifyAttentionFront>(
+          queue, weights, work, step);
+      launch<TP, Rows, false, false, false, false, true, false, LayerInput::VerifyAttentionTail>(
+          queue, weights, work, step);
       return;
     }
   }
 #endif
-#if !defined(MINICPM5_MONO_REDUCED_GRID) && !defined(MINICPM5_MONO_SPLIT)
+#if !defined(MINICPM5_MONO_REDUCED_GRID)
   if constexpr (TP == 2 && (Rows == 4 || Rows == 8)) {
     if (step.block_table_stride != 0 && step.block_size == 64) {
       launch<TP, Rows, false, false, false, false, false, false, LayerInput::OrdinaryAttentionFront>(

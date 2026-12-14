@@ -13,7 +13,7 @@ TOP_K = 16
 HIDDEN = 2048
 SPEC = BenchSpec(
     "moe_grouped_mm_nt_xe20_w8a16",
-    ProblemShape(("tokens", "E", "top_k", "N", "K"), "Contiguous [E,N,K] weights"),
+    ProblemShape(("tokens", "E", "top_k", "N", "K"), "Layout-B [E,N,K] weights"),
 )
 
 
@@ -55,8 +55,10 @@ def main():
     rows = []
     inter = 512 // args.tp
     for n, k in ((2 * inter, HIDDEN), (HIDDEN, inter)):
-        weights = torch.randn((EXPERTS, n, k), device="xpu", dtype=torch.bfloat16).to(
-            torch.float8_e4m3fn
+        weights = (
+            torch.randn((EXPERTS, k, n), device="xpu", dtype=torch.bfloat16)
+            .to(torch.float8_e4m3fn)
+            .transpose(1, 2)
         )
         scales = torch.full((EXPERTS,), 0.01, device="xpu", dtype=torch.float32)
         for tokens in args.tokens:

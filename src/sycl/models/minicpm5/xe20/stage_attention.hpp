@@ -204,7 +204,9 @@ template <
     bool ShareVerifyKv = false>
 inline void reference_attention(
     sycl::nd_item<1> item, Workspace work, Step step, uint32_t* packed, int* plan, uint32_t* verify_kv = nullptr) {
-  constexpr bool DirectProbabilityPack = FixedPages && (std::is_same_v<scalar_t, sycl::half> || VerifyProbabilityPack);
+  constexpr bool SingleDecode = TP == 1 && Rows == 1 && Gated && Groups == FullGrid::NWG;
+  constexpr bool DirectProbabilityPack =
+      (FixedPages && (std::is_same_v<scalar_t, sycl::half> || VerifyProbabilityPack)) || SingleDecode;
   constexpr int Q = 32 / TP, KV = 2 / TP;
   constexpr int QStride = (Gated ? 2 : 1) * D, QKV = Q * QStride + 2 * KV * D;
   constexpr int Words = (D / 16) * 16 * 4;
@@ -333,22 +335,24 @@ inline void reference_attention(
             reference_stage_shared_kv(item, step, packed, start);
           wg_bar(item.get_group());
         }
-        if constexpr (FixedPages && NT == 4) {
-          const int TokenStride = step.cache_token_stride;
+        if constexpr ((FixedPages || SingleDecode) && NT == 4) {
+          // The launcher checks a contiguous [block, page, KV, D] cache.
+          constexpr int64_t token_stride = KV * D;
           if constexpr (!SharedTile) {
-            constexpr int Page = 64;
+            // A complete 64-token tile spans at most two pages.
+            const int page_shift = FixedPages ? 6 : (step.block_size == 64 ? 6 : 7);
+            const int page_size = 1 << page_shift;
             const int* table = step.blocks + r * step.block_table_stride;
-            const int first_page = start / Page, offset = start % Page;
-            const auto cache_row = [&](int page, int token) {
-              return int64_t(table[page]) * step.cache_block_stride + kvh * step.cache_head_stride +
-                     token * TokenStride;
+            const int first_page = start >> page_shift, offset = start & (page_size - 1);
+            const auto cache_row = [&](int page) {
+              return int64_t(table[page]) * step.cache_block_stride + kvh * step.cache_head_stride;
             };
-            const auto first = cache_row(first_page, 0);
-            const auto last = offset == 0 ? first : cache_row(first_page + 1, 0);
+            const auto first = cache_row(first_page);
+            const auto last = offset + 3 * 16 < page_size ? first : cache_row(first_page + 1);
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
               const int token = offset + t * 16;
-              offsets[t] = (token < Page ? first : last) + (token % Page) * TokenStride;
+              offsets[t] = (token < page_size ? first : last) + (token & (page_size - 1)) * token_stride;
             }
           }
           // Each pair of score tiles uses the same Q operand. The K16
@@ -366,8 +370,8 @@ inline void reference_attention(
                 k0 = reference_read_shared_tile(sg, stage, source_head, t, k / 16, false);
                 k1 = reference_read_shared_tile(sg, stage, source_head, t + 1, k / 16, false);
               } else {
-                k0 = attention_k_tile(step.key_cache + offsets[t], k, TokenStride);
-                k1 = attention_k_tile(step.key_cache + offsets[t + 1], k, TokenStride);
+                k0 = attention_k_tile(step.key_cache + offsets[t], k, token_stride);
+                k1 = attention_k_tile(step.key_cache + offsets[t + 1], k, token_stride);
               }
               dpas16(scores[t], query, k0);
               dpas16(scores[t + 1], query, k1);

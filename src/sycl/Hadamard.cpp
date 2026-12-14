@@ -23,7 +23,6 @@ namespace {
 constexpr int kMinLogN = 3;
 constexpr int kSubGroupSize = 32;
 constexpr int kSlmWGThreads = 256;
-constexpr int kSlmNumSGs = kSlmWGThreads / kSubGroupSize;  // 8
 
 constexpr int hadamard_ceil_log2(int val) {
   int log = 0;
@@ -215,7 +214,7 @@ inline int slm_swizzle(int idx) {
 // Each of the 8 SG=32 sub-groups processes kChunksPerSG sequential tiles of kTileElems*32
 // (keeping live registers <= 16 floats/thread), then a bank-conflict-free radix-(8*kChunksPerSG)
 // SLM pass across the blocks (2 barriers total).
-template <typename T, int kN, int kWGThreads = 256, int kChunksPerSG = 1>
+template <typename T, int kN, int kWGThreads = kSlmWGThreads, int kChunksPerSG = 1>
 struct HadamardSlmKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr int kNumSGs = kWGThreads / kSubGroupSize;
   static constexpr int kNumBlocks = kNumSGs * kChunksPerSG;
@@ -396,7 +395,7 @@ struct HadamardCol2PassKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr int kSlmRowStride = kRows + 1;                 // odd -> bank-conflict-free
   static constexpr int kSlmFloats = kTileCols * kSlmRowStride;
 
-  static_assert(kRows % kThreadsPerCol == 0 && kRows % 8 == 0, "kRows must be a multiple of 8");
+  static_assert(kRows % kThreadsPerCol == 0, "kRows must be a multiple of kThreadsPerCol");
   static_assert(
       (kElemsPerThread & (kElemsPerThread - 1)) == 0 && kElemsPerThread > 0, "kElemsPerThread must be a power of two");
 
@@ -547,6 +546,8 @@ inline void launch_2pass_chunked(
   at::Tensor ws = at::empty({ws_rows, kPaddedDim}, ws_opts);
   float* ws_ptr = ws.data_ptr<float>();
 
+  // Pass 1 -> Pass 2 (RAW) and chunk i Pass 2 -> chunk i+1 Pass 1 (WAR) share `ws`
+  // via PyTorch XPU's in-order stream queue (`get_current_queue()`).
   for (int64_t b0 = 0; b0 < batch; b0 += ws_rows) {
     const int64_t cur_batch = std::min(ws_rows, batch - b0);
     launch_subgroup_kernel<T, float, 16>(

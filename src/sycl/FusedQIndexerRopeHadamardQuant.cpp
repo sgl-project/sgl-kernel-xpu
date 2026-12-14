@@ -80,7 +80,7 @@ struct FusedQIndexerRopeHadamardKernel {
     const float* freq_row = rope_cache + position * kRopeDim;
 
     if constexpr (!IsFp4) {
-      uint32_t* output_u32 = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(q_out) + work_id * kHeadDim);
+      uint8_t* output_row = static_cast<uint8_t*>(q_out) + work_id * kHeadDim;
       const float weight_val = static_cast<float>(weight[batch_id * weight_stride_batch + head_id]);
 
       float data[kVecSize];
@@ -138,7 +138,15 @@ struct FusedQIndexerRopeHadamardKernel {
       const uint32_t q1 = at::native::xpu::cvt_float_to_fp8_e4m3(data[1] * inv_scale);
       const uint32_t q2 = at::native::xpu::cvt_float_to_fp8_e4m3(data[2] * inv_scale);
       const uint32_t q3 = at::native::xpu::cvt_float_to_fp8_e4m3(data[3] * inv_scale);
-      output_u32[lane_id] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+      uint8_t* dst = output_row + lane_id * kVecSize;
+      if ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0) {
+        *reinterpret_cast<uint32_t*>(dst) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+      } else {
+        dst[0] = static_cast<uint8_t>(q0);
+        dst[1] = static_cast<uint8_t>(q1);
+        dst[2] = static_cast<uint8_t>(q2);
+        dst[3] = static_cast<uint8_t>(q3);
+      }
 
       if (lane_id == 0) {
         weights_out[work_id] = weight_val * weight_scale * scale;

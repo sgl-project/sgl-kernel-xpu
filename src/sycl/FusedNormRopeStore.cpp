@@ -88,6 +88,60 @@ inline PlanSlot read_plan_slot(
   return r;
 }
 
+template <typename T, int N>
+inline aligned_vec<T, N> load_vec_safe(const T* ptr) {
+  using VecT = aligned_vec<T, N>;
+  if ((reinterpret_cast<uintptr_t>(ptr) & (alignof(VecT) - 1)) == 0) {
+    return *reinterpret_cast<const VecT*>(ptr);
+  }
+  VecT v;
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    v[i] = ptr[i];
+  }
+  return v;
+}
+
+inline void store_u16_safe(uint8_t* dst, uint16_t val) {
+  if ((reinterpret_cast<uintptr_t>(dst) & 1u) == 0) {
+    *reinterpret_cast<uint16_t*>(dst) = val;
+  } else {
+    dst[0] = static_cast<uint8_t>(val & 0xFFu);
+    dst[1] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+  }
+}
+
+inline void store_u32_safe(uint8_t* dst, uint32_t val) {
+  if ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0) {
+    *reinterpret_cast<uint32_t*>(dst) = val;
+  } else {
+    dst[0] = static_cast<uint8_t>(val & 0xFFu);
+    dst[1] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((val >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((val >> 24) & 0xFFu);
+  }
+}
+
+inline void store_u32x4_safe(uint8_t* dst, const aligned_vec<uint32_t, 4>& v) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+  if ((addr & 15u) == 0) {
+    *reinterpret_cast<aligned_vec<uint32_t, 4>*>(dst) = v;
+  } else if ((addr & 7u) == 0) {
+    aligned_vec<uint32_t, 2> lo, hi;
+    lo[0] = v[0];
+    lo[1] = v[1];
+    hi[0] = v[2];
+    hi[1] = v[3];
+    *reinterpret_cast<aligned_vec<uint32_t, 2>*>(dst) = lo;
+    *reinterpret_cast<aligned_vec<uint32_t, 2>*>(dst + 8) = hi;
+  } else {
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      store_u32_safe(dst + w * 4, v[w]);
+    }
+  }
+}
+
 // Register-resident Indexer K-store kernel (head_dim=128, SG=32, 4 elems/lane):
 // zero SLM and zero work-group barriers for RMSNorm, tail RoPE, 128-pt FWHT,
 // and FP8 (scalar/preshuffled) or FP4 UE8M0 quantization.
@@ -117,8 +171,8 @@ struct FusedNormRopeIndexerKernel {
 
     const scalar_t* row_in = input + static_cast<int64_t>(token_id) * kIndexerHeadDim;
     const uint32_t lane_dim = lane_id * kElemsPerLane;
-    const VecT in_vec = *reinterpret_cast<const VecT*>(row_in + lane_dim);
-    const VecT w_vec = *reinterpret_cast<const VecT*>(weight + lane_dim);
+    const VecT in_vec = load_vec_safe<scalar_t, kElemsPerLane>(row_in + lane_dim);
+    const VecT w_vec = load_vec_safe<scalar_t, kElemsPerLane>(weight + lane_dim);
 
     float x[kElemsPerLane];
     float local_sum = 0.0f;
@@ -194,7 +248,8 @@ struct FusedNormRopeIndexerKernel {
 
       if (preshuffle_size == 0) {
         const int64_t value_base = page * page_bytes + offset * kIndexerHeadDim;
-        reinterpret_cast<uint32_t*>(kvcache + value_base)[lane_id] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        store_u32_safe(
+            kvcache + value_base + static_cast<int64_t>(lane_id) * 4, q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
       } else {
         const uint32_t ps_u32 = static_cast<uint32_t>(preshuffle_size);
         const uint32_t off_u32 = static_cast<uint32_t>(offset);
@@ -215,7 +270,7 @@ struct FusedNormRopeIndexerKernel {
       if (lane_id == 0) {
         const int64_t scale_base =
             page * page_bytes + kIndexerHeadDim * page_size + offset * static_cast<int64_t>(sizeof(float));
-        reinterpret_cast<uint32_t*>(kvcache + scale_base)[0] = sycl::bit_cast<uint32_t>(scale);
+        store_u32_safe(kvcache + scale_base, sycl::bit_cast<uint32_t>(scale));
       }
       return;
     }
@@ -237,7 +292,7 @@ struct FusedNormRopeIndexerKernel {
                                 (static_cast<uint16_t>((e2 & 0x0Fu) | ((e3 & 0x0Fu) << 4)) << 8);
 
     const int64_t value_base = page * page_bytes + offset * (kIndexerHeadDim / 2);
-    reinterpret_cast<uint16_t*>(kvcache + value_base)[lane_id] = packed_u16;
+    store_u16_safe(kvcache + value_base + static_cast<int64_t>(lane_id) * 2, packed_u16);
 
     if ((lane_id & 7) == 0) {
       const int64_t scale_base = page * page_bytes + (kIndexerHeadDim / 2) * page_size + offset * kFp4Groups;
@@ -377,7 +432,7 @@ struct FusedNormRopeFlashMLAKernel {
     if constexpr (UsePlan) {
       if (use_bf16_store) {
         using StoreVecT = aligned_vec<uint32_t, 4>;  // 8 x BF16 = 16 bytes
-        uint32_t* dst = reinterpret_cast<uint32_t*>(page_ptr + offset * (kFlashMLAHeadDim * 2) + lane_dim * 2);
+        uint8_t* dst = page_ptr + offset * (kFlashMLAHeadDim * 2) + lane_dim * 2;
 #pragma unroll
         for (uint32_t half = 0; half < 2; ++half) {
           StoreVecT out_vec;
@@ -387,7 +442,7 @@ struct FusedNormRopeFlashMLAKernel {
             const uint16_t b1 = float_to_bf16_bits(elems[half * 8 + w * 2 + 1]);
             out_vec[w] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
           }
-          *reinterpret_cast<StoreVecT*>(dst + half * 4) = out_vec;
+          store_u32x4_safe(dst + half * 16, out_vec);
         }
         return;
       }
@@ -397,6 +452,7 @@ struct FusedNormRopeFlashMLAKernel {
     uint8_t* scale_ptr = page_ptr + page_size * kFlashMLAValueBytes + offset * kFlashMLAScaleBytes;
 
     // 4-lane groups (lanes 0..27 -> chunks 0..6, 64 elems/chunk) compute UE8M0 abs-max via 2 XOR shuffles.
+    // kNopeLanes (28) is divisible by 4, so nope 4-lane groups never mix with RoPE lanes 28..31.
     float local_max = 0.0f;
     if (!is_rope_lane) {
 #pragma unroll
@@ -425,11 +481,10 @@ struct FusedNormRopeFlashMLAKernel {
         const uint32_t b3 = cvt_float_to_fp8_e4m3(elems[w * 4 + 3] * inv_scale);
         fp8_vec[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
       }
-      *reinterpret_cast<aligned_vec<uint32_t, 4>*>(value_ptr + lane_id * kElemsPerLane) = fp8_vec;
+      store_u32x4_safe(value_ptr + lane_id * kElemsPerLane, fp8_vec);
     } else {
       using StoreVecT = aligned_vec<uint32_t, 4>;
-      uint32_t* rope_dest =
-          reinterpret_cast<uint32_t*>(value_ptr + kFlashMLANopeDim + (lane_id - kNopeLanes) * kElemsPerLane * 2);
+      uint8_t* rope_dest = value_ptr + kFlashMLANopeDim + (lane_id - kNopeLanes) * kElemsPerLane * 2;
 #pragma unroll
       for (uint32_t half = 0; half < 2; ++half) {
         StoreVecT out_vec;
@@ -439,7 +494,7 @@ struct FusedNormRopeFlashMLAKernel {
           const uint16_t b1 = float_to_bf16_bits(elems[half * 8 + w * 2 + 1]);
           out_vec[w] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
         }
-        *reinterpret_cast<StoreVecT*>(rope_dest + half * 4) = out_vec;
+        store_u32x4_safe(rope_dest + half * 16, out_vec);
       }
       if (lane_id == kNopeLanes) {
         scale_ptr[kFlashMLANopeSgs] = 0;
@@ -570,6 +625,9 @@ SGL_KERNEL_EXPORT void fused_norm_rope_store(
   if (num_tokens == 0) {
     return;
   }
+  TORCH_CHECK(num_tokens <= static_cast<int64_t>(UINT32_MAX), "fused_norm_rope_store: num_tokens exceeds uint32 range");
+  TORCH_CHECK(
+      compress_ratio <= static_cast<int64_t>(UINT32_MAX), "fused_norm_rope_store: compress_ratio exceeds uint32 range");
 
   const auto* plan_d = reinterpret_cast<const DecodePlan*>(plan.data_ptr<uint8_t>());
   const auto* plan_c = reinterpret_cast<const CompressPlan*>(plan.data_ptr<uint8_t>());
@@ -691,6 +749,8 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
   if (num_tokens == 0) {
     return;
   }
+  TORCH_CHECK(
+      num_tokens <= static_cast<int64_t>(UINT32_MAX), "fused_k_norm_rope_flashmla: num_tokens exceeds uint32 range");
 
   auto queue = get_current_queue();
 

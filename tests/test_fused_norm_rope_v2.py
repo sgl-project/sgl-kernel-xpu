@@ -440,5 +440,71 @@ def test_flashmla_bf16store_matches_ref(num_tokens: int) -> None:
     torch.testing.assert_close(got, ref, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("use_fp4", [False, True])
+def test_indexer_unaligned_views_match_ref(use_fp4: bool) -> None:
+    """Contiguous views with storage_offset=1 on input, weight, and cache must stay alignment-safe."""
+    num_tokens = 16
+    head_dim = 128
+    torch.manual_seed(123 + int(use_fp4))
+    device = get_device()
+    num_pages = max(1, (num_tokens + PAGE_SIZE - 1) // PAGE_SIZE)
+
+    kv_buf = torch.randn(num_tokens * head_dim + 1, device=device, dtype=torch.bfloat16)
+    kv = kv_buf[1:].view(num_tokens, head_dim)
+    w_buf = torch.randn(head_dim + 1, device=device, dtype=torch.bfloat16)
+    norm_weight = w_buf[1:]
+
+    seq_lens = (
+        torch.arange(1, num_tokens + 1, device=device, dtype=torch.int64)
+        * COMPRESS_RATIO
+    )
+    req_pool_indices = torch.arange(num_tokens, device=device, dtype=torch.int64)
+    plan = CompressorDecodePlan.generate_legacy(
+        COMPRESS_RATIO, req_pool_indices, seq_lens
+    )
+    out_loc = torch.arange(num_tokens, device=device, dtype=torch.int32)
+    freqs_cis = precompute_freqs_cis(
+        ROPE_DIM, int(seq_lens.max().item()) + 1, 0, 10000, 1, 32, 1
+    ).to(device)
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+
+    page_bytes = (68 if use_fp4 else 132) * PAGE_SIZE
+    cache_buf = torch.zeros(
+        num_pages * page_bytes + 1, device=device, dtype=torch.uint8
+    )
+    cache = cache_buf[1:].view(num_pages, page_bytes)
+
+    compress_norm_rope_store(
+        kv,
+        plan[1],
+        norm_weight=norm_weight,
+        norm_eps=NORM_EPS,
+        freq_cis=freqs_real,
+        out_loc=out_loc,
+        kvcache=cache,
+        is_decode=True,
+        compress_ratio=COMPRESS_RATIO,
+        page_size=PAGE_SIZE,
+        use_fp4=use_fp4,
+    )
+
+    positions = seq_lens - COMPRESS_RATIO
+    ref = hadamard_transform(
+        _ref_norm_rope(kv, norm_weight, freqs_cis, positions), scale=128**-0.5
+    )
+    if use_fp4:
+        _assert_value_close(
+            _ref_quant_indexer_fp4(ref),
+            _dequant_indexer_fp4(cache, num_tokens),
+            "indexer fp4 unaligned",
+        )
+    else:
+        _assert_value_close(
+            _ref_quant_indexer(ref),
+            _dequant_indexer(cache.clone(), num_tokens),
+            "indexer fp8 unaligned",
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

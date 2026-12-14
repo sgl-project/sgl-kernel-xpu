@@ -127,7 +127,8 @@ inline void ropeRotate(float x_re, float x_im, float f_re, float f_im, float& ou
 
 template <bool ApplyNorm, typename scalar_t, int head_dim>
 constexpr int fused_qk_norm_rope_sg_size() {
-  if constexpr (head_dim != 96 && (std::is_same_v<scalar_t, cutlass::float_e4m3_t> || head_dim == 256)) {
+  if constexpr (
+      !ApplyNorm || (head_dim != 96 && (std::is_same_v<scalar_t, cutlass::float_e4m3_t> || head_dim == 256))) {
     return 32;
   }
   return NUM_REDUCE_STAGES;
@@ -404,7 +405,11 @@ void launch_fused_qk_norm_or_rope(
         constexpr int64_t kElemsPerThread = kHeadDim / kSgSize;
         TORCH_CHECK(rotary_dim % kElemsPerThread == 0, "rotary_dim must be divisible by numElemsPerThread");
         if (is_neox) {
-          const int64_t half_rotary_lanes = rotary_dim / kElemsPerThread / 2;
+          TORCH_CHECK(
+              rotary_dim % (2 * kElemsPerThread) == 0,
+              "rotary_dim must be divisible by 2 * numElemsPerThread for neox style, got ",
+              rotary_dim);
+          const int64_t half_rotary_lanes = rotary_dim / (2 * kElemsPerThread);
           TORCH_CHECK(
               half_rotary_lanes >= 1 && half_rotary_lanes < kSgSize &&
                   (half_rotary_lanes & (half_rotary_lanes - 1)) == 0,

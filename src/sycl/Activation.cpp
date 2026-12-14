@@ -167,14 +167,23 @@ void dispatch_activation_and_mul(sycl::queue& queue, const at::Tensor& input, at
   if (vec_size == 2) {
     vec_size = 1;
   }
-  while (vec_size > 1 && (dim / vec_size) < 32) {
-    vec_size = (vec_size == 4) ? 1 : (vec_size >> 1);
+  const int64_t target_wgs = static_cast<int64_t>(dev_info.gpu_subslice_count) * 2;
+  while (vec_size > 1) {
+    const int next_vec = (vec_size == 4) ? 1 : (vec_size >> 1);
+    const bool too_few_vecs = (dim / vec_size) < 32;
+    // Small latency-bound decode shapes (e.g. 1x1024, 1x4096) prefer more active lanes over
+    // 8x unrolled transcendental latency per work-item.
+    const bool tiny_latency_bound =
+        (num_tokens * (dim / vec_size) < target_wgs * 32) && ((dim / static_cast<int64_t>(next_vec)) <= max_wg);
+    if (!too_few_vecs && !tiny_latency_bound) {
+      break;
+    }
+    vec_size = next_vec;
   }
 
   const int64_t bound = dim / vec_size;
   // Split long rows across multiple WGs when num_tokens is small so decode-sized calls fill the GPU.
   constexpr int64_t kMinVecsPerSplitWg = 128;
-  const int64_t target_wgs = static_cast<int64_t>(dev_info.gpu_subslice_count) * 2;
   int64_t row_groups = 1;
   if (num_tokens < target_wgs && bound > kMinVecsPerSplitWg) {
     row_groups = std::min(bound / kMinVecsPerSplitWg, (target_wgs + num_tokens - 1) / num_tokens);
@@ -410,6 +419,9 @@ SGL_KERNEL_EXPORT void silu_and_mul_clamp(at::Tensor& out, at::Tensor& input, do
 
 // output[N, H] = input[N, H] * sigmoid(gate)
 // gate is [N, H] or [N, heads, head_dim] with heads * head_dim == H.
+// Preconditions: `output` may alias `input` identically (in-place) or must be disjoint from
+// `input` and `gate` (partial output/input overlap is unchecked, matching SGLang CUDA/Triton).
+// Kernel offsets and 3D grid ranges use int64_t / size_t, so no INT32 row/hidden cap is required.
 SGL_KERNEL_EXPORT void fused_sigmoid_mul(at::Tensor& output, at::Tensor& input, at::Tensor& gate, bool round_sigmoid) {
   CHECK_INPUT(output);
   CHECK_INPUT(2, input);

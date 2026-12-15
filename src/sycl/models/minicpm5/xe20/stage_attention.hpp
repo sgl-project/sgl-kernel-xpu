@@ -78,19 +78,21 @@ struct SharedAttentionChunks {
   explicit SharedAttentionChunks(const int* plan) : width(plan[0]), first(plan + 2), dynamic(plan[1] != 0) {}
 };
 
-inline UInt8 attention_k_tile(const scalar_t* row, int k, int pitch) {
+// The contiguous KV shape bounds the pitch to 128 or 256 BF16 elements.
+// The block-read intrinsic takes the pitch in bytes minus one.
+inline UInt8 attention_k_tile(const scalar_t* row, int k, int64_t pitch) {
 #ifdef __SYCL_DEVICE_ONLY__
   return __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(
-      intptr_t(row), D * 2 - 1, 15, pitch * 2 - 1, Int2{k / 2, 0});
+      intptr_t(row), D * 2 - 1, 15, static_cast<int>(pitch * 2 - 1), Int2{k / 2, 0});
 #else
   return UInt8{};
 #endif
 }
 
-inline UInt8 attention_v_tile(const scalar_t* row, int d, int pitch) {
+inline UInt8 attention_v_tile(const scalar_t* row, int d, int64_t pitch) {
 #ifdef __SYCL_DEVICE_ONLY__
   return __builtin_IB_subgroup_block_read_flat_transform_u16_k16(
-      intptr_t(row), D * 2 - 1, 15, pitch * 2 - 1, Int2{d, 0});
+      intptr_t(row), D * 2 - 1, 15, static_cast<int>(pitch * 2 - 1), Int2{d, 0});
 #else
   return UInt8{};
 #endif

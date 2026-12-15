@@ -197,10 +197,7 @@ SGLang enables the provider on devices with at least 32 Xe cores. Set
 `SGLANG_XPU_MONO_WORK_GROUPS=20` on such a device to exercise the 20-work-group
 B60 target for functional testing. This mode uses SGLang's standard DSpark draft.
 On physical B60, the serving provider stays disabled. The reduced grid uses a
-scalar single-row expert path. The [physical B60 review] measured about 4.39 ms
-per MoE layer for a one-row graph replay on the preceding revision.
-
-[physical B60 review]: https://github.com/sgl-project/sgl-kernel-xpu/pull/635#issuecomment-7638279601
+scalar single-row expert path for functional testing.
 
 ```bash
 python -m pytest -q tests/minicpm5 -k 'not test_tp2'

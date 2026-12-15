@@ -19,6 +19,9 @@ struct Shape {
   static constexpr int draft_rows = 7;
   static constexpr int phases = 16;
   static constexpr int control_words = phases * 16 + 16 + max_rows * 4;
+  static_assert(
+      max_rows * kv_heads * 2 <= control_words - (phases * 16 + 16),
+      "MiniCPM5 attention tickets exceed the control block");
   static constexpr int tp2_control_banks = 1 + max_rows;
   static constexpr std::size_t mailbox_rows = max_rows * (max_rows + 1) / 2;
   static constexpr std::size_t mailbox_words = mailbox_rows * hidden;

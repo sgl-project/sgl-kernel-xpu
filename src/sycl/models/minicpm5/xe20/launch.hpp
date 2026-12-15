@@ -250,6 +250,8 @@ inline bool reduce_pair(float& first, float& second, int phase, int row, int col
   if (!active) first = second = 0.f;
   if constexpr (TP == 2) {
     const size_t offset = (size_t(phase) * Rows + row) * (H / 2) + col / 2;
+    // Each width advances its epoch after all matching peer reductions.
+    // A stalled peer triggers the deadline at the first unmatched word.
     // Padding participates with zeros so a reactivated row never sees an old
     // tag after the 16-bit tag wraps.
     const uint32_t payload = pack16(scalar_t(first), scalar_t(second));

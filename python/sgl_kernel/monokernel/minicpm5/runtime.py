@@ -137,6 +137,7 @@ class MiniCPM5Decode:
             blocks = blocks.repeat_interleave(width, dim=0)
         blocks = blocks.to(dtype=torch.int32, memory_format=torch.contiguous_format)
         slots = forward_batch.out_cache_loc.to(torch.int64).contiguous()
+        # The paged allocator starts at page 1 and reserves slot 0 for graph padding.
         slots = torch.where(slots > 0, slots, -1)
         positions = positions.to(torch.int64).contiguous()
         lengths = (positions + 1).to(torch.int32)

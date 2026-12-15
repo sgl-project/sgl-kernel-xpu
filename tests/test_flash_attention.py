@@ -4585,12 +4585,16 @@ def test_flash_attn_decode_context_tier_limits():
             True,
         )
         torch.xpu.synchronize()
-        torch.testing.assert_close(out_auto, pt_ref_boundary, atol=1.5e-2, rtol=1.5e-2)
+        torch.testing.assert_close(
+            out_auto, pt_ref_boundary, **_zero_slot_tolerances(out_auto.dtype)
+        )
         if sk == threshold:
             # Below/at threshold, auto (num_splits=0) must pick the exact non-split path
             assert torch.equal(out_auto, out_nosplit)
         else:
-            torch.testing.assert_close(out_auto, out_nosplit, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(
+                out_auto, out_nosplit, **_zero_slot_tolerances(out_auto.dtype)
+            )
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")

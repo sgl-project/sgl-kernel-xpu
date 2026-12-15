@@ -2,8 +2,6 @@ from typing import Dict, Optional
 
 import torch
 
-GDN_VERIFY_STRIDED_QKV_BA_SUPPORTED = True
-
 # Headroom applied when (re)growing the cached workspace buffer, so a call
 # that needs slightly more than the previous largest call doesn't force a
 # reallocation on every subsequent call of a similar size.

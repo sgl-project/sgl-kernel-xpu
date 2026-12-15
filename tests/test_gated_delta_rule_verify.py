@@ -230,7 +230,6 @@ def test_gated_delta_rule_verify_chain(num_spec_decodes, num_spec_tokens, dtype)
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_gated_delta_rule_verify_strided_inputs(dtype):
-    assert sgl_kernel.GDN_VERIFY_STRIDED_QKV_BA_SUPPORTED
     device = torch.device("xpu")
     num_spec_decodes, num_spec_tokens = 3, 4
     inputs = _make_inputs(num_spec_decodes, num_spec_tokens, dtype, device)

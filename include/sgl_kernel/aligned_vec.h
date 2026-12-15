@@ -16,3 +16,13 @@ struct alignas(sizeof(T) * N) aligned_vec {
 };
 
 static_assert(sizeof(aligned_vec<float, 4>) == 16 && alignof(aligned_vec<float, 4>) == 16);
+
+template <typename T, int N>
+inline aligned_vec<T, N> load_aligned(const T* ptr) {
+  return *reinterpret_cast<const aligned_vec<T, N>*>(ptr);
+}
+
+template <typename T, int N>
+inline void store_aligned(T* ptr, const aligned_vec<T, N>& v) {
+  *reinterpret_cast<aligned_vec<T, N>*>(ptr) = v;
+}

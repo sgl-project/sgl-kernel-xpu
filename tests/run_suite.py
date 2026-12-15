@@ -112,6 +112,10 @@ suites = {
         TestFile("test_mono_decode.py", 240),
         TestFile("test_mono_decode_tp2.py", 240),
         TestFile("test_monokernel_frontend.py", 10),
+        # Qwen4 MoE mono decode (two such cards; the rope file needs none)
+        TestFile("test_mono_decode_qwen4.py", 60),
+        TestFile("test_mono_decode_qwen4_rows.py", 60),
+        TestFile("test_mono_decode_qwen4_rope.py", 10),
         TestFile("test_gated_delta_rule.py"),
     ],
     # Nightly suite: exercises the wheel installed in the intel/sgl-kernel-xpu-dev

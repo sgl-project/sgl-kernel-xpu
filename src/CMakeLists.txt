@@ -9,7 +9,7 @@
 #   USE_MLA  -> MLA decode/prefill/sparse-decode kernels
 #   USE_QSA  -> QSA attention and MQA (Xe2 only) and indexer preparation (Xe2 and Xe3)
 #   USE_MLA_SPARSE_FUSED -> fused (single-pass) sparse-MLA-decode kernel (optimization track)
-#   USE_MONO_DECODE -> mono decode layer kernels for Qwen3.5 / Qwen3.6 MoE at TP2 (Xe2 only)
+#   USE_MONO_DECODE -> mono decode layer kernels for Qwen3.5 / Qwen3.6 MoE and Qwen4 MoE at TP2 (Xe2 only)
 #
 # Defaults are set in the option() declarations below. Each toggle can be set either as a CMake option
 # (-DUSE_MOE=OFF) or, for convenience with `pip install`, via an environment
@@ -29,7 +29,7 @@ option(USE_QSA "Build Xe2 BF16 QSA sparse attention" ON)
 option(USE_MLA_SPARSE_FUSED "Build the fused (single-pass) sparse MLA decode kernel (optimization track)" OFF)
 # The mono decode kernels serve one model family on one architecture; building
 # them is opt-in.
-option(USE_MONO_DECODE "Build the Xe2 mono decode layer kernels (Qwen3.5 / Qwen3.6 MoE, TP2)" OFF)
+option(USE_MONO_DECODE "Build the Xe2 mono decode layer kernels (Qwen3.5 / Qwen3.6 MoE and Qwen4 MoE, TP2)" OFF)
 # Master runtime-JIT switch (opt-in, default OFF). When ON, kernels that support
 # runtime codegen (currently FMHA decode/prefill) are compiled on demand via
 # src/jit instead of being instantiated ahead of time. Enable with USE_SYCL_JIT=ON
@@ -156,6 +156,7 @@ if(NOT USE_QSA)
 endif()
 if(NOT USE_MONO_DECODE OR NOT DPCPP_SYCL_TARGET MATCHES "bmg")
     list(FILTER device_cpp EXCLUDE REGEX "/models/qwen35/")
+    list(FILTER device_cpp EXCLUDE REGEX "/models/qwen4/")
 endif()
 if(NOT USE_MOE)
     list(FILTER device_cpp EXCLUDE REGEX "/(GroupGemm(Xe20|W4A16Xe20|W8A16Xe20)|MoE(Align|PrepareInputs|Sum|_fused_gate|_sum_reduce)|PagedExperts)\\.cpp$")
@@ -265,3 +266,18 @@ set(ATen_XPU_SYCL_XE20 ${ATen_XPU_SYCL_XE20} PARENT_SCOPE)
 set(ATen_XPU_SYCL_XE35 ${ATen_XPU_SYCL_XE35} PARENT_SCOPE)
 
 include(BuildOnLinux.cmake)
+
+# The Qwen4 mono decode ops (sgl_kernel::qwen4_full_*, qwen4_linear_*, qwen4_full_rows_*,
+# qwen4_linear_rows_*) are registered by the host-op libraries; monokernel/qwen4/ops.py loads them
+# (nothing in common_ops refers to them, so --as-needed would not keep them as dependencies). The
+# full-attention kernels (full/decoder_layer_full_decode.hpp, full_rows/full_rows_kernel.hpp) are compiled
+# into their host-op libraries (qwen4_full_decode.cpp, qwen4_full_rows.cpp: the kernel keeps its
+# scratch and mailbox state in its own translation unit and calls the host's services, and a library
+# per .cpp has hidden symbols); each linear kernel is its own library behind its C API
+# (linear/mlk_api.h, linear_rows/mlkr_linear_api.h) which its host-op library links.
+if(TARGET sgl-ops-sycl-qwen4_linear_decode)
+    target_link_libraries(sgl-ops-sycl-qwen4_linear_decode PUBLIC sgl-ops-sycl-decoder_layer_linear_decode)
+endif()
+if(TARGET sgl-ops-sycl-qwen4_linear_rows)
+    target_link_libraries(sgl-ops-sycl-qwen4_linear_rows PUBLIC sgl-ops-sycl-qwen4_linear_rows_kernel)
+endif()

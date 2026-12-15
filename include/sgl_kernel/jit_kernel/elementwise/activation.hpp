@@ -11,7 +11,7 @@
  *   Input  : [num_tokens, 2*dim]   (native dtype)
  *   Output : [num_tokens, dim]     (native dtype)
  *
- * Self-contained JIT port of the AOT kernels in src/sycl/TripleOps.cpp. Kept
+ * Self-contained JIT port of the AOT kernels in src/sycl/Activation.cpp. Kept
  * numerically identical (same functor math, fp32 accumulation):
  *   - one work-group per token row, grid-stride over vector units in the row
  *   - vectorized load/store via aligned_vec<T, N>

@@ -369,11 +369,14 @@ def fused_sigmoid_mul(
     input: torch.Tensor,
     gate: torch.Tensor,
     inplace: bool = False,
+    round_sigmoid: bool = False,
 ) -> torch.Tensor:
     r"""Attention output gating: ``input * sigmoid(gate)``.
 
-    The sigmoid is rounded to the input dtype before the multiply, matching the
-    eager ``input * torch.sigmoid(gate)``.
+    By default computes ``sigmoid(gate) * input`` in fp32 and casts once on
+    store (matching the CUDA Triton kernel default). Set ``round_sigmoid=True``
+    to round ``sigmoid(gate)`` to the input dtype before the multiply, matching
+    eager ``input * torch.sigmoid(gate)`` bit-for-bit.
 
     Parameters
     ----------
@@ -385,9 +388,11 @@ def fused_sigmoid_mul(
         projection) but must be contiguous in the last dim.
     inplace: bool
         Write the result into ``input`` and return it.
+    round_sigmoid: bool
+        Round ``sigmoid(gate)`` to the input dtype before multiplying.
     """
     out = input if inplace else torch.empty_like(input)
-    torch.ops.sgl_kernel.fused_sigmoid_mul(out, input, gate)
+    torch.ops.sgl_kernel.fused_sigmoid_mul(out, input, gate, round_sigmoid)
     return out
 
 

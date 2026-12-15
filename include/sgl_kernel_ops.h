@@ -139,7 +139,12 @@ std::tuple<Tensor, Tensor> rmsnorm_tanh_gate_residual_rmsnorm_scale(
     const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, double, bool);
 void qwen4_gate_value(torch::Tensor& output, torch::Tensor& gate, torch::Tensor& value);
 void qwen4_gate_reduce(torch::Tensor& output, torch::Tensor& key, torch::Tensor& query, torch::Tensor& value);
-void fused_sigmoid_mul(torch::Tensor& output, torch::Tensor& input, torch::Tensor& gate);
+void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
+void silu_and_mul_clamp(torch::Tensor& out, torch::Tensor& input, double swiglu_limit);
+void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
+void gelu_and_mul(torch::Tensor& out, torch::Tensor& input);
+void fused_sigmoid_mul(torch::Tensor& output, torch::Tensor& input, torch::Tensor& gate, bool round_sigmoid = false);
+at::Tensor swiglu_gpt_oss_sigmoid_alpha(at::Tensor input, double alpha, double limit);
 void qwen4_hc_silu(torch::Tensor& output, const torch::Tensor& input, int64_t hc_count);
 void qwen4_hc_gate_mix(torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& gate, int64_t hc_count);
 void qwen4_hc_combine(
@@ -469,10 +474,6 @@ void transfer_kv_mamba_lf_pf(
     int64_t item_size,
     int64_t dst_layout_dim,
     int64_t num_layers);
-void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
-void silu_and_mul_clamp(torch::Tensor& out, torch::Tensor& input, double swiglu_limit);
-void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
-void gelu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void apply_rope_pos_ids_cos_sin_cache(
     at::Tensor q,
     at::Tensor k,
@@ -802,8 +803,6 @@ void topk_sigmoid(
     const std::optional<torch::Tensor>& correction_bias,
     double routed_scaling_factor = 1.0,
     int64_t num_fused_shared_experts = 0);
-torch::Tensor swiglu_gpt_oss_sigmoid_alpha(torch::Tensor x, double alpha, double limit);
-
 std::vector<at::Tensor> moe_fused_gate(
     at::Tensor& input,
     const std::optional<at::Tensor>& bias,

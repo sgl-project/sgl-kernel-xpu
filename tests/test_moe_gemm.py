@@ -2717,59 +2717,66 @@ def test_w8a16_general_block_and_channel_extreme_scales(avg_m):
             )
             torch.testing.assert_close(out_ext, expected_2048, rtol=0, atol=0)
 
-    if avg_m == 1:
-        # Cover N % 32 == 16 (N=80), s_n == 1 && s_k > 1 ([E, 1, 2]), and BF16 scalar scales ([E, 1], [E, 2])
-        n_80, k_128 = 80, 128
-        a_80 = torch.randn((total_m, k_128), dtype=torch.bfloat16, device="xpu") * 0.25
-        w_80 = (torch.randn((num_experts, n_80, k_128), device="xpu") * 2.0).to(
-            torch.float8_e4m3fn
+    # Cover N % 32 == 16 (N=80), s_n == 1 && s_k > 1 ([E, 1, 2]), and BF16 scalar scales
+    # ([E, 1], [E, 2]) across both avg_m=1 (tile 0) and avg_m=64 (tile 2)
+    n_80, k_128 = 80, 128
+    a_80 = torch.randn((total_m, k_128), dtype=torch.bfloat16, device="xpu") * 0.25
+    w_80 = (torch.randn((num_experts, n_80, k_128), device="xpu") * 2.0).to(
+        torch.float8_e4m3fn
+    )
+    w_80_b = w_80.transpose(1, 2).contiguous().transpose(1, 2)
+    for s_case, s_exp in (
+        (
+            (
+                torch.rand((num_experts, 1, 2), dtype=torch.float32, device="xpu")
+                * 0.08
+                + 0.02
+            ),
+            lambda s: s.repeat_interleave(n_80, dim=1).repeat_interleave(64, dim=2),
+        ),
+        (
+            (
+                torch.rand((num_experts, 1), dtype=torch.float32, device="xpu") * 0.08
+                + 0.02
+            ).to(torch.bfloat16),
+            lambda s: s.float().unsqueeze(-1),
+        ),
+        (
+            (
+                torch.rand((num_experts, 2), dtype=torch.float32, device="xpu") * 0.08
+                + 0.02
+            ).to(torch.bfloat16),
+            lambda s: s.float().repeat_interleave(n_80 // 2, dim=1).unsqueeze(-1),
+        ),
+    ):
+        out_80 = torch.empty((total_m, n_80), dtype=torch.bfloat16, device="xpu")
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+            out_80, a_80, w_80_b, s_case, None, rows, num_experts
         )
-        w_80_b = w_80.transpose(1, 2).contiguous().transpose(1, 2)
-        for s_case, s_exp in (
-            (
-                (
-                    torch.rand((num_experts, 1, 2), dtype=torch.float32, device="xpu")
-                    * 0.08
-                    + 0.02
-                ),
-                lambda s: s.repeat_interleave(n_80, dim=1).repeat_interleave(64, dim=2),
-            ),
-            (
-                (
-                    torch.rand((num_experts, 1), dtype=torch.float32, device="xpu")
-                    * 0.08
-                    + 0.02
-                ).to(torch.bfloat16),
-                lambda s: s.float().unsqueeze(-1),
-            ),
-            (
-                (
-                    torch.rand((num_experts, 2), dtype=torch.float32, device="xpu")
-                    * 0.08
-                    + 0.02
-                ).to(torch.bfloat16),
-                lambda s: s.float().repeat_interleave(n_80 // 2, dim=1).unsqueeze(-1),
-            ),
-        ):
-            out_80 = torch.empty((total_m, n_80), dtype=torch.bfloat16, device="xpu")
-            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
-                out_80, a_80, w_80_b, s_case, None, rows, num_experts
+        w_80_dq = w_80.float() * s_exp(s_case)
+        ref_80 = torch.cat(
+            [
+                a_80[e * avg_m : (e + 1) * avg_m].float() @ w_80_dq[e].t()
+                for e in range(num_experts)
+            ],
+            dim=0,
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(
+            out_80, ref_80, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+        )
+
+    if avg_m == 1:
+        # Verify relaxed N >= 64 && N % 16 == 0 precondition rejects N < 64 and N % 16 != 0
+        for bad_n in (48, 68):
+            w_bad = torch.zeros(
+                (num_experts, bad_n, 128), dtype=torch.float8_e4m3fn, device="xpu"
             )
-            w_80_dq = w_80.float() * s_exp(s_case)
-            ref_80 = (
-                torch.stack(
-                    [
-                        a_80[e : e + 1].float() @ w_80_dq[e].t()
-                        for e in range(num_experts)
-                    ],
-                    dim=0,
+            s_bad = torch.ones((num_experts, 1), dtype=torch.float32, device="xpu")
+            out_bad = torch.empty((total_m, bad_n), dtype=torch.bfloat16, device="xpu")
+            with pytest.raises(RuntimeError, match="N >= 64 divisible by 16"):
+                torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+                    out_bad, a_80, w_bad, s_bad, None, rows, num_experts
                 )
-                .squeeze(1)
-                .to(torch.bfloat16)
-            )
-            torch.testing.assert_close(
-                out_80, ref_80, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
-            )
 
 
 @pytest.mark.skipif(

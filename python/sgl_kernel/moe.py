@@ -1194,8 +1194,12 @@ def fused_experts(
     - a2_scale (Optional[torch.Tensor]): Reserved for a future prequantized
         FP8 activation input. It is currently rejected because the Xe2
         fallback consumes BF16 activations.
-    - block_shape: (Optional[List[int]]): Weight block size metadata. Standard FP8
-        block scales use [128, 128]; MXFP8 uses [1, 32] or [32]. The value is validated when supplied.
+    - block_shape (Optional[List[int]]): Weight block size metadata `[block_n, block_k]`
+        for `w1_scale` (and `w2_scale` when `w2_block_shape` is None). Supports any
+        power-of-two `block_n >= 1` and `block_k >= 32` for FP8 2D/K-group block
+        scales, or `[1, 32]` / `[32]` for MXFP8. Leave None for scalar (`[E]` /
+        `[E, 1]` / `[E, 2]`), per-channel (`[E, N]` / `[E, N, 1]`), or inferred
+        3D block/K-group layouts.
     - no_combine (bool): If True, skip the combine step. Defaults to False.
     - routed_scaling_factor (Optional[float]): Optional scaling factor for routed tokens, used by Llama4 only.
     - gemm1_alpha (Optional[float]): Optional gemm1_alpha for the activation
@@ -1204,6 +1208,9 @@ def fused_experts(
         function.
     - swiglu_limit (Optional[float]): Optional positive clamp threshold for
         clamped SwiGLU (`silu(min(gate, L)) * clamp(up, -L, L)`).
+    - w2_block_shape (Optional[List[int]]): Optional weight block size metadata for
+        `w2_scale` when GEMM1 and GEMM2 use different 2D block shapes (e.g., TP-split
+        `[64, 128]` vs `[128, 64]`). Defaults to `block_shape` when None.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.

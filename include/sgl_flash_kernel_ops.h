@@ -94,8 +94,13 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     std::optional<const at::Tensor>& seqused_q_,
     std::optional<const at::Tensor>& seqused_k_);
 
-// Return the inclusive max effective KV sequence length at which paged decode
-// stays on the single-stage non-split kernel for the compiled XPU target:
+// Return the inclusive max effective KV sequence length at which decode stays
+// on the single-stage non-split kernel for the compiled XPU target.
+// Preconditions: page_size is one of 1, 64, or 128 and head_size_v is positive.
+// page_size == 1 returns -1 because flash_attn.py routes it through non-paged
+// varlen attention, which never splits.
+// has_sinks is architecture-specific: Xe20 keeps its heuristic unchanged, while
+// Xe35 never splits when sinks are enabled.
 //   > 0: single-stage non-split for [1, threshold], split-KV above threshold
 //     0: no guaranteed non-split short regime (may split at any length)
 //    -1: never splits at any sequence length

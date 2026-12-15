@@ -437,6 +437,7 @@ void mha_fwd(
   int const num_heads_k = k.size(-2);
 
   int const batch_size_k = page_table.value().size(0);
+  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
   float softmax_scale = softmax_scale_;
 
   if (!kv_batch_idx_.has_value()) {
@@ -1504,7 +1505,7 @@ void mha_fwd(
   TORCH_CHECK(page_table.has_value(), "chunkprefill: requires page_table (paged KV cache).");
 
   int64_t batch_size = cu_seqlens_q.size(0) - 1;
-  TORCH_CHECK(batch_size >= 0, "cu_seqlens_q must have at least 1 element.");
+  TORCH_CHECK(batch_size > 0, "cu_seqlens_q must have at least 2 elements (batch_size > 0).");
 
   auto seqlens_q = cu_seqlens_q.slice(0, 1, batch_size + 1).sub(cu_seqlens_q.slice(0, 0, batch_size));
   // Zero-length sentinel slots (seqlens_q <= 0, e.g. padded request slots in
@@ -1756,8 +1757,16 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 }
 
 SGL_KERNEL_EXPORT int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks) {
+  TORCH_CHECK(head_size_v > 0, "mha_decode_max_nosplit_seqlen_k: head_size_v must be positive, got ", head_size_v);
+  TORCH_CHECK(
+      page_size == 1 || page_size == 64 || page_size == 128,
+      "mha_decode_max_nosplit_seqlen_k: supported page_size values are 1, 64, or 128, got ",
+      page_size);
+  if (page_size == 1) {
+    return -1;
+  }
   (void)has_sinks;
-  if (page_size <= 0 || head_size_v >= decode::kDecodeAlwaysSplitHeadSizeV) {
+  if (head_size_v >= decode::kDecodeAlwaysSplitHeadSizeV) {
     return 0;
   }
   return static_cast<int64_t>(decode::kDecodeMinBlocksToSplit) * page_size;

@@ -319,8 +319,9 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     int raw_seqlen_k = max_seqlen_k > 0
                            ? max_seqlen_k
                            : (is_paged ? num_pages_per_seq * page_size : static_cast<int>(k.size(0) / batch));
-    int effective_seqlen_k =
-        orig_window_size_left >= 0 ? std::min(raw_seqlen_k, orig_window_size_left + 1) : raw_seqlen_k;
+    int effective_seqlen_k = (orig_window_size_left >= 0 && orig_window_size_left < raw_seqlen_k)
+                                 ? (orig_window_size_left + 1)
+                                 : raw_seqlen_k;
     num_kv_splits = get_num_splits(batch, num_heads_q, num_heads_kv, effective_seqlen_k, is_paged, is_fp8);
   }
   dispatch(
@@ -357,9 +358,13 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 }
 
 SGL_KERNEL_EXPORT int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks) {
-  (void)head_size_v;
-  if (page_size <= 0) {
-    return 0;
+  TORCH_CHECK(head_size_v > 0, "mha_decode_max_nosplit_seqlen_k: head_size_v must be positive, got ", head_size_v);
+  TORCH_CHECK(
+      page_size == 1 || page_size == 64 || page_size == 128,
+      "mha_decode_max_nosplit_seqlen_k: supported page_size values are 1, 64, or 128, got ",
+      page_size);
+  if (page_size == 1) {
+    return -1;
   }
   if (has_sinks) {
     return -1;

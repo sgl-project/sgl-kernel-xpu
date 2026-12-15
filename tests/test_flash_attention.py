@@ -4063,6 +4063,7 @@ def _paged_varlen_fp32_ref(
     k_lens: list[int],
     softmax_scale: float,
     causal: bool,
+    window_size=(-1, -1),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Independent FP32 PyTorch reference for paged varlen attention."""
     total_q, nheads_q, head_dim = q_ragged.shape
@@ -4093,10 +4094,20 @@ def _paged_varlen_fp32_ref(
         q_seq = q_cpu[q_offset : q_offset + ql]
 
         scores = torch.einsum("qhd,khd->hqk", q_seq, k_seq) * softmax_scale
+        window_left, window_right = window_size
         if causal:
+            window_right = 0
+        if window_left >= 0 or window_right >= 0:
             row_idx = torch.arange(ql).unsqueeze(1) + (kl - ql)
             col_idx = torch.arange(kl).unsqueeze(0)
-            scores = scores.masked_fill(col_idx > row_idx, float("-inf"))
+            if window_left >= 0:
+                scores = scores.masked_fill(
+                    col_idx < row_idx - window_left, float("-inf")
+                )
+            if window_right >= 0:
+                scores = scores.masked_fill(
+                    col_idx > row_idx + window_right, float("-inf")
+                )
         lse_ref[:, q_offset : q_offset + ql] = torch.logsumexp(scores, dim=-1)
         probs = torch.softmax(scores, dim=-1)
         out_ref[q_offset : q_offset + ql] = torch.einsum("hqk,khd->qhd", probs, v_seq)
@@ -4105,6 +4116,16 @@ def _paged_varlen_fp32_ref(
     return out_ref.to(device=q_ragged.device, dtype=q_ragged.dtype), lse_ref.to(
         device=q_ragged.device
     )
+
+
+def _zero_slot_tolerances(dtype, *, is_lse=False):
+    if is_lse:
+        assert dtype == torch.float32
+        # The measured FP32 LSE max error is 9.54e-07.
+        return {"atol": 1e-3, "rtol": 1e-3}
+    assert dtype == torch.bfloat16
+    # Causal BF16 output max error is 1.562e-02, about two BF16 ULPs.
+    return {"atol": 1.5e-2, "rtol": 1.5e-2}
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
@@ -4217,10 +4238,16 @@ def test_flash_attn_with_kvcache_zero_seqlen_q_sentinel_slots(
     )
     torch.xpu.synchronize()
 
-    torch.testing.assert_close(out_view[:raw_q], pt_ref, atol=1.5e-2, rtol=1.5e-2)
-    torch.testing.assert_close(out_view[:raw_q], ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(
+        out_view[:raw_q], pt_ref, **_zero_slot_tolerances(out_view.dtype)
+    )
+    torch.testing.assert_close(
+        out_view[:raw_q], ref, **_zero_slot_tolerances(out_view.dtype)
+    )
     if return_lse:
-        torch.testing.assert_close(lse[:, :raw_q], lse_pt_ref, atol=1.5e-2, rtol=1.5e-2)
+        torch.testing.assert_close(
+            lse[:, :raw_q], lse_pt_ref, **_zero_slot_tolerances(lse.dtype, is_lse=True)
+        )
     if raw_q < bucket_tokens:
         assert torch.all(out_view[raw_q:] == canary_val).item()
     assert torch.all(out_backing[bucket_tokens:] == canary_val).item()
@@ -4229,7 +4256,22 @@ def test_flash_attn_with_kvcache_zero_seqlen_q_sentinel_slots(
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("max_seqlen_k", [1024, 4096])
-def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_k):
+@pytest.mark.parametrize(
+    "window_size",
+    [
+        (-1, -1),
+        (255, 0),
+        pytest.param(
+            (2**31 - 1, 0),
+            marks=pytest.mark.skipif(
+                not is_cri_device(), reason="INT_MAX window overflow is Xe35-specific"
+            ),
+        ),
+    ],
+)
+def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(
+    causal, max_seqlen_k, window_size
+):
     """Test direct decode (max_seqlen_q == 1) and XPUGraph capture/replay when
     some batch slots have seqlen_q == 0."""
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
@@ -4273,8 +4315,9 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
         [33, long_sk],
         head_dim**-0.5,
         causal,
+        window_size,
     )
-    for num_splits in (0, 4):
+    for num_splits in (0, 1, 4):
         decode_backing.fill_(canary_val)
         flash_attn_with_kvcache(
             q=q_decode,
@@ -4287,6 +4330,7 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
             max_seqlen_k=max_seqlen_k,
             softmax_scale=head_dim**-0.5,
             causal=causal,
+            window_size=window_size,
             num_splits=num_splits,
             out=decode_out,
         )
@@ -4301,11 +4345,16 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
             max_seqlen_k=max_seqlen_k,
             softmax_scale=head_dim**-0.5,
             causal=causal,
+            window_size=window_size,
             num_splits=num_splits,
         )
         torch.xpu.synchronize()
-        torch.testing.assert_close(decode_out, pt_ref_decode, atol=1.5e-2, rtol=1.5e-2)
-        torch.testing.assert_close(decode_out, ref_decode, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(
+            decode_out, pt_ref_decode, **_zero_slot_tolerances(decode_out.dtype)
+        )
+        torch.testing.assert_close(
+            decode_out, ref_decode, **_zero_slot_tolerances(decode_out.dtype)
+        )
         assert torch.all(decode_backing[2:] == canary_val).item()
 
     # 2. XPUGraph capture at full bucket [64, 0, 0, 0] and replay at [1, 24, 0, 0]
@@ -4338,6 +4387,7 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
             max_seqlen_k=max_seqlen_k,
             softmax_scale=head_dim**-0.5,
             causal=causal,
+            window_size=window_size,
             out=graph_out,
         )
     torch.xpu.synchronize()
@@ -4355,6 +4405,7 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
             max_seqlen_k=max_seqlen_k,
             softmax_scale=head_dim**-0.5,
             causal=causal,
+            window_size=window_size,
             out=graph_out,
         )
 
@@ -4378,6 +4429,7 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
         max_seqlen_k=max_seqlen_k,
         softmax_scale=head_dim**-0.5,
         causal=causal,
+        window_size=window_size,
     )
     pt_ref_replay, _ = _paged_varlen_fp32_ref(
         q_graph[:25],
@@ -4388,12 +4440,48 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(causal, max_seqlen_
         [29, 48],
         head_dim**-0.5,
         causal,
+        window_size,
     )
     torch.xpu.synchronize()
-    torch.testing.assert_close(graph_out[:25], pt_ref_replay, atol=1.5e-2, rtol=1.5e-2)
-    torch.testing.assert_close(graph_out[:25], ref_replay, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(
+        graph_out[:25], pt_ref_replay, **_zero_slot_tolerances(graph_out.dtype)
+    )
+    torch.testing.assert_close(
+        graph_out[:25], ref_replay, **_zero_slot_tolerances(graph_out.dtype)
+    )
     assert torch.all(graph_out[25:] == canary_val).item()
     assert torch.all(graph_backing[bucket_tokens:] == canary_val).item()
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize("max_seqlen_q", [1, 64])
+@pytest.mark.parametrize("num_splits", [0, 1])
+def test_flash_attn_paged_empty_batch_rejected(max_seqlen_q, num_splits):
+    """A paged empty batch must raise before split-KV can divide by batch size."""
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+
+    page_size = 64
+    q = torch.empty((0, 8, 128), dtype=torch.bfloat16, device=device)
+    k_cache = torch.empty((0, page_size, 2, 128), dtype=torch.bfloat16, device=device)
+    v_cache = torch.empty_like(k_cache)
+    cu_seqlens_q = torch.zeros(1, dtype=torch.int32, device=device)
+    cache_seqlens = torch.empty((0,), dtype=torch.int32, device=device)
+    page_table = torch.empty((0, 1), dtype=torch.int32, device=device)
+
+    with pytest.raises(RuntimeError, match="empty batch|cu_seqlens_q"):
+        flash_attn_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=page_size,
+            softmax_scale=128**-0.5,
+            causal=True,
+            num_splits=num_splits,
+        )
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
@@ -4406,7 +4494,10 @@ def test_flash_attn_decode_context_tier_limits():
         get_decode_max_nosplit_seqlen_k,
     )
 
-    assert get_decode_max_nosplit_seqlen_k(0, 128) == 0
+    with pytest.raises(RuntimeError, match="page_size"):
+        get_decode_max_nosplit_seqlen_k(0, 128)
+    assert get_decode_max_nosplit_seqlen_k(1, 128, False) == -1
+    assert get_decode_context_tier_limits(32768, 64, ()) == ()
 
     if is_cri_device():
         # Xe35: < 1024 tokens stays single-stage non-split (inclusive max = 1023),
@@ -4500,6 +4591,35 @@ def test_flash_attn_decode_context_tier_limits():
             assert torch.equal(out_auto, out_nosplit)
         else:
             torch.testing.assert_close(out_auto, out_nosplit, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+@pytest.mark.parametrize(
+    ("page_size", "head_size_v"),
+    [(0, 128), (3, 128), (2**58, 128), (64, 0), (64, -8)],
+)
+def test_mha_decode_max_nosplit_rejects_invalid_inputs(page_size, head_size_v):
+    from sgl_kernel.flash_attn import get_decode_max_nosplit_seqlen_k
+
+    with pytest.raises(RuntimeError):
+        get_decode_max_nosplit_seqlen_k(page_size, head_size_v)
+
+
+def test_decode_nosplit_python_fallback_is_conservative(monkeypatch):
+    import sgl_kernel.flash_attn as flash_attn_module
+
+    monkeypatch.setattr(
+        torch.ops.sgl_kernel,
+        "mha_decode_max_nosplit_seqlen_k",
+        None,
+        raising=False,
+    )
+    assert flash_attn_module.get_decode_max_nosplit_seqlen_k(64, 128) == 0
+    assert flash_attn_module.get_decode_max_nosplit_seqlen_k(1, 128) == 0
+    assert (
+        flash_attn_module.get_decode_context_tier_limits(32768, 64, ((128, -1),)) == ()
+    )
+    assert flash_attn_module.get_decode_context_tier_limits(32768, 64, ()) == ()
 
 
 if __name__ == "__main__":

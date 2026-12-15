@@ -78,15 +78,13 @@ def get_decode_max_nosplit_seqlen_k(
     )
     if op is not None:
         return int(op.default(page_size, head_size_v, has_sinks))
-    if page_size <= 0 or head_size_v >= 512:
-        return 0
-    return 32 * page_size
+    return 0
 
 
 def get_decode_context_tier_limits(
     max_context_len: int,
     page_size: int,
-    layer_shapes: Sequence[Union[Tuple[int, int], Tuple[int, int, bool]]] = ((0, -1),),
+    layer_shapes: Sequence[Union[Tuple[int, int], Tuple[int, int, bool]]],
 ) -> Tuple[Tuple[str, int], ...]:
     """Return ascending ``(label, max_seq_len_k)`` tiers before the ``'long'``
     fallback for context-aware decode XPU graphs.
@@ -106,14 +104,7 @@ def get_decode_context_tier_limits(
             threshold_set.add(threshold)
 
     thresholds = sorted(threshold_set)
-    if not thresholds:
-        return ()
-    if len(thresholds) == 1:
-        return (("short", thresholds[0]),)
-    return tuple(
-        ("short" if i == 0 else f"short_{limit}", limit)
-        for i, limit in enumerate(thresholds)
-    )
+    return (("short", thresholds[0]),) if thresholds else ()
 
 
 def maybe_contiguous(x):

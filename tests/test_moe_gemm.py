@@ -4047,5 +4047,493 @@ def test_moe_layout_b_review_regressions_and_opaque_prepare():
         fused_experts(x_al, w1_mm2, w2_mm2, tw_al, ti_al, activation="silu")
 
 
+@pytest.mark.skipif(
+    not utils.is_xe2_device(), reason="Xe2 INT8 W8A8 DPAS tests require Xe2"
+)
+@pytest.mark.parametrize("scale_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "scale_layout",
+    ["scalar", "gate_up", "channel", "block128", "group32", "group64"],
+)
+def test_moe_grouped_mm_int8_w8a8_dpas_all_scale_modes(scale_dtype, scale_layout):
+    """Verify native Xe2 dpas.s8.s8 W8A8 grouped GEMM across ragged experts and all scale modes."""
+    torch.manual_seed(808)
+    torch.xpu.manual_seed_all(808)
+    rows_per_expert = [5, 0, 39, 17, 131]
+    num_experts = len(rows_per_expert)
+    total_m = sum(rows_per_expert)
+    gemm_n = 256
+    gemm_k = 256
+
+    q_act = torch.randint(-127, 128, (total_m, gemm_k), dtype=torch.int8, device="xpu")
+    w_i8 = torch.randint(
+        -127, 128, (num_experts, gemm_n, gemm_k), dtype=torch.int8, device="xpu"
+    )
+    bias = torch.randn((num_experts, gemm_n), dtype=torch.float32, device="xpu") * 0.05
+
+    if scale_layout in ("scalar", "gate_up", "channel"):
+        s_act = (
+            torch.rand((total_m, 1), dtype=torch.float32, device="xpu") * 0.03 + 0.005
+        )
+        a_dq = q_act.float() * s_act
+        if scale_layout == "scalar":
+            s_w = (
+                torch.rand((num_experts, 1), dtype=torch.float32, device="xpu") * 0.02
+                + 0.005
+            ).to(scale_dtype)
+            w_dq = w_i8.float() * s_w.float().unsqueeze(-1)
+        elif scale_layout == "gate_up":
+            s_w = (
+                torch.rand((num_experts, 2), dtype=torch.float32, device="xpu") * 0.02
+                + 0.005
+            ).to(scale_dtype)
+            w_dq = w_i8.float() * s_w.float().repeat_interleave(
+                gemm_n // 2, dim=1
+            ).unsqueeze(-1)
+        else:
+            s_w = (
+                torch.rand((num_experts, gemm_n), dtype=torch.float32, device="xpu")
+                * 0.02
+                + 0.005
+            ).to(scale_dtype)
+            w_dq = w_i8.float() * s_w.float().unsqueeze(-1)
+    else:
+        group_k = (
+            128
+            if scale_layout == "block128"
+            else (32 if scale_layout == "group32" else 64)
+        )
+        block_n = 128 if scale_layout == "block128" else 1
+        s_act = (
+            torch.rand((total_m, gemm_k // group_k), dtype=torch.float32, device="xpu")
+            * 0.03
+            + 0.005
+        )
+        a_dq = q_act.float() * s_act.repeat_interleave(group_k, dim=1)
+        s_w = (
+            torch.rand(
+                (num_experts, gemm_n // block_n, gemm_k // group_k),
+                dtype=torch.float32,
+                device="xpu",
+            )
+            * 0.02
+            + 0.005
+        ).to(scale_dtype)
+        w_dq = w_i8.float() * (
+            s_w.float()
+            .repeat_interleave(block_n, dim=1)
+            .repeat_interleave(group_k, dim=2)
+        )
+
+    ref = torch.empty((total_m, gemm_n), dtype=torch.bfloat16, device="xpu")
+    start = 0
+    for e, m in enumerate(rows_per_expert):
+        if m > 0:
+            sl = slice(start, start + m)
+            ref[sl] = (a_dq[sl] @ w_dq[e].t() + bias[e]).to(torch.bfloat16)
+        start += m
+
+    w_col = w_i8.transpose(1, 2).contiguous().transpose(1, 2)
+    out = torch.empty_like(ref)
+    rows_t = torch.tensor(rows_per_expert, dtype=torch.int32, device="xpu")
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        out, q_act, s_act, w_col, s_w, bias, rows_t, num_experts
+    )
+    torch.testing.assert_close(
+        out, ref, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
+
+
+@pytest.mark.skipif(
+    not utils.is_xe2_device(), reason="Xe2 INT8 W8A8 MoE tests require Xe2"
+)
+@pytest.mark.parametrize("activation", ["silu", "gelu_tanh", "gelu_erf", "relu2"])
+def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
+    """Verify fused_experts(use_int8_w8a8=True) across per-channel, blockwise_int8, static scales, prepare_moe_weights, XPU Graph, boundaries, and SO-6."""
+    torch.manual_seed(909)
+    torch.xpu.manual_seed_all(909)
+    num_experts, num_tokens, topk = 6, 21, 2
+    hidden, inter = 256, 128
+    w1_rows = inter if activation == "relu2" else 2 * inter
+
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="xpu") * 0.35
+    scores = torch.softmax(
+        torch.randn((num_tokens, num_experts), dtype=torch.float32, device="xpu"),
+        dim=-1,
+    )
+    topk_w, topk_i = torch.topk(scores, topk, dim=-1)
+
+    w1_bf16 = (
+        torch.randn((num_experts, w1_rows, hidden), dtype=torch.bfloat16, device="xpu")
+        * 0.15
+    )
+    w2_bf16 = (
+        torch.randn((num_experts, hidden, inter), dtype=torch.bfloat16, device="xpu")
+        * 0.15
+    )
+
+    def quant_per_channel(w):
+        s = w.float().abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+        q = (w.float() / s).round().clamp(-127, 127).to(torch.int8)
+        return q, s
+
+    def quant_act_ref(a, group_size, static_s=None):
+        orig_shape = a.shape
+        if static_s is not None:
+            q = (a.float() / static_s).round().clamp(-128, 127).to(torch.int8)
+            return q.float() * static_s
+        ag = a.float().view(-1, group_size)
+        s = ag.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 127.0
+        q = (ag / s).round().clamp(-127, 127).to(torch.int8)
+        return (q.float() * s).view(orig_shape)
+
+    def ref_moe_w8a8(w1_dq_fp32, w2_dq_fp32, g1_size, g2_size, a1_s=None, a2_s=None):
+        acc = torch.zeros((num_tokens, hidden), dtype=torch.float32, device="xpu")
+        for slot in range(topk):
+            for e in range(num_experts):
+                mask = topk_i[:, slot] == e
+                if not mask.any():
+                    continue
+                s1_e = (
+                    None if a1_s is None else (a1_s[e] if a1_s.numel() > 1 else a1_s[0])
+                )
+                s2_e = (
+                    None if a2_s is None else (a2_s[e] if a2_s.numel() > 1 else a2_s[0])
+                )
+                xq_e = quant_act_ref(x[mask], g1_size, s1_e)
+                g1 = (xq_e @ w1_dq_fp32[e].t()).to(torch.bfloat16).float()
+                if activation == "relu2":
+                    inter_bf16 = torch.relu(g1).square().to(torch.bfloat16)
+                elif activation == "silu":
+                    inter_bf16 = (
+                        torch.nn.functional.silu(g1[:, :inter]) * g1[:, inter:]
+                    ).to(torch.bfloat16)
+                elif activation == "gelu_tanh":
+                    inter_bf16 = (
+                        torch.nn.functional.gelu(g1[:, :inter], approximate="tanh")
+                        * g1[:, inter:]
+                    ).to(torch.bfloat16)
+                else:
+                    inter_bf16 = (
+                        torch.nn.functional.gelu(g1[:, :inter], approximate="none")
+                        * g1[:, inter:]
+                    ).to(torch.bfloat16)
+                iq_e = quant_act_ref(inter_bf16, g2_size, s2_e)
+                g2 = (iq_e @ w2_dq_fp32[e].t()).to(torch.bfloat16).float()
+                acc[mask] += g2 * topk_w[mask, slot : slot + 1]
+        return acc.to(torch.bfloat16)
+
+    # 1. Dynamic per-token x per-channel + prepare_moe_weights(use_int8_w8a8=True)
+    w1_q, w1_s = quant_per_channel(w1_bf16)
+    w2_q, w2_s = quant_per_channel(w2_bf16)
+    prepare_moe_weights(w1_q, w2_q, use_int8_w8a8=True, w1_scale=w1_s, w2_scale=w2_s)
+    assert w1_q.stride(1) == 1 and w2_q.stride(1) == 1
+    out_dyn = fused_experts(
+        x,
+        w1_q,
+        w2_q,
+        topk_w,
+        topk_i,
+        activation=activation,
+        use_int8_w8a8=True,
+        w1_scale=w1_s,
+        w2_scale=w2_s,
+    )
+    w1_dq_fp32 = w1_q.float() * w1_s
+    w2_dq_fp32 = w2_q.float() * w2_s
+    ref_w8a8_dyn = ref_moe_w8a8(w1_dq_fp32, w2_dq_fp32, hidden, inter)
+    torch.testing.assert_close(
+        out_dyn, ref_w8a8_dyn, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
+
+    w1_dq = w1_dq_fp32.to(torch.bfloat16)
+    w2_dq = w2_dq_fp32.to(torch.bfloat16)
+    if activation == "relu2":
+        ref_bf16 = torch_naive_moe(
+            x.cpu(),
+            w1_dq.cpu(),
+            w2_dq.cpu(),
+            topk_i.cpu(),
+            topk_w.cpu(),
+            topk,
+            None,
+            None,
+            activations="relu2",
+        ).to("xpu")
+    else:
+        ref_bf16 = _reference_moe_general(
+            x, w1_dq, w2_dq, topk_w, topk_i, activation=activation
+        )
+    cos_dyn = torch.nn.functional.cosine_similarity(
+        out_dyn.float().flatten(), ref_bf16.float().flatten(), dim=0
+    ).item()
+    assert cos_dyn > 0.999, f"Expected cosine similarity > 0.999 vs BF16, got {cos_dyn}"
+
+    if activation != "silu":
+        return
+
+    # 2. Blockwise INT8 [128, 128] and TP-split [64, 128] / [128, 64] via w2_block_shape
+    for b1_shape, b2_shape in (([128, 128], [128, 128]), ([64, 128], [128, 64])):
+        bn1, bk1 = b1_shape
+        bn2, bk2 = b2_shape
+        w1_grp = w1_bf16.float().view(
+            num_experts, w1_rows // bn1, bn1, hidden // bk1, bk1
+        )
+        s1_blk = w1_grp.abs().amax(dim=(2, 4)).clamp_min(1e-8) / 127.0
+        q1_blk = (
+            (
+                w1_bf16.float()
+                / s1_blk.repeat_interleave(bn1, dim=1).repeat_interleave(bk1, dim=2)
+            )
+            .round()
+            .clamp(-127, 127)
+            .to(torch.int8)
+        )
+        w2_grp = w2_bf16.float().view(
+            num_experts, hidden // bn2, bn2, inter // bk2, bk2
+        )
+        s2_blk = w2_grp.abs().amax(dim=(2, 4)).clamp_min(1e-8) / 127.0
+        q2_blk = (
+            (
+                w2_bf16.float()
+                / s2_blk.repeat_interleave(bn2, dim=1).repeat_interleave(bk2, dim=2)
+            )
+            .round()
+            .clamp(-127, 127)
+            .to(torch.int8)
+        )
+        out_blk = fused_experts(
+            x,
+            q1_blk,
+            q2_blk,
+            topk_w,
+            topk_i,
+            use_int8_w8a8=True,
+            w1_scale=s1_blk,
+            w2_scale=s2_blk,
+            block_shape=b1_shape,
+            w2_block_shape=b2_shape,
+        )
+        w1_blk_dq_fp32 = q1_blk.float() * s1_blk.repeat_interleave(
+            bn1, dim=1
+        ).repeat_interleave(bk1, dim=2)
+        w2_blk_dq_fp32 = q2_blk.float() * s2_blk.repeat_interleave(
+            bn2, dim=1
+        ).repeat_interleave(bk2, dim=2)
+        ref_w8a8_blk = ref_moe_w8a8(w1_blk_dq_fp32, w2_blk_dq_fp32, bk1, bk2)
+        torch.testing.assert_close(
+            out_blk, ref_w8a8_blk, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+        )
+        ref_blk_bf16 = _reference_moe_general(
+            x,
+            w1_blk_dq_fp32.to(torch.bfloat16),
+            w2_blk_dq_fp32.to(torch.bfloat16),
+            topk_w,
+            topk_i,
+        )
+        cos_blk = torch.nn.functional.cosine_similarity(
+            out_blk.float().flatten(), ref_blk_bf16.float().flatten(), dim=0
+        ).item()
+        assert (
+            cos_blk > 0.9995
+        ), f"Expected blockwise cosine similarity > 0.9995, got {cos_blk}"
+
+    # 3. Static scalar [1] and per-expert [E] activation scales (including total_m == E decode) + XPU Graph replay
+    a1_s = torch.full((1,), x.float().abs().max().item() / 127.0, device="xpu")
+    a2_s = torch.linspace(0.01, 0.03, num_experts, dtype=torch.float32, device="xpu")
+    out_static = fused_experts(
+        x,
+        w1_q,
+        w2_q,
+        topk_w,
+        topk_i,
+        use_int8_w8a8=True,
+        w1_scale=w1_s.squeeze(-1),
+        w2_scale=w2_s.squeeze(-1),
+        a1_scale=a1_s,
+        a2_scale=a2_s,
+    )
+    ref_w8a8_static = ref_moe_w8a8(
+        w1_dq_fp32, w2_dq_fp32, hidden, inter, a1_s=a1_s, a2_s=a2_s
+    )
+    torch.testing.assert_close(
+        out_static, ref_w8a8_static, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
+    # Edge case: total_m == num_experts (3 tokens * topk=2 == 6 experts) with per-expert static a1_scale
+    x_eq = x[:3]
+    tw_eq = topk_w[:3]
+    ti_eq = torch.tensor([[0, 0], [0, 3], [5, 5]], dtype=torch.int32, device="xpu")
+    a1_eq = torch.linspace(0.005, 0.025, num_experts, dtype=torch.float32, device="xpu")
+    out_eq = fused_experts(
+        x_eq,
+        w1_q,
+        w2_q,
+        tw_eq,
+        ti_eq,
+        use_int8_w8a8=True,
+        w1_scale=w1_s.squeeze(-1),
+        w2_scale=w2_s.squeeze(-1),
+        a1_scale=a1_eq,
+        a2_scale=a2_s,
+    )
+    acc_eq = torch.zeros((3, hidden), dtype=torch.float32, device="xpu")
+    for slot in range(topk):
+        for e in range(num_experts):
+            mask = ti_eq[:, slot] == e
+            if not mask.any():
+                continue
+            xq_e = quant_act_ref(x_eq[mask], hidden, a1_eq[e])
+            g1 = (xq_e @ w1_dq_fp32[e].t()).to(torch.bfloat16).float()
+            inter_bf16 = (torch.nn.functional.silu(g1[:, :inter]) * g1[:, inter:]).to(
+                torch.bfloat16
+            )
+            iq_e = quant_act_ref(inter_bf16, inter, a2_s[e])
+            g2 = (iq_e @ w2_dq_fp32[e].t()).to(torch.bfloat16).float()
+            acc_eq[mask] += g2 * tw_eq[mask, slot : slot + 1]
+    torch.testing.assert_close(
+        out_eq,
+        acc_eq.to(torch.bfloat16),
+        rtol=_XE2_MOE_BF16_RTOL,
+        atol=_XE2_MOE_BF16_ATOL,
+    )
+
+    g = torch.xpu.XPUGraph()
+    out_g = torch.empty_like(out_dyn)
+    torch.xpu.synchronize()
+    with torch.xpu.graph(g):
+        out_g.copy_(
+            fused_experts(
+                x,
+                w1_q,
+                w2_q,
+                topk_w,
+                topk_i,
+                use_int8_w8a8=True,
+                w1_scale=w1_s,
+                w2_scale=w2_s,
+            )
+        )
+    g.replay()
+    torch.xpu.synchronize()
+    torch.testing.assert_close(out_g, out_dyn, rtol=0, atol=0)
+
+    # 4. Numerics & boundary guards:
+    #    - 0 * (2^80 * 2^80) must return exact 0.0 (not NaN) via sequential (acc * s_a) * s_b
+    #    - N=80 (N % 32 == 16), K=96 (Tile_32_64_32), avg_m=64 (Tile_64_128_64), [E, 1, 2]
+    #    - Rejected N=48, N=68, K=16, N=0, K=0; total_m=0 early return; SO-6 > 2^31 stride
+    rows4 = torch.ones((4,), dtype=torch.int32, device="xpu")
+    qa_zero = torch.zeros((4, 128), dtype=torch.int8, device="xpu")
+    wb_zero = (
+        torch.ones((4, 128, 128), dtype=torch.int8, device="xpu")
+        .transpose(1, 2)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    sa_huge = torch.full((4, 1), 2.0**80, dtype=torch.float32, device="xpu")
+    sw_huge = torch.full((4, 128), 2.0**80, dtype=torch.float32, device="xpu")
+    out_zero = torch.empty((4, 128), dtype=torch.bfloat16, device="xpu")
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        out_zero, qa_zero, sa_huge, wb_zero, sw_huge, None, rows4, 4
+    )
+    torch.testing.assert_close(
+        out_zero,
+        torch.zeros((4, 128), dtype=torch.bfloat16, device="xpu"),
+        rtol=0,
+        atol=0,
+    )
+
+    for e_c, m_c, n_c, k_c, s_shape in (
+        (4, 1, 80, 96, (4, 80)),
+        (4, 64, 256, 128, (4, 1, 2)),
+    ):
+        r_c = torch.full((e_c,), m_c, dtype=torch.int32, device="xpu")
+        qa_c = torch.randint(
+            -100, 100, (e_c * m_c, k_c), dtype=torch.int8, device="xpu"
+        )
+        sa_c = (
+            torch.rand(
+                (e_c * m_c, 1 if len(s_shape) == 2 else s_shape[2]),
+                dtype=torch.float32,
+                device="xpu",
+            )
+            * 0.02
+            + 0.005
+        )
+        wb_c = torch.randint(-100, 100, (e_c, n_c, k_c), dtype=torch.int8, device="xpu")
+        sw_c = torch.rand(s_shape, dtype=torch.float32, device="xpu") * 0.02 + 0.005
+        out_c = torch.empty((e_c * m_c, n_c), dtype=torch.bfloat16, device="xpu")
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+            out_c,
+            qa_c,
+            sa_c,
+            wb_c.transpose(1, 2).contiguous().transpose(1, 2),
+            sw_c,
+            None,
+            r_c,
+            e_c,
+        )
+        if len(s_shape) == 2:
+            a_dq_c = qa_c.float() * sa_c
+            w_dq_c = wb_c.float() * sw_c.unsqueeze(-1)
+        else:
+            a_dq_c = qa_c.float() * sa_c.repeat_interleave(k_c // s_shape[2], dim=1)
+            w_dq_c = wb_c.float() * sw_c.repeat_interleave(
+                n_c, dim=1
+            ).repeat_interleave(k_c // s_shape[2], dim=2)
+        ref_c = torch.cat(
+            [a_dq_c[e * m_c : (e + 1) * m_c] @ w_dq_c[e].t() for e in range(e_c)],
+            dim=0,
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(
+            out_c, ref_c, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+        )
+
+    for bad_n, bad_k in ((48, 128), (68, 128), (128, 16), (0, 128), (128, 0)):
+        with pytest.raises(RuntimeError):
+            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+                torch.empty((4, bad_n), dtype=torch.bfloat16, device="xpu"),
+                torch.zeros((4, bad_k), dtype=torch.int8, device="xpu"),
+                torch.ones((4, 1), dtype=torch.float32, device="xpu"),
+                torch.zeros((4, bad_n, bad_k), dtype=torch.int8, device="xpu"),
+                torch.ones((4, 1), dtype=torch.float32, device="xpu"),
+                None,
+                rows4,
+                4,
+            )
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        torch.empty((0, 128), dtype=torch.bfloat16, device="xpu"),
+        torch.empty((0, 128), dtype=torch.int8, device="xpu"),
+        torch.empty((0, 1), dtype=torch.float32, device="xpu"),
+        wb_zero,
+        torch.ones((4, 1), dtype=torch.float32, device="xpu"),
+        None,
+        torch.zeros((4,), dtype=torch.int32, device="xpu"),
+        4,
+    )
+
+    wide_stride = (1 << 31) + 128
+    rows_e1 = torch.tensor([8], dtype=torch.int32, device="xpu")
+    qa_e1 = torch.randint(-100, 100, (8, 128), dtype=torch.int8, device="xpu")
+    sa_e1 = torch.full((8, 1), 0.02, dtype=torch.float32, device="xpu")
+    wb_e1 = (
+        torch.randint(-100, 100, (1, 128, 128), dtype=torch.int8, device="xpu")
+        .transpose(1, 2)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    wb_wide = torch.as_strided(wb_e1, wb_e1.shape, (wide_stride, 1, 128))
+    sw_e1 = torch.full((1, 1, 1), 0.02, dtype=torch.float32, device="xpu")
+    sw_wide = torch.as_strided(sw_e1, (1, 1, 1), (wide_stride, 1, 1))
+    out_i8_ref = torch.empty((8, 128), dtype=torch.bfloat16, device="xpu")
+    out_i8_wide = torch.empty_like(out_i8_ref)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        out_i8_ref, qa_e1, sa_e1, wb_e1, sw_e1, None, rows_e1, 1
+    )
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        out_i8_wide, qa_e1, sa_e1, wb_wide, sw_wide, None, rows_e1, 1
+    )
+    torch.testing.assert_close(out_i8_wide, out_i8_ref, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

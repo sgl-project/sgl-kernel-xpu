@@ -499,6 +499,10 @@ _moe_ws_view_cache: Dict[
 ] = {}
 
 
+# TODO(OP-6): Remove `_get_moe_ws` and replace all MoE scratch buffers with
+# per-call `torch.empty(...)` allocations (optionally bucket-rounded along M if
+# variable-length eager prefill shows allocator fragmentation) so sglang's
+# `xpu_scratchpad_patch.py` workaround can be retired cleanly.
 def _get_moe_ws(
     name: str,
     shape: tuple,

@@ -92,21 +92,30 @@ def fused_topk_sigmoid_torch_native(
     return topk_weights, topk_ids
 
 
+def fused_topk_softmax_torch_native(
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+):
+    assert (
+        hidden_states.shape[0] == gating_output.shape[0]
+    ), f"Number of tokens mismatch, {hidden_states.shape=} vs {gating_output.shape=}"
+    topk_weights = F.softmax(gating_output.float(), dim=-1)
+    topk_weights, topk_ids = torch.topk(topk_weights, topk, dim=-1)
+    if renormalize:
+        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+    return topk_weights, topk_ids
+
+
 # float32 covers the fp32 gating-logits path: some models (e.g.
-# Nemotron-3-Nano MoE) emit float32 router logits. Before the kernel dispatch
-# was widened from AT_DISPATCH_REDUCED_FLOATING_TYPES to also cover Float, this
-# call raised "not implemented for 'Float'". The kernel upcasts to float
-# internally, so fp32 in must match the float reference within the same
-# tolerance as the reduced-float path.
+# Nemotron-3-Nano MoE) emit float32 router logits.
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("n_token", [1, 2, 32, 128, 4096])
 @pytest.mark.parametrize("n_expert", [8, 32, 128, 256, 512])
 @pytest.mark.parametrize("renormalize", [False, True])
 @pytest.mark.parametrize("with_correction_bias", [False, True])
 @pytest.mark.parametrize("routed_scaling_factor", [1.0, 2.5])
-# n_topk is paired with num_fused_shared_experts instead of swept separately:
-# routed_topk = n_topk - num_fused_shared_experts must stay > 0, so (1, 1) is
-# excluded.
 @pytest.mark.parametrize(
     "n_topk,num_fused_shared_experts",
     [(1, 0), (2, 0), (2, 1), (4, 0), (4, 1), (8, 0), (8, 1)],
@@ -123,7 +132,6 @@ def test_topk_sigmoid(
 ):
     torch.manual_seed(1024)
 
-    # expand gating_output by M, otherwise bfloat16 fall into same value after truncating
     hidden_states = torch.randn(n_token, 100, device=device, dtype=dtype)
     gating_output = torch.randn(n_token, n_expert, device=device, dtype=dtype)
     correction_bias = None
@@ -144,10 +152,7 @@ def test_topk_sigmoid(
         num_fused_shared_experts=num_fused_shared_experts,
     )
 
-    assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
-
     M, _ = hidden_states.shape
-
     topk_weights = torch.empty(
         M, n_topk, dtype=torch.float32, device=hidden_states.device
     )
@@ -165,12 +170,7 @@ def test_topk_sigmoid(
         num_fused_shared_experts,
     )
 
-    assert_equal(
-        selection_scores,
-        ref_topk_indices,
-        topk_indices,
-        n_token,
-    )
+    assert_equal(selection_scores, ref_topk_indices, topk_indices, n_token)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -199,6 +199,76 @@ def test_topk_sigmoid_none_pow_2_experts(
         1.0,
         num_fused_shared_experts,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("n_token", [0, 4])
+@pytest.mark.parametrize("n_expert", [1, 2, 4, 16, 64])
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_topk_sigmoid_small_experts_and_empty(dtype, n_token, n_expert, renormalize):
+    n_topk = min(2, n_expert)
+    test_topk_sigmoid(dtype, n_token, n_topk, n_expert, renormalize, False, 1.0, 0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("n_token", [1, 2, 32, 128, 4096])
+@pytest.mark.parametrize("n_expert", [8, 32, 128, 256, 512])
+@pytest.mark.parametrize("n_topk", [1, 2, 4, 8])
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_topk_softmax(dtype, n_token, n_topk, n_expert, renormalize):
+    torch.manual_seed(1024)
+
+    hidden_states = torch.randn(n_token, 100, device=device, dtype=dtype)
+    gating_output = (
+        torch.randn(n_token, n_expert, device=device, dtype=dtype) * 2 * n_token
+    )
+
+    ref_token_weights, ref_topk_indices = fused_topk_softmax_torch_native(
+        hidden_states.float(),
+        gating_output.float(),
+        n_topk,
+        renormalize,
+    )
+
+    M, _ = hidden_states.shape
+    topk_weights = torch.empty(
+        M, n_topk, dtype=torch.float32, device=hidden_states.device
+    )
+    topk_indices = torch.empty(
+        M, n_topk, dtype=torch.int32, device=hidden_states.device
+    )
+
+    sgl_kernel.topk_softmax(
+        topk_weights,
+        topk_indices,
+        gating_output,
+        renormalize,
+    )
+
+    assert_equal(
+        F.softmax(gating_output.float(), dim=-1),
+        ref_topk_indices,
+        topk_indices,
+        n_token,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("n_token", [2, 32])
+@pytest.mark.parametrize("n_topk", [10, 16])
+@pytest.mark.parametrize("n_expert", [127, 255])
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_topk_softmax_none_pow_2_experts(dtype, n_token, n_topk, n_expert, renormalize):
+    test_topk_softmax(dtype, n_token, n_topk, n_expert, renormalize)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("n_token", [0, 4])
+@pytest.mark.parametrize("n_expert", [1, 2, 4, 16, 64])
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_topk_softmax_small_experts_and_empty(dtype, n_token, n_expert, renormalize):
+    n_topk = min(2, n_expert)
+    test_topk_softmax(dtype, n_token, n_topk, n_expert, renormalize)
 
 
 if __name__ == "__main__":

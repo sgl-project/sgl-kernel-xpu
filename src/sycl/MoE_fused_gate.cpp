@@ -1,38 +1,235 @@
 #include <ATen/ATen.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <sycl/sycl.hpp>
 
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
+#include "SubGroupReduce.h"
 #include "Utils.h"
+#include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
-static constexpr int ROWS_PER_WG = 8;  // maximum CTA per work group
-static constexpr int MAX_VPT = 32;     // maximum VPT we support, > params.VPT = num_expert / num_expert_group
+/*
+ *  [NB]: MoE Fused Grouped-TopK Gate Parallel Scheme (0 SLM, 0 WG barrier):
+ *   - `moe_fused_gate` fast path
+ *      (`MoeFusedGateSG32Kernel<T, VPT>`, E in {128, 256, 512}, G <= 32):
+ *
+ *      1. parallel on [num_rows], 8 SG=32 subgroups/WG, all 32 lanes collaborate on 1 token
+ *         (lanes_per_group = 32 / G, VPT = E / 32 in {4, 8, 16}), eliminating 75% idle-lane waste.
+ *      2. Coalesced 8B/16B aligned_vec loads (input + bias) keep scores[]/biased[] in GRFs;
+ *      3. intra-group top-2/top-1 and inter-group topk_group use compile-time constant XOR masks (16/8/4/2/1);
+ *      4. final top-k butterfly carries unbiased weight to lane 0 directly (zero global read-back);
+ *      5. uses hardware native exp2 (sycl::native::exp2(x * kLog2E)).
+ *
+ *   - Dynamic fallback (`moe_fused_gate_impl`): remaining power-of-2 (E, G) configurations.
+ */
+
+namespace {
+
+static constexpr int kRowsPerWg = 8;
+static constexpr int kMaxExpertsPerGroup = 32;  // upper bound on num_experts / num_expert_group
+static constexpr int kSubGroupSize = 32;
+static constexpr float kLog2E = 1.4426950408889634074f;
+static constexpr float kNegInf = -std::numeric_limits<float>::infinity();
 
 enum class ScoringFunc : int32_t {
   kSigmoid = 0,
   kSoftmax = 1,
 };
 
-template <typename T>
-constexpr T max_value() {
-  return std::numeric_limits<T>::max();
-}
+template <typename T, int VPT>
+struct MoeFusedGateSG32Kernel {
+  static constexpr int kNumExperts = VPT * kSubGroupSize;
+  static constexpr int kVec = (VPT * static_cast<int>(sizeof(T)) >= 16) ? (16 / static_cast<int>(sizeof(T))) : VPT;
+  static constexpr int kNumVecs = VPT / kVec;
+
+  const T* input_;
+  const T* bias_;
+  float* output_;
+  int32_t* indices_;
+  int64_t num_rows_;  // int64_t prevents 32-bit row/output offset overflow.
+  int32_t lanes_per_group_;
+  int32_t lpg_shift_;
+  int32_t topk_group_;
+  int32_t topk_;
+  int32_t num_fused_shared_experts_;
+  int32_t scoring_func_;
+  bool renormalize_;
+  float routed_scaling_factor_;
+  bool apply_routed_scaling_factor_on_output_;
+
+  [[sycl::reqd_sub_group_size(kSubGroupSize)]] void operator()(sycl::nd_item<2> item) const {
+    const int64_t thread_row = static_cast<int64_t>(item.get_global_id(0));
+    if (thread_row >= num_rows_) return;
+
+    auto sg = item.get_sub_group();
+    const int lane = static_cast<int>(sg.get_local_id()[0]);
+    const int lane_expert_base = lane * VPT;
+    const int group_id = lane >> lpg_shift_;
+
+    using Vec = aligned_vec<T, kVec>;
+    T raw_in[VPT];
+    const auto* vec_in = reinterpret_cast<const Vec*>(input_ + thread_row * kNumExperts + lane_expert_base);
+    auto* dst_in = reinterpret_cast<Vec*>(raw_in);
+#pragma unroll
+    for (int v = 0; v < kNumVecs; ++v) {
+      dst_in[v] = vec_in[v];
+    }
+
+    float scores[VPT];
+    if (scoring_func_ == static_cast<int32_t>(ScoringFunc::kSigmoid)) {
+#pragma unroll
+      for (int i = 0; i < VPT; ++i) {
+        scores[i] = 1.0f / (1.0f + sycl::native::exp2(-static_cast<float>(raw_in[i]) * kLog2E));
+      }
+    } else {
+      float local_max = kNegInf;
+#pragma unroll
+      for (int i = 0; i < VPT; ++i) {
+        const float val = static_cast<float>(raw_in[i]);
+        scores[i] = val;
+        local_max = sycl::fmax(local_max, val);
+      }
+      sgl_sycl::subgroup_reduce_xor<sgl_sycl::MaxOp>(sg, local_max);
+
+      float local_sum = 0.0f;
+#pragma unroll
+      for (int i = 0; i < VPT; ++i) {
+        const float e = sycl::native::exp2((scores[i] - local_max) * kLog2E);
+        scores[i] = e;
+        local_sum += e;
+      }
+      sgl_sycl::subgroup_reduce_xor<sgl_sycl::SumOp>(sg, local_sum);
+
+      const float inv_sum = (local_sum > 0.0f) ? (1.0f / local_sum) : 0.0f;
+#pragma unroll
+      for (int i = 0; i < VPT; ++i) {
+        scores[i] *= inv_sum;
+      }
+    }
+
+    float biased[VPT];
+    if (bias_ != nullptr) {
+      T raw_bias[VPT];
+      const auto* vec_bias = reinterpret_cast<const Vec*>(bias_ + lane_expert_base);
+      auto* dst_bias = reinterpret_cast<Vec*>(raw_bias);
+#pragma unroll
+      for (int v = 0; v < kNumVecs; ++v) {
+        dst_bias[v] = vec_bias[v];
+      }
+#pragma unroll
+      for (int i = 0; i < VPT; ++i) {
+        biased[i] = scores[i] + static_cast<float>(raw_bias[i]);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < VPT; ++i) {
+        biased[i] = scores[i];
+      }
+    }
+
+    // Intra-group top-2 (sigmoid) or top-1 (softmax) score reduction across lanes_per_group_ lanes.
+    sgl_sycl::Top2State top2{kNegInf, kNegInf};
+#pragma unroll
+    for (int i = 0; i < VPT; ++i) {
+      const float val = biased[i];
+      if (val > top2.top1) {
+        top2.top2 = top2.top1;
+        top2.top1 = val;
+      } else if (val > top2.top2) {
+        top2.top2 = val;
+      }
+    }
+    sgl_sycl::subgroup_reduce_xor<sgl_sycl::Top2Op>(sg, top2, lanes_per_group_);
+
+    const float my_group_score =
+        (scoring_func_ == static_cast<int32_t>(ScoringFunc::kSigmoid)) ? (top2.top1 + top2.top2) : top2.top1;
+
+    // Select topk_group_ highest-scoring groups (smaller group_id wins ties).
+    bool group_kept = false;
+    for (int g = 0; g < topk_group_; ++g) {
+      sgl_sycl::ArgMaxState best_grp{group_kept ? kNegInf : my_group_score, group_id};
+      sgl_sycl::subgroup_reduce_xor_strided<sgl_sycl::ArgMaxOp>(sg, best_grp, lanes_per_group_);
+      if (group_id == best_grp.idx) group_kept = true;
+    }
+
+    if (!group_kept) {
+#pragma unroll
+      for (int i = 0; i < VPT; ++i) {
+        biased[i] = kNegInf;
+      }
+    }
+
+    // Global top-k across all 32 lanes; carry unbiased weight in the butterfly so lane 0 writes directly.
+    const int32_t routed_topk = topk_ - num_fused_shared_experts_;
+    const int64_t out_base = static_cast<int64_t>(topk_) * thread_row;
+    float output_sum = 0.0f;
+
+    for (int k_idx = 0; k_idx < routed_topk; ++k_idx) {
+      sgl_sycl::WeightedArgMaxState best{biased[0], scores[0], lane_expert_base};
+#pragma unroll
+      for (int i = 1; i < VPT; ++i) {
+        if (biased[i] > best.val) {
+          best = {biased[i], scores[i], lane_expert_base + i};
+        }
+      }
+
+      sgl_sycl::subgroup_reduce_xor<sgl_sycl::WeightedArgMaxOp>(sg, best);
+
+      if (lane == 0) {
+        output_[out_base + k_idx] = best.weight;
+        indices_[out_base + k_idx] = static_cast<int32_t>(best.idx);
+        output_sum += best.weight;
+      }
+
+      if (k_idx + 1 < routed_topk) {
+        if (lane == (best.idx / VPT)) {
+          const int local_clear = best.idx & (VPT - 1);
+#pragma unroll
+          for (int i = 0; i < VPT; ++i) {
+            if (i == local_clear) biased[i] = kNegInf;
+          }
+        }
+      }
+    }
+
+    if (lane == 0) {
+      if (num_fused_shared_experts_ > 0) {
+        const float shared_weight = output_sum / routed_scaling_factor_;
+        for (int i = 0; i < num_fused_shared_experts_; ++i) {
+          const int64_t idx = out_base + routed_topk + i;
+          indices_[idx] = static_cast<int32_t>(kNumExperts + i);
+          output_[idx] = shared_weight;
+        }
+      }
+      if (renormalize_) {
+        const float output_sum_inv = (output_sum > 0.0f) ? (1.0f / output_sum) : 0.0f;
+        const float scale =
+            apply_routed_scaling_factor_on_output_ ? (output_sum_inv * routed_scaling_factor_) : output_sum_inv;
+        for (int i = 0; i < topk_; ++i) {
+          output_[out_base + i] *= scale;
+        }
+      }
+    }
+  }
+};
 
 template <typename T, typename Params>
 struct moe_fused_gate_impl {
-  static constexpr T TYPE_MAX_V = max_value<T>();
+  static constexpr T TYPE_MAX_V = std::numeric_limits<T>::max();
   moe_fused_gate_impl(
       const T* input,
       const T* bias,
       float* output,
       int32_t* indices,
-      int32_t num_rows,
+      int64_t num_rows,
       int32_t topk_group,
       int32_t topk,
       int32_t num_fused_shared_experts,
@@ -55,7 +252,7 @@ struct moe_fused_gate_impl {
         apply_routed_scaling_factor_on_output_(apply_routed_scaling_factor_on_output),
         params_(params) {}
 
-  inline void apply_sigmoid_scoring(T row_chunk[MAX_VPT]) const {
+  inline void apply_sigmoid_scoring(T row_chunk[kMaxExpertsPerGroup]) const {
 #pragma unroll
     for (int i = 0; i < params_.VPT; ++i) {
       float x = static_cast<float>(row_chunk[i]);
@@ -63,26 +260,19 @@ struct moe_fused_gate_impl {
     }
   }
 
-  inline void apply_softmax_scoring(T row_chunk[MAX_VPT], sycl::sub_group sg) const {
-    uint32_t lane = sg.get_local_id()[0];
-    uint32_t logical_lane = lane & (params_.NUM_EXPERT_GROUPS - 1);
-    uint32_t group_base = lane & ~(params_.NUM_EXPERT_GROUPS - 1);
-
-    float local_max = -max_value<float>();
+  inline void apply_softmax_scoring(T row_chunk[kMaxExpertsPerGroup], sycl::sub_group sg) const {
+    float local_max = -std::numeric_limits<float>::max();
 #pragma unroll
     for (int i = 0; i < params_.VPT; ++i) {
       local_max = sycl::fmax(local_max, static_cast<float>(row_chunk[i]));
     }
 
     for (int mask = params_.NUM_EXPERT_GROUPS / 2; mask > 0; mask >>= 1) {
-      uint32_t target_logical = logical_lane ^ mask;
-      uint32_t target_lane = group_base + target_logical;
-      uint32_t xor_mask = lane ^ target_lane;
-      float other_max = sycl::permute_group_by_xor(sg, local_max, xor_mask);
+      float other_max = sycl::permute_group_by_xor(sg, local_max, static_cast<uint32_t>(mask));
       local_max = sycl::fmax(local_max, other_max);
     }
 
-    float exp_chunk[MAX_VPT];
+    float exp_chunk[kMaxExpertsPerGroup];
     float local_sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < params_.VPT; ++i) {
@@ -92,10 +282,7 @@ struct moe_fused_gate_impl {
     }
 
     for (int mask = params_.NUM_EXPERT_GROUPS / 2; mask > 0; mask >>= 1) {
-      uint32_t target_logical = logical_lane ^ mask;
-      uint32_t target_lane = group_base + target_logical;
-      uint32_t xor_mask = lane ^ target_lane;
-      float other_sum = sycl::permute_group_by_xor(sg, local_sum, xor_mask);
+      float other_sum = sycl::permute_group_by_xor(sg, local_sum, static_cast<uint32_t>(mask));
       local_sum += other_sum;
     }
 
@@ -106,29 +293,29 @@ struct moe_fused_gate_impl {
     }
   }
 
-  [[sycl::reqd_sub_group_size(MAX_VPT)]]
+  [[sycl::reqd_sub_group_size(kSubGroupSize)]]
   void operator()(sycl::nd_item<3> item) const {
-    if (item.get_global_linear_id() / MAX_VPT >= num_rows_) return;
+    const int64_t thread_row = static_cast<int64_t>(item.get_global_linear_id()) / kSubGroupSize;
+    if (thread_row >= num_rows_) return;
 
     // Calculate topk_excluding_share_expert_fusion from topk
     int32_t topk_excluding_share_expert_fusion = topk_ - num_fused_shared_experts_;
-    // int32_t topk_excluding_share_expert_fusion = topk_;
 
     auto sg = item.get_sub_group();
 
-    int block_id = item.get_global_id(0);
-    int row_local_id = item.get_local_id(1);
-    int thread_id = item.get_local_id(2);
+    int64_t block_id = static_cast<int64_t>(item.get_global_id(0));
+    int64_t row_local_id = static_cast<int64_t>(item.get_local_id(1));
+    int thread_id = static_cast<int>(item.get_local_id(2));
 
     // prepare row offset and chunk offset
-    int64_t token_row_offset = block_id * ROWS_PER_WG * params_.NUM_EXPERTS + row_local_id * params_.NUM_EXPERTS;
-    int64_t token_row_chunk_offset = token_row_offset + thread_id * params_.VPT;
+    int64_t token_row_offset = (block_id * kRowsPerWg + row_local_id) * params_.NUM_EXPERTS;
+    int64_t token_row_chunk_offset = token_row_offset + static_cast<int64_t>(thread_id) * params_.VPT;
 
     auto* thread_row_ptr = input_ + token_row_chunk_offset;
     auto* bias_ptr = bias_ ? (bias_ + thread_id * params_.VPT) : nullptr;
 
-    T row_chunk[MAX_VPT];
-    T bias_chunk[MAX_VPT];
+    T row_chunk[kMaxExpertsPerGroup];
+    T bias_chunk[kMaxExpertsPerGroup];
     if (sg.get_local_id()[0] < params_.NUM_EXPERT_GROUPS) {
 #pragma unroll
       for (int i = 0; i < params_.VPT; ++i) {
@@ -262,25 +449,18 @@ struct moe_fused_gate_impl {
         }
       }
 
-      // Select Topk indicis and weight
+      // Select Topk indices and weight
       if (sg.get_local_id()[0] < params_.NUM_EXPERT_GROUPS) {
-        // div thr0, thr1 .. thr7 etc..
         int const thread_to_clear_in_group = expert / params_.VPT;
-        // Skip Logical groups
-        int thread_row = item.get_global_linear_id() / MAX_VPT;
-        int idx = topk_ * thread_row + k_idx;
-        ;
-        int thread_group_idx = item.get_global_linear_id() % params_.NUM_EXPERT_GROUPS;  // liner % 8 t0, t1... t7
+        int64_t const idx = static_cast<int64_t>(topk_) * thread_row + k_idx;
+        int thread_group_idx = item.get_global_linear_id() % params_.NUM_EXPERT_GROUPS;
         if (thread_group_idx == thread_to_clear_in_group) {
           int expert_to_clear_in_thread = expert % params_.VPT;
-          // clear the max value in the thread
           bias_chunk[expert_to_clear_in_thread] = -TYPE_MAX_V;
-          // store output
           output_[idx] = static_cast<float>(row_chunk[expert_to_clear_in_thread]);
           indices_[idx] = static_cast<int32_t>(expert);
         }
 
-        // accumulate sum for all elements
         if (thread_group_idx == 0) {
           output_sum += output_[idx];
         }
@@ -290,9 +470,7 @@ struct moe_fused_gate_impl {
     if (sg.get_local_id()[0] < params_.NUM_EXPERT_GROUPS) {
       int thread_group_idx = item.get_global_linear_id() % params_.NUM_EXPERT_GROUPS;
       if (thread_group_idx == 0 && num_fused_shared_experts_ > 0) {
-        // IMP Skip Logical groups
-        int thread_row = item.get_global_linear_id() / MAX_VPT;
-        int32_t last_idx = topk_ * thread_row + topk_excluding_share_expert_fusion;
+        int64_t last_idx = static_cast<int64_t>(topk_) * thread_row + topk_excluding_share_expert_fusion;
         int32_t expert_offset = 0;
         indices_[last_idx] = static_cast<int32_t>(params_.NUM_EXPERTS + expert_offset);
 
@@ -312,13 +490,11 @@ struct moe_fused_gate_impl {
 
       ////////////////////// Rescale Output //////////////////////
       if (thread_group_idx == 0) {
-        // IMP Skip Logical groups
-        int thread_row = item.get_global_linear_id() / MAX_VPT;
         if (renormalize_) {
           float output_sum_inv = (output_sum > 0.0f) ? (1.0f / output_sum) : 0.0f;
 #pragma unroll
           for (int i = 0; i < topk_; ++i) {
-            int64_t const idx = topk_ * thread_row + i;
+            int64_t const idx = static_cast<int64_t>(topk_) * thread_row + i;
             output_[idx] = output_[idx] * output_sum_inv;
             if (apply_routed_scaling_factor_on_output_) {
               output_[idx] *= routed_scaling_factor_;
@@ -333,7 +509,7 @@ struct moe_fused_gate_impl {
   const T* bias_;
   float* output_;
   int32_t* indices_;
-  int32_t num_rows_;
+  int64_t num_rows_;  // int64_t prevents 32-bit row/output offset overflow.
   int32_t topk_group_;
   int32_t topk_;
   int32_t num_fused_shared_experts_;
@@ -344,23 +520,14 @@ struct moe_fused_gate_impl {
   Params params_;
 };
 
-//------------------------------------------------------------------------------
-// Templated Kernel Version (using compile-time constants)
-//------------------------------------------------------------------------------
-template <int VPT_, int NUM_EXPERTS_, int THREADS_PER_ROW_>
-struct KernelParams {
-  static constexpr int VPT = VPT_;
-  static constexpr int NUM_EXPERTS = NUM_EXPERTS_;
-  static constexpr int NUM_EXPERT_GROUPS = THREADS_PER_ROW_;
-};
-
-template <typename T, int VPT, int NUM_EXPERTS, int THREADS_PER_ROW>
-void moe_fused_gate_kernel(
+template <typename T, int VPT>
+void launch_moe_fused_gate_sg32(
     const torch::Tensor& input,
     const T* bias_ptr,
     torch::Tensor& output,
     torch::Tensor& indices,
     int64_t num_rows,
+    int64_t num_expert_group,
     int64_t topk_group,
     int64_t topk,
     int64_t num_fused_shared_experts,
@@ -368,61 +535,34 @@ void moe_fused_gate_kernel(
     bool renormalize,
     double routed_scaling_factor,
     bool apply_routed_scaling_factor_on_output) {
-  auto input_ptr = reinterpret_cast<T*>(input.data_ptr());
-  auto output_ptr = reinterpret_cast<float*>(output.data_ptr());
-  auto indices_ptr = reinterpret_cast<int32_t*>(indices.data_ptr());
+  auto queue = at::xpu::getCurrentXPUStream().queue();
+  const int32_t lanes_per_group = kSubGroupSize / static_cast<int32_t>(num_expert_group);
+  const int32_t lpg_shift = __builtin_ctz(lanes_per_group);
+  const int64_t num_blocks = div_up<int64_t>(num_rows, kRowsPerWg);
+  const sycl::range<2> global_range{static_cast<size_t>(num_blocks * kRowsPerWg), kSubGroupSize};
+  const sycl::range<2> local_range{kRowsPerWg, kSubGroupSize};
 
-  auto stream = at::xpu::getCurrentXPUStream();
-  auto queue = stream.queue();
-
-  uint32_t num_blocks = (num_rows + ROWS_PER_WG - 1) / ROWS_PER_WG;
-  sycl::range<3> global_range{num_blocks, ROWS_PER_WG, MAX_VPT};
-  sycl::range<3> local_range{1, ROWS_PER_WG, MAX_VPT};
-
-  KernelParams<VPT, NUM_EXPERTS, THREADS_PER_ROW> params;
-  using Kernel = moe_fused_gate_impl<T, decltype(params)>;
-
-  Kernel task(
-      input_ptr,
+  MoeFusedGateSG32Kernel<T, VPT> task{
+      reinterpret_cast<const T*>(input.data_ptr()),
       bias_ptr,
-      output_ptr,
-      indices_ptr,
+      reinterpret_cast<float*>(output.data_ptr()),
+      reinterpret_cast<int32_t*>(indices.data_ptr()),
       num_rows,
-      topk_group,
-      topk,
-      num_fused_shared_experts,
-      scoring_func,
+      lanes_per_group,
+      lpg_shift,
+      static_cast<int32_t>(topk_group),
+      static_cast<int32_t>(topk),
+      static_cast<int32_t>(num_fused_shared_experts),
+      static_cast<int32_t>(scoring_func),
       renormalize,
-      routed_scaling_factor,
+      static_cast<float>(routed_scaling_factor),
       apply_routed_scaling_factor_on_output,
-      params);
-  ;
-
+  };
   sycl_kernel_submit(global_range, local_range, queue, task);
 }
 
-// Macro to compute compile-time constants and launch the kernel.
-#define LAUNCH_MOE_GATE_CONFIG(T, EXPERTS, EXPERT_GROUP)      \
-  do {                                                        \
-    constexpr int VPT = (EXPERTS) / (EXPERT_GROUP);           \
-    moe_fused_gate_kernel<T, VPT, (EXPERTS), (EXPERT_GROUP)>( \
-        input,                                                \
-        bias_ptr,                                             \
-        output,                                               \
-        indices,                                              \
-        num_rows,                                             \
-        topk_group,                                           \
-        topk,                                                 \
-        num_fused_shared_experts,                             \
-        scoring_func,                                         \
-        renormalize,                                          \
-        routed_scaling_factor,                                \
-        apply_routed_scaling_factor_on_output);               \
-    dispatched = true;                                        \
-  } while (0)
-
 //------------------------------------------------------------------------------
-// Dynamic Kernel Version (parameters computed at runtime)
+// Dynamic Kernel Version (fallback for other power-of-2 shapes)
 //------------------------------------------------------------------------------
 struct KernelParamsDynamic {
   int VPT;
@@ -453,9 +593,9 @@ void moe_fused_gate_kernel_dynamic(
   auto stream = at::xpu::getCurrentXPUStream();
   auto queue = stream.queue();
 
-  uint32_t num_blocks = (num_rows + ROWS_PER_WG - 1) / ROWS_PER_WG;
-  sycl::range<3> global_range{num_blocks, ROWS_PER_WG, MAX_VPT};
-  sycl::range<3> local_range{1, ROWS_PER_WG, MAX_VPT};
+  uint32_t num_blocks = (num_rows + kRowsPerWg - 1) / kRowsPerWg;
+  sycl::range<3> global_range{num_blocks, kRowsPerWg, kSubGroupSize};
+  sycl::range<3> local_range{1, kRowsPerWg, kSubGroupSize};
 
   KernelParamsDynamic params;
   params.NUM_EXPERTS = num_experts;       // e.g, for deepseek v3, this is 256
@@ -482,6 +622,8 @@ void moe_fused_gate_kernel_dynamic(
   sycl_kernel_submit(global_range, local_range, queue, task);
 }
 
+}  // namespace
+
 //------------------------------------------------------------------------------
 // Host Launcher Function
 //------------------------------------------------------------------------------
@@ -496,13 +638,15 @@ SGL_KERNEL_EXPORT std::vector<at::Tensor> moe_fused_gate(
     bool renormalize,
     double routed_scaling_factor,
     bool apply_routed_scaling_factor_on_output) {
+  CHECK_INPUT(2, input);
   if (bias.has_value()) {
-    TORCH_CHECK(input.dtype() == bias->dtype(), "input and bias should have the same dtype");
-    TORCH_CHECK(bias->dim() == 1, "bias must be a 1D tensor when provided");
+    const auto& bias_tensor = bias.value();
+    CHECK_INPUT(1, bias_tensor);
+    TORCH_CHECK(input.dtype() == bias_tensor.dtype(), "input and bias should have the same dtype");
     TORCH_CHECK(
-        bias->size(0) == input.size(1),
+        bias_tensor.size(0) == input.size(1),
         "bias size must match the number of experts, but got ",
-        bias->size(0),
+        bias_tensor.size(0),
         " vs ",
         input.size(1));
   }
@@ -512,17 +656,16 @@ SGL_KERNEL_EXPORT std::vector<at::Tensor> moe_fused_gate(
       "scoring_func must be 0 (sigmoid) or 1 (softmax), but got ",
       scoring_func);
 
+  const at::DeviceGuard device_guard(input.device());
+
   int64_t num_rows = input.size(0);
-  int32_t num_experts = input.size(1);
+  int32_t num_experts = static_cast<int32_t>(input.size(1));
   auto options = torch::TensorOptions().dtype(torch::kFloat32).device(input.device());
 
   auto output = torch::empty({num_rows, topk}, options);
   auto indices = torch::empty({num_rows, topk}, options.dtype(torch::kInt32));
 
-  // Check 1: Ensure that num_experts is a power of 2.
   TORCH_CHECK((num_experts & (num_experts - 1)) == 0, "num_experts must be a power of 2, but got ", num_experts);
-
-  // Check 2: Ensure that num_experts is divisible by num_expert_group. (this also means num_expert_group is power of 2)
   TORCH_CHECK(
       num_experts % num_expert_group == 0,
       "num_experts must be divisible by num_expert_group, but got ",
@@ -531,77 +674,79 @@ SGL_KERNEL_EXPORT std::vector<at::Tensor> moe_fused_gate(
       num_expert_group);
 
   int computed_vpt = num_experts / num_expert_group;
-
-  // Check 3: Ensure that num_experts/num_expert_group does not exceed MAX_VPT=32. Maximum VPT indicate max value per
-  // threads we can process.
   TORCH_CHECK(
-      computed_vpt <= MAX_VPT,
+      computed_vpt <= kMaxExpertsPerGroup,
       "Per group experts: num_experts / num_expert_group = (",
       computed_vpt,
       ") exceeds the maximum supported (",
-      MAX_VPT,
+      kMaxExpertsPerGroup,
       ")");
 
-  bool dispatched = false;
+  if (num_rows == 0) {
+    return {output, indices};
+  }
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  // Fused gate: sigmoid/softmax (~5 flops/expert) + group top-k selection (~log2 flops per topk pick).
-  const double flops = 5.0 * static_cast<double>(num_rows) * static_cast<double>(num_experts) +
-                       static_cast<double>(num_rows) * static_cast<double>(topk) *
-                           (1.0 + std::log2(std::max<double>(1.0, static_cast<double>(num_experts))));
-  const double bytes =
+  auto queue = at::xpu::getCurrentXPUStream().queue();
+  SGL_PERF_SCOPE(
+      "moe_fused_gate",
+      queue,
       static_cast<double>(num_rows) * static_cast<double>(num_experts) * static_cast<double>(input.element_size()) +
-      (bias.has_value() ? static_cast<double>(num_experts) * static_cast<double>(bias->element_size()) : 0.0) +
-      static_cast<double>(num_rows) * static_cast<double>(topk) * (4.0 + 4.0);
-  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
-  SGL_KERNEL_PERF_SCOPE("moe_fused_gate", profiling_queue, bytes, flops);
-#endif
+          (bias.has_value() ? static_cast<double>(num_experts) * static_cast<double>(bias->element_size()) : 0.0) +
+          static_cast<double>(num_rows) * static_cast<double>(topk) * (4.0 + 4.0),
+      5.0 * static_cast<double>(num_rows) * static_cast<double>(num_experts) +
+          static_cast<double>(num_rows) * static_cast<double>(topk) *
+              (1.0 + std::log2(std::max<double>(1.0, static_cast<double>(num_experts)))));
 
-  SYCL_DISPATCH_FLOATING_TYPES_V3(input.scalar_type(), "moe_sum_reduce_impl", [&]() {
+#define LAUNCH_MOE_FUSED_GATE_SG32(VPT)               \
+  return launch_moe_fused_gate_sg32<scalar_t, (VPT)>( \
+      input,                                          \
+      bias_ptr,                                       \
+      output,                                         \
+      indices,                                        \
+      num_rows,                                       \
+      num_expert_group,                               \
+      topk_group,                                     \
+      topk,                                           \
+      num_fused_shared_experts,                       \
+      scoring_func,                                   \
+      renormalize,                                    \
+      routed_scaling_factor,                          \
+      apply_routed_scaling_factor_on_output)
+
+  SYCL_DISPATCH_FLOATING_TYPES_V2(input.scalar_type(), "moe_fused_gate", [&]() {
     auto bias_ptr =
         bias.has_value() ? reinterpret_cast<const scalar_t*>(bias->data_ptr()) : static_cast<const scalar_t*>(nullptr);
-    switch (num_experts) {
-      case 512:
-        if (num_expert_group == 16) {
-          LAUNCH_MOE_GATE_CONFIG(scalar_t, 512, 16);
-        }
-        break;
-      case 256:
-        if (num_expert_group == 8) {
-          LAUNCH_MOE_GATE_CONFIG(scalar_t, 256, 8);
-        } else if (num_expert_group == 16) {
-          LAUNCH_MOE_GATE_CONFIG(scalar_t, 256, 16);
-        }
-        break;
-      case 128:
-        if (num_expert_group == 4) {
-          LAUNCH_MOE_GATE_CONFIG(scalar_t, 128, 4);
-        } else if (num_expert_group == 8) {
-          LAUNCH_MOE_GATE_CONFIG(scalar_t, 128, 8);
-        }
-        break;
-      default:
-        break;
+    const bool aligned_16b = (reinterpret_cast<std::uintptr_t>(input.data_ptr()) % 16) == 0 &&
+                             (bias_ptr == nullptr || (reinterpret_cast<std::uintptr_t>(bias_ptr) % 16) == 0);
+    if (aligned_16b && num_expert_group <= kSubGroupSize) {
+      switch (num_experts) {
+        case 128:
+          LAUNCH_MOE_FUSED_GATE_SG32(4);
+        case 256:
+          LAUNCH_MOE_FUSED_GATE_SG32(8);
+        case 512:
+          LAUNCH_MOE_FUSED_GATE_SG32(16);
+        default:
+          break;
+      }
     }
-    if (!dispatched) {
-      // Fallback to the dynamic kernel if none of the supported combinations match.
-      // currently only support num_experts / num_expert_group <= 32 for dynamic kernels
-      moe_fused_gate_kernel_dynamic<scalar_t>(
-          input,
-          bias_ptr,
-          output,
-          indices,
-          num_rows,
-          num_expert_group,
-          topk_group,
-          topk,
-          num_fused_shared_experts,
-          scoring_func,
-          renormalize,
-          routed_scaling_factor,
-          apply_routed_scaling_factor_on_output);
-    }
+    moe_fused_gate_kernel_dynamic<scalar_t>(
+        input,
+        bias_ptr,
+        output,
+        indices,
+        num_rows,
+        num_expert_group,
+        topk_group,
+        topk,
+        num_fused_shared_experts,
+        scoring_func,
+        renormalize,
+        routed_scaling_factor,
+        apply_routed_scaling_factor_on_output);
   });
+
+#undef LAUNCH_MOE_FUSED_GATE_SG32
 
   return {output, indices};
 }

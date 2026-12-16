@@ -62,12 +62,12 @@ def get_decode_max_nosplit_seqlen_k(
     head_size_v: int,
     has_sinks: bool = False,
 ) -> int:
-    """Return the inclusive max effective KV sequence length at which paged
-    decode attention stays on the single-stage non-split kernel for the loaded
+    """Return the inclusive max effective KV sequence length at which decode
+    attention stays on the single-stage non-split kernel for the loaded
     XPU target architecture:
 
-    - ``> 0``: single-stage non-split for ``[1, threshold]``, transitioning to
-      split-KV above ``threshold``.
+    - ``> 0``: single-stage non-split for ``[1, threshold]``; may use split-KV
+      above ``threshold`` depending on occupancy.
     - ``0``: no guaranteed non-split short regime (may split at any length).
     - ``-1``: never splits at any sequence length.
     """
@@ -86,12 +86,14 @@ def get_decode_context_tier_limits(
     page_size: int,
     layer_shapes: Sequence[Union[Tuple[int, int], Tuple[int, int, bool]]],
 ) -> Tuple[Tuple[str, int], ...]:
-    """Return ascending ``(label, max_seq_len_k)`` tiers before the ``'long'``
-    fallback for context-aware decode XPU graphs.
+    """Return the tightest single ``"short"`` tier across ``layer_shapes``.
 
     Each entry in ``layer_shapes`` is either ``(v_head_dim, sliding_window_size)``
     or ``(v_head_dim, sliding_window_size, has_sinks)``, where ``sliding_window_size < 0``
-    denotes full (unwindowed) attention.
+    denotes full (unwindowed) attention. The result is ``(("short", min_threshold),)``
+    when at least one layer has a usable non-split threshold below its effective
+    context bound, or ``()`` when no such threshold applies. The tuple return
+    shape is retained for possible additional tiers.
     """
     threshold_set = set()
     for shape in layer_shapes:

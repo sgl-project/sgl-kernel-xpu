@@ -363,9 +363,6 @@ SGL_KERNEL_EXPORT int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int
       page_size == 1 || page_size == 64 || page_size == 128,
       "mha_decode_max_nosplit_seqlen_k: supported page_size values are 1, 64, or 128, got ",
       page_size);
-  if (page_size == 1) {
-    return -1;
-  }
   if (has_sinks) {
     return -1;
   }

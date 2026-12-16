@@ -323,9 +323,10 @@ struct FusedNormRopeIndexerKernel {
 // (UsePlan=false) and `fused_norm_rope_store` (UsePlan=true).
 // Runs register-resident on SG=32 (16 elems/lane for head_dim=512): zero SLM
 // and zero work-group barriers, with 4-lane XOR reductions for 64-elem scales.
+constexpr uint32_t kFlashMLASgSize = 32;
+
 template <typename scalar_t, typename index_t, bool UsePlan, int kVecSize>
 struct FusedNormRopeFlashMLAKernel {
-  static constexpr uint32_t kFlashMLASgSize = 32;
   static constexpr uint32_t kElemsPerLane = static_cast<uint32_t>(kFlashMLAHeadDim) / kFlashMLASgSize;  // 16
   static constexpr uint32_t kNumChunks = kElemsPerLane / static_cast<uint32_t>(kVecSize);
   static constexpr uint32_t kNopeLanes = static_cast<uint32_t>(kFlashMLANopeDim) / kElemsPerLane;  // 28
@@ -527,9 +528,8 @@ void launch_flashmla_store(
     int vec_size,
     sycl::queue& queue) {
   TORCH_CHECK(head_dim == kFlashMLAHeadDim && rope_dim == kRopeDim, "flashmla store expects head_dim=512, rope_dim=64");
-  constexpr uint32_t kSgSize = FusedNormRopeFlashMLAKernel<scalar_t, index_t, UsePlan, 1>::kFlashMLASgSize;
   constexpr int64_t kSgsPerWg = 8;
-  constexpr int64_t kWorkgroupSize = kSgsPerWg * static_cast<int64_t>(kSgSize);  // 256
+  constexpr int64_t kWorkgroupSize = kSgsPerWg * static_cast<int64_t>(kFlashMLASgSize);  // 256
   const int64_t num_wgs = div_up<int64_t>(num_tokens, kSgsPerWg);
 
   constexpr int kMaxVec = max_vec_size<scalar_t>();
@@ -718,8 +718,16 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
   CHECK_SHAPE(kv_weight, head_dim);
   CHECK_INPUT(2, at::ScalarType::Float, freqs_cis);
   const int64_t rope_dim = freqs_cis.size(1);
-  TORCH_CHECK(rope_dim % 2 == 0, "rope_dim must be even");
-  TORCH_CHECK(rope_dim > 0 && rope_dim <= head_dim, "rope_dim must be in (0, head_dim]");
+  TORCH_CHECK(
+      head_dim == kFlashMLAHeadDim && rope_dim == kRopeDim,
+      "fused_k_norm_rope_flashmla expects head_dim=",
+      kFlashMLAHeadDim,
+      ", rope_dim=",
+      kRopeDim,
+      ", got head_dim=",
+      head_dim,
+      ", rope_dim=",
+      rope_dim);
   CHECK_INPUT(1, positions);
   CHECK_DTYPES(positions, at::ScalarType::Int, at::ScalarType::Long);
   CHECK_INPUT(1, at::ScalarType::Int, out_loc);

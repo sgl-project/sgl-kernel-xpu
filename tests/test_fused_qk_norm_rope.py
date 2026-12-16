@@ -1386,6 +1386,25 @@ def test_fused_k_norm_rope_flashmla_zero_batch():
     )
 
 
+@pytest.mark.parametrize("head_dim,rope_dim", [(256, 64), (512, 32), (128, 64)])
+def test_fused_k_norm_rope_flashmla_rejects_unsupported_dims(head_dim, rope_dim):
+    """fused_k_norm_rope_flashmla only supports FlashMLA's fixed (head_dim=512, rope_dim=64) layout."""
+    kv = torch.randn(4, head_dim, dtype=torch.bfloat16, device=device)
+    kv_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device)
+    freqs_real = torch.randn(16, rope_dim, dtype=torch.float32, device=device)
+    positions = torch.arange(4, dtype=torch.int32, device=device)
+    out_loc = torch.arange(4, dtype=torch.int32, device=device)
+    kvcache = torch.zeros((4, 584 * 16), dtype=torch.uint8, device=device)
+
+    with pytest.raises(
+        RuntimeError,
+        match="fused_k_norm_rope_flashmla expects head_dim=512, rope_dim=64",
+    ):
+        sgl_kernel.fused_k_norm_rope_flashmla(
+            kv, kv_weight, freqs_real, positions, out_loc, kvcache, 1e-6, 16
+        )
+
+
 def test_fused_qk_norm_rope_rejects_odd_rotary_lanes():
     """NeoX rotary_dim=24 with head_dim=256 has 3 rotary lanes (odd) and must be rejected."""
     num_tokens = 4

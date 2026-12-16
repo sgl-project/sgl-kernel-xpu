@@ -951,9 +951,10 @@ def fused_q_norm_rope(
 
     Writes the result into ``q_output`` (same shape/dtype as ``q_input``).
     Dispatches to a sub-group ("warp") kernel for ``head_dim`` in
-    ``{64, 128, 192, 256}`` when ``rope_dim`` aligns with a lane boundary
-    (i.e. ``rope_dim % (head_dim // 16) == 0``), and to a work-group ("CTA")
-    kernel otherwise (including all ``head_dim > 256``, e.g. DeepSeek-V4's ``512``).
+    ``{64, 128, 192, 256}`` (SG=16) when ``rope_dim % (head_dim // 16) == 0``,
+    and for ``head_dim == 512`` (SG=32, e.g. DeepSeek-V4) when
+    ``rope_dim % (head_dim // 32) == 0``; falls back to a work-group ("CTA")
+    kernel otherwise.
 
     Algorithm (per token, per head):
       1. RMSNorm-self  -- normalize the full head_dim vector (no learned weight).

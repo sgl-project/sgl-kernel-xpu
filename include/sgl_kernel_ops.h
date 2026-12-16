@@ -900,6 +900,24 @@ void moe_grouped_mm_nt_xe20_w8a16(
     const torch::Tensor& total_rows_for_experts,
     const int64_t n_experts);
 
+void moe_quantize_int8_rows(
+    const torch::Tensor& input,
+    torch::Tensor& output_q,
+    const std::optional<at::Tensor>& output_s,
+    const std::optional<at::Tensor>& static_scale,
+    const std::optional<at::Tensor>& rows_per_expert);
+
+// Native Xe2 INT8 W8A8 grouped GEMM using hardware XE_DPAS_TT<8, int32_t, int8_t>.
+void moe_grouped_mm_nt_xe20_int8_w8a8(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& act_scales,
+    const torch::Tensor& weights,
+    const torch::Tensor& weight_scales,
+    const std::optional<at::Tensor>& bias,
+    const torch::Tensor& total_rows_for_experts,
+    const int64_t n_experts);
+
 // Xe3 (CRI) plain bf16 grouped GEMM, tile heuristics tuned for Xe3.
 void moe_grouped_mm_nt_xe35(
     torch::Tensor& output,

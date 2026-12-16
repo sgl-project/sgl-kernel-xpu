@@ -135,19 +135,19 @@ def test_hadamard_invalid_inputs() -> None:
     if not torch.xpu.is_available():
         pytest.skip("XPU is required for SYCL hadamard tests")
 
-    with pytest.raises((RuntimeError, ValueError)):
+    with pytest.raises(RuntimeError):
         hadamard_transform(torch.tensor(1.0, device="xpu", dtype=torch.float32), 1.0)
-    with pytest.raises((RuntimeError, ValueError)):
+    with pytest.raises(RuntimeError):
         hadamard_transform(torch.empty((2, 0), device="xpu", dtype=torch.bfloat16), 1.0)
-    with pytest.raises((RuntimeError, ValueError)):
+    with pytest.raises(RuntimeError):
         hadamard_transform(
             torch.empty((2, 32769), device="xpu", dtype=torch.bfloat16), 1.0
         )
-    with pytest.raises((RuntimeError, ValueError)):
+    with pytest.raises(RuntimeError):
         hadamard_transform(
             torch.randn(4, 65, device="xpu", dtype=torch.bfloat16)[:, :64], 1.0
         )
-    with pytest.raises((RuntimeError, ValueError)):
+    with pytest.raises(RuntimeError):
         hadamard_transform(torch.randn(4, 64, device="xpu", dtype=torch.float64), 1.0)
 
 

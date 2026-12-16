@@ -34,6 +34,8 @@ constexpr int hadamard_ceil_log2(int val) {
   return log;
 }
 
+constexpr int kLogSubGroupSize = hadamard_ceil_log2(kSubGroupSize);
+
 template <int K>
 inline void fwht_inplace(float* v) {
 #pragma unroll
@@ -142,8 +144,6 @@ store_vec_or_tail(T* ptr, int64_t col_base, int64_t valid_cols, bool aligned_16b
 // for 2-pass large-N transforms via `log_chunks_per_batch`.
 template <typename InT, typename OutT, int kElemsPerLane>
 struct HadamardSubGroupKernel {
-  static constexpr int kMaxXorStages = 5;  // log2(kSubGroupSize)
-
   const InT* x;
   OutT* out;
   int64_t x_batch_stride;
@@ -193,7 +193,7 @@ struct HadamardSubGroupKernel {
     }
 
     fwht_inplace<kElemsPerLane>(vals);
-    xor_fwht_stages<kElemsPerLane, kMaxXorStages>(sg, lane_id, log_lanes_per_row, vals);
+    xor_fwht_stages<kElemsPerLane, kLogSubGroupSize>(sg, lane_id, log_lanes_per_row, vals);
 
     if (active) {
       op = out + batch_id * out_batch_stride + chunk_col_offset;
@@ -207,12 +207,13 @@ struct HadamardSubGroupKernel {
 // writes (across 32 lanes) and unit-stride reads (across 32 consecutive threads).
 template <int kElemsPerThread>
 inline int slm_swizzle(int idx) {
+  static_assert(kElemsPerThread <= kSubGroupSize, "kElemsPerThread must be <= kSubGroupSize for bijection");
   return idx ^ ((idx >> 5) & (kElemsPerThread - 1));
 }
 
 // Factorized 1-pass SLM kernel for exact power-of-2 16B-aligned rows (N in {1024, 2048, 4096, 8192}):
-// Each of the 8 SG=32 sub-groups processes kChunksPerSG sequential tiles of kTileElems*32
-// (keeping live registers <= 16 floats/thread), then a bank-conflict-free radix-(8*kChunksPerSG)
+// Each of the kNumSGs (= kWGThreads / 32) SG=32 sub-groups processes kChunksPerSG sequential tiles of
+// kTileElems*32 (keeping live registers <= 16 floats/thread), then a bank-conflict-free radix-kNumBlocks
 // SLM pass across the blocks (2 barriers total).
 template <typename T, int kN, int kWGThreads = kSlmWGThreads, int kChunksPerSG = 1>
 struct HadamardSlmKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
@@ -227,6 +228,7 @@ struct HadamardSlmKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   static_assert(kSubRow % kSubGroupSize == 0, "kSubRow must be divisible by sub-group size");
   static_assert(kSubRow % kWGThreads == 0, "kSubRow must be divisible by kWGThreads");
   static_assert((kTileElems & (kTileElems - 1)) == 0 && kTileElems > 0, "kTileElems must be a power of two");
+  static_assert(kTileElems <= kSubGroupSize, "kTileElems must be <= kSubGroupSize for slm_swizzle bijection");
   static_assert((kNumBlocks & (kNumBlocks - 1)) == 0 && kNumBlocks > 0, "kNumBlocks must be a power of two");
   static_assert(kTileElems % max_vec_size<T>() == 0, "kTileElems must be a multiple of 16B vector width");
 
@@ -265,7 +267,7 @@ struct HadamardSlmKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
       load_vec_16b<T, kTileElems>(xp, global_base, vals);
 
       fwht_inplace<kTileElems>(vals);
-      xor_fwht_stages<kTileElems, 5>(sg, lane_id, 5, vals);
+      xor_fwht_stages<kTileElems, kLogSubGroupSize>(sg, lane_id, kLogSubGroupSize, vals);
 
       float* blk_smem = smem + block_id * kSubRow;
 #pragma unroll
@@ -308,7 +310,7 @@ struct HadamardSlmKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
 // Generic SLM fallback for non-power-of-2 or unaligned rows with N in [1024, 8192].
 template <typename T>
 struct HadamardSlmFallbackKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
-  static constexpr int kWGThreads = 256;
+  static constexpr int kWGThreads = kSlmWGThreads;
 
   const T* x;
   T* out;
@@ -391,6 +393,7 @@ struct HadamardCol2PassKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr int kTileCols = 32;
   static constexpr int kTilesPerBatch = kPass1Width / kTileCols;  // 16
   static constexpr int kThreadsPerCol = 8;
+  static constexpr int kLogThreadsPerCol = hadamard_ceil_log2(kThreadsPerCol);
   static constexpr int kElemsPerThread = kRows / kThreadsPerCol;  // 4 or 8
   static constexpr int kSlmRowStride = kRows + 1;                 // odd -> bank-conflict-free
   static constexpr int kSlmFloats = kTileCols * kSlmRowStride;
@@ -446,7 +449,7 @@ struct HadamardCol2PassKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
     }
 
     fwht_inplace<kElemsPerThread>(vals);
-    xor_fwht_stages<kElemsPerThread, 3>(sg, my_r_grp, 3, vals);
+    xor_fwht_stages<kElemsPerThread, kLogThreadsPerCol>(sg, my_r_grp, kLogThreadsPerCol, vals);
 
 #pragma unroll
     for (int i = 0; i < kElemsPerThread; ++i) {
@@ -481,7 +484,20 @@ inline void launch_subgroup_kernel(
     bool in_aligned,
     bool out_aligned) {
   const int64_t total_rows = batch << log_chunks_per_batch;
+  TORCH_INTERNAL_ASSERT(
+      row_size % kElemsPerLane == 0,
+      "row_size (",
+      row_size,
+      ") must be divisible by kElemsPerLane (",
+      kElemsPerLane,
+      ")");
   const int lanes_per_row = row_size / kElemsPerLane;
+  TORCH_INTERNAL_ASSERT(
+      lanes_per_row >= 1 && lanes_per_row <= kSubGroupSize && (lanes_per_row & (lanes_per_row - 1)) == 0,
+      "lanes_per_row must be a power of two in [1, ",
+      kSubGroupSize,
+      "], got ",
+      lanes_per_row);
   const int log_lanes_per_row = hadamard_ceil_log2(lanes_per_row);
   const int rows_per_sg = kSubGroupSize / lanes_per_row;
   const int64_t total_sgs = (total_rows + rows_per_sg - 1) / rows_per_sg;
@@ -510,7 +526,7 @@ inline void launch_subgroup_kernel(
   sycl_kernel_submit(num_wgs * wg_threads, static_cast<int64_t>(wg_threads), q, ker);
 }
 
-template <typename T, int kN, int kWGThreads = 256, int kChunksPerSG = 1>
+template <typename T, int kN, int kWGThreads = kSlmWGThreads, int kChunksPerSG = 1>
 inline void launch_slm_kernel(
     sycl::queue& q, const T* x, T* out, int64_t x_batch_stride, int64_t out_batch_stride, int64_t batch, float scale) {
   HadamardSlmKernel<T, kN, kWGThreads, kChunksPerSG> ker(x, out, x_batch_stride, out_batch_stride, scale);
@@ -661,6 +677,7 @@ inline void hadamard_dispatch(
           x_flat.options().dtype(at::kFloat));
       break;
     default:
+      // Unreachable: hadamard_transform validates dim_og in [1, 32768] (log_N in [3, 15]).
       TORCH_CHECK(false, "hadamard_transform: unsupported log_N=", log_N);
   }
 }

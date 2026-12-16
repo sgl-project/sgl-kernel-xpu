@@ -100,6 +100,16 @@ struct TopKProblem {
   uint32_t seq_len;
 };
 
+// Generic problem: `in` provides operator[](i) and load4/load4_n; `out` receives
+// the selected element indices i in [0, seq_len).
+template <typename Input, typename Out>
+struct TopKProblemT {
+  Input in;
+  Out* out;
+  uint32_t topk;
+  uint32_t seq_len;
+};
+
 struct MatchBin {
   uint32_t bin;
   uint32_t above_count;
@@ -152,18 +162,39 @@ struct Vec4 {
   }
 };
 
+// Contiguous fp32 row.
+struct RowInput {
+  const float* ptr;
+  float operator[](uint32_t i) const {
+    return ptr[i];
+  }
+  Vec4 load4(uint32_t vi) const {
+    Vec4 v;
+    v.load(ptr, vi);
+    return v;
+  }
+  Vec4 load4_n(uint32_t vi, uint32_t n) const {
+    Vec4 v;
+    v.load_n(ptr, vi, n);
+    return v;
+  }
+};
+
+inline TopKProblemT<RowInput, int32_t> as_generic(const TopKProblem& p) {
+  return {RowInput{p.in}, p.out, p.topk, p.seq_len};
+}
+
 // Scan one row with the work-group, invoking fn(value, index).
-template <typename F>
-inline void for_each_input(const sycl::nd_item<1>& item, const float* in, uint32_t seq_len, F&& fn) {
+template <typename Input, typename F>
+inline void for_each_input(const sycl::nd_item<1>& item, const Input& in, uint32_t seq_len, F&& fn) {
   const uint32_t num_full = seq_len / kVecSize;
   uint32_t vi = item.get_local_linear_id();
   if (vi < num_full) {
-    Vec4 next_vec;
-    next_vec.load(in, vi);
+    Vec4 next_vec = in.load4(vi);
     do {
       const Vec4 cur = next_vec;
       vi += kBlockSize;
-      if (vi < num_full) next_vec.load(in, vi);
+      if (vi < num_full) next_vec = in.load4(vi);
       const uint32_t base = (vi - kBlockSize) * kVecSize;
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j)
@@ -172,8 +203,7 @@ inline void for_each_input(const sycl::nd_item<1>& item, const float* in, uint32
   }
   if (vi == num_full && num_full * kVecSize != seq_len) {
     const uint32_t base = vi * kVecSize;
-    Vec4 cur;
-    cur.load_n(in, vi, seq_len - base);
+    const Vec4 cur = in.load4_n(vi, seq_len - base);
 #pragma unroll
     for (uint32_t j = 0; j < kVecSize; ++j)
       if (base + j < seq_len) fn(cur[j], base + j);
@@ -182,7 +212,8 @@ inline void for_each_input(const sycl::nd_item<1>& item, const float* in, uint32
 
 // Rescan the row exactly: four 8-bit radix passes find the k-th key, then two
 // passes emit the larger keys and the first ties.
-inline void select_overflow(const sycl::nd_item<1>& item, const TopKProblem& problem, Smem* smem) {
+template <typename Problem>
+inline void select_overflow(const sycl::nd_item<1>& item, const Problem& problem, Smem* smem) {
   const uint32_t tx = item.get_local_linear_id();
   auto group = item.get_group();
   uint32_t prefix = 0;
@@ -234,9 +265,10 @@ inline void select_overflow(const sycl::nd_item<1>& item, const TopKProblem& pro
 
 // Exact radix select over the staged ties; each thread owns kTieItems strided
 // ties. Writes the `topk` largest to out[base + ...].
+template <typename Problem>
 inline void radix_tie_select(
     const sycl::nd_item<1>& item,
-    const TopKProblem& problem,
+    const Problem& problem,
     const uint32_t base,
     const uint32_t num_ties,
     const uint32_t topk,
@@ -317,9 +349,10 @@ inline void radix_tie_select(
 
 // Resolve the threshold bin's staged ties exactly. `base` strictly-above
 // scores are already emitted; `topk` is the number of slots left to fill.
+template <typename Problem>
 inline void handle_tie(
     const sycl::nd_item<1>& item,
-    const TopKProblem& problem,
+    const Problem& problem,
     const uint32_t base,
     const uint32_t num_ties,
     const uint32_t topk,
@@ -348,7 +381,8 @@ inline void handle_tie(
 }
 
 // Select the problem.topk largest scores of the row; problem.seq_len > topk.
-inline void select(const sycl::nd_item<1>& item, const TopKProblem& problem, Smem* smem) {
+template <typename Problem>
+inline void select(const sycl::nd_item<1>& item, const Problem& problem, Smem* smem) {
   auto group = item.get_group();
   auto sg = item.get_sub_group();
   const uint32_t tx = item.get_local_linear_id();
@@ -417,6 +451,10 @@ inline void select(const sycl::nd_item<1>& item, const TopKProblem& problem, Sme
   }
   const uint32_t count_gt = smem->count_gt;
   handle_tie(item, problem, count_gt, smem->count_eq, count_gt < topk ? topk - count_gt : 0, smem);
+}
+
+inline void select(const sycl::nd_item<1>& item, const TopKProblem& problem, Smem* smem) {
+  select(item, as_generic(problem), smem);
 }
 
 }  // namespace sgl_kernel::dsa_topk

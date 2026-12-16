@@ -1,10 +1,12 @@
 #include <ATen/ATen.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <sycl/sycl.hpp>
 
@@ -21,6 +23,7 @@ constexpr int kMaxTopK = 2048;
 constexpr std::array<int, 2> kSupportedTopK = {512, kMaxTopK};
 constexpr int kThreadsPerBlock = 1024;
 constexpr int kRadix = 256;
+constexpr int kRadixBits = 8;
 constexpr int kHistPad = 128;  // padding so suffix-sum can read [tx + j] safely
 constexpr int kHistStride = kRadix + kHistPad;
 constexpr int kSmemInputBytes = 32 * 1024;  // 32 KB for ping-pong index buffer
@@ -648,6 +651,119 @@ struct TopKTransformPagedKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   }
 };
 
+template <typename score_t, typename length_t, typename block_t>
+struct TopKAmongBlocksParams {
+  const score_t* scores;
+  const length_t* lengths;
+  const block_t* blocks;
+  int64_t* output;
+  int64_t score_row_stride;
+  int64_t score_col_stride;
+  int64_t width;
+  int block_count;
+  int block_size;
+  int topk;
+};
+
+// Candidate i of a row is position blocks[i / block_size] * block_size + i % block_size;
+// invalid candidates read as -inf, which sorts below every live score.
+template <typename score_t, typename block_t>
+struct AmongBlocksInput {
+  const score_t* scores;
+  const block_t* blocks;
+  int64_t col_stride;
+  int64_t limit;
+  int64_t num_blocks;
+  int block_size;
+  int block_shift;  // log2(block_size) when it is a power of two, else -1
+
+  uint32_t block_index(uint32_t i) const {
+    return block_shift >= 0 ? i >> block_shift : i / block_size;
+  }
+  int64_t position(uint32_t i) const {
+    const uint32_t b = block_index(i);
+    return static_cast<int64_t>(blocks[b]) * block_size + (i - b * block_size);
+  }
+  float value_at(int64_t block, int64_t pos) const {
+    if (block < 0 || block >= num_blocks || pos >= limit) return -std::numeric_limits<float>::infinity();
+    return static_cast<float>(scores[pos * col_stride]);
+  }
+  float operator[](uint32_t i) const {
+    const uint32_t b = block_index(i);
+    const int64_t block = static_cast<int64_t>(blocks[b]);
+    return value_at(block, block * block_size + (i - b * block_size));
+  }
+  sgl_kernel::dsa_topk::Vec4 load4(uint32_t vi) const {
+    sgl_kernel::dsa_topk::Vec4 v;
+    const uint32_t i = vi * 4;
+    if (block_size % 4 == 0) {
+      // All four candidates share one block.
+      const uint32_t b = block_index(i);
+      const int64_t block = static_cast<int64_t>(blocks[b]);
+      const int64_t pos = block * block_size + (i - b * block_size);
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j)
+        v.v[j] = value_at(block, pos + j);
+    } else {
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j)
+        v.v[j] = (*this)[i + j];
+    }
+    return v;
+  }
+  sgl_kernel::dsa_topk::Vec4 load4_n(uint32_t vi, uint32_t n) const {
+    sgl_kernel::dsa_topk::Vec4 v;
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j)
+      v.v[j] = j < n ? (*this)[vi * 4 + j] : 0.f;
+    return v;
+  }
+};
+
+// DSA selection (coarse histogram + exact tie ranking) over block candidates.
+template <typename score_t, typename length_t, typename block_t>
+struct TopKAmongBlocksDsaKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
+  TopKAmongBlocksParams<score_t, length_t, block_t> base;
+  sycl::local_accessor<sgl_kernel::dsa_topk::Smem, 1> smem;
+
+  explicit TopKAmongBlocksDsaKernel(const TopKAmongBlocksParams<score_t, length_t, block_t>& b) : base(b) {}
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem = sycl::local_accessor<sgl_kernel::dsa_topk::Smem, 1>(1, cgh);
+  }
+
+  [[sycl::reqd_sub_group_size(32)]] void operator()(sycl::nd_item<1> item) const {
+    using Input = AmongBlocksInput<score_t, block_t>;
+    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+    const int64_t row = item.get_group(0);
+    const uint32_t tid = item.get_local_linear_id();
+    const uint32_t candidates = static_cast<uint32_t>(base.block_count) * base.block_size;
+    const uint32_t topk = base.topk;
+    int64_t* out = base.output + row * topk;
+    const Input input{
+        base.scores + row * base.score_row_stride,
+        base.blocks + row * base.block_count,
+        base.score_col_stride,
+        sycl::min(base.width, static_cast<int64_t>(base.lengths[row])),
+        (base.width - 1) / base.block_size + 1,
+        base.block_size,
+        (base.block_size & (base.block_size - 1)) == 0 ? sycl::ctz(base.block_size) : -1};
+    if (candidates <= topk) {
+      for (uint32_t i = tid; i < topk; i += kThreadsPerBlock)
+        out[i] = i < candidates && input[i] != kNegInf ? input.position(i) : -1;
+      return;
+    }
+    sgl_kernel::dsa_topk::select(
+        item, sgl_kernel::dsa_topk::TopKProblemT<Input, int64_t>{input, out, topk, candidates}, &smem[0]);
+    item.barrier(sycl::access::fence_space::global_and_local);
+    // out holds candidate ids; -inf picks mean fewer than topk live candidates.
+    for (uint32_t i = tid; i < topk; i += kThreadsPerBlock) {
+      const uint32_t c = static_cast<uint32_t>(out[i]);
+      out[i] = input[c] == kNegInf ? -1 : input.position(c);
+    }
+  }
+};
+
 struct TopKTransformRaggedKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   const float* score;
   const int32_t* seq_lens;
@@ -890,6 +1006,68 @@ SGL_KERNEL_EXPORT void topk_transform(
       static_cast<double>(out_page_indices.numel()) * static_cast<double>(out_page_indices.element_size());
   SGL_KERNEL_PERF_END(perf, bytes, flops);
 #endif
+}
+
+SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
+    const at::Tensor& scores, const at::Tensor& lengths, const at::Tensor& blocks, int64_t topk, int64_t block_size) {
+  CHECK_DEVICE(scores);
+  CHECK_DIM(2, scores);
+  TORCH_CHECK(scores.device() == lengths.device() && scores.device() == blocks.device(), "inputs must share a device");
+  TORCH_CHECK(
+      scores.scalar_type() == at::kFloat || scores.scalar_type() == at::kHalf || scores.scalar_type() == at::kBFloat16,
+      "scores must be float32, float16, or bfloat16");
+  CHECK_INPUT(lengths);
+  CHECK_SHAPE(lengths, scores.size(0));
+  CHECK_INPUT(blocks);
+  CHECK_DIM(2, blocks);
+  TORCH_CHECK(blocks.size(0) == scores.size(0), "blocks.size(0) must equal scores.size(0)");
+  const auto is_index_type = [](at::ScalarType t) { return t == at::kInt || t == at::kLong; };
+  TORCH_CHECK(is_index_type(lengths.scalar_type()), "lengths must be int32 or int64");
+  TORCH_CHECK(is_index_type(blocks.scalar_type()), "blocks must be int32 or int64");
+  const int64_t max_loop_extent = std::numeric_limits<int>::max() - (kThreadsPerBlock - 1);
+  TORCH_CHECK(topk >= 0 && topk <= max_loop_extent, "invalid topk");
+  TORCH_CHECK(block_size > 0 && block_size <= std::numeric_limits<int>::max(), "invalid block_size");
+  TORCH_CHECK(blocks.size(1) <= max_loop_extent / block_size, "too many candidate positions");
+  const c10::DeviceGuard guard(scores.device());
+  auto output = at::empty({scores.size(0), topk}, scores.options().dtype(at::kLong));
+  if (scores.size(0) == 0 || topk == 0) return output;
+  if (scores.size(1) == 0 || blocks.size(1) == 0) return output.fill_(-1);
+  auto& queue = c10::xpu::getCurrentXPUStream().queue();
+  const auto launch = [&](auto score_tag, auto length_tag, auto block_tag) {
+    using score_t = decltype(score_tag);
+    using length_t = decltype(length_tag);
+    using block_t = decltype(block_tag);
+    TopKAmongBlocksParams<score_t, length_t, block_t> params{
+        scores.data_ptr<score_t>(),
+        lengths.data_ptr<length_t>(),
+        blocks.data_ptr<block_t>(),
+        output.data_ptr<int64_t>(),
+        scores.stride(0),
+        scores.stride(1),
+        scores.size(1),
+        static_cast<int>(blocks.size(1)),
+        static_cast<int>(block_size),
+        static_cast<int>(topk)};
+    sycl_kernel_submit(
+        sycl::range<1>(static_cast<size_t>(scores.size(0)) * kThreadsPerBlock),
+        sycl::range<1>(kThreadsPerBlock),
+        queue,
+        TopKAmongBlocksDsaKernel<score_t, length_t, block_t>(params));
+  };
+  const bool lengths_i32 = lengths.scalar_type() == at::kInt;
+  const bool blocks_i32 = blocks.scalar_type() == at::kInt;
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, scores.scalar_type(), "topk_among_blocks", [&] {
+    if (lengths_i32 && blocks_i32) {
+      launch(scalar_t{}, int32_t{}, int32_t{});
+    } else if (lengths_i32) {
+      launch(scalar_t{}, int32_t{}, int64_t{});
+    } else if (blocks_i32) {
+      launch(scalar_t{}, int64_t{}, int32_t{});
+    } else {
+      launch(scalar_t{}, int64_t{}, int64_t{});
+    }
+  });
+  return output;
 }
 
 SGL_KERNEL_EXPORT void topk_transform_paged(

@@ -14,6 +14,7 @@
 #include <torch/all.h>
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <sycl/sycl.hpp>
 #include <tuple>
@@ -22,6 +23,27 @@
 #include "SYCLHelpers.h"
 #include "Utils.h"
 #include "sgl_kernel_export.h"
+
+/* [NB]: Inkling fused attention-prologue kernel family (verify / decode / extend).
+ *
+ * Supported floating-point dtypes: FP32, FP16, BF16 (FP32 accumulation).
+ * - Each work-item handles one (token, role) head of kHeadDim = 128:
+ *     roles = hq (Q RMSNorm) + hkv (K sconv + RMSNorm + optional KV-store) + hkv (V sconv + optional KV-store).
+ * - Extend optionally launches AttnPrologueExtendUpdateKernel over (B, 2 * hkv) to update k/v sconv caches.
+ */
+
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+#define ATTN_PROLOGUE_PERF_SCOPE(op_name, queue, qkvr, k_weight, v_weight, q_out, k_out, v_out)    \
+  const double _perf_bytes = static_cast<double>((qkvr).numel()) * (qkvr).element_size() +         \
+                             static_cast<double>((k_weight).numel()) * (k_weight).element_size() + \
+                             static_cast<double>((v_weight).numel()) * (v_weight).element_size() + \
+                             static_cast<double>((q_out).numel()) * (q_out).element_size() +       \
+                             static_cast<double>((k_out).numel()) * (k_out).element_size() +       \
+                             static_cast<double>((v_out).numel()) * (v_out).element_size();        \
+  SGL_KERNEL_PERF_SCOPE((op_name), (queue), _perf_bytes, 0.0)
+#else
+#define ATTN_PROLOGUE_PERF_SCOPE(op_name, queue, qkvr, k_weight, v_weight, q_out, k_out, v_out) ((void)0)
+#endif
 
 namespace {
 
@@ -32,10 +54,6 @@ constexpr int64_t kThreads = 128;
 template <typename scalar_t>
 inline float round_to_scalar_float(float value) {
   return static_cast<float>(static_cast<scalar_t>(value));
-}
-
-inline int64_t div_up_i64(int64_t x, int64_t y) {
-  return (x + y - 1) / y;
 }
 
 inline float maybe_silu(float x, bool use_silu) {
@@ -601,8 +619,9 @@ struct AttnPrologueExtendUpdateKernel {
     if (linear >= total) {
       return;
     }
-    const int64_t b = linear / roles;
-    const int64_t role = linear - b * roles;
+    int64_t b = 0;
+    int64_t role = 0;
+    divmod_idx(linear, roles, total <= std::numeric_limits<uint32_t>::max(), b, role);
     const bool is_k = role < hkv;
     const int64_t head = is_k ? role : role - hkv;
     const int64_t base_d = head * kHeadDim;
@@ -655,7 +674,7 @@ void launch_verify(sycl::queue& q, AttnPrologueVerifyParams<scalar_t> const& par
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
+  const int64_t global = div_up(total, kThreads) * kThreads;
   AttnPrologueVerifyKernel<scalar_t> kernel{params};
   sycl_kernel_submit(global, kThreads, q, kernel);
 }
@@ -667,7 +686,7 @@ void launch_decode(sycl::queue& q, AttnPrologueDecodeParams<scalar_t> const& par
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
+  const int64_t global = div_up(total, kThreads) * kThreads;
   AttnPrologueDecodeKernel<scalar_t> kernel{params};
   sycl_kernel_submit(global, kThreads, q, kernel);
 }
@@ -677,7 +696,7 @@ void launch_extend(sycl::queue& q, AttnPrologueExtendParams<scalar_t> const& par
   const int64_t roles = params.dq / kHeadDim + 2 * (params.dkv / kHeadDim);
   const int64_t total = params.T * roles;
   if (total != 0) {
-    const int64_t global = div_up_i64(total, kThreads) * kThreads;
+    const int64_t global = div_up(total, kThreads) * kThreads;
     AttnPrologueExtendKernel<scalar_t> kernel{params};
     sycl_kernel_submit(global, kThreads, q, kernel);
   }
@@ -689,7 +708,7 @@ void launch_extend(sycl::queue& q, AttnPrologueExtendParams<scalar_t> const& par
   if (update_total == 0) {
     return;
   }
-  const int64_t update_global = div_up_i64(update_total, kThreads) * kThreads;
+  const int64_t update_global = div_up(update_total, kThreads) * kThreads;
   AttnPrologueExtendUpdateKernel<scalar_t> update_kernel{params};
   sycl_kernel_submit(update_global, kThreads, q, update_kernel);
 }
@@ -723,6 +742,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor, at::Tensor> inkling_attn_pr
     bool do_store) {
   check_common_inputs(
       qkvr, k_cache, v_cache, k_weight, v_weight, q_gamma, k_gamma, loc, k_buf, v_buf, q_off, k_off, v_off, dq, dkv);
+  const c10::DeviceGuard device_guard(qkvr.device());
   CHECK_DEVICE(cache_indices);
   CHECK_DEVICE(cache_mask);
   CHECK_DEVICE(k_inter);
@@ -747,18 +767,15 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor, at::Tensor> inkling_attn_pr
   const int64_t W = k_cache.size(1) + 1;
   const WeightLayout k_layout = resolve_weight_layout(k_weight, dkv, W, "k_weight");
   const WeightLayout v_layout = resolve_weight_layout(v_weight, dkv, W, "v_weight");
-  at::Tensor q_out = at::empty_strided({T, dq}, {dq, 1}, qkvr.options());
-  at::Tensor k_out = at::empty_strided({T, dkv}, {dkv, 1}, qkvr.options());
-  at::Tensor v_out = at::empty_strided({T, dkv}, {dkv, 1}, qkvr.options());
+  at::Tensor q_out = at::empty({T, dq}, qkvr.options());
+  at::Tensor k_out = at::empty({T, dkv}, qkvr.options());
+  at::Tensor v_out = at::empty({T, dkv}, qkvr.options());
 
   auto queue = c10::xpu::getCurrentXPUStream().queue();
   const auto input_type = qkvr.scalar_type();
+  ATTN_PROLOGUE_PERF_SCOPE("inkling_attn_prologue_verify", queue, qkvr, k_weight, v_weight, q_out, k_out, v_out);
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  SGL_KERNEL_PERF_BEGIN(perf, "inkling_attn_prologue_verify", queue);
-#endif
-
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input_type, "inkling_attn_prologue_verify", [&]() {
+  AT_DISPATCH_FLOATING_TYPES_V2(input_type, "inkling_attn_prologue_verify", [&]() {
     AttnPrologueVerifyParams<scalar_t> params{
         qkvr.data_ptr<scalar_t>(),
         k_cache.data_ptr<scalar_t>(),
@@ -803,17 +820,6 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor, at::Tensor> inkling_attn_pr
     return std::make_tuple(q_out, k_out, v_out);
   });
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  const double flops = 0.0;
-  const double bytes = static_cast<double>(qkvr.numel()) * static_cast<double>(qkvr.element_size()) +
-                       static_cast<double>(k_weight.numel()) * static_cast<double>(k_weight.element_size()) +
-                       static_cast<double>(v_weight.numel()) * static_cast<double>(v_weight.element_size()) +
-                       static_cast<double>(q_out.numel()) * static_cast<double>(q_out.element_size()) +
-                       static_cast<double>(k_out.numel()) * static_cast<double>(k_out.element_size()) +
-                       static_cast<double>(v_out.numel()) * static_cast<double>(v_out.element_size());
-  SGL_KERNEL_PERF_END(perf, bytes, flops);
-#endif
-
   return {q_out, k_out, v_out};
 }
 
@@ -843,6 +849,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor, at::Tensor> inkling_attn_pr
     bool do_store) {
   check_common_inputs(
       qkvr, k_cache, v_cache, k_weight, v_weight, q_gamma, k_gamma, loc, k_buf, v_buf, q_off, k_off, v_off, dq, dkv);
+  const c10::DeviceGuard device_guard(qkvr.device());
   CHECK_DEVICE(cache_indices);
   CHECK_DEVICE(cache_mask);
   CHECK_DTYPE(at::kInt, cache_indices);
@@ -865,18 +872,15 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor, at::Tensor> inkling_attn_pr
   const int64_t W = k_cache.size(1) + 1;
   const WeightLayout k_layout = resolve_weight_layout(k_weight, dkv, W, "k_weight");
   const WeightLayout v_layout = resolve_weight_layout(v_weight, dkv, W, "v_weight");
-  at::Tensor q_out = at::empty_strided({T, dq}, {dq, 1}, qkvr.options());
-  at::Tensor k_out = at::empty_strided({T, dkv}, {dkv, 1}, qkvr.options());
-  at::Tensor v_out = at::empty_strided({T, dkv}, {dkv, 1}, qkvr.options());
+  at::Tensor q_out = at::empty({T, dq}, qkvr.options());
+  at::Tensor k_out = at::empty({T, dkv}, qkvr.options());
+  at::Tensor v_out = at::empty({T, dkv}, qkvr.options());
 
   auto queue = c10::xpu::getCurrentXPUStream().queue();
   const auto input_type = qkvr.scalar_type();
+  ATTN_PROLOGUE_PERF_SCOPE("inkling_attn_prologue_decode", queue, qkvr, k_weight, v_weight, q_out, k_out, v_out);
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  SGL_KERNEL_PERF_BEGIN(perf, "inkling_attn_prologue_decode", queue);
-#endif
-
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input_type, "inkling_attn_prologue_decode", [&]() {
+  AT_DISPATCH_FLOATING_TYPES_V2(input_type, "inkling_attn_prologue_decode", [&]() {
     AttnPrologueDecodeParams<scalar_t> params{
         qkvr.data_ptr<scalar_t>(),
         k_cache.data_ptr<scalar_t>(),
@@ -918,17 +922,6 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor, at::Tensor> inkling_attn_pr
     return std::make_tuple(q_out, k_out, v_out);
   });
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  const double flops = 0.0;
-  const double bytes = static_cast<double>(qkvr.numel()) * static_cast<double>(qkvr.element_size()) +
-                       static_cast<double>(k_weight.numel()) * static_cast<double>(k_weight.element_size()) +
-                       static_cast<double>(v_weight.numel()) * static_cast<double>(v_weight.element_size()) +
-                       static_cast<double>(q_out.numel()) * static_cast<double>(q_out.element_size()) +
-                       static_cast<double>(k_out.numel()) * static_cast<double>(k_out.element_size()) +
-                       static_cast<double>(v_out.numel()) * static_cast<double>(v_out.element_size());
-  SGL_KERNEL_PERF_END(perf, bytes, flops);
-#endif
-
   return {q_out, k_out, v_out};
 }
 
@@ -963,6 +956,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor, at::Tensor> inkling_attn_pr
     bool do_cache_update) {
   check_common_inputs(
       qkvr, k_cache, v_cache, k_weight, v_weight, q_gamma, k_gamma, loc, k_buf, v_buf, q_off, k_off, v_off, dq, dkv);
+  const c10::DeviceGuard device_guard(qkvr.device());
   CHECK_DEVICE(cache_indices);
   CHECK_DEVICE(cache_mask);
   CHECK_DEVICE(has_initial_state);
@@ -1002,18 +996,15 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor, at::Tensor> inkling_attn_pr
   if (do_track) {
     TORCH_CHECK(track_rows.value().size(1) == W - 1, "track_rows.size(1) must equal W-1");
   }
-  at::Tensor q_out = at::empty_strided({T, dq}, {dq, 1}, qkvr.options());
-  at::Tensor k_out = at::empty_strided({T, dkv}, {dkv, 1}, qkvr.options());
-  at::Tensor v_out = at::empty_strided({T, dkv}, {dkv, 1}, qkvr.options());
+  at::Tensor q_out = at::empty({T, dq}, qkvr.options());
+  at::Tensor k_out = at::empty({T, dkv}, qkvr.options());
+  at::Tensor v_out = at::empty({T, dkv}, qkvr.options());
 
   auto queue = c10::xpu::getCurrentXPUStream().queue();
   const auto input_type = qkvr.scalar_type();
+  ATTN_PROLOGUE_PERF_SCOPE("inkling_attn_prologue_extend", queue, qkvr, k_weight, v_weight, q_out, k_out, v_out);
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  SGL_KERNEL_PERF_BEGIN(perf, "inkling_attn_prologue_extend", queue);
-#endif
-
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input_type, "inkling_attn_prologue_extend", [&]() {
+  AT_DISPATCH_FLOATING_TYPES_V2(input_type, "inkling_attn_prologue_extend", [&]() {
     AttnPrologueExtendParams<scalar_t> params{
         qkvr.data_ptr<scalar_t>(),
         k_cache.data_ptr<scalar_t>(),
@@ -1063,16 +1054,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor, at::Tensor> inkling_attn_pr
     return std::make_tuple(q_out, k_out, v_out);
   });
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  const double flops = 0.0;
-  const double bytes = static_cast<double>(qkvr.numel()) * static_cast<double>(qkvr.element_size()) +
-                       static_cast<double>(k_weight.numel()) * static_cast<double>(k_weight.element_size()) +
-                       static_cast<double>(v_weight.numel()) * static_cast<double>(v_weight.element_size()) +
-                       static_cast<double>(q_out.numel()) * static_cast<double>(q_out.element_size()) +
-                       static_cast<double>(k_out.numel()) * static_cast<double>(k_out.element_size()) +
-                       static_cast<double>(v_out.numel()) * static_cast<double>(v_out.element_size());
-  SGL_KERNEL_PERF_END(perf, bytes, flops);
-#endif
-
   return {q_out, k_out, v_out};
 }
+
+#undef ATTN_PROLOGUE_PERF_SCOPE

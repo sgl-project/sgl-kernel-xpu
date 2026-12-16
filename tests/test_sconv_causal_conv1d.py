@@ -53,3 +53,65 @@ def test_causal_conv1d_matches_inkling_pr_semantics(
         use_residual=use_residual,
     )
     assert_close(actual, expected, dtype)
+
+
+def test_causal_conv1d_rejects_float64():
+    from sgl_kernel.inkling_sconv import causal_conv1d
+
+    B, T, D, W = 2, 6, 8, 4
+    x = torch.randn((T, D), dtype=torch.float64, device="xpu")
+    weight = torch.randn((D, W), dtype=torch.float64, device="xpu")
+    cache = torch.randn((B, W - 1, D), dtype=torch.float64, device="xpu")
+    cache_mask = torch.ones((B, 1, 1), dtype=torch.bool, device="xpu")
+    safe_idx = torch.arange(B, dtype=torch.int64, device="xpu")
+    cu = torch.tensor([0, 3, 6], dtype=torch.int64, device="xpu")
+    si = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int32, device="xpu")
+
+    with pytest.raises(RuntimeError):
+        causal_conv1d(x, weight, cache, cache_mask, safe_idx, cu, si)
+
+
+def test_causal_conv1d_xpu_graph_capture():
+    from sgl_kernel.inkling_sconv import causal_conv1d
+
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    B, T, D, W = 2, 16, 32, 4
+    x = rand((T, D), dtype)
+    weight = rand((D, W), dtype, scale=0.2)
+    cache = rand((B, W - 1, D), dtype, scale=0.1)
+    cache_mask = torch.tensor([True, False], dtype=torch.bool, device="xpu").reshape(
+        B, 1, 1
+    )
+    safe_idx = torch.arange(B, dtype=torch.int64, device="xpu")
+    cu = torch.tensor([0, 8, 16], dtype=torch.int64, device="xpu")
+    si = torch.tensor([0] * 8 + [1] * 8, dtype=torch.int32, device="xpu")
+
+    eager = causal_conv1d(
+        x,
+        weight,
+        cache,
+        cache_mask,
+        safe_idx,
+        cu,
+        si,
+        activation="silu",
+        use_residual=True,
+    )
+
+    g = torch.xpu.XPUGraph()
+    with torch.xpu.graph(g):
+        captured = causal_conv1d(
+            x,
+            weight,
+            cache,
+            cache_mask,
+            safe_idx,
+            cu,
+            si,
+            activation="silu",
+            use_residual=True,
+        )
+    g.replay()
+    torch.xpu.synchronize()
+    assert_close(captured, eager.cpu(), dtype)

@@ -119,6 +119,7 @@ class W8A8Int8Kernel {
       Coord blk_coord,
       Params const& params,
       int M,
+      int row_off,
       int thr_id,
       const float* Bias) {
     auto wg_m = get<0>(blk_coord);
@@ -130,9 +131,9 @@ class W8A8Int8Kernel {
     constexpr int BLK_K = get<2>(decltype(wg_tile){});
     constexpr SPIRVScope barrier_scope = ScopeWorkgroup;
 
-    Tensor cA = make_identity_tensor(A.shape());
+    Tensor cA = domain_offset(make_coord(row_off, _0{}), make_identity_tensor(make_shape(M, shape<1>(A))));
     Tensor cB = make_identity_tensor(B.shape());
-    Tensor cD = make_identity_tensor(D.shape());
+    Tensor cD = domain_offset(make_coord(row_off, _0{}), make_identity_tensor(make_shape(M, shape<1>(D))));
     Tensor gA = local_tile(cA, select<0, 2>(wg_tile), make_coord(wg_m, _));
     Tensor gB = local_tile(cB, select<1, 2>(wg_tile), make_coord(wg_n, _));
     Tensor gD = local_tile(cD, wg_tile, wg_coord, Step<_1, _1, X>{});
@@ -205,7 +206,7 @@ class W8A8Int8Kernel {
       float s_a_vals[SG_M];
       CUTLASS_PRAGMA_UNROLL
       for (int sm = 0; sm < SG_M; ++sm) {
-        const int clamped_m = cute::min(static_cast<int>(get<0>(tCgC(sm))), M - 1);
+        const int clamped_m = cute::min(static_cast<int>(get<0>(tCgC(sm))) - row_off, M - 1);
         s_a_vals[sm] = act_scale_curr[static_cast<int64_t>(clamped_m) * params.act_scale_row_stride];
       }
       CUTLASS_PRAGMA_UNROLL
@@ -270,7 +271,7 @@ class W8A8Int8Kernel {
           CUTLASS_PRAGMA_UNROLL
           for (int sm = 0; sm < SG_M; ++sm) {
             const int idx = sn * SG_M + sm;
-            const int clamped_m = cute::min(static_cast<int>(get<0>(tCgC(sm))), M - 1);
+            const int clamped_m = cute::min(static_cast<int>(get<0>(tCgC(sm))) - row_off, M - 1);
             const int64_t a_idx = static_cast<int64_t>(clamped_m) * params.act_scale_row_stride +
                                   (params.act_scale_row_stride > 1 ? k_group_idx : 0);
             const float s_a = act_scale_curr[a_idx];
@@ -331,7 +332,12 @@ class W8A8Int8Kernel {
         continue;
       }
 
-      int8_t* ptr_A_curr = const_cast<int8_t*>(params.Activations) + pre_rows * K;
+      // Rebase A and D surfaces to even `aligned_pre = pre_rows & ~1` so both
+      // `aligned_pre * K` (K % 32 == 0 -> 2*K % 64 == 0) and `aligned_pre * N * 2B`
+      // (N % 16 == 0 -> 4*N % 64 == 0) are guaranteed 64-byte aligned for 2D block IO.
+      const int64_t aligned_pre = pre_rows & ~int64_t{1};
+      const int row_off = static_cast<int>(pre_rows & int64_t{1});
+      int8_t* ptr_A_curr = const_cast<int8_t*>(params.Activations) + aligned_pre * K;
       const float* ptr_AS_curr = params.act_scale_per_expert
                                      ? (params.ActScales + expert_id)
                                      : (params.ActScales + pre_rows * params.act_scale_row_stride);
@@ -341,9 +347,9 @@ class W8A8Int8Kernel {
                                    static_cast<int64_t>(expert_id) * params.expert_stride_ws * scale_elem_bytes;
       const float* ptr_Bias_curr = params.Bias == nullptr ? nullptr : params.Bias + static_cast<int64_t>(expert_id) * N;
 
-      auto A_tensor = make_A_tensor(ptr_A_curr, M, K);
+      auto A_tensor = make_A_tensor(ptr_A_curr, row_off + M, K);
       auto B_tensor = make_B_tensor(ptr_B_curr, N, K, params.ld_b);
-      auto D_tensor = make_D_tensor(params.Outputs, pre_rows, M, N);
+      auto D_tensor = make_D_tensor(params.Outputs, aligned_pre, row_off + M, N);
 
       while (group_m_id < cumsum_tiles_for_experts) {
         // M-inner (B-stationary) tile ordering within each expert keeps concurrent
@@ -353,7 +359,18 @@ class W8A8Int8Kernel {
         int m_coord = (expert_m_tiles > 1) ? (local_tile % expert_m_tiles) : 0;
         auto tile_coord = make_coord(m_coord, n_coord, _, 0);
 
-        run_tile(A_tensor, B_tensor, ptr_AS_curr, ptr_WS_curr, D_tensor, tile_coord, params, M, thr_id, ptr_Bias_curr);
+        run_tile(
+            A_tensor,
+            B_tensor,
+            ptr_AS_curr,
+            ptr_WS_curr,
+            D_tensor,
+            tile_coord,
+            params,
+            M,
+            row_off,
+            thr_id,
+            ptr_Bias_curr);
 
         if (params.static_scheduler) {
           group_id += group_range;

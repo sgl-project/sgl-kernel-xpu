@@ -406,7 +406,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("moe_grouped_mm_nt_xe20_w8a16", torch::kXPU, &moe_grouped_mm_nt_xe20_w8a16);
 
   m.def(
-      "moe_quantize_int8_rows(Tensor input, Tensor! output_q, Tensor? output_s, "
+      "moe_quantize_int8_rows(Tensor input, Tensor(a!) output_q, Tensor(b!)? output_s, "
       "Tensor? static_scale, Tensor? rows_per_expert) -> ()");
   m.impl("moe_quantize_int8_rows", torch::kXPU, &moe_quantize_int8_rows);
 

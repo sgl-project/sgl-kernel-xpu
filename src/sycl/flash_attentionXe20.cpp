@@ -1640,8 +1640,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
       !has_seqused || (!page_table.has_value() && !rel_bias_.has_value()),
       "seqused_q / seqused_k are supported only for non-paged attention without relative bias");
   int64_t batch_size = cu_seqlens_q.size(0) - 1;
-  // Leave empty-batch rejection to the selected decode/prefill route so it can
-  // report its specific guard before any kernel launch.
+  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
   at::Tensor out = out_.has_value() ? *out_ : at::empty({q.size(0), q.size(1), v.size(-1)}, q.options());
   // k and v may be 3D (total_k, h_k, d) for non-paged or 4D (num_pages, page_size, h_k, d)
   // for paged KV cache; sub-functions validate their own shapes.

@@ -4673,12 +4673,8 @@ def test_flash_attn_paged_empty_batch_rejected(max_seqlen_q, num_splits):
 
     if is_cri_device():
         error_pattern = r"^flash_attentionXe35: empty batch is not supported$"
-    elif max_seqlen_q == 1:
-        error_pattern = r"^flash_attentionXe20: empty batch is not supported$"
     else:
-        error_pattern = (
-            r"^cu_seqlens_q must have at least 2 elements \(batch_size > 0\)\.$"
-        )
+        error_pattern = r"^flash_attentionXe20: empty batch is not supported$"
 
     with pytest.raises(RuntimeError, match=error_pattern):
         flash_attn_with_kvcache(

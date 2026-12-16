@@ -77,63 +77,88 @@ inline void xor_fwht_stages(sycl::sub_group sg, int lane_id, int log_lanes_per_r
       sg, lane_id, log_lanes_per_row, vals, std::make_integer_sequence<int, kMaxStages>{});
 }
 
-template <typename T, int kElems>
-inline void load_vec_16b(const T* ptr, int64_t col_base, float* dst) {
-  constexpr int kVec = max_vec_size<T>();
-  static_assert(kElems % kVec == 0, "kElems must be a multiple of 16B vector width");
-  constexpr int kNV = kElems / kVec;
+template <typename T, int kElems, int kStripe = max_vec_size<T>()>
+inline void load_striped_vec(const T* row_ptr, int lane_in_row, int lanes_per_row, float* dst) {
+  static_assert(kElems % kStripe == 0, "kElems must be a multiple of kStripe");
+  constexpr int kNV = kElems / kStripe;
+  const int64_t stripe_stride = static_cast<int64_t>(lanes_per_row) * kStripe;
+  const int64_t lane_col = static_cast<int64_t>(lane_in_row) * kStripe;
 #pragma unroll
   for (int v = 0; v < kNV; ++v) {
-    const auto vec = *reinterpret_cast<const aligned_vec<T, kVec>*>(ptr + col_base + v * kVec);
+    const auto vec = *reinterpret_cast<const aligned_vec<T, kStripe>*>(row_ptr + v * stripe_stride + lane_col);
 #pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-      dst[v * kVec + i] = static_cast<float>(vec[i]);
+    for (int i = 0; i < kStripe; ++i) {
+      dst[v * kStripe + i] = static_cast<float>(vec[i]);
     }
   }
 }
 
-template <typename T, int kElems>
-inline void store_vec_16b(T* ptr, int64_t col_base, const float* src, float scale) {
-  constexpr int kVec = max_vec_size<T>();
-  static_assert(kElems % kVec == 0, "kElems must be a multiple of 16B vector width");
-  constexpr int kNV = kElems / kVec;
+template <typename T, int kElems, int kStripe = max_vec_size<T>()>
+inline void store_striped_vec(T* row_ptr, int lane_in_row, int lanes_per_row, const float* src, float scale) {
+  static_assert(kElems % kStripe == 0, "kElems must be a multiple of kStripe");
+  constexpr int kNV = kElems / kStripe;
+  const int64_t stripe_stride = static_cast<int64_t>(lanes_per_row) * kStripe;
+  const int64_t lane_col = static_cast<int64_t>(lane_in_row) * kStripe;
 #pragma unroll
   for (int v = 0; v < kNV; ++v) {
-    aligned_vec<T, kVec> vec;
+    aligned_vec<T, kStripe> vec;
 #pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-      vec[i] = static_cast<T>(src[v * kVec + i] * scale);
+    for (int i = 0; i < kStripe; ++i) {
+      vec[i] = static_cast<T>(src[v * kStripe + i] * scale);
     }
-    *reinterpret_cast<aligned_vec<T, kVec>*>(ptr + col_base + v * kVec) = vec;
+    *reinterpret_cast<aligned_vec<T, kStripe>*>(row_ptr + v * stripe_stride + lane_col) = vec;
   }
 }
 
-template <typename T, int kElems>
-inline void load_vec_or_tail(const T* ptr, int64_t col_base, int64_t valid_cols, bool aligned_16b, float* dst) {
-  if (aligned_16b && col_base + kElems <= valid_cols) {
-    load_vec_16b<T, kElems>(ptr, col_base, dst);
+template <typename T, int kElems, int kStripe>
+inline void load_striped_or_tail(
+    const T* row_ptr, int lane_in_row, int lanes_per_row, int64_t valid_cols, bool aligned_16b, float* dst) {
+  constexpr int kNV = kElems / kStripe;
+  const int64_t stripe_stride = static_cast<int64_t>(lanes_per_row) * kStripe;
+  const int64_t lane_col = static_cast<int64_t>(lane_in_row) * kStripe;
+  const int64_t max_col = (kNV - 1) * stripe_stride + lane_col + kStripe;
+  if (aligned_16b && max_col <= valid_cols) {
+    load_striped_vec<T, kElems, kStripe>(row_ptr, lane_in_row, lanes_per_row, dst);
   } else {
     // Cold unaligned/tail path: keep rolled to avoid inflating every subgroup kernel's AOT binary.
 #pragma unroll 1
-    for (int i = 0; i < kElems; ++i) {
-      const int64_t col = col_base + i;
-      dst[i] = (col < valid_cols) ? static_cast<float>(ptr[col]) : 0.0f;
+    for (int v = 0; v < kNV; ++v) {
+      const int64_t base = v * stripe_stride + lane_col;
+#pragma unroll 1
+      for (int i = 0; i < kStripe; ++i) {
+        const int64_t col = base + i;
+        dst[v * kStripe + i] = (col < valid_cols) ? static_cast<float>(row_ptr[col]) : 0.0f;
+      }
     }
   }
 }
 
-template <typename T, int kElems>
-inline void
-store_vec_or_tail(T* ptr, int64_t col_base, int64_t valid_cols, bool aligned_16b, const float* src, float scale) {
-  if (aligned_16b && col_base + kElems <= valid_cols) {
-    store_vec_16b<T, kElems>(ptr, col_base, src, scale);
+template <typename T, int kElems, int kStripe>
+inline void store_striped_or_tail(
+    T* row_ptr,
+    int lane_in_row,
+    int lanes_per_row,
+    int64_t valid_cols,
+    bool aligned_16b,
+    const float* src,
+    float scale) {
+  constexpr int kNV = kElems / kStripe;
+  const int64_t stripe_stride = static_cast<int64_t>(lanes_per_row) * kStripe;
+  const int64_t lane_col = static_cast<int64_t>(lane_in_row) * kStripe;
+  const int64_t max_col = (kNV - 1) * stripe_stride + lane_col + kStripe;
+  if (aligned_16b && max_col <= valid_cols) {
+    store_striped_vec<T, kElems, kStripe>(row_ptr, lane_in_row, lanes_per_row, src, scale);
   } else {
     // Cold unaligned/tail path: keep rolled to avoid inflating every subgroup kernel's AOT binary.
 #pragma unroll 1
-    for (int i = 0; i < kElems; ++i) {
-      const int64_t col = col_base + i;
-      if (col < valid_cols) {
-        ptr[col] = static_cast<T>(src[i] * scale);
+    for (int v = 0; v < kNV; ++v) {
+      const int64_t base = v * stripe_stride + lane_col;
+#pragma unroll 1
+      for (int i = 0; i < kStripe; ++i) {
+        const int64_t col = base + i;
+        if (col < valid_cols) {
+          row_ptr[col] = static_cast<T>(src[v * kStripe + i] * scale);
+        }
       }
     }
   }
@@ -173,7 +198,7 @@ struct HadamardSubGroupKernel {
     const int64_t batch_id = row_id >> log_chunks_per_batch;
     const int64_t chunk_id = row_id & ((int64_t{1} << log_chunks_per_batch) - 1);
     const int64_t chunk_col_offset = chunk_id * (lanes_per_row * kElemsPerLane);
-    const int64_t local_col = static_cast<int64_t>(lane_in_row) * kElemsPerLane;
+    constexpr int kStripe = std::min(max_vec_size<InT>(), max_vec_size<OutT>());
 
     const InT* xp = nullptr;
     OutT* op = nullptr;
@@ -184,7 +209,7 @@ struct HadamardSubGroupKernel {
     if (active) {
       xp = x + batch_id * x_batch_stride + chunk_col_offset;
       valid_cols = std::max<int64_t>(0, dim_og - chunk_col_offset);
-      load_vec_or_tail<InT, kElemsPerLane>(xp, local_col, valid_cols, in_aligned, vals);
+      load_striped_or_tail<InT, kElemsPerLane, kStripe>(xp, lane_in_row, lanes_per_row, valid_cols, in_aligned, vals);
     } else {
 #pragma unroll
       for (int i = 0; i < kElemsPerLane; ++i) {
@@ -198,7 +223,8 @@ struct HadamardSubGroupKernel {
     if (active) {
       op = out + batch_id * out_batch_stride + chunk_col_offset;
       out_valid_cols = (log_chunks_per_batch > 0) ? (lanes_per_row * kElemsPerLane) : dim_og;
-      store_vec_or_tail<OutT, kElemsPerLane>(op, local_col, out_valid_cols, out_aligned, vals, scale);
+      store_striped_or_tail<OutT, kElemsPerLane, kStripe>(
+          op, lane_in_row, lanes_per_row, out_valid_cols, out_aligned, vals, scale);
     }
   }
 };
@@ -211,7 +237,7 @@ inline int slm_swizzle(int idx) {
   return idx ^ ((idx >> 5) & (kElemsPerThread - 1));
 }
 
-// Factorized 1-pass SLM kernel for exact power-of-2 16B-aligned rows (N in {1024, 2048, 4096, 8192}):
+// Factorized 1-pass SLM kernel for exact power-of-2 16B-aligned rows (N in {256..8192}):
 // Each of the kNumSGs (= kWGThreads / 32) SG=32 sub-groups processes kChunksPerSG sequential tiles of
 // kTileElems*32 (keeping live registers <= 16 floats/thread), then a bank-conflict-free radix-kNumBlocks
 // SLM pass across the blocks (2 barriers total).
@@ -221,16 +247,21 @@ struct HadamardSlmKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr int kNumBlocks = kNumSGs * kChunksPerSG;
   static constexpr int kSubRow = kN / kNumBlocks;
   static constexpr int kTileElems = kSubRow / kSubGroupSize;
-  static constexpr int kRounds = kSubRow / kWGThreads;
+  static constexpr int kRounds = (kSubRow >= kWGThreads) ? (kSubRow / kWGThreads) : 1;
+  static constexpr int kVec = max_vec_size<T>();
+  static constexpr bool kStriped = (sizeof(T) == 4 && kTileElems > kVec);
+  static constexpr int kSwizzleElems = kStriped ? kVec : kTileElems;
 
   static_assert(kWGThreads % kSubGroupSize == 0, "kWGThreads must be a multiple of sub-group size");
   static_assert(kN % kNumBlocks == 0, "kN must be divisible by kNumBlocks");
   static_assert(kSubRow % kSubGroupSize == 0, "kSubRow must be divisible by sub-group size");
-  static_assert(kSubRow % kWGThreads == 0, "kSubRow must be divisible by kWGThreads");
+  static_assert(
+      (kSubRow >= kWGThreads && kSubRow % kWGThreads == 0) || (kSubRow < kWGThreads && kWGThreads % kSubRow == 0),
+      "kSubRow and kWGThreads must divide each other");
   static_assert((kTileElems & (kTileElems - 1)) == 0 && kTileElems > 0, "kTileElems must be a power of two");
-  static_assert(kTileElems <= kSubGroupSize, "kTileElems must be <= kSubGroupSize for slm_swizzle bijection");
+  static_assert(kSwizzleElems <= kSubGroupSize, "kSwizzleElems must be <= kSubGroupSize for slm_swizzle bijection");
   static_assert((kNumBlocks & (kNumBlocks - 1)) == 0 && kNumBlocks > 0, "kNumBlocks must be a power of two");
-  static_assert(kTileElems % max_vec_size<T>() == 0, "kTileElems must be a multiple of 16B vector width");
+  static_assert(kTileElems % kVec == 0, "kTileElems must be a multiple of 16B vector width");
 
   const T* x;
   T* out;
@@ -257,29 +288,68 @@ struct HadamardSlmKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
     const T* xp = x + batch_id * x_batch_stride;
     T* op = out + batch_id * out_batch_stride;
 
+    constexpr int kNV = kTileElems / kVec;
+    constexpr int kStripeStride = kSubGroupSize * kVec;
     const int local_base = lane_id * kTileElems;
+    const int lane_col = lane_id * kVec;
 
     for (int c = 0; c < kChunksPerSG; ++c) {
       const int block_id = c * kNumSGs + sg_id;
-      const int global_base = block_id * kSubRow + local_base;
+      const T* blk_x = xp + block_id * kSubRow;
 
       float vals[kTileElems];
-      load_vec_16b<T, kTileElems>(xp, global_base, vals);
+      if constexpr (kStriped) {
+        load_striped_vec<T, kTileElems, kVec>(blk_x, lane_id, kSubGroupSize, vals);
+      } else {
+#pragma unroll
+        for (int v = 0; v < kNV; ++v) {
+          const auto vec = *reinterpret_cast<const aligned_vec<T, kVec>*>(blk_x + local_base + v * kVec);
+#pragma unroll
+          for (int i = 0; i < kVec; ++i) {
+            vals[v * kVec + i] = static_cast<float>(vec[i]);
+          }
+        }
+      }
 
       fwht_inplace<kTileElems>(vals);
       xor_fwht_stages<kTileElems, kLogSubGroupSize>(sg, lane_id, kLogSubGroupSize, vals);
 
       float* blk_smem = smem + block_id * kSubRow;
+      if constexpr (kStriped) {
 #pragma unroll
-      for (int i = 0; i < kTileElems; ++i) {
-        blk_smem[slm_swizzle<kTileElems>(local_base + i)] = vals[i];
+        for (int v = 0; v < kNV; ++v) {
+          const int base = v * kStripeStride + lane_col;
+#pragma unroll
+          for (int i = 0; i < kVec; ++i) {
+            blk_smem[slm_swizzle<kSwizzleElems>(base + i)] = vals[v * kVec + i];
+          }
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < kTileElems; ++i) {
+          blk_smem[slm_swizzle<kSwizzleElems>(local_base + i)] = vals[i];
+        }
       }
     }
     sycl::group_barrier(item.get_group());
 
-    for (int r = 0; r < kRounds; ++r) {
-      const int g = r * kWGThreads + tid;
-      const int swz_g = slm_swizzle<kTileElems>(g);
+    if constexpr (kSubRow >= kWGThreads) {
+      for (int r = 0; r < kRounds; ++r) {
+        const int g = r * kWGThreads + tid;
+        const int swz_g = slm_swizzle<kSwizzleElems>(g);
+        float col_vals[kNumBlocks];
+#pragma unroll
+        for (int b = 0; b < kNumBlocks; ++b) {
+          col_vals[b] = smem[b * kSubRow + swz_g];
+        }
+        fwht_inplace<kNumBlocks>(col_vals);
+#pragma unroll
+        for (int b = 0; b < kNumBlocks; ++b) {
+          smem[b * kSubRow + swz_g] = col_vals[b];
+        }
+      }
+    } else if (tid < kSubRow) {
+      const int swz_g = slm_swizzle<kSwizzleElems>(tid);
       float col_vals[kNumBlocks];
 #pragma unroll
       for (int b = 0; b < kNumBlocks; ++b) {
@@ -295,14 +365,34 @@ struct HadamardSlmKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
 
     for (int c = 0; c < kChunksPerSG; ++c) {
       const int block_id = c * kNumSGs + sg_id;
-      const int global_base = block_id * kSubRow + local_base;
+      T* blk_out = op + block_id * kSubRow;
       float* blk_smem = smem + block_id * kSubRow;
       float vals[kTileElems];
+      if constexpr (kStriped) {
 #pragma unroll
-      for (int i = 0; i < kTileElems; ++i) {
-        vals[i] = blk_smem[slm_swizzle<kTileElems>(local_base + i)];
+        for (int v = 0; v < kNV; ++v) {
+          const int base = v * kStripeStride + lane_col;
+#pragma unroll
+          for (int i = 0; i < kVec; ++i) {
+            vals[v * kVec + i] = blk_smem[slm_swizzle<kSwizzleElems>(base + i)];
+          }
+        }
+        store_striped_vec<T, kTileElems, kVec>(blk_out, lane_id, kSubGroupSize, vals, scale);
+      } else {
+#pragma unroll
+        for (int i = 0; i < kTileElems; ++i) {
+          vals[i] = blk_smem[slm_swizzle<kSwizzleElems>(local_base + i)];
+        }
+#pragma unroll
+        for (int v = 0; v < kNV; ++v) {
+          aligned_vec<T, kVec> vec;
+#pragma unroll
+          for (int i = 0; i < kVec; ++i) {
+            vec[i] = static_cast<T>(vals[v * kVec + i] * scale);
+          }
+          *reinterpret_cast<aligned_vec<T, kVec>*>(blk_out + local_base + v * kVec) = vec;
+        }
       }
-      store_vec_16b<T, kTileElems>(op, global_base, vals, scale);
     }
   }
 };
@@ -610,13 +700,25 @@ inline void hadamard_dispatch(
     return;
   }
 
-  if (padded_dim == 256 && sizeof(T) == 4) {
-    launch_subgroup_kernel<T, T, 8>(
-        q, x, out, x_batch_stride, out_batch_stride, batch, dim_og, 0, 256, scale, in_aligned, out_aligned);
-    return;
+  if (padded_dim == 256) {
+    if constexpr (sizeof(T) == 4) {
+      if (in_aligned && out_aligned && dim_og == 256) {
+        launch_slm_kernel<T, 256, 64>(q, x, out, x_batch_stride, out_batch_stride, batch, scale);
+        return;
+      }
+      launch_subgroup_kernel<T, T, 8>(
+          q, x, out, x_batch_stride, out_batch_stride, batch, dim_og, 0, 256, scale, in_aligned, out_aligned);
+      return;
+    }
   }
 
   if (padded_dim == 512) {
+    if constexpr (sizeof(T) == 4) {
+      if (in_aligned && out_aligned && dim_og == 512) {
+        launch_slm_kernel<T, 512, 128>(q, x, out, x_batch_stride, out_batch_stride, batch, scale);
+        return;
+      }
+    }
     launch_subgroup_kernel<T, T, 16>(
         q, x, out, x_batch_stride, out_batch_stride, batch, dim_og, 0, 512, scale, in_aligned, out_aligned);
     return;
@@ -634,7 +736,11 @@ inline void hadamard_dispatch(
     }
     switch (log_N) {
       case 10:
-        launch_slm_kernel<T, 1024, 128>(q, x, out, x_batch_stride, out_batch_stride, batch, scale);
+        if constexpr (sizeof(T) == 4) {
+          launch_slm_kernel<T, 1024, 256>(q, x, out, x_batch_stride, out_batch_stride, batch, scale);
+        } else {
+          launch_slm_kernel<T, 1024, 128>(q, x, out, x_batch_stride, out_batch_stride, batch, scale);
+        }
         break;
       case 11:
         launch_slm_kernel<T, 2048, 256>(q, x, out, x_batch_stride, out_batch_stride, batch, scale);

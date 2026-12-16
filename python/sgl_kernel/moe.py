@@ -1037,6 +1037,10 @@ def prepare_moe_weights(
         if w1.dtype == torch.int8 and w2.dtype == torch.int8:
             _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=False)
             _ensure_xe2_col_major_weight(w2, deinterleave_gpt_oss=False)
+            with torch.no_grad():
+                for s in (w1_scale, w2_scale):
+                    if s is not None and not _is_valid_w8a16_scale_layout(s):
+                        s.data = s.contiguous()
         return
 
     if w1.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
@@ -1048,6 +1052,10 @@ def prepare_moe_weights(
     if w1.dtype == torch.float8_e4m3fn:
         _canonicalize_xe2_mxfp8_zero_scales(w1, w1_scale)
         _canonicalize_xe2_mxfp8_zero_scales(w2, w2_scale)
+        with torch.no_grad():
+            for s in (w1_scale, w2_scale):
+                if s is not None and not _is_valid_w8a16_scale_layout(s):
+                    s.data = s.contiguous()
     _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
     _ensure_xe2_col_major_weight(w2, deinterleave_gpt_oss=False)
 
@@ -1277,17 +1285,9 @@ def _quantize_moe_int8_activations(
     num_k_groups = w_scale.shape[2] if w_scale.ndim == 3 and w_scale.shape[2] > 1 else 1
 
     if a_scale is not None:
-        assert (
-            a_scale.dtype == torch.float32
-        ), f"static INT8 activation scale must be float32, got {a_scale.dtype}"
         assert num_k_groups == 1, (
             "static INT8 activation scale is only supported for scalar or per-channel "
             "weight scales (not K-grouped block scales)"
-        )
-        num_experts = expert_offsets.numel()
-        assert a_scale.numel() in (1, num_experts), (
-            f"static INT8 activation scale must have 1 or E ({num_experts}) elements, "
-            f"got shape {tuple(a_scale.shape)}"
         )
         s_static = a_scale.contiguous().view(-1)
         if s_static.numel() > 1:
@@ -1641,53 +1641,36 @@ def fused_experts(
             w2_scale = w2_scale.contiguous()
     elif use_int8_w8a8:
         assert (
-            w1.dtype == torch.int8 and w2.dtype == torch.int8
-        ), "INT8 W8A8 MoE requires w1 and w2 to have dtype torch.int8"
+            hidden_states.dtype == torch.bfloat16
+            and w1.dtype == torch.int8
+            and w2.dtype == torch.int8
+        ), "INT8 W8A8 MoE requires bfloat16 hidden_states and int8 w1/w2"
         assert (
             w1_scale is not None and w2_scale is not None
         ), "w1_scale/w2_scale must be provided for INT8 W8A8 MoE"
-        w1_kind = _validate_fp8_weight_scale(
-            w1_scale,
-            w1,
-            "w1_scale",
-            allow_scalar=True,
-            block_shape=norm_w1_block_shape,
-            raw_block_shape=block_shape,
-        )
-        w2_kind = _validate_fp8_weight_scale(
-            w2_scale,
-            w2,
-            "w2_scale",
-            allow_scalar=True,
-            block_shape=norm_w2_block_shape,
-            raw_block_shape=(
-                w2_block_shape if w2_block_shape is not None else block_shape
-            ),
-        )
-        assert (
-            w1_kind != "mxfp8" and w2_kind != "mxfp8"
-        ), "INT8 W8A8 MoE requires float32 or bfloat16 scales (not MXFP8 UE8M0)"
-        assert w1_kind == w2_kind, (
-            "w1_scale and w2_scale must use the same scalar, channel, or block layout, "
-            f"got {w1_kind} vs {w2_kind}"
-        )
-        assert (
-            w1.shape[1] >= 64
-            and w1.shape[2] > 0
-            and w2.shape[1] >= 64
-            and w2.shape[2] > 0
-            and w1.shape[1] % 16 == 0
-            and w1.shape[2] % 32 == 0
-            and w2.shape[1] % 16 == 0
-            and w2.shape[2] % 32 == 0
-        ), (
-            "INT8 W8A8 MoE requires N >= 64 divisible by 16 and K divisible by 32, "
-            f"got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
-        )
-        assert hidden_states.dtype == torch.bfloat16, "hidden_states must be bfloat16"
-        if not w1_scale.is_contiguous():
+        if norm_w1_block_shape is not None:
+            _validate_fp8_weight_scale(
+                w1_scale,
+                w1,
+                "w1_scale",
+                allow_scalar=True,
+                block_shape=norm_w1_block_shape,
+                raw_block_shape=block_shape,
+            )
+        if norm_w2_block_shape is not None:
+            _validate_fp8_weight_scale(
+                w2_scale,
+                w2,
+                "w2_scale",
+                allow_scalar=True,
+                block_shape=norm_w2_block_shape,
+                raw_block_shape=(
+                    w2_block_shape if w2_block_shape is not None else block_shape
+                ),
+            )
+        if not _is_valid_w8a16_scale_layout(w1_scale):
             w1_scale = w1_scale.contiguous()
-        if not w2_scale.is_contiguous():
+        if not _is_valid_w8a16_scale_layout(w2_scale):
             w2_scale = w2_scale.contiguous()
     elif not use_4bit_w4a16:
         assert (

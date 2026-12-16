@@ -16,6 +16,7 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
 
+#include "Device.h"
 #include "SGLKernelPerf.h"
 #include "Utils.h"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
@@ -26,9 +27,32 @@ using namespace cute;
 
 namespace {
 
-template <typename InType, int WGSize = 256>
-struct MoeQuantizeInt8RowsKernel {
-  const InType* input;
+// Resolve static scale for `row` (writes expanded per-row scale if `output_s != nullptr`).
+inline float resolve_static_scale_for_row(
+    const float* static_scale,
+    const int32_t* rows_per_expert,
+    int32_t num_experts,
+    bool static_per_expert,
+    int64_t row) {
+  int expert_idx = 0;
+  if (static_per_expert) {
+    int64_t cum = 0;
+    for (int e = 0; e < num_experts; ++e) {
+      cum += rows_per_expert[e];
+      if (row < cum) {
+        expert_idx = e;
+        break;
+      }
+    }
+  }
+  return sycl::fmax(static_scale[expert_idx], 1e-10f);
+}
+
+// Sub-group (16-lane) single-pass BF16 -> INT8 quantizer for small rows (cols <= 128,
+// e.g. K-grouped blockwise_int8 with group_size = 32 / 64 / 128): 1 sub-group per row,
+// zero SLM barriers, register-cached single HBM read, vectorized loads/stores.
+struct MoeQuantizeInt8SubgroupKernel {
+  const sycl::ext::oneapi::bfloat16* input;
   int8_t* output_q;
   float* output_s;
   const float* static_scale;
@@ -38,47 +62,252 @@ struct MoeQuantizeInt8RowsKernel {
   int32_t num_experts;
   bool static_per_expert;
 
-  void operator()(sycl::nd_item<1> item) const {
+  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+    auto sg = item.get_sub_group();
+    const int64_t sg_per_wg = static_cast<int64_t>(item.get_local_range(0)) / 16;
+    const int64_t row = static_cast<int64_t>(item.get_group(0)) * sg_per_wg + sg.get_group_linear_id();
+    if (row >= num_rows) return;
+    const int lane = static_cast<int>(sg.get_local_linear_id());
+    const auto* in_row = input + row * cols;
+    int8_t* out_row = output_q + row * cols;
+
+    constexpr int kMaxPerLane = 8;  // supports cols up to 16 * 8 = 128 in registers
+    float cached[kMaxPerLane];
+    int count = 0;
+    float lane_max = 0.0f;
+
+    if ((cols == 128 || cols == 64 || cols == 32) &&
+        ((reinterpret_cast<uintptr_t>(in_row) & (cols == 128 ? 15u : (cols == 64 ? 7u : 3u))) == 0u)) {
+      const int vlen = static_cast<int>(cols / 16);
+      const int base = lane * vlen;
+      if (vlen == 8) {
+        sycl::vec<sycl::ext::oneapi::bfloat16, 8> v;
+        v.load(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                in_row + base));
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float f = static_cast<float>(v[j]);
+          cached[j] = f;
+          lane_max = sycl::fmax(lane_max, sycl::fabs(f));
+        }
+      } else if (vlen == 4) {
+        sycl::vec<sycl::ext::oneapi::bfloat16, 4> v;
+        v.load(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                in_row + base));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float f = static_cast<float>(v[j]);
+          cached[j] = f;
+          lane_max = sycl::fmax(lane_max, sycl::fabs(f));
+        }
+      } else {
+        sycl::vec<sycl::ext::oneapi::bfloat16, 2> v;
+        v.load(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                in_row + base));
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          float f = static_cast<float>(v[j]);
+          cached[j] = f;
+          lane_max = sycl::fmax(lane_max, sycl::fabs(f));
+        }
+      }
+
+      float inv_scale = 1.0f;
+      if (static_scale != nullptr) {
+        const float s =
+            resolve_static_scale_for_row(static_scale, rows_per_expert, num_experts, static_per_expert, row);
+        if (lane == 0 && output_s != nullptr) output_s[row] = s;
+        inv_scale = 1.0f / s;
+      } else {
+        const float sg_max = sycl::reduce_over_group(sg, lane_max, sycl::maximum<float>());
+        const float scale = sycl::fmax(sg_max * (1.0f / 127.0f), 1e-10f);
+        if (lane == 0) output_s[row] = scale;
+        inv_scale = 1.0f / scale;
+      }
+
+      if (vlen == 8) {
+        sycl::vec<int8_t, 8> qv;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          qv[j] = static_cast<int8_t>(sycl::clamp(sycl::rint(cached[j] * inv_scale), -128.0f, 127.0f));
+        }
+        qv.store(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                out_row + base));
+      } else if (vlen == 4) {
+        sycl::vec<int8_t, 4> qv;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          qv[j] = static_cast<int8_t>(sycl::clamp(sycl::rint(cached[j] * inv_scale), -128.0f, 127.0f));
+        }
+        qv.store(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                out_row + base));
+      } else {
+        sycl::vec<int8_t, 2> qv;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          qv[j] = static_cast<int8_t>(sycl::clamp(sycl::rint(cached[j] * inv_scale), -128.0f, 127.0f));
+        }
+        qv.store(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                out_row + base));
+      }
+      return;
+    }
+
+    for (int64_t c = lane; c < cols; c += 16) {
+      float f = static_cast<float>(in_row[c]);
+      cached[count++] = f;
+      lane_max = sycl::fmax(lane_max, sycl::fabs(f));
+    }
+    float inv_scale = 1.0f;
+    if (static_scale != nullptr) {
+      const float s = resolve_static_scale_for_row(static_scale, rows_per_expert, num_experts, static_per_expert, row);
+      if (lane == 0 && output_s != nullptr) output_s[row] = s;
+      inv_scale = 1.0f / s;
+    } else {
+      const float sg_max = sycl::reduce_over_group(sg, lane_max, sycl::maximum<float>());
+      const float scale = sycl::fmax(sg_max * (1.0f / 127.0f), 1e-10f);
+      if (lane == 0) output_s[row] = scale;
+      inv_scale = 1.0f / scale;
+    }
+    int idx = 0;
+    for (int64_t c = lane; c < cols; c += 16) {
+      out_row[c] = static_cast<int8_t>(sycl::clamp(sycl::rint(cached[idx++] * inv_scale), -128.0f, 127.0f));
+    }
+  }
+};
+
+// Adaptive-WG vectorized BF16 -> INT8 quantizer for larger rows (cols > 128):
+// uses 16B bf16x8 loads + 8B int8x8 stores and single-pass register caching
+// whenever cols <= wg_size * 8 (all common hidden sizes up to 2048).
+struct MoeQuantizeInt8RowWgKernel {
+  const sycl::ext::oneapi::bfloat16* input;
+  int8_t* output_q;
+  float* output_s;
+  const float* static_scale;
+  const int32_t* rows_per_expert;
+  int64_t num_rows;
+  int64_t cols;
+  int32_t num_experts;
+  bool static_per_expert;
+
+  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
     const int64_t row = item.get_group(0);
     if (row >= num_rows) return;
-    const int tid = item.get_local_id(0);
-    const InType* in_row = input + row * cols;
+    const int tid = static_cast<int>(item.get_local_id(0));
+    const int wg_size = static_cast<int>(item.get_local_range(0));
+    const auto* in_row = input + row * cols;
     int8_t* out_row = output_q + row * cols;
+
+    const bool vec8_ok = ((cols & 7) == 0) && ((reinterpret_cast<uintptr_t>(in_row) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(out_row) & 7u) == 0u);
+    const int64_t num_vecs = cols >> 3;
+
+    if (vec8_ok && num_vecs <= wg_size) {
+      float cached[8];
+      float thread_max = 0.0f;
+      if (tid < num_vecs) {
+        sycl::vec<sycl::ext::oneapi::bfloat16, 8> v;
+        v.load(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                in_row + static_cast<int64_t>(tid) * 8));
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float f = static_cast<float>(v[j]);
+          cached[j] = f;
+          thread_max = sycl::fmax(thread_max, sycl::fabs(f));
+        }
+      }
+      float inv_scale = 1.0f;
+      if (static_scale != nullptr) {
+        const float s =
+            resolve_static_scale_for_row(static_scale, rows_per_expert, num_experts, static_per_expert, row);
+        if (tid == 0 && output_s != nullptr) output_s[row] = s;
+        inv_scale = 1.0f / s;
+      } else {
+        const float wg_max = sycl::reduce_over_group(item.get_group(), thread_max, sycl::maximum<float>());
+        const float scale = sycl::fmax(wg_max * (1.0f / 127.0f), 1e-10f);
+        if (tid == 0) output_s[row] = scale;
+        inv_scale = 1.0f / scale;
+      }
+      if (tid < num_vecs) {
+        sycl::vec<int8_t, 8> qv;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          qv[j] = static_cast<int8_t>(sycl::clamp(sycl::rint(cached[j] * inv_scale), -128.0f, 127.0f));
+        }
+        qv.store(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                out_row + static_cast<int64_t>(tid) * 8));
+      }
+      return;
+    }
 
     float inv_scale = 1.0f;
     if (static_scale != nullptr) {
-      int expert_idx = 0;
-      if (static_per_expert) {
-        int64_t cum = 0;
-        for (int e = 0; e < num_experts; ++e) {
-          cum += rows_per_expert[e];
-          if (row < cum) {
-            expert_idx = e;
-            break;
-          }
-        }
-      }
-      const float s = sycl::fmax(static_scale[expert_idx], 1e-10f);
-      if (tid == 0 && output_s != nullptr) {
-        output_s[row] = s;
-      }
+      const float s = resolve_static_scale_for_row(static_scale, rows_per_expert, num_experts, static_per_expert, row);
+      if (tid == 0 && output_s != nullptr) output_s[row] = s;
       inv_scale = 1.0f / s;
     } else {
       float thread_max = 0.0f;
-      for (int64_t c = tid; c < cols; c += WGSize) {
-        thread_max = sycl::fmax(thread_max, sycl::fabs(static_cast<float>(in_row[c])));
+      if (vec8_ok) {
+        for (int64_t vi = tid; vi < num_vecs; vi += wg_size) {
+          sycl::vec<sycl::ext::oneapi::bfloat16, 8> v;
+          v.load(
+              0,
+              sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                  in_row + vi * 8));
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            thread_max = sycl::fmax(thread_max, sycl::fabs(static_cast<float>(v[j])));
+          }
+        }
+      } else {
+        for (int64_t c = tid; c < cols; c += wg_size) {
+          thread_max = sycl::fmax(thread_max, sycl::fabs(static_cast<float>(in_row[c])));
+        }
       }
-      float wg_max = sycl::reduce_over_group(item.get_group(), thread_max, sycl::maximum<float>());
+      const float wg_max = sycl::reduce_over_group(item.get_group(), thread_max, sycl::maximum<float>());
       const float scale = sycl::fmax(wg_max * (1.0f / 127.0f), 1e-10f);
-      if (tid == 0) {
-        output_s[row] = scale;
-      }
+      if (tid == 0) output_s[row] = scale;
       inv_scale = 1.0f / scale;
     }
 
-    for (int64_t c = tid; c < cols; c += WGSize) {
-      const float v = static_cast<float>(in_row[c]) * inv_scale;
-      out_row[c] = static_cast<int8_t>(sycl::clamp(sycl::rint(v), -128.0f, 127.0f));
+    if (vec8_ok) {
+      for (int64_t vi = tid; vi < num_vecs; vi += wg_size) {
+        sycl::vec<sycl::ext::oneapi::bfloat16, 8> v;
+        v.load(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                in_row + vi * 8));
+        sycl::vec<int8_t, 8> qv;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          qv[j] = static_cast<int8_t>(sycl::clamp(sycl::rint(static_cast<float>(v[j]) * inv_scale), -128.0f, 127.0f));
+        }
+        qv.store(
+            0,
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                out_row + vi * 8));
+      }
+    } else {
+      for (int64_t c = tid; c < cols; c += wg_size) {
+        const float v = static_cast<float>(in_row[c]) * inv_scale;
+        out_row[c] = static_cast<int8_t>(sycl::clamp(sycl::rint(v), -128.0f, 127.0f));
+      }
     }
   }
 };
@@ -188,9 +417,7 @@ SGL_KERNEL_EXPORT void moe_quantize_int8_rows(
     const std::optional<at::Tensor>& rows_per_expert) {
   TORCH_CHECK(input.is_xpu() && output_q.is_xpu(), "moe_quantize_int8_rows requires XPU tensors");
   c10::DeviceGuard device_guard(input.device());
-  TORCH_CHECK(input.dim() == 2 && input.is_contiguous(), "input must be 2D contiguous");
-  TORCH_CHECK(
-      input.scalar_type() == at::kBFloat16 || input.scalar_type() == at::kHalf, "input must be bfloat16 or float16");
+  CHECK_INPUT(2, at::ScalarType::BFloat16, input);
   TORCH_CHECK(
       output_q.device() == input.device() && output_q.scalar_type() == at::kChar && output_q.is_contiguous() &&
           output_q.sizes() == input.sizes(),
@@ -246,34 +473,31 @@ SGL_KERNEL_EXPORT void moe_quantize_int8_rows(
   }
 
   auto queue = at::xpu::getCurrentXPUStream().queue();
-  constexpr int WGSize = 256;
-  sycl::range<1> local_range(WGSize);
-  sycl::range<1> global_range(static_cast<size_t>(num_rows) * WGSize);
+  const auto* in_ptr = reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(input.data_ptr());
+  int8_t* out_q_ptr = output_q.data_ptr<int8_t>();
+  const size_t max_wg = std::min<size_t>(256, device_max_work_group_size(input.device().index()));
 
-  if (input.scalar_type() == at::kBFloat16) {
-    MoeQuantizeInt8RowsKernel<sycl::ext::oneapi::bfloat16, WGSize> kernel{
-        reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(input.data_ptr()),
-        output_q.data_ptr<int8_t>(),
-        out_s_ptr,
-        static_s_ptr,
-        rows_ptr,
-        num_rows,
-        cols,
-        num_experts,
-        static_per_expert};
-    queue.parallel_for(sycl::nd_range<1>(global_range, local_range), kernel);
+  if (cols <= 128) {
+    // 1 sub-group (16 lanes) per row; pack up to max_wg / 16 rows per WG.
+    const size_t rows_per_wg = std::max<size_t>(1, std::min<size_t>(max_wg / 16, static_cast<size_t>(num_rows)));
+    const size_t wg_size = rows_per_wg * 16;
+    const size_t num_wgs = (static_cast<size_t>(num_rows) + rows_per_wg - 1) / rows_per_wg;
+    MoeQuantizeInt8SubgroupKernel kernel{
+        in_ptr, out_q_ptr, out_s_ptr, static_s_ptr, rows_ptr, num_rows, cols, num_experts, static_per_expert};
+    queue.parallel_for(sycl::nd_range<1>(num_wgs * wg_size, wg_size), kernel);
   } else {
-    MoeQuantizeInt8RowsKernel<sycl::half, WGSize> kernel{
-        reinterpret_cast<const sycl::half*>(input.data_ptr()),
-        output_q.data_ptr<int8_t>(),
-        out_s_ptr,
-        static_s_ptr,
-        rows_ptr,
-        num_rows,
-        cols,
-        num_experts,
-        static_per_expert};
-    queue.parallel_for(sycl::nd_range<1>(global_range, local_range), kernel);
+    // Pick the smallest multiple-of-16 WG size covering cols / 8 vectors (64 / 128 / 256).
+    const size_t vec_threads = static_cast<size_t>((cols + 7) / 8);
+    size_t wg_size = 64;
+    if (vec_threads > 128) {
+      wg_size = 256;
+    } else if (vec_threads > 64) {
+      wg_size = 128;
+    }
+    wg_size = std::min(wg_size, max_wg);
+    MoeQuantizeInt8RowWgKernel kernel{
+        in_ptr, out_q_ptr, out_s_ptr, static_s_ptr, rows_ptr, num_rows, cols, num_experts, static_per_expert};
+    queue.parallel_for(sycl::nd_range<1>(static_cast<size_t>(num_rows) * wg_size, wg_size), kernel);
   }
 }
 

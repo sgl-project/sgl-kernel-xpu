@@ -45,7 +45,9 @@ inline float resolve_static_scale_for_row(
       }
     }
   }
-  return sycl::fmax(static_scale[expert_idx], 1e-10f);
+  // Preserve the exact supplied positive scale so quantization and GEMM dequant
+  // use the same multiplier without introducing a mismatch on tiny scales (< 1e-10).
+  return static_scale[expert_idx];
 }
 
 // Sub-group (16-lane) single-pass BF16 -> INT8 quantizer for small rows (cols <= 128,
@@ -123,7 +125,7 @@ struct MoeQuantizeInt8SubgroupKernel {
         const float s =
             resolve_static_scale_for_row(static_scale, rows_per_expert, num_experts, static_per_expert, row);
         if (lane == 0 && output_s != nullptr) output_s[row] = s;
-        inv_scale = 1.0f / s;
+        inv_scale = (s > 0.0f) ? (1.0f / s) : 0.0f;
       } else {
         const float sg_max = sycl::reduce_over_group(sg, lane_max, sycl::maximum<float>());
         const float scale = sycl::fmax(sg_max * (1.0f / 127.0f), 1e-10f);
@@ -174,7 +176,7 @@ struct MoeQuantizeInt8SubgroupKernel {
     if (static_scale != nullptr) {
       const float s = resolve_static_scale_for_row(static_scale, rows_per_expert, num_experts, static_per_expert, row);
       if (lane == 0 && output_s != nullptr) output_s[row] = s;
-      inv_scale = 1.0f / s;
+      inv_scale = (s > 0.0f) ? (1.0f / s) : 0.0f;
     } else {
       const float sg_max = sycl::reduce_over_group(sg, lane_max, sycl::maximum<float>());
       const float scale = sycl::fmax(sg_max * (1.0f / 127.0f), 1e-10f);
@@ -235,7 +237,7 @@ struct MoeQuantizeInt8RowWgKernel {
         const float s =
             resolve_static_scale_for_row(static_scale, rows_per_expert, num_experts, static_per_expert, row);
         if (tid == 0 && output_s != nullptr) output_s[row] = s;
-        inv_scale = 1.0f / s;
+        inv_scale = (s > 0.0f) ? (1.0f / s) : 0.0f;
       } else {
         const float wg_max = sycl::reduce_over_group(item.get_group(), thread_max, sycl::maximum<float>());
         const float scale = sycl::fmax(wg_max * (1.0f / 127.0f), 1e-10f);
@@ -260,7 +262,7 @@ struct MoeQuantizeInt8RowWgKernel {
     if (static_scale != nullptr) {
       const float s = resolve_static_scale_for_row(static_scale, rows_per_expert, num_experts, static_per_expert, row);
       if (tid == 0 && output_s != nullptr) output_s[row] = s;
-      inv_scale = 1.0f / s;
+      inv_scale = (s > 0.0f) ? (1.0f / s) : 0.0f;
     } else {
       float thread_max = 0.0f;
       if (vec8_ok) {
@@ -549,9 +551,11 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
       "INT8 W8A8 requires N >= 64 divisible by 16 and K divisible by 32");
   if (total_m == 0) return;
 
-  // 2D block-load on A (`activations [M_total, K] int8`) requires 64B base alignment and 16B pitch.
+  // 2D block-load/store require 64B base alignment on both A (`activations`) and D (`output`).
   at::Tensor activations_aligned =
       (reinterpret_cast<uintptr_t>(activations.data_ptr()) % 64 == 0) ? activations : activations.clone();
+  const bool output_unaligned = (reinterpret_cast<uintptr_t>(output.data_ptr()) % 64) != 0;
+  at::Tensor output_aligned = output_unaligned ? at::empty_like(output) : output;
 
   at::Tensor weights_b;
   if (weights.size(1) == gemm_n && weights.size(2) == gemm_k && weights.stride(1) == 1 && weights.stride(2) >= gemm_n &&
@@ -747,6 +751,11 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
   }
 
   const int avg_m = static_cast<int>(total_m / n_experts);
+  TORCH_CHECK(
+      static_cast<int64_t>(group_size) * 128 * 128 <= std::numeric_limits<int32_t>::max(),
+      "INT8 W8A8 reduction group is too large for int32 accumulation (group_size=",
+      group_size,
+      ")");
   const bool blocked = moe_w8a8_int8::is_block_scale_mode(w_scale_mode) || (act_scale_row_stride > 1);
   const int64_t total_weight_bytes = static_cast<int64_t>(n_experts) * gemm_n * gemm_k;
   const int64_t est_m_tiles =
@@ -792,7 +801,7 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
         weights_b.data_ptr<int8_t>(),
         weight_scales.data_ptr(),
         bias_ptr,
-        output.data_ptr(),
+        output_aligned.data_ptr(),
         gemm_n,
         gemm_k,
         total_rows_for_experts.data_ptr<int32_t>(),
@@ -837,6 +846,9 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
     } else {
       dispatch_tile(Tile_64_128_64{}, SG_4_4_1{}, cute::false_type{});
     }
+  }
+  if (output_unaligned) {
+    output.copy_(output_aligned);
   }
 }
 

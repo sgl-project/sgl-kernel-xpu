@@ -1277,11 +1277,10 @@ def _quantize_moe_int8_activations(
     a_scale: Optional[torch.Tensor],
     w_scale: torch.Tensor,
     expert_offsets: torch.Tensor,
-    ws_tag: str,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize 2D BF16 MoE activations into workspace-backed INT8 + FP32 scales."""
+    """Quantize 2D BF16 MoE activations into per-call INT8 + FP32 scale buffers."""
     rows, cols = act.shape
-    q_act = _get_moe_ws(f"{ws_tag}_q", (rows, cols), torch.int8, act.device)
+    q_act = torch.empty((rows, cols), dtype=torch.int8, device=act.device)
     num_k_groups = w_scale.shape[2] if w_scale.ndim == 3 and w_scale.shape[2] > 1 else 1
 
     if a_scale is not None:
@@ -1292,7 +1291,7 @@ def _quantize_moe_int8_activations(
         s_static = a_scale.contiguous().view(-1)
         if s_static.numel() > 1:
             # Expand per-expert static scales into 2D (rows, 1) so total_m == E is unambiguous.
-            s_act = _get_moe_ws(f"{ws_tag}_s", (rows, 1), torch.float32, act.device)
+            s_act = torch.empty((rows, 1), dtype=torch.float32, device=act.device)
             torch.ops.sgl_kernel.moe_quantize_int8_rows(
                 act, q_act, s_act.view(-1), s_static, expert_offsets
             )
@@ -1302,8 +1301,8 @@ def _quantize_moe_int8_activations(
 
     if num_k_groups > 1:
         group_size = cols // num_k_groups
-        s_act = _get_moe_ws(
-            f"{ws_tag}_s", (rows, num_k_groups), torch.float32, act.device
+        s_act = torch.empty(
+            (rows, num_k_groups), dtype=torch.float32, device=act.device
         )
         torch.ops.sgl_kernel.moe_quantize_int8_rows(
             act.view(rows * num_k_groups, group_size),
@@ -1314,7 +1313,7 @@ def _quantize_moe_int8_activations(
         )
         return q_act, s_act
 
-    s_act = _get_moe_ws(f"{ws_tag}_s", (rows, 1), torch.float32, act.device)
+    s_act = torch.empty((rows, 1), dtype=torch.float32, device=act.device)
     torch.ops.sgl_kernel.moe_quantize_int8_rows(act, q_act, s_act.view(-1), None, None)
     return q_act, s_act
 
@@ -1875,7 +1874,7 @@ def fused_experts(
         )
         if use_int8_w8a8:
             q_act1, s_act1 = _quantize_moe_int8_activations(
-                input_A_shuffle, a1_scale, w1_scale, expert_offsets, "int8_act1"
+                input_A_shuffle, a1_scale, w1_scale, expert_offsets
             )
             torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
                 intermediate_cache1,
@@ -1925,7 +1924,7 @@ def fused_experts(
 
         if use_int8_w8a8:
             q_act2, s_act2 = _quantize_moe_int8_activations(
-                intermediate_cache2, a2_scale, w2_scale, expert_offsets, "int8_act2"
+                intermediate_cache2, a2_scale, w2_scale, expert_offsets
             )
             torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
                 intermediate_cache3,

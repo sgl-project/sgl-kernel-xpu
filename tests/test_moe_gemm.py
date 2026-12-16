@@ -4442,8 +4442,14 @@ def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
         atol=0,
     )
 
+    # Cover Tile_32_64_32 (K=96, N=80), Tile_64_128_64 (avg_m=64), Tile_128_128_64 (avg_m=128),
+    # Tile_256_128_64 (avg_m=384), N=96 tail, and blocked Tile_64_128_64 ([E, 1, 2])
     for e_c, m_c, n_c, k_c, s_shape in (
         (4, 1, 80, 96, (4, 80)),
+        (2, 64, 96, 128, (2, 96)),
+        (2, 64, 256, 128, (2, 256)),
+        (2, 128, 256, 128, (2, 256)),
+        (2, 384, 256, 128, (2, 256)),
         (4, 64, 256, 128, (4, 1, 2)),
     ):
         r_c = torch.full((e_c,), m_c, dtype=torch.int32, device="xpu")
@@ -4500,6 +4506,64 @@ def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
                 rows4,
                 4,
             )
+
+    # Odd expert prefix (rows=[1, 1, 3]) with K=32 and N=80 (misaligned expert A and D offsets)
+    # plus an unaligned output slice view (out_big[1:])
+    r_odd = torch.tensor([1, 1, 3], dtype=torch.int32, device="xpu")
+    qa_odd = torch.randint(-100, 100, (5, 32), dtype=torch.int8, device="xpu")
+    sa_odd = torch.rand((5, 1), dtype=torch.float32, device="xpu") * 0.02 + 0.005
+    wb_odd = torch.randint(-100, 100, (3, 80, 32), dtype=torch.int8, device="xpu")
+    sw_odd = torch.rand((3, 80), dtype=torch.float32, device="xpu") * 0.02 + 0.005
+    out_odd_big = torch.empty((6, 80), dtype=torch.bfloat16, device="xpu")
+    out_odd = out_odd_big[1:]  # base offset 160B (not 64B aligned)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        out_odd,
+        qa_odd,
+        sa_odd,
+        wb_odd.transpose(1, 2).contiguous().transpose(1, 2),
+        sw_odd,
+        None,
+        r_odd,
+        3,
+    )
+    a_dq_odd = qa_odd.float() * sa_odd
+    w_dq_odd = wb_odd.float() * sw_odd.unsqueeze(-1)
+    ref_odd = torch.cat(
+        [
+            a_dq_odd[0:1] @ w_dq_odd[0].t(),
+            a_dq_odd[1:2] @ w_dq_odd[1].t(),
+            a_dq_odd[2:5] @ w_dq_odd[2].t(),
+        ],
+        dim=0,
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(
+        out_odd, ref_odd, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
+
+    # Tiny positive static scale (1e-12 < 1e-10) must NOT be clamped differently in quantize vs GEMM
+    x_tiny = torch.full((4, 64), 1e-11, dtype=torch.bfloat16, device="xpu")
+    q_tiny = torch.empty((4, 64), dtype=torch.int8, device="xpu")
+    s_tiny = torch.full((1,), 1e-12, dtype=torch.float32, device="xpu")
+    torch.ops.sgl_kernel.moe_quantize_int8_rows(x_tiny, q_tiny, None, s_tiny, None)
+    assert (
+        q_tiny == 10
+    ).all(), f"Expected exact 1e-11 / 1e-12 = 10, got {q_tiny[0, :4]}"
+
+    # Large-K INT32 accumulator overflow guard (K=131072 * 128 * 128 > INT32_MAX)
+    with pytest.raises(RuntimeError, match="int32 accumulation"):
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+            torch.empty((1, 64), dtype=torch.bfloat16, device="xpu"),
+            torch.zeros((1, 131072), dtype=torch.int8, device="xpu"),
+            torch.ones((1, 1), dtype=torch.float32, device="xpu"),
+            torch.zeros((1, 64, 131072), dtype=torch.int8, device="xpu")
+            .transpose(1, 2)
+            .contiguous()
+            .transpose(1, 2),
+            torch.ones((1, 1), dtype=torch.float32, device="xpu"),
+            None,
+            torch.tensor([1], dtype=torch.int32, device="xpu"),
+            1,
+        )
     torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
         torch.empty((0, 128), dtype=torch.bfloat16, device="xpu"),
         torch.empty((0, 128), dtype=torch.int8, device="xpu"),

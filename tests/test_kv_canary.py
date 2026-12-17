@@ -1,0 +1,652 @@
+"""Tests for the kv-canary plan-entries, verify and write kernels.
+
+The scalar references below mirror SGLang's CUDA kernels in
+python/sglang/kernels/jit/csrc/kv_canary/ and its torch references
+(plan_ref.py, verify_ref.py, write_ref.py). Violation rows are appended with
+device atomics, so rows are compared as a multiset.
+"""
+
+import random
+from collections import Counter
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.skipif(
+    not torch.xpu.is_available(), reason="XPU not available"
+)
+
+DEV = "xpu"
+U64 = (1 << 64) - 1
+ANCHOR = 0xC0FFEE1234567890
+GARBAGE = -7
+NUM_SLOTS = 512
+SLOT_STRIDE_BYTES = 32
+MODES = (0, 1, 2)  # RealKvHashMode NONE / PARTIAL / ALL
+
+FAIL_CHAIN, FAIL_POS, FAIL_REAL_KV = 1 << 0, 1 << 1, 1 << 2
+FAIL_WRITE_TOKEN, FAIL_WRITE_POS, FAIL_TOKEN = 1 << 3, 1 << 4, 1 << 5
+
+
+def splitmix64(x):
+    x &= U64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & U64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & U64
+    return x ^ (x >> 31)
+
+
+def mix3(a, b, c):
+    h = splitmix64(a)
+    h = splitmix64(h ^ (b & U64))
+    return splitmix64(h ^ (c & U64))
+
+
+def s64(x):
+    x &= U64
+    return x - (1 << 64) if x >= 1 << 63 else x
+
+
+def slot_hash(fields, slot):
+    if slot < 0:
+        return splitmix64(ANCHOR)
+    token, position, prev_hash = fields[slot][0], fields[slot][1], fields[slot][2]
+    return mix3(prev_hash, token, position)
+
+
+class Source:
+    """A real-KV source whose rows are strided wider than they are read."""
+
+    def __init__(self, rng, mode):
+        self.page_size = rng.choice([1, 4])
+        self.num_bytes_per_token = rng.choice([16, 48])
+        self.read_bytes = rng.choice(
+            [b for b in (16, 32, 48) if b <= self.num_bytes_per_token]
+        )
+        rows = NUM_SLOTS // self.page_size
+        width = self.page_size * self.num_bytes_per_token
+        full = torch.randint(0, 256, (rows, width + 32), dtype=torch.uint8, device=DEV)
+        self.tensor = full[:, :width]
+        self.host = full.cpu().tolist()
+        self.mode = mode
+
+    def fold(self, slot):
+        n = 16 if self.mode == 1 else self.read_bytes
+        row = self.host[slot // self.page_size]
+        col = (slot % self.page_size) * self.num_bytes_per_token
+        acc = 0
+        for off in range(0, n, 16):
+            acc = splitmix64(
+                acc ^ int.from_bytes(bytes(row[col + off : col + off + 8]), "little")
+            )
+            acc = splitmix64(
+                acc
+                ^ int.from_bytes(bytes(row[col + off + 8 : col + off + 16]), "little")
+            )
+        return acc
+
+
+def fold_sources(sources, mode, slot):
+    if mode == 0 or not sources:
+        return 0
+    acc = 0
+    for source in sources:
+        acc = splitmix64(acc ^ source.fold(slot))
+    return acc
+
+
+def source_abi(sources):
+    params = torch.zeros(4, 3, dtype=torch.int32)
+    bufs = []
+    for i, source in enumerate(sources):
+        bufs.append(source.tensor)
+        params[i] = torch.tensor(
+            [source.page_size, source.num_bytes_per_token, source.read_bytes]
+        )
+    dummy = torch.empty((1, 1), dtype=torch.uint8, device=DEV)
+    bufs += [dummy] * (4 - len(bufs))
+    return bufs, params
+
+
+class Sink:
+    def __init__(self, ring_capacity, base_idx):
+        self.ring = torch.full(
+            (ring_capacity, 8), GARBAGE, dtype=torch.int64, device=DEV
+        )
+        self.index = torch.full((1,), base_idx, dtype=torch.int32, device=DEV)
+        self.slot_runs = torch.zeros(1, dtype=torch.int64, device=DEV)
+        self.kernel_runs = torch.zeros(1, dtype=torch.int64, device=DEV)
+
+
+def random_fields(rng):
+    return [[rng.randint(-(2**62), 2**62) for _ in range(4)] for _ in range(NUM_SLOTS)]
+
+
+def fields_to_buf(fields):
+    return (
+        torch.tensor(fields, dtype=torch.int64)
+        .view(torch.uint8)
+        .reshape(NUM_SLOTS, SLOT_STRIDE_BYTES)
+        .to(DEV)
+    )
+
+
+def assert_sink(sink, base_idx, ref_rows, ref_slot_runs, ref_kernel_runs):
+    ring_capacity = sink.ring.shape[0]
+    assert int(sink.index.item()) == base_idx + len(ref_rows)
+    assert int(sink.slot_runs.item()) == ref_slot_runs
+    assert int(sink.kernel_runs.item()) == ref_kernel_runs
+    got = [tuple(r) for r in sink.ring.cpu().tolist()]
+    kept = max(0, min(len(ref_rows), ring_capacity - base_idx))
+    written = Counter(r for r in got if r != (GARBAGE,) * 8)
+    if kept == len(ref_rows):
+        assert written == Counter(map(tuple, ref_rows))
+    else:
+        # Which rows win the ring slots depends on atomic order; check count and membership only.
+        assert sum(written.values()) == kept
+        assert not (written - Counter(map(tuple, ref_rows)))
+
+
+# ------------------------------------------------------------------------------------------------
+# Verify.
+
+
+def ref_verify(
+    fields,
+    slots,
+    tokens,
+    positions,
+    prev_slots,
+    num_valid,
+    enable,
+    check_token,
+    sources,
+    mode,
+    kind,
+):
+    rows, active = [], 0
+    if enable:
+        active = max(0, min(num_valid, len(slots)))
+        for i in range(active):
+            slot = slots[i]
+            expected_token = tokens[i] if check_token else -1
+            if slot == 0:
+                continue
+            stored_token, stored_pos, stored_hash, stored_kv = fields[slot]
+            prev_ok = prev_slots[i] != 0
+            expected_hash = (
+                s64(slot_hash(fields, prev_slots[i])) if prev_ok else stored_hash
+            )
+            bits = 0
+            if prev_ok and stored_hash != expected_hash:
+                bits |= FAIL_CHAIN
+            if check_token and expected_token != -1 and stored_token != expected_token:
+                bits |= FAIL_TOKEN
+            if stored_pos != positions[i]:
+                bits |= FAIL_POS
+            if stored_kv != s64(fold_sources(sources, mode, slot)):
+                bits |= FAIL_REAL_KV
+            if bits:
+                rows.append(
+                    [
+                        kind,
+                        slot,
+                        stored_pos,
+                        stored_token,
+                        expected_token,
+                        stored_hash,
+                        expected_hash,
+                        bits,
+                    ]
+                )
+    return rows, active
+
+
+def make_verify_fields(rng, sources, mode, slots, prev_slots, positions):
+    """Mostly-consistent canary state so that only some entries flag a violation."""
+    fields = random_fields(rng)
+    for slot, prev, pos in zip(slots, prev_slots, positions):
+        if slot <= 0 or rng.random() < 0.3:
+            continue
+        fields[slot][1] = pos
+        fields[slot][2] = s64(slot_hash(fields, prev)) if prev != 0 else fields[slot][2]
+        fields[slot][3] = s64(fold_sources(sources, mode, slot))
+    return fields
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_verify_matches_reference(seed):
+    from sgl_kernel import kv_canary_verify
+
+    rng = random.Random(seed)
+    mode = rng.choice(MODES)
+    sources = [Source(rng, mode) for _ in range(rng.randint(0, 4))]
+    capacity = rng.choice([1, 16, 300])
+    n = rng.randint(0, capacity)
+    slots = [rng.choice([0, rng.randrange(1, NUM_SLOTS)]) for _ in range(capacity)]
+    prev_slots = [
+        rng.choice([0, -1, rng.randrange(1, NUM_SLOTS)]) for _ in range(capacity)
+    ]
+    positions = [rng.randint(0, 100) for _ in range(capacity)]
+    tokens = [rng.choice([-1, rng.randint(0, 50000)]) for _ in range(capacity)]
+    fields = make_verify_fields(
+        rng, sources, mode, slots[:n], prev_slots[:n], positions[:n]
+    )
+    num_valid = rng.choice([n, n, capacity + 5])
+    enable = rng.random() < 0.8
+    check_token = rng.random() < 0.5
+    ring_capacity, base_idx = rng.choice([(4096, 0), (4096, 3), (8, 0)])
+
+    ref_rows, ref_active = ref_verify(
+        fields,
+        slots,
+        tokens,
+        positions,
+        prev_slots,
+        num_valid,
+        enable,
+        check_token,
+        sources,
+        mode,
+        kind=11,
+    )
+    buf = fields_to_buf(fields)
+    sink = Sink(ring_capacity, base_idx)
+    bufs, params = source_abi(sources)
+    as_t = lambda v: torch.tensor(v, dtype=torch.int64, device=DEV)  # noqa: E731
+    kv_canary_verify(
+        buf,
+        as_t(slots),
+        as_t(tokens),
+        as_t(positions),
+        as_t(prev_slots),
+        torch.tensor([num_valid], dtype=torch.int32, device=DEV),
+        torch.tensor([int(enable)], dtype=torch.int32, device=DEV),
+        11,
+        sink.ring,
+        sink.index,
+        sink.slot_runs,
+        sink.kernel_runs,
+        *bufs,
+        params,
+        len(sources),
+        mode,
+        check_token,
+    )
+    torch.xpu.synchronize()
+    assert torch.equal(
+        buf.cpu(), fields_to_buf(fields).cpu()
+    ), "verify must not touch canary_buf"
+    assert_sink(sink, base_idx, ref_rows, ref_active, 1)
+
+
+# ------------------------------------------------------------------------------------------------
+# Write.
+
+
+def ref_write(
+    fields,
+    offsets,
+    seeds,
+    num_valid,
+    ids,
+    positions,
+    locs,
+    expected,
+    chain_assert,
+    sources,
+    mode,
+    kind,
+):
+    rows, written = [], 0
+    for r in range(max(0, min(num_valid, len(seeds)))):
+        start, end = offsets[r], offsets[r + 1]
+        if end - start <= 0:
+            continue
+        seed = seeds[r]
+        running = slot_hash(fields, seed)
+        do_chain = seed >= 0 and chain_assert
+        prev_pos = fields[seed][1] if do_chain else 0
+        for e in range(start, end):
+            slot = locs[e]
+            if slot < 0:
+                continue
+            written += 1
+            token, pos = ids[e], positions[e]
+            kv = s64(fold_sources(sources, mode, slot))
+            if expected is not None:
+                exp_token, exp_pos = expected[0][e], expected[1][e]
+                bits = (FAIL_WRITE_TOKEN if token != exp_token else 0) | (
+                    FAIL_WRITE_POS if pos != exp_pos else 0
+                )
+                if bits:
+                    rows.append(
+                        [kind, slot, pos, token, exp_token, s64(running), exp_pos, bits]
+                    )
+            if do_chain:
+                if pos != prev_pos + 1:
+                    rows.append(
+                        [
+                            kind,
+                            slot,
+                            pos,
+                            token,
+                            token,
+                            s64(running),
+                            prev_pos + 1,
+                            FAIL_WRITE_POS,
+                        ]
+                    )
+                prev_pos = pos
+            fields[slot] = [token, pos, s64(running), kv]
+            running = mix3(running, token, pos)
+    return rows, written
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_write_matches_reference(seed):
+    from sgl_kernel import kv_canary_write
+
+    rng = random.Random(seed)
+    mode = rng.choice(MODES)
+    sources = [Source(rng, mode) for _ in range(rng.randint(0, 4))]
+    req_lens = [
+        rng.choice([0, 1, rng.randint(2, 30)]) for _ in range(rng.randint(1, 6))
+    ]
+    total = sum(req_lens)
+    # Requests run in parallel, as on CUDA: no request seeds from or writes another's slot.
+    distinct = rng.sample(range(1, NUM_SLOTS), total + len(req_lens))
+    locs = [s if rng.random() < 0.9 else -1 for s in distinct[:total]]
+    seeds = [s if rng.random() < 0.7 else -1 for s in distinct[total:]]
+    fields = random_fields(rng)
+    positions = []
+    for seed_slot, n in zip(seeds, req_lens):
+        base = rng.randint(0, 100)
+        if seed_slot >= 0:
+            fields[seed_slot][1] = base
+        positions += [
+            base + 1 + i if rng.random() < 0.9 else rng.randint(0, 9) for i in range(n)
+        ]
+    ids = [rng.randint(0, 50000) for _ in range(total)]
+    offsets = [0]
+    for n in req_lens:
+        offsets.append(offsets[-1] + n)
+    capacity = len(req_lens) + rng.choice([0, 2])
+    offsets += [offsets[-1]] * (capacity + 1 - len(offsets))
+    # Rows past num_valid are garbage in real plans; out-of-range seeds fault if ever read.
+    seeds += [NUM_SLOTS * 1024] * (capacity - len(seeds))
+    expected = None
+    if rng.random() < 0.5:
+        expected = (
+            [t if rng.random() < 0.8 else t + 1 for t in ids],
+            [p if rng.random() < 0.8 else p + 1 for p in positions],
+        )
+    chain_assert = rng.random() < 0.7
+    ring_capacity, base_idx = rng.choice([(4096, 0), (4096, 3), (4, 0)])
+
+    buf = fields_to_buf(fields)
+    ref_rows, ref_written = ref_write(
+        fields,
+        offsets,
+        seeds,
+        len(req_lens),
+        ids,
+        positions,
+        locs,
+        expected,
+        chain_assert,
+        sources,
+        mode,
+        kind=3,
+    )
+    sink = Sink(ring_capacity, base_idx)
+    bufs, params = source_abi(sources)
+    as_t = lambda v: torch.tensor(v, dtype=torch.int64, device=DEV)  # noqa: E731
+    kv_canary_write(
+        buf,
+        as_t(offsets),
+        as_t(seeds),
+        torch.tensor([len(req_lens)], dtype=torch.int32, device=DEV),
+        as_t(ids),
+        as_t(positions),
+        as_t(locs),
+        3,
+        expected is not None,
+        as_t(expected[0]) if expected else None,
+        as_t(expected[1]) if expected else None,
+        sink.ring,
+        sink.index,
+        sink.slot_runs,
+        sink.kernel_runs,
+        torch.tensor([int(chain_assert)], dtype=torch.int32, device=DEV),
+        *bufs,
+        params,
+        len(sources),
+        mode,
+    )
+    torch.xpu.synchronize()
+    assert torch.equal(buf.cpu(), fields_to_buf(fields).cpu())
+    assert_sink(sink, base_idx, ref_rows, ref_written, 1)
+
+
+def test_write_with_no_capacity_still_counts_the_launch():
+    from sgl_kernel import kv_canary_write
+
+    sink = Sink(4, 0)
+    bufs, params = source_abi([])
+    empty = torch.empty(0, dtype=torch.int64, device=DEV)
+    kv_canary_write(
+        torch.zeros(NUM_SLOTS, SLOT_STRIDE_BYTES, dtype=torch.uint8, device=DEV),
+        torch.zeros(1, dtype=torch.int64, device=DEV),
+        empty,
+        torch.zeros(1, dtype=torch.int32, device=DEV),
+        empty,
+        empty,
+        empty,
+        0,
+        False,
+        None,
+        None,
+        sink.ring,
+        sink.index,
+        sink.slot_runs,
+        sink.kernel_runs,
+        torch.ones(1, dtype=torch.int32, device=DEV),
+        *bufs,
+        params,
+        0,
+        0,
+    )
+    torch.xpu.synchronize()
+    assert int(sink.kernel_runs.item()) == 1 and int(sink.slot_runs.item()) == 0
+
+
+# ------------------------------------------------------------------------------------------------
+# Plan entries.
+
+
+def ref_plan_entries(
+    rp_list,
+    prefix,
+    req_to_token,
+    lut,
+    pool,
+    valid,
+    offsets,
+    enable,
+    offset,
+    window,
+    capacity,
+):
+    out = [[GARBAGE] * capacity for _ in range(4)]
+    total = offsets[len(rp_list)]
+    if total <= 0 or not enable or total > capacity:
+        return out
+
+    def translate(raw):
+        if lut is None or raw < 0:
+            return raw
+        return lut[min(raw, len(lut) - 1)]
+
+    for r, rp in enumerate(rp_list):
+        start = max(0, prefix[r] - window) if window > 0 else 0
+        for i in range(offsets[r + 1] - offsets[r]):
+            pos = start + i
+            tid = offsets[r] + i
+            out[0][tid] = translate(req_to_token[rp][pos])
+            out[1][tid] = -1
+            if pool is not None and 0 <= pos + offset < valid[r]:
+                out[1][tid] = pool[rp][pos + offset]
+            out[2][tid] = pos
+            out[3][tid] = translate(req_to_token[rp][pos - 1]) if pos > 0 else -1
+    return out
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_plan_entries_matches_reference(seed):
+    from sgl_kernel import kv_canary_plan_entries
+
+    rng = random.Random(seed)
+    pool_rows, max_len, kv_slots = 9, 96, 4096
+    bs = rng.randint(1, 8)
+    window = rng.choice([0, 0, 7, 40])
+    req_to_token = torch.randint(0, kv_slots, (pool_rows, max_len), dtype=torch.int32)
+    req_to_token[:, rng.randint(0, max_len - 1) :] = 0
+    rp = [rng.randrange(pool_rows) for _ in range(bs)]
+    prefix = [rng.randint(0, max_len - 8) for _ in range(bs)]
+    lut = (
+        torch.randperm(kv_slots, dtype=torch.int64)
+        if (window > 0 or rng.random() < 0.3)
+        else None
+    )
+    pool = valid = None
+    if rng.random() < 0.5:
+        pool = torch.randint(0, 1000, (pool_rows, max_len + 4), dtype=torch.int32)
+        valid = [rng.randint(0, max_len) for _ in range(bs)]
+    capacity = rng.choice([16, 256, 4096])
+    offset = rng.choice([0, 1])
+    # verify_offsets as the plan offsets kernel writes them: padding rows (rp == 0) get no entries.
+    offsets = [0]
+    for r in range(bs):
+        start = max(0, prefix[r] - window) if window > 0 else 0
+        offsets.append(offsets[-1] + (prefix[r] - start if rp[r] != 0 else 0))
+    enable = offsets[-1] <= capacity
+
+    expected = ref_plan_entries(
+        rp,
+        prefix,
+        req_to_token.tolist(),
+        lut.tolist() if lut is not None else None,
+        pool.tolist() if pool is not None else None,
+        valid,
+        offsets,
+        enable,
+        offset,
+        window,
+        capacity,
+    )
+    outs = [
+        torch.full((capacity,), GARBAGE, dtype=torch.int64, device=DEV)
+        for _ in range(4)
+    ]
+    as_t = lambda v: torch.tensor(v, dtype=torch.int64, device=DEV)  # noqa: E731
+    kv_canary_plan_entries(
+        as_t(rp),
+        as_t(prefix),
+        req_to_token.to(DEV),
+        lut.to(DEV) if lut is not None else None,
+        as_t(offsets + [GARBAGE] * 3),
+        torch.tensor([int(enable)], dtype=torch.int32, device=DEV),
+        pool.to(DEV) if pool is not None else None,
+        as_t(valid) if valid is not None else None,
+        *outs,
+        offset,
+        window,
+    )
+    torch.xpu.synchronize()
+    for got, want in zip(outs, expected):
+        assert got.cpu().tolist() == want
+
+
+# ------------------------------------------------------------------------------------------------
+# Graph capture: none of the ops reads device memory on the host.
+
+
+def test_verify_and_write_replay_in_xpu_graph():
+    from sgl_kernel import kv_canary_verify, kv_canary_write
+
+    rng = random.Random(0)
+    source = Source(rng, 2)
+    bufs, params = source_abi([source])
+    cap, tokens = 8, 32
+    i64 = lambda *shape: torch.zeros(
+        *shape, dtype=torch.int64, device=DEV
+    )  # noqa: E731
+    i32 = lambda v: torch.full((1,), v, dtype=torch.int32, device=DEV)  # noqa: E731
+    offsets, seeds, num_reqs = (
+        i64(cap + 1),
+        torch.full((cap,), -1, dtype=torch.int64, device=DEV),
+        i32(0),
+    )
+    ids, positions, locs = (
+        i64(tokens),
+        i64(tokens),
+        torch.full((tokens,), -1, dtype=torch.int64, device=DEV),
+    )
+    v_slots, v_tokens, v_positions, v_prev = (
+        i64(tokens),
+        i64(tokens),
+        i64(tokens),
+        i64(tokens),
+    )
+    v_num, enable, chain = i32(0), i32(1), i32(1)
+
+    def fill(r):
+        lens = [r.randint(0, tokens // cap) for _ in range(r.randint(1, cap))]
+        slots = r.sample(range(1, NUM_SLOTS), sum(lens))
+        o = [0]
+        for n in lens:
+            o.append(o[-1] + n)
+        offsets.zero_()
+        offsets[: len(o)] = torch.tensor(o)
+        num_reqs.fill_(len(lens))
+        locs.fill_(-1)
+        locs[: len(slots)] = torch.tensor(slots)
+        ids.random_(0, 50000)
+        positions.copy_(torch.arange(1, tokens + 1))
+        v_num.fill_(r.randint(0, tokens))
+        v_slots.copy_(torch.tensor([r.randrange(NUM_SLOTS) for _ in range(tokens)]))
+        v_prev.copy_(torch.tensor([r.randrange(NUM_SLOTS) for _ in range(tokens)]))
+        v_positions.random_(0, 40)
+        v_tokens.fill_(-1)
+
+    def step(buf, sink):
+        kv_canary_write(buf, offsets, seeds, num_reqs, ids, positions, locs, 0, False, None, None,
+                        sink.ring, sink.index, sink.slot_runs, sink.kernel_runs, chain, *bufs, params, 1, 2)  # fmt: skip
+        kv_canary_verify(buf, v_slots, v_tokens, v_positions, v_prev, v_num, enable, 1,
+                         sink.ring, sink.index, sink.slot_runs, sink.kernel_runs, *bufs, params, 1, 2, True)  # fmt: skip
+
+    graph_buf = torch.zeros(NUM_SLOTS, SLOT_STRIDE_BYTES, dtype=torch.uint8, device=DEV)
+    graph_sink = Sink(1024, 0)
+    fill(random.Random(1))
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        step(graph_buf, graph_sink)
+    graph_buf.zero_()
+    for t in (graph_sink.index, graph_sink.slot_runs, graph_sink.kernel_runs):
+        t.zero_()
+    graph_sink.ring.fill_(GARBAGE)
+
+    eager_buf = torch.zeros_like(graph_buf)
+    eager_sink = Sink(1024, 0)
+    for seed in range(2, 12):
+        fill(random.Random(seed))
+        graph.replay()
+        step(eager_buf, eager_sink)
+    torch.xpu.synchronize()
+    assert torch.equal(graph_buf.cpu(), eager_buf.cpu())
+    for a, b in ((graph_sink.index, eager_sink.index), (graph_sink.slot_runs, eager_sink.slot_runs),
+                 (graph_sink.kernel_runs, eager_sink.kernel_runs)):  # fmt: skip
+        assert torch.equal(a.cpu(), b.cpu())
+    assert int(eager_sink.kernel_runs.item()) == 20
+    rows = lambda s: Counter(map(tuple, s.ring.cpu().tolist()))  # noqa: E731
+    assert rows(graph_sink) == rows(eager_sink)

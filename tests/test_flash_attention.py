@@ -4118,17 +4118,15 @@ def _paged_varlen_fp32_ref(
     )
 
 
-def _zero_slot_tolerances(dtype, *, is_lse=False, is_fp8_kv=False):
+def _zero_slot_tolerances(dtype, *, is_lse=False):
     if is_lse:
         assert dtype == torch.float32
         # The measured FP32 LSE max error is 9.54e-07.
-        return {"atol": 1e-3, "rtol": 1e-3}
+        return {"atol": 1e-5, "rtol": 1e-5}
     assert dtype == torch.bfloat16
-    if is_fp8_kv:
-        # BMG AOT e4m3 KV sentinel cases measured 8.594e-2 max absolute error.
-        return {"atol": 1e-1, "rtol": 8e-2}
-    # Causal BF16 output max error is 1.562e-02, about two BF16 ULPs.
-    return {"atol": 1.5e-2, "rtol": 1.5e-2}
+    # BMG measured BF16 causal max error 1.5625e-2 (~2 ULPs) and
+    # FP8 e4m3 dequantized-reference max error 7.8125e-3.
+    return {"atol": 2e-2, "rtol": 1.5e-2}
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
@@ -4240,7 +4238,6 @@ def test_flash_attn_with_kvcache_zero_seqlen_q_sentinel_slots(
         causal=causal,
     )
     torch.xpu.synchronize()
-
     torch.testing.assert_close(
         out_view[:raw_q], pt_ref, **_zero_slot_tolerances(out_view.dtype)
     )
@@ -4284,6 +4281,8 @@ def test_flash_attn_fp8_zero_seqlen_q_sentinel_slots():
 
     k_cache, k_descale = quantize(k_ref)
     v_cache, v_descale = quantize(v_ref)
+    k_deq = k_cache.float() * k_descale
+    v_deq = v_cache.float() * v_descale
     page_table = torch.tensor(
         [[0, 1], [2, 3], [4, 5], [6, 7]], dtype=torch.int32, device=device
     )
@@ -4321,8 +4320,8 @@ def test_flash_attn_fp8_zero_seqlen_q_sentinel_slots():
     )
     prefill_ref, _ = _paged_varlen_fp32_ref(
         q_prefill,
-        k_ref,
-        v_ref,
+        k_deq,
+        v_deq,
         page_table[:2],
         [1, 24],
         [37, 56],
@@ -4348,12 +4347,12 @@ def test_flash_attn_fp8_zero_seqlen_q_sentinel_slots():
     torch.testing.assert_close(
         prefill_out,
         prefill_ref,
-        **_zero_slot_tolerances(prefill_out.dtype, is_fp8_kv=True),
+        **_zero_slot_tolerances(prefill_out.dtype),
     )
     torch.testing.assert_close(
         prefill_out,
         prefill_baseline,
-        **_zero_slot_tolerances(prefill_out.dtype, is_fp8_kv=True),
+        **_zero_slot_tolerances(prefill_out.dtype),
     )
     assert torch.all(prefill_backing[25:] == canary_val).item()
 
@@ -4364,8 +4363,8 @@ def test_flash_attn_fp8_zero_seqlen_q_sentinel_slots():
     )
     decode_ref, _ = _paged_varlen_fp32_ref(
         q_decode,
-        k_ref,
-        v_ref,
+        k_deq,
+        v_deq,
         page_table[[0, 2]],
         [1, 1],
         [33, 75],
@@ -4417,12 +4416,12 @@ def test_flash_attn_fp8_zero_seqlen_q_sentinel_slots():
         torch.testing.assert_close(
             decode_out,
             decode_ref,
-            **_zero_slot_tolerances(decode_out.dtype, is_fp8_kv=True),
+            **_zero_slot_tolerances(decode_out.dtype),
         )
         torch.testing.assert_close(
             decode_out,
             decode_baseline,
-            **_zero_slot_tolerances(decode_out.dtype, is_fp8_kv=True),
+            **_zero_slot_tolerances(decode_out.dtype),
         )
         assert torch.all(decode_backing[2:] == canary_val).item()
 
@@ -4657,6 +4656,73 @@ def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
+def test_flash_attn_chunkprefill_negative_seqlens_q_are_skipped():
+    if is_cri_device():
+        pytest.skip("Negative seqlen_q skip masks are specific to Xe20 chunkprefill")
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+
+    torch.manual_seed(31)
+    page_size = 64
+    nheads_q, nheads_kv, head_dim = 8, 2, 128
+    q = torch.randn(4, nheads_q, head_dim, device=device, dtype=torch.bfloat16)
+    k_cache = torch.randn(
+        3, page_size, nheads_kv, head_dim, device=device, dtype=torch.bfloat16
+    )
+    v_cache = torch.randn_like(k_cache)
+    page_table = torch.tensor([[0], [1], [2]], dtype=torch.int32, device=device)
+    cache_seqlens = torch.tensor([37, 48, 0], dtype=torch.int32, device=device)
+    # Deliberately malformed metadata: only slot 0 owns Q rows; slots 1 and 2
+    # have negative and zero lengths and must be masked before row offsets are used.
+    cu_seqlens_q = torch.tensor([0, 4, 2, 2], dtype=torch.int32, device=device)
+    canary_val = 7.0
+    out_backing = torch.full(
+        (4 + 8, nheads_q, head_dim), canary_val, device=device, dtype=torch.bfloat16
+    )
+    out = out_backing[:4]
+
+    flash_attn_with_kvcache(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=4,
+        max_seqlen_k=page_size,
+        softmax_scale=head_dim**-0.5,
+        causal=True,
+        out=out,
+    )
+    reference, _ = _paged_varlen_fp32_ref(
+        q,
+        k_cache,
+        v_cache,
+        page_table[:1],
+        [4],
+        [37],
+        head_dim**-0.5,
+        True,
+    )
+    baseline = flash_attn_with_kvcache(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table[:1].contiguous(),
+        cache_seqlens=cache_seqlens[:1].contiguous(),
+        cu_seqlens_q=torch.tensor([0, 4], dtype=torch.int32, device=device),
+        max_seqlen_q=4,
+        max_seqlen_k=page_size,
+        softmax_scale=head_dim**-0.5,
+        causal=True,
+    )
+    torch.xpu.synchronize()
+    assert torch.isfinite(out).all().item()
+    torch.testing.assert_close(out, reference, **_zero_slot_tolerances(out.dtype))
+    torch.testing.assert_close(out, baseline, **_zero_slot_tolerances(out.dtype))
+    assert torch.all(out_backing[4:] == canary_val).item()
+
+
+@pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
 @pytest.mark.parametrize("max_seqlen_q", [1, 64])
 @pytest.mark.parametrize("num_splits", [0, 1])
 def test_flash_attn_paged_empty_batch_rejected(max_seqlen_q, num_splits):
@@ -4834,6 +4900,70 @@ def test_flash_attn_decode_context_tier_limits():
             torch.testing.assert_close(
                 out_auto, out_nosplit, **_zero_slot_tolerances(out_auto.dtype)
             )
+
+    # A finite left window clamps the effective sequence length to 512, so
+    # both Xe20 (threshold 2048) and Xe35 (threshold 1023) must remain non-split.
+    window_size = (511, 0)
+    max_seqlen_k = 4096
+    num_pages = max_seqlen_k // page_size
+    q_window = torch.randn(1, 8, 128, device=device, dtype=torch.bfloat16)
+    k_window = torch.randn(
+        num_pages, page_size, 2, 128, device=device, dtype=torch.bfloat16
+    )
+    v_window = torch.randn_like(k_window)
+    page_table_window = torch.arange(num_pages, dtype=torch.int32, device=device).view(
+        1, -1
+    )
+    cu_q_window = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    cache_seqlens_window = torch.tensor(
+        [max_seqlen_k], dtype=torch.int32, device=device
+    )
+    out_auto_window = flash_attn_with_kvcache(
+        q=q_window,
+        k_cache=k_window,
+        v_cache=v_window,
+        page_table=page_table_window,
+        cache_seqlens=cache_seqlens_window,
+        cu_seqlens_q=cu_q_window,
+        max_seqlen_q=1,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=128**-0.5,
+        causal=True,
+        window_size=window_size,
+        num_splits=0,
+    )
+    out_nosplit_window = flash_attn_with_kvcache(
+        q=q_window,
+        k_cache=k_window,
+        v_cache=v_window,
+        page_table=page_table_window,
+        cache_seqlens=cache_seqlens_window,
+        cu_seqlens_q=cu_q_window,
+        max_seqlen_q=1,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=128**-0.5,
+        causal=True,
+        window_size=window_size,
+        num_splits=1,
+    )
+    pt_ref_window, _ = _paged_varlen_fp32_ref(
+        q_window,
+        k_window,
+        v_window,
+        page_table_window,
+        [1],
+        [max_seqlen_k],
+        128**-0.5,
+        True,
+        window_size,
+    )
+    torch.xpu.synchronize()
+    assert torch.equal(out_auto_window, out_nosplit_window)
+    torch.testing.assert_close(
+        out_auto_window,
+        pt_ref_window,
+        **_zero_slot_tolerances(out_auto_window.dtype),
+    )
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")

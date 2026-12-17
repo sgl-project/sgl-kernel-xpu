@@ -155,7 +155,6 @@ void mha_fwd_nopage(
   TORCH_CHECK(cu_seqlens_k.dtype() == torch::kInt32, "cu_seqlens_k must have dtype torch.int32");
 
   const int batch_size = cu_seqlens_q.size(0) - 1;
-  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
   int seqlen_q = max_seqlen_q;
   int total_q = q.size(0);
   int num_heads = q.size(-2);
@@ -170,7 +169,6 @@ void mha_fwd_nopage(
 
   static constexpr int max_headdim = 512;
   TORCH_CHECK(head_size <= max_headdim, "FlashAttention forward only supports head dimension at most ", max_headdim);
-  TORCH_CHECK(num_heads_k > 0, "flash_attentionXe20: num_heads_k must be positive");
   TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
   if (window_size_left >= seqlen_k - 1) {
@@ -390,7 +388,6 @@ void mha_fwd(
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(v);
 
   const int batch_size = cu_seqlens_q.size(0) - 1;
-  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
 
   // Non-paged (page_table == nullopt) decode sub-launch of chunkprefill. Uses
   // the decode-specific non-paged entry (decode::mha_fwd_nopage) so it can carry
@@ -450,7 +447,6 @@ void mha_fwd(
   // Currently only support head dims <= 512
   static constexpr int max_headdim = 512;
   TORCH_CHECK(head_size <= max_headdim, "FlashAttention forward only supports head dimension at most ", max_headdim);
-  TORCH_CHECK(num_heads_k > 0, "flash_attentionXe20: num_heads_k must be positive");
   TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
   if (rel_bias_.has_value()) {
     TORCH_CHECK(!softmax_lse.has_value(), "relative attention does not support softmax LSE");
@@ -862,12 +858,10 @@ void mha_fwd_nopage(
   int const num_heads_k = k.size(-2);
   float softmax_scale = softmax_scale_;
 
-  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
   TORCH_CHECK(cu_seqlens_k.size(0) - 1 == batch_size, "cu_seqlens_q and cu_seqlens_k must describe the same batch");
 
   static constexpr int max_headdim = 512;
   TORCH_CHECK(head_size <= max_headdim, "FlashAttention forward only supports head dimension at most ", max_headdim);
-  TORCH_CHECK(num_heads_k > 0, "flash_attentionXe20: num_heads_k must be positive");
   TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
   if (window_size_left >= seqlen_k - 1) {
@@ -1137,7 +1131,6 @@ void mha_fwd(
   int const num_heads_k = k.size(-2);
 
   int const batch_size_k = page_table.value().size(0);
-  TORCH_CHECK(batch_size > 0, "flash_attentionXe20: empty batch is not supported");
   float softmax_scale = softmax_scale_;
 
   if (!kv_batch_idx_.has_value()) {
@@ -1147,7 +1140,6 @@ void mha_fwd(
   // Currently only support head dims <= 512
   static constexpr int max_headdim = 512;
   TORCH_CHECK(head_size <= max_headdim, "FlashAttention forward only supports head dimension at most ", max_headdim);
-  TORCH_CHECK(num_heads_k > 0, "flash_attentionXe20: num_heads_k must be positive");
   TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
   if (rel_bias_.has_value()) {
     TORCH_CHECK(!softmax_lse.has_value(), "relative attention does not support softmax LSE");
@@ -1513,8 +1505,10 @@ void mha_fwd(
   TORCH_CHECK(page_table.has_value(), "chunkprefill: requires page_table (paged KV cache).");
 
   int64_t batch_size = cu_seqlens_q.size(0) - 1;
-  TORCH_CHECK(batch_size > 0, "cu_seqlens_q must have at least 2 elements (batch_size > 0).");
+  TORCH_CHECK(batch_size >= 0, "cu_seqlens_q must have at least 1 element.");
 
+  // Caller precondition: cu_seqlens_q is non-decreasing and ends at q.size(0).
+  // Host-side D2H validation is intentionally omitted to stay XPUGraph-capture safe.
   auto seqlens_q = cu_seqlens_q.slice(0, 1, batch_size + 1).sub(cu_seqlens_q.slice(0, 0, batch_size));
   // Zero-length sentinel slots (seqlens_q <= 0, e.g. padded request slots in
   // full prefill graphs) own no query or output rows and must be skipped by
@@ -1620,6 +1614,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     std::optional<const at::Tensor>& seqused_q_,
     std::optional<const at::Tensor>& seqused_k_) {
   TORCH_CHECK(q.dim() == 3, "query must be in ragged format (total_q, h, d)");
+  TORCH_CHECK(k.dim() >= 3 && k.size(-2) > 0, "flash_attentionXe20: num_heads_k must be positive");
   if (alibi_slopes_.has_value()) {
     const at::Tensor& slopes = alibi_slopes_.value();
     TORCH_CHECK(

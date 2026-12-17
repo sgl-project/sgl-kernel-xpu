@@ -277,6 +277,10 @@ def flash_attn_with_kvcache(
         k [optional]: (batch_size, seqlen_new, nheads_k, headdim). If not None, we concatenate
             k with k_cache, starting at the indices specified by cache_seqlens.
         v [optional]: (batch_size, seqlen_new, nheads_k, headdim_v). Similar to k.
+        cu_seqlens_q [optional]: cumulative query sequence offsets with shape
+            (batch_size + 1,). They must be non-decreasing and end at q.size(0).
+            This is a caller precondition; values are not copied to the host for
+            validation so the path remains XPUGraph-capture safe.
         qv [optional]: (batch_size, seqlen, nheads, headdim_v)
         rotary_cos [optional]: (seqlen_ro, rotary_dim / 2). If not None, we apply rotary embedding
             to k and q. Only applicable if k and v are passed in. rotary_dim must be divisible by 16.

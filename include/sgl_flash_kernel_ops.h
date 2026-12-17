@@ -106,7 +106,7 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 //        threshold depending on occupancy
 //     0: no guaranteed non-split short regime (may split at any length)
 //    -1: never splits at any sequence length
-int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks = false);
+int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks);
 
 void flash_mla_decode(
     torch::Tensor& out,

@@ -98,6 +98,12 @@ struct TopKProblem {
   int32_t* out;  // selected indices [topk]
   uint32_t topk;
   uint32_t seq_len;
+
+  float load(uint32_t i) const {
+    return in[i];
+  }
+  template <typename F>
+  void for_each(const sycl::nd_item<1>& item, F&& fn) const;
 };
 
 struct MatchBin {
@@ -180,9 +186,18 @@ inline void for_each_input(const sycl::nd_item<1>& item, const float* in, uint32
   }
 }
 
+template <typename F>
+void TopKProblem::for_each(const sycl::nd_item<1>& item, F&& fn) const {
+  for_each_input(item, in, seq_len, fn);
+}
+
+// A problem type provides out, topk, seq_len, load(i) -> float and
+// for_each(item, fn(value, index)) over its seq_len inputs.
+
 // Rescan the row exactly: four 8-bit radix passes find the k-th key, then two
 // passes emit the larger keys and the first ties.
-inline void select_overflow(const sycl::nd_item<1>& item, const TopKProblem& problem, Smem* smem) {
+template <typename Problem>
+inline void select_overflow(const sycl::nd_item<1>& item, const Problem& problem, Smem* smem) {
   const uint32_t tx = item.get_local_linear_id();
   auto group = item.get_group();
   uint32_t prefix = 0;
@@ -191,7 +206,7 @@ inline void select_overflow(const sycl::nd_item<1>& item, const TopKProblem& pro
     if (tx < 256) smem->histogram[tx] = 0;
     sycl::group_barrier(group);
     for (uint32_t i = tx; i < problem.seq_len; i += kBlockSize) {
-      const uint32_t key = extract_exact_bin(problem.in[i]);
+      const uint32_t key = extract_exact_bin(problem.load(i));
       if (((key >> shift) >> 8) == prefix) SlmAtomic(smem->histogram[(key >> shift) & 255]).fetch_add(1);
     }
     sycl::group_barrier(group);
@@ -217,7 +232,7 @@ inline void select_overflow(const sycl::nd_item<1>& item, const TopKProblem& pro
   if (tx == 0) smem->count_gt = smem->count_eq = 0;
   sycl::group_barrier(group);
   for (uint32_t i = tx; i < problem.seq_len; i += kBlockSize) {
-    if (extract_exact_bin(problem.in[i]) > prefix) {
+    if (extract_exact_bin(problem.load(i)) > prefix) {
       const uint32_t pos = SlmAtomic(smem->count_gt).fetch_add(1);
       if (pos < problem.topk) problem.out[pos] = i;
     }
@@ -225,7 +240,7 @@ inline void select_overflow(const sycl::nd_item<1>& item, const TopKProblem& pro
   sycl::group_barrier(group);
   const uint32_t above = smem->count_gt;
   for (uint32_t i = tx; i < problem.seq_len; i += kBlockSize) {
-    if (extract_exact_bin(problem.in[i]) == prefix) {
+    if (extract_exact_bin(problem.load(i)) == prefix) {
       const uint32_t pos = above + SlmAtomic(smem->count_eq).fetch_add(1);
       if (pos < problem.topk) problem.out[pos] = i;
     }
@@ -234,9 +249,10 @@ inline void select_overflow(const sycl::nd_item<1>& item, const TopKProblem& pro
 
 // Exact radix select over the staged ties; each thread owns kTieItems strided
 // ties. Writes the `topk` largest to out[base + ...].
+template <typename Problem>
 inline void radix_tie_select(
     const sycl::nd_item<1>& item,
-    const TopKProblem& problem,
+    const Problem& problem,
     const uint32_t base,
     const uint32_t num_ties,
     const uint32_t topk,
@@ -317,9 +333,10 @@ inline void radix_tie_select(
 
 // Resolve the threshold bin's staged ties exactly. `base` strictly-above
 // scores are already emitted; `topk` is the number of slots left to fill.
+template <typename Problem>
 inline void handle_tie(
     const sycl::nd_item<1>& item,
-    const TopKProblem& problem,
+    const Problem& problem,
     const uint32_t base,
     const uint32_t num_ties,
     const uint32_t topk,
@@ -348,7 +365,8 @@ inline void handle_tie(
 }
 
 // Select the problem.topk largest scores of the row; problem.seq_len > topk.
-inline void select(const sycl::nd_item<1>& item, const TopKProblem& problem, Smem* smem) {
+template <typename Problem>
+inline void select(const sycl::nd_item<1>& item, const Problem& problem, Smem* smem) {
   auto group = item.get_group();
   auto sg = item.get_sub_group();
   const uint32_t tx = item.get_local_linear_id();
@@ -360,7 +378,7 @@ inline void select(const sycl::nd_item<1>& item, const TopKProblem& problem, Sme
   sycl::group_barrier(group);
 
   // Pass 1: coarse histogram.
-  for_each_input(item, problem.in, problem.seq_len, [&](float val, uint32_t) {
+  problem.for_each(item, [&](float val, uint32_t) {
     if (sycl::isnan(val)) SlmAtomic(smem->has_nan).fetch_or(1);
     SlmAtomic(smem->histogram[extract_coarse_bin(val)]).fetch_add(1);
   });
@@ -400,7 +418,7 @@ inline void select(const sycl::nd_item<1>& item, const TopKProblem& problem, Sme
   // Pass 2: emit the scores above the bin, stage the bin's.
   const float v_hi = smem->v_hi;
   const float v_lo = smem->v_lo;
-  for_each_input(item, problem.in, problem.seq_len, [&](float val, uint32_t idx) {
+  problem.for_each(item, [&](float val, uint32_t idx) {
     if (val >= v_hi) {
       const uint32_t pos = SlmAtomic(smem->count_gt).fetch_add(1);
       if (pos < topk) problem.out[pos] = idx;

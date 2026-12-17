@@ -1127,14 +1127,13 @@ def _quantize_moe_int8_activations(
             "weight scales (not K-grouped block scales)"
         )
         s_static = a_scale.contiguous().view(-1)
-        if s_static.numel() > 1:
-            # Expand per-expert static scales into 2D (rows, 1) so total_m == E is unambiguous.
-            s_act = torch.empty((rows, 1), dtype=torch.float32, device=act.device)
-            torch.ops.sgl_kernel.moe_quantize_int8_rows(
-                act, q_act, s_act.view(-1), s_static, expert_offsets
-            )
-            return q_act, s_act
-        torch.ops.sgl_kernel.moe_quantize_int8_rows(act, q_act, None, s_static, None)
+        torch.ops.sgl_kernel.moe_quantize_int8_rows(
+            act,
+            q_act,
+            None,
+            s_static,
+            expert_offsets if s_static.numel() > 1 else None,
+        )
         return q_act, s_static
 
     if num_k_groups > 1:

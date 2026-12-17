@@ -4525,17 +4525,40 @@ def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
         4,
     )
 
-    # Ambiguous 1D act_scales of length E when total_m == E must be rejected on the raw op
-    with pytest.raises(RuntimeError, match="Ambiguous 1D act_scales"):
+    # 1D act_scales of length E is unambiguously per-expert even when total_m == E,
+    # while non-per-tensor, non-per-expert 1D act_scales (e.g. [M_total] != E) are rejected.
+    rows_pe = torch.tensor([2, 0, 1, 1], dtype=torch.int32, device="xpu")
+    qa_pe = torch.randint(-64, 64, (4, 64), dtype=torch.int8, device="xpu")
+    wb_pe = (
+        torch.randint(-64, 64, (4, 64, 64), dtype=torch.int8, device="xpu")
+        .transpose(1, 2)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    sa_pe = torch.tensor([0.01, 0.05, 0.02, 0.03], dtype=torch.float32, device="xpu")
+    sw_pe = torch.full((4, 64), 0.02, dtype=torch.float32, device="xpu")
+    out_pe = torch.empty((4, 64), dtype=torch.bfloat16, device="xpu")
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        out_pe, qa_pe, sa_pe, wb_pe, sw_pe, None, rows_pe, 4
+    )
+    sa_pe_2d = torch.tensor(
+        [[0.01], [0.01], [0.02], [0.03]], dtype=torch.float32, device="xpu"
+    )
+    out_pe_ref = torch.empty_like(out_pe)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        out_pe_ref, qa_pe, sa_pe_2d, wb_pe, sw_pe, None, rows_pe, 4
+    )
+    torch.testing.assert_close(out_pe, out_pe_ref, rtol=0.0, atol=0.0)
+    with pytest.raises(RuntimeError, match="Unsupported act_scales shape"):
         torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
-            out_zero,
-            qa_zero,
+            out_pe,
+            qa_pe,
             torch.ones((4,), dtype=torch.float32, device="xpu"),
-            wb_zero,
-            sw_huge,
+            wb_pe[:2],
+            sw_pe[:2],
             None,
-            rows4,
-            4,
+            torch.tensor([2, 2], dtype=torch.int32, device="xpu"),
+            2,
         )
 
     # SO-6: E=2 with expert_stride_b > 2^31 (tests int64 expert_id * expert_stride_b multiplication)

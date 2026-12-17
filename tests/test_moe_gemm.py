@@ -4272,8 +4272,12 @@ def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
     if activation != "silu":
         return
 
-    # 2. Blockwise INT8 [128, 128] and TP-split [64, 128] / [128, 64] via w2_block_shape
-    for b1_shape, b2_shape in (([128, 128], [128, 128]), ([64, 128], [128, 64])):
+    # 2. Blockwise INT8 [128, 128], TP-split [64, 128] / [128, 64], and GroupNK [1, 64]
+    for b1_shape, b2_shape in (
+        ([128, 128], [128, 128]),
+        ([64, 128], [128, 64]),
+        ([1, 64], [1, 64]),
+    ):
         bn1, bk1 = b1_shape
         bn2, bk2 = b2_shape
         w1_grp = w1_bf16.float().view(
@@ -4575,27 +4579,46 @@ def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
         4,
     )
 
-    wide_stride = (1 << 31) + 128
-    rows_e1 = torch.tensor([8], dtype=torch.int32, device="xpu")
-    qa_e1 = torch.randint(-100, 100, (8, 128), dtype=torch.int8, device="xpu")
-    sa_e1 = torch.full((8, 1), 0.02, dtype=torch.float32, device="xpu")
-    wb_e1 = (
-        torch.randint(-100, 100, (1, 128, 128), dtype=torch.int8, device="xpu")
+    # Ambiguous 1D act_scales of length E when total_m == E must be rejected on the raw op
+    with pytest.raises(RuntimeError, match="Ambiguous 1D act_scales"):
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+            out_zero,
+            qa_zero,
+            torch.ones((4,), dtype=torch.float32, device="xpu"),
+            wb_zero,
+            sw_huge,
+            None,
+            rows4,
+            4,
+        )
+
+    # SO-6: E=2 with expert_stride_b > 2^31 (tests int64 expert_id * expert_stride_b multiplication)
+    wide_stride_b = (1 << 31) + 128
+    rows_e2 = torch.tensor([4, 4], dtype=torch.int32, device="xpu")
+    qa_e2 = torch.randint(-100, 100, (8, 128), dtype=torch.int8, device="xpu")
+    sa_e2 = torch.full((8, 1), 0.02, dtype=torch.float32, device="xpu")
+    wb_e2 = (
+        torch.randint(-100, 100, (2, 128, 128), dtype=torch.int8, device="xpu")
         .transpose(1, 2)
         .contiguous()
         .transpose(1, 2)
     )
-    wb_wide = torch.as_strided(wb_e1, wb_e1.shape, (wide_stride, 1, 128))
-    sw_e1 = torch.full((1, 1, 1), 0.02, dtype=torch.float32, device="xpu")
-    sw_wide = torch.as_strided(sw_e1, (1, 1, 1), (wide_stride, 1, 1))
+    sw_e2 = torch.full((2, 1, 1), 0.02, dtype=torch.float32, device="xpu")
     out_i8_ref = torch.empty((8, 128), dtype=torch.bfloat16, device="xpu")
     out_i8_wide = torch.empty_like(out_i8_ref)
     torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
-        out_i8_ref, qa_e1, sa_e1, wb_e1, sw_e1, None, rows_e1, 1
+        out_i8_ref, qa_e2, sa_e2, wb_e2, sw_e2, None, rows_e2, 2
     )
+    backing_b = torch.empty(
+        (wide_stride_b + 128 * 128,), dtype=torch.int8, device="xpu"
+    )
+    wb_wide = torch.as_strided(backing_b, (2, 128, 128), (wide_stride_b, 1, 128))
+    wb_wide.copy_(wb_e2)
     torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
-        out_i8_wide, qa_e1, sa_e1, wb_wide, sw_wide, None, rows_e1, 1
+        out_i8_wide, qa_e2, sa_e2, wb_wide, sw_e2, None, rows_e2, 2
     )
+    del wb_wide, backing_b
+    torch.xpu.empty_cache()
     torch.testing.assert_close(out_i8_wide, out_i8_ref, rtol=0, atol=0)
 
 

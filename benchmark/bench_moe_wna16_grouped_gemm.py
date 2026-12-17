@@ -141,6 +141,10 @@ W8_BENCH_SHAPES = [
     (32, 64, 1536, 2048, "channel_bf16"),
     (32, 64, 1536, 2048, "block_32_128"),
     (32, 64, 1536, 2048, "group_1_64"),
+    # Native Xe2 INT8 W8A8 (dpas.s8.s8) layouts
+    (32, 64, 4096, 4096, "int8_channel"),
+    (32, 256, 4096, 4096, "int8_channel"),
+    (32, 256, 4096, 4096, "int8_block"),
 ]
 
 _W8_SCALE_LAYOUTS = (
@@ -150,6 +154,8 @@ _W8_SCALE_LAYOUTS = (
     "channel_bf16",
     "block_32_128",
     "group_1_64",
+    "int8_channel",
+    "int8_block",
 )
 
 
@@ -250,6 +256,55 @@ def _build_w8_weights(num_experts, gemm_n, gemm_k, scale_layout):
 
 def _prepare_w8_inputs(num_experts, avg_m, gemm_n, gemm_k, scale_layout):
     total_m = num_experts * avg_m
+    if scale_layout in ("int8_channel", "int8_block"):
+        activations = torch.randint(
+            -127, 128, (total_m, gemm_k), device="xpu", dtype=torch.int8
+        )
+        weights = (
+            torch.randint(
+                -127, 128, (num_experts, gemm_n, gemm_k), device="xpu", dtype=torch.int8
+            )
+            .transpose(1, 2)
+            .contiguous()
+            .transpose(1, 2)
+        )
+        if scale_layout == "int8_block":
+            act_scales = torch.full(
+                (total_m, gemm_k // FP8_BLOCK_SIZE),
+                0.02,
+                device="xpu",
+                dtype=torch.float32,
+            )
+            scales = torch.full(
+                (
+                    num_experts,
+                    (gemm_n + FP8_BLOCK_SIZE - 1) // FP8_BLOCK_SIZE,
+                    gemm_k // FP8_BLOCK_SIZE,
+                ),
+                0.02,
+                device="xpu",
+                dtype=torch.float32,
+            )
+        else:
+            act_scales = torch.full(
+                (total_m, 1), 0.02, device="xpu", dtype=torch.float32
+            )
+            scales = torch.full(
+                (num_experts, gemm_n), 0.02, device="xpu", dtype=torch.float32
+            )
+        return {
+            "activations": activations,
+            "act_scales": act_scales,
+            "weights": weights,
+            "scales": scales,
+            "output": torch.empty(
+                (total_m, gemm_n), device="xpu", dtype=torch.bfloat16
+            ),
+            "rows": torch.full((num_experts,), avg_m, device="xpu", dtype=torch.int32),
+            "num_experts": num_experts,
+            "gemm_n": gemm_n,
+            "is_int8_w8a8": True,
+        }
     activations = torch.randn((total_m, gemm_k), device="xpu", dtype=torch.bfloat16)
     weights, scales = _build_w8_weights(num_experts, gemm_n, gemm_k, scale_layout)
     return {
@@ -260,10 +315,23 @@ def _prepare_w8_inputs(num_experts, avg_m, gemm_n, gemm_k, scale_layout):
         "rows": torch.full((num_experts,), avg_m, device="xpu", dtype=torch.int32),
         "num_experts": num_experts,
         "gemm_n": gemm_n,
+        "is_int8_w8a8": False,
     }
 
 
 def _run_w8(inputs):
+    if inputs.get("is_int8_w8a8"):
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+            inputs["output"],
+            inputs["activations"],
+            inputs["act_scales"],
+            inputs["weights"],
+            inputs["scales"],
+            None,
+            inputs["rows"],
+            inputs["num_experts"],
+        )
+        return
     torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
         inputs["output"],
         inputs["activations"],

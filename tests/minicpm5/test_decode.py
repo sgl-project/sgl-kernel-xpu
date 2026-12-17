@@ -9,6 +9,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from sgl_kernel import minicpm5_decode as mono
 from sgl_kernel import prepare_moe_weights
+from test_numerics import assert_bf16_error
 
 pytestmark = pytest.mark.skipif(
     not torch.xpu.is_available() or not mono.is_available(),
@@ -17,34 +18,6 @@ pytestmark = pytest.mark.skipif(
 
 HIDDEN, EXPERTS, TOPK, HEAD = 2048, 160, 16, 128
 EPOCH = 16 * 16
-BF16_U = 2**-8
-
-
-def assert_bf16_error(actual, reference, roundings):
-    # Use the path's BF16 round-to-nearest budget at both the L2 and maximum
-    # reference scales. A shared reference scale accommodates cancellation.
-    relative_budget = (1 + BF16_U) ** roundings - 1
-    error = (actual.float() - reference).abs()
-    l2_error = torch.linalg.vector_norm(error)
-    l2_budget = relative_budget * torch.linalg.vector_norm(reference)
-    max_error = error.amax()
-    max_budget = relative_budget * reference.abs().amax()
-    assert torch.isfinite(actual).all()
-    assert l2_error <= l2_budget, (l2_error.item(), l2_budget.item())
-    assert max_error <= max_budget, (
-        "max-absolute error",
-        max_error.item(),
-        max_budget.item(),
-    )
-
-
-def test_bf16_error_rejects_single_outlier():
-    reference = torch.ones(HIDDEN, dtype=torch.float32)
-    actual = reference.to(torch.bfloat16)
-    # A 4-RMS error at one position still fits the 24-rounding L2 budget.
-    actual[0] += 4
-    with pytest.raises(AssertionError, match="max-absolute error"):
-        assert_bf16_error(actual, reference, roundings=24)
 
 
 def reduce_fp32(tensor):
@@ -55,13 +28,22 @@ def reduce_fp32(tensor):
 
 class Inputs:
     def __init__(
-        self, tp, rank, dense, channelwise, verify=False, rows=1, shard_rank=None
+        self,
+        tp,
+        rank,
+        dense,
+        channelwise,
+        verify=False,
+        rows=1,
+        shard_rank=None,
+        *,
+        seed=7,
     ):
         self.tp, self.dense, self.rows = tp, dense, rows
         self.dtype = torch.bfloat16
         self.device = torch.device("xpu", rank)
         torch.xpu.set_device(self.device)
-        self.rng = torch.Generator(device=self.device).manual_seed(7)
+        self.rng = torch.Generator(device=self.device).manual_seed(seed)
         self.hidden = self.rand((rows, HIDDEN))
         self.residual = 0.2 * self.rand((rows, HIDDEN))
         self.router = self.rand((EXPERTS, HIDDEN)) * 0.002
@@ -184,7 +166,15 @@ class Inputs:
         out = self.project(F.silu(g) * u, self.down)
         ids = None
         if not self.dense:
-            scores = F.linear(x, self.router.float()).sigmoid()
+            # Match both BF16 boundaries leading into exact top-k selection.
+            router_input = (
+                F.rms_norm(
+                    res_out.bfloat16().float(), (HIDDEN,), self.norm1.float(), 1e-6
+                )
+                .bfloat16()
+                .float()
+            )
+            scores = F.linear(router_input, self.router.float()).sigmoid()
             ids = (scores + self.bias).topk(TOPK).indices
             picked = scores.gather(1, ids)
             picked = picked * (3.66 / picked.sum(dim=-1, keepdim=True))
@@ -293,6 +283,50 @@ def test_moe(rows, groups):
     Inputs(1, 0, dense=False, channelwise=True, rows=rows).compare(
         groups, capture=rows == 4
     )
+
+
+@pytest.mark.parametrize("groups", [20, 32])
+@pytest.mark.parametrize("seed", [9, 31])
+def test_moe_router_alternate_seed(groups, seed):
+    Inputs(1, 0, dense=False, channelwise=True, rows=4, seed=seed).compare(groups)
+
+
+def test_decode_step_layer_range():
+    data = Inputs(1, 0, dense=True, channelwise=False, rows=2)
+    other = Inputs(1, 0, dense=False, channelwise=True, rows=2, shard_rank=1)
+    if not mono.work_groups(data.device):
+        pytest.skip("requires a supported Xe2 grid")
+    table = mono.LayerTable([data.weights, other.weights], [True, False], 1)
+
+    def decode(ranges):
+        ws = mono.Workspace(device=data.device, dtype=data.dtype, layers=2, tp=1)
+        keys = [layer.keys.clone() for layer in (data, other)]
+        values = [layer.values.clone() for layer in (data, other)]
+        hidden, residual = data.hidden, data.residual
+        for start, end in ranges:
+            hidden, residual = ws.decode_step(
+                table,
+                start,
+                end,
+                hidden=hidden,
+                residual=residual,
+                positions=data.positions,
+                slots=data.slots,
+                blocks=data.blocks,
+                lengths=data.lengths,
+                rope=data.rope,
+                keys=keys,
+                values=values,
+            )
+        torch.xpu.synchronize()
+        ws.check_health()
+        assert ws.counters[:, 0, EPOCH].tolist() == [1, 1]
+        return hidden, residual, *keys, *values
+
+    one_call = decode([(0, 2)])
+    per_layer = decode([(0, 1), (1, 2)])
+    for actual, expected in zip(one_call, per_layer, strict=True):
+        assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("groups", [20, 32])

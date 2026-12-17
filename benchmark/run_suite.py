@@ -104,6 +104,19 @@ suites = {
             tee_log="transfer_mamba.log",
             estimated_time=15,
         ),
+        BenchFile(
+            "bench_page_unified.py",
+            args=[
+                "--num-pages",
+                "16",
+                "64",
+                "--providers",
+                "page_unified",
+                "page_first",
+            ],
+            tee_log="page_unified.log",
+            estimated_time=60,
+        ),
         # --- norm / rope / quant ---
         BenchFile("bench_merge_states_v2.py", tee_log="merge_states.py.log"),
         BenchFile("bench_mrope.py", tee_log="mrope.py.log"),

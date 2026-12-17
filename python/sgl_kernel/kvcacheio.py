@@ -19,6 +19,8 @@
 #   lf  = layer-first  [num_layers, num_tokens, item_size]
 #   pf  = page-first   [num_pages, num_layers, page_size, item_size]
 #   ph  = page-head    [num_pages, head_num, page_size, num_layers, head_dim]
+#   page_unified       MHA [num_pages, head_group, num_layers, 2, page_size, head_in_group, head_dim]
+#                      MLA [num_pages, num_layers, page_size, dim]
 
 from typing import List
 
@@ -415,6 +417,201 @@ def transfer_kv_all_layer_mla_lf_pf(
         sgs_per_wg,
         src_row_stride,
         dst_row_stride,
+    )
+
+
+def transfer_kv_per_layer_page_unified_lf(
+    src: torch.Tensor,
+    dst_k: torch.Tensor,
+    dst_v: torch.Tensor,
+    src_indices: torch.Tensor,
+    dst_indices: torch.Tensor,
+    layer_id: int,
+    num_layers: int = -1,
+    num_groups: int = -1,
+    page_size: int = -1,
+    group_bytes: int = -1,
+    block_quota: int = _DEFAULT_BLOCK_QUOTA,
+    sgs_per_wg: int = _DEFAULT_SGS_PER_WG,
+    dst_row_stride: int = 0,
+) -> None:
+    """Load one layer's K and V from a ``page_unified`` host pool.
+
+    ``src`` is the host pool, a contiguous
+    ``[num_pages, num_groups, num_layers, 2, page_size, head_in_group, head_dim]``
+    tensor in pinned (USM host) or XPU memory; a pageable CPU tensor is
+    rejected. ``dst_k`` / ``dst_v`` are that layer's device buffers,
+    ``[num_tokens, head_num, head_dim]``, with packed rows that are
+    ``dst_row_stride`` bytes apart (``stride(0)``).
+
+    ``src_indices`` / ``dst_indices`` are matching host / device TOKEN ids,
+    int32 or int64 (both the same), on the XPU device. ``group_bytes`` is one head group's row,
+    ``head_in_group * head_dim * itemsize``, and must be a multiple of 16.
+    ``dst_row_stride`` is the device row stride in bytes; 0 means packed rows
+    (``num_groups * group_bytes``).
+
+    Ids are not range-checked (that would need a sync): host ids must be
+    inside the host pool, device ids inside ``dst_k`` / ``dst_v``, and
+    destination ids must be unique. An out-of-range id faults the device. The op is asynchronous on
+    the current queue; keep every input alive until it completes.
+
+    Geometry arguments left at -1 are read from the host pool's shape; any other
+    value is checked against it.
+    """
+    torch.ops.sgl_kernel.transfer_kv_per_layer_page_unified_lf.default(
+        src,
+        dst_k,
+        dst_v,
+        src_indices,
+        dst_indices,
+        layer_id,
+        num_layers,
+        num_groups,
+        page_size,
+        group_bytes,
+        block_quota,
+        sgs_per_wg,
+        dst_row_stride,
+    )
+
+
+def transfer_kv_all_layer_lf_page_unified(
+    src_k_layers: torch.Tensor,
+    src_v_layers: torch.Tensor,
+    dst: torch.Tensor,
+    src_pages: torch.Tensor,
+    dst_pages: torch.Tensor,
+    num_layers: int = -1,
+    num_groups: int = -1,
+    page_size: int = -1,
+    group_bytes: int = -1,
+    block_quota: int = _DEFAULT_BLOCK_QUOTA,
+    sgs_per_wg: int = _DEFAULT_SGS_PER_WG,
+    src_row_stride: int = 0,
+) -> None:
+    """Write whole pages of every layer's K and V into a ``page_unified`` host pool.
+
+    ``src_k_layers`` / ``src_v_layers`` are uint64 device tensors of
+    ``num_layers`` per-layer device buffer addresses. Each buffer must be
+    8-byte aligned with packed rows; the kernel cannot check the addresses.
+    ``dst`` is the host pool (see ``transfer_kv_per_layer_page_unified_lf``).
+
+    ``src_pages`` / ``dst_pages`` are matching device / host PAGE ids, int32
+    or int64 (both the same), on the XPU device; device page ``p`` is tokens
+    ``[p * page_size, (p + 1) * page_size)``. ``src_row_stride`` is the device
+    row stride in bytes; 0 means packed rows.
+
+    Ids are not range-checked (that would need a sync): device pages must be
+    inside the device buffers, host pages inside ``dst``, and destination
+    pages must be unique. An out-of-range id faults the device. The op is
+    asynchronous on the current queue: wait for it before reading ``dst`` on
+    the CPU, and keep every input, including the layer buffers behind the
+    pointer tables, alive until it completes.
+
+    Geometry arguments left at -1 are read from the host pool's shape; any other
+    value is checked against it.
+    """
+    torch.ops.sgl_kernel.transfer_kv_all_layer_lf_page_unified.default(
+        src_k_layers,
+        src_v_layers,
+        dst,
+        src_pages,
+        dst_pages,
+        num_layers,
+        num_groups,
+        page_size,
+        group_bytes,
+        block_quota,
+        sgs_per_wg,
+        src_row_stride,
+    )
+
+
+def transfer_kv_per_layer_mla_page_unified_lf(
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    src_indices: torch.Tensor,
+    dst_indices: torch.Tensor,
+    layer_id: int,
+    num_layers: int = -1,
+    page_size: int = -1,
+    row_bytes: int = -1,
+    block_quota: int = _DEFAULT_BLOCK_QUOTA,
+    sgs_per_wg: int = _DEFAULT_SGS_PER_WG,
+    dst_row_stride: int = 0,
+) -> None:
+    """Load one MLA layer from a ``page_unified`` host pool.
+
+    ``src`` is the host pool, a contiguous pinned
+    ``[num_pages, num_layers, page_size, dim]`` tensor (or XPU memory);
+    ``dst`` is the layer's device buffer, ``[num_tokens, 1, dim]``. ``src_indices`` / ``dst_indices``
+    are matching host / device TOKEN ids, int32 or int64 (both the same), on
+    the XPU device.
+    ``row_bytes`` is ``dim * itemsize`` and must be a multiple of 16.
+
+    Ids are not range-checked (that would need a sync): host ids must be
+    inside the host pool, device ids inside ``dst``, and destination ids must
+    be unique. An out-of-range id faults the device. The op is asynchronous on
+    the current queue; keep every input alive until it completes.
+
+    Geometry arguments left at -1 are read from the host pool's shape; any other
+    value is checked against it.
+    """
+    torch.ops.sgl_kernel.transfer_kv_per_layer_mla_page_unified_lf.default(
+        src,
+        dst,
+        src_indices,
+        dst_indices,
+        layer_id,
+        num_layers,
+        page_size,
+        row_bytes,
+        block_quota,
+        sgs_per_wg,
+        dst_row_stride,
+    )
+
+
+def transfer_kv_all_layer_mla_lf_page_unified(
+    src_layers: torch.Tensor,
+    dst: torch.Tensor,
+    src_pages: torch.Tensor,
+    dst_pages: torch.Tensor,
+    num_layers: int = -1,
+    page_size: int = -1,
+    row_bytes: int = -1,
+    block_quota: int = _DEFAULT_BLOCK_QUOTA,
+    sgs_per_wg: int = _DEFAULT_SGS_PER_WG,
+    src_row_stride: int = 0,
+) -> None:
+    """Write whole pages of every MLA layer into a ``page_unified`` host pool.
+
+    ``src_layers`` is a uint64 device tensor of ``num_layers`` per-layer device
+    buffer addresses; each buffer must be 8-byte aligned with packed rows.
+    ``src_pages`` / ``dst_pages`` are matching device / host PAGE ids, int32
+    or int64 (both the same), on the XPU device.
+
+    Ids are not range-checked (that would need a sync): device pages must be
+    inside the device buffers, host pages inside ``dst``, and destination
+    pages must be unique. An out-of-range id faults the device. The op is
+    asynchronous on the current queue: wait for it before reading ``dst`` on
+    the CPU, and keep every input, including the layer buffers behind the
+    pointer tables, alive until it completes.
+
+    Geometry arguments left at -1 are read from the host pool's shape; any other
+    value is checked against it.
+    """
+    torch.ops.sgl_kernel.transfer_kv_all_layer_mla_lf_page_unified.default(
+        src_layers,
+        dst,
+        src_pages,
+        dst_pages,
+        num_layers,
+        page_size,
+        row_bytes,
+        block_quota,
+        sgs_per_wg,
+        src_row_stride,
     )
 
 

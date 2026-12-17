@@ -249,6 +249,7 @@ struct HadamardSlmKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr int kTileElems = kSubRow / kSubGroupSize;
   static constexpr int kRounds = (kSubRow >= kWGThreads) ? (kSubRow / kWGThreads) : 1;
   static constexpr int kVec = max_vec_size<T>();
+  // Striping only engages for fp32 when kTileElems > kVec (2048/4096/8192); 2-byte types keep contiguous 16B loads.
   static constexpr bool kStriped = (sizeof(T) == 4 && kTileElems > kVec);
   static constexpr int kSwizzleElems = kStriped ? kVec : kTileElems;
 
@@ -713,11 +714,10 @@ inline void hadamard_dispatch(
   }
 
   if (padded_dim == 512) {
-    if constexpr (sizeof(T) == 4) {
-      if (in_aligned && out_aligned && dim_og == 512) {
-        launch_slm_kernel<T, 512, 128>(q, x, out, x_batch_stride, out_batch_stride, batch, scale);
-        return;
-      }
+    if (in_aligned && out_aligned && dim_og == 512) {
+      constexpr int kWg512 = (sizeof(T) == 4) ? 128 : 64;
+      launch_slm_kernel<T, 512, kWg512>(q, x, out, x_batch_stride, out_batch_stride, batch, scale);
+      return;
     }
     launch_subgroup_kernel<T, T, 16>(
         q, x, out, x_batch_stride, out_batch_stride, batch, dim_og, 0, 512, scale, in_aligned, out_aligned);

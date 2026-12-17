@@ -342,7 +342,8 @@ void launch_w8a8_int8(
     int n_block_shift,
     bool act_scale_per_expert,
     bool w_scale_is_bf16,
-    bool static_scheduler) {
+    bool static_scheduler,
+    int device_index) {
   using ElementA = int8_t;
   using ElementB = int8_t;
   using ElementD = cutlass::bfloat16_t;
@@ -359,7 +360,7 @@ void launch_w8a8_int8(
 
   auto mma_i8 = MMA_I8{};
   auto mma_f32 = MMA_F32{};
-  const int sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
+  const int sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device_index);
   const auto max_threads_per_wg = size(mma_i8);
   static constexpr int MaxThreadsPerSM = 512;
   TORCH_CHECK(MaxThreadsPerSM % max_threads_per_wg == 0, "MaxThreadsPerSM must be divisible by MaxThreadsPerWorkgroup");
@@ -540,6 +541,10 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
           activations.size(1) <= std::numeric_limits<int32_t>::max() &&
           output.size(1) <= std::numeric_limits<int32_t>::max(),
       "INT8 W8A8 M, N, and K must fit in int32");
+  TORCH_CHECK(
+      activations.size(0) * output.size(1) <= std::numeric_limits<int32_t>::max() &&
+          activations.size(0) * activations.size(1) <= std::numeric_limits<int32_t>::max(),
+      "INT8 W8A8 M*N and M*K element counts must fit in int32 for 2D surface strides");
   const int total_m = static_cast<int>(activations.size(0));
   const int gemm_k = static_cast<int>(activations.size(1));
   const int gemm_n = static_cast<int>(output.size(1));
@@ -727,14 +732,17 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
     act_scale_row_stride = 1;
   } else if (act_scales.numel() == 1) {
     act_scale_row_stride = 0;
-  } else if (act_scales.dim() == 1 && act_scales.size(0) == n_experts && total_m != n_experts) {
+  } else if (act_scales.dim() == 1 && act_scales.size(0) == n_experts && total_m == n_experts) {
+    TORCH_CHECK(
+        false,
+        "Ambiguous 1D act_scales of length ",
+        n_experts,
+        " when total_m == n_experts; pass 2D [M_total, 1] for per-row scales");
+  } else if (act_scales.dim() == 1 && act_scales.size(0) == n_experts) {
     act_scale_per_expert = true;
     act_scale_row_stride = 0;
   } else if (act_scales.dim() == 1 && act_scales.size(0) == total_m) {
     act_scale_row_stride = 1;
-  } else if (act_scales.dim() == 1 && act_scales.size(0) == n_experts) {
-    act_scale_per_expert = true;
-    act_scale_row_stride = 0;
   } else {
     TORCH_CHECK(
         false,
@@ -818,7 +826,8 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
         n_block_shift,
         act_scale_per_expert,
         w_scale_is_bf16,
-        static_scheduler);
+        static_scheduler,
+        static_cast<int>(activations.device().index()));
   };
 
   const bool use_k64 = (gemm_k % 64 == 0) && (group_size % 64 == 0);

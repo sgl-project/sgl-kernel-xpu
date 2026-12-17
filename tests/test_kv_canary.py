@@ -7,6 +7,9 @@ device atomics, so rows are compared as a multiset.
 """
 
 import random
+import subprocess
+import sys
+import textwrap
 from collections import Counter
 
 import pytest
@@ -565,6 +568,40 @@ def test_plan_entries_matches_reference(seed):
     torch.xpu.synchronize()
     for got, want in zip(outs, expected):
         assert got.cpu().tolist() == want
+
+
+def test_plan_entries_aborts_when_plan_exceeds_capacity():
+    # CUDA traps on this contract break, so it must abort here too, not skip silently. The abort
+    # kills the process, so run it in a child.
+    script = textwrap.dedent(
+        """
+        import torch
+        from sgl_kernel import kv_canary_plan_entries
+
+        i64 = lambda v: torch.tensor(v, dtype=torch.int64, device="xpu")
+        outs = [torch.zeros(4, dtype=torch.int64, device="xpu") for _ in range(4)]
+        kv_canary_plan_entries(
+            i64([1]),
+            i64([8]),
+            torch.ones((2, 16), dtype=torch.int32, device="xpu"),
+            None,
+            i64([0, 8]),
+            torch.ones(1, dtype=torch.int32, device="xpu"),
+            None,
+            None,
+            *outs,
+            0,
+            0,
+        )
+        torch.xpu.synchronize()
+        assert all(int(o.abs().sum()) == 0 for o in outs), "wrote past the plan"
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode != 0
+    assert "total_verify exceeds verify_capacity" in result.stderr + result.stdout
 
 
 # ------------------------------------------------------------------------------------------------

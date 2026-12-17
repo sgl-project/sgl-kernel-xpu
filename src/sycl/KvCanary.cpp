@@ -205,8 +205,10 @@ struct PlanEntriesKernel {
       return;
     }
     // The offsets kernel clears verify_enable whenever total_verify exceeds verify_capacity, so this
-    // only fires if that contract breaks. CUDA traps here; SYCL has no portable trap, so skip the
-    // scatter rather than write past the plan.
+    // only fires if that contract breaks. Abort like CUDA's __trap(); the assert does not stop this
+    // work-item, so also return before writing past the plan.
+    SYCL_KERNEL_ASSERT(
+        total_verify <= verify_capacity && "kv-canary plan_entries: total_verify exceeds verify_capacity");
     if (total_verify > verify_capacity) {
       return;
     }

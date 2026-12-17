@@ -732,17 +732,9 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
     act_scale_row_stride = 1;
   } else if (act_scales.numel() == 1) {
     act_scale_row_stride = 0;
-  } else if (act_scales.dim() == 1 && act_scales.size(0) == n_experts && total_m == n_experts) {
-    TORCH_CHECK(
-        false,
-        "Ambiguous 1D act_scales of length ",
-        n_experts,
-        " when total_m == n_experts; pass 2D [M_total, 1] for per-row scales");
   } else if (act_scales.dim() == 1 && act_scales.size(0) == n_experts) {
     act_scale_per_expert = true;
     act_scale_row_stride = 0;
-  } else if (act_scales.dim() == 1 && act_scales.size(0) == total_m) {
-    act_scale_row_stride = 1;
   } else {
     TORCH_CHECK(
         false,
@@ -751,7 +743,8 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
         " for total_m=",
         total_m,
         ", n_experts=",
-        n_experts);
+        n_experts,
+        " (expected 2D [M_total, 1] or [M_total, K/G] for per-row/group, 1D [E] for per-expert, or scalar)");
   }
 
   if (bias.has_value()) {

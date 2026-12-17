@@ -2,8 +2,12 @@
 // reads device memory on the host, so all three launches can be captured in an XPU graph.
 
 #include <ATen/ATen.h>
+#include <c10/core/DeviceGuard.h>
 
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
 
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
@@ -76,6 +80,7 @@ struct RealKvSourceHandle {
   int32_t page_size;
   int32_t num_bytes_per_token;
   int32_t read_bytes;
+  bool words_aligned;
 };
 
 struct RealKvSources {
@@ -101,12 +106,19 @@ inline uint64_t real_kv_fold_one_source(const RealKvSourceHandle& src, int64_t s
   const int64_t effective_read_bytes = (mode == kRealKvHashModePartial) ? 16 : src.read_bytes;
   const int64_t row = slot_idx / src.page_size;
   const int64_t col_within_page = slot_idx % src.page_size;
-  // RealKvSource validation guarantees 16-byte aligned rows, strides and offsets, so the two 8-byte
-  // loads below are aligned and read the same little-endian words as CUDA's uint4 load.
+  // Row stride and token width are multiples of 16, so only the base can break 8-byte alignment;
+  // SGLang allows that (a sliced KV view), so such sources load word by word through memcpy.
   const uint8_t* base = src.tensor + row * src.row_stride_bytes + col_within_page * src.num_bytes_per_token;
   uint64_t acc = 0ULL;
   for (int64_t byte_offset = 0; byte_offset < effective_read_bytes; byte_offset += 16) {
-    const uint64_t* words = reinterpret_cast<const uint64_t*>(base + byte_offset);
+    uint64_t words[2];
+    if (src.words_aligned) {
+      const uint64_t* aligned = reinterpret_cast<const uint64_t*>(base + byte_offset);
+      words[0] = aligned[0];
+      words[1] = aligned[1];
+    } else {
+      std::memcpy(words, base + byte_offset, sizeof(words));
+    }
     acc = splitmix64(acc ^ words[0]);
     acc = splitmix64(acc ^ words[1]);
   }
@@ -160,6 +172,17 @@ inline int64_t canary_load_field(const uint8_t* buf, int64_t slot_idx, int64_t s
 
 inline void canary_store_field(uint8_t* buf, int64_t slot_idx, int64_t slot_stride_bytes, int field, int64_t value) {
   reinterpret_cast<int64_t*>(buf + slot_idx * slot_stride_bytes)[field] = value;
+}
+
+inline void
+canary_store_field_atomic(uint8_t* buf, int64_t slot_idx, int64_t slot_stride_bytes, int field, int64_t value) {
+  sycl::atomic_ref<
+      int64_t,
+      sycl::memory_order::relaxed,
+      sycl::memory_scope::device,
+      sycl::access::address_space::global_space>
+      ref(reinterpret_cast<int64_t*>(buf + slot_idx * slot_stride_bytes)[field]);
+  ref.store(value);
 }
 
 inline uint64_t compute_slot_hash(const uint8_t* canary_buf, int64_t slot_stride_bytes, int64_t source_slot_idx) {
@@ -383,14 +406,14 @@ struct WriteKernel {
       return;
     }
 
-    // The chain below never reads the real-KV field, so these stores need no barrier. A slot written
-    // twice in one request gets the same hash both times, so the store order does not matter.
+    // The chain below never reads the real-KV field, so these stores need no barrier. A slot repeated in
+    // one request is stored by several work-items, hence the atomic store.
     const bool fold_real_kv = sources.mode != kRealKvHashModeNone && sources.num_sources > 0;
     if (fold_real_kv) {
       for (int64_t entry_offset = lid; entry_offset < entry_count; entry_offset += group_size) {
         const int64_t slot = out_cache_loc[entry_start + entry_offset];
         if (slot >= 0) {
-          canary_store_field(
+          canary_store_field_atomic(
               canary_buf,
               slot,
               slot_stride_bytes,
@@ -498,6 +521,12 @@ struct WriteKernel {
   RealKvSources sources;
 };
 
+inline void check_same_device(const at::Device& device, std::initializer_list<const at::Tensor*> tensors) {
+  for (const at::Tensor* t : tensors) {
+    TORCH_CHECK(t->device() == device, "kv_canary: all tensors must be on ", device, ", got ", t->device());
+  }
+}
+
 inline void check_xpu_1d(const at::Tensor& t, at::ScalarType dtype, const char* name) {
   TORCH_CHECK(t.is_xpu(), "kv_canary: ", name, " must be on XPU");
   TORCH_CHECK(t.dim() == 1, "kv_canary: ", name, " must be 1-D, got ", t.dim(), "-D");
@@ -515,6 +544,10 @@ inline void check_canary_buf(const at::Tensor& canary_buf) {
   TORCH_CHECK(canary_buf.dim() == 2, "kv_canary: canary_buf must be 2-D [num_slots, slot_stride_bytes]");
   TORCH_CHECK(canary_buf.scalar_type() == at::kByte, "kv_canary: canary_buf must be uint8");
   TORCH_CHECK(canary_buf.is_contiguous(), "kv_canary: canary_buf must be contiguous");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(canary_buf.data_ptr()) % sizeof(int64_t) == 0 &&
+          canary_buf.size(1) % static_cast<int64_t>(sizeof(int64_t)) == 0,
+      "kv_canary: canary_buf base and slot_stride_bytes must be 8-byte aligned");
   TORCH_CHECK(
       canary_buf.size(1) >= static_cast<int64_t>(kCanaryFieldsPerSlot * sizeof(int64_t)),
       "kv_canary: slot_stride_bytes must hold at least ",
@@ -535,6 +568,10 @@ make_sink(const at::Tensor& violation_ring, const at::Tensor& violation_write_in
   TORCH_CHECK(violation_ring.scalar_type() == at::kLong, "kv_canary: violation_ring must be int64");
   TORCH_CHECK(violation_ring.is_contiguous(), "kv_canary: violation_ring must be contiguous");
   check_xpu_scalar(violation_write_index, at::kInt, "violation_write_index");
+  TORCH_CHECK(
+      violation_ring.size(0) <= std::numeric_limits<int32_t>::max(),
+      "kv_canary: ring_capacity must fit in int32, got ",
+      violation_ring.size(0));
   ViolationSink sink{};
   sink.ring = violation_ring.data_ptr<int64_t>();
   sink.write_index = violation_write_index.data_ptr<int32_t>();
@@ -590,8 +627,32 @@ inline RealKvSources make_sources(
     s.sources[i].page_size = params[i * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldPageSize];
     s.sources[i].num_bytes_per_token = params[i * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldNumBytesPerToken];
     s.sources[i].read_bytes = params[i * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldReadBytes];
+    s.sources[i].words_aligned = reinterpret_cast<uintptr_t>(s.sources[i].tensor) % sizeof(uint64_t) == 0;
     if (i < num_sources) {
-      TORCH_CHECK(s.sources[i].page_size >= 1, "kv_canary: real_kv source ", i, " page_size must be >= 1");
+      const RealKvSourceHandle& src = s.sources[i];
+      TORCH_CHECK(src.page_size >= 1, "kv_canary: real_kv source ", i, " page_size must be >= 1");
+      TORCH_CHECK(
+          src.num_bytes_per_token > 0 && src.num_bytes_per_token % 16 == 0,
+          "kv_canary: real_kv source ",
+          i,
+          " num_bytes_per_token must be a positive multiple of 16, got ",
+          src.num_bytes_per_token);
+      TORCH_CHECK(
+          src.read_bytes > 0 && src.read_bytes % 16 == 0 && src.read_bytes <= src.num_bytes_per_token,
+          "kv_canary: real_kv source ",
+          i,
+          " read_bytes must be a positive multiple of 16 <= num_bytes_per_token, got ",
+          src.read_bytes);
+      TORCH_CHECK(
+          src.row_stride_bytes % 16 == 0, "kv_canary: real_kv source ", i, " row stride must be a multiple of 16");
+      TORCH_CHECK(
+          buf.size(1) >= static_cast<int64_t>(src.page_size) * src.num_bytes_per_token,
+          "kv_canary: real_kv source ",
+          i,
+          " row is ",
+          buf.size(1),
+          " bytes but page_size x num_bytes_per_token needs ",
+          static_cast<int64_t>(src.page_size) * src.num_bytes_per_token);
     }
   }
   s.num_sources = static_cast<int32_t>(num_sources);
@@ -643,6 +704,9 @@ SGL_KERNEL_EXPORT void kv_canary_plan_entries(
   TORCH_CHECK(
       verify_offsets_scratch.size(0) >= bs_padded + 1,
       "kv_canary: verify_offsets_scratch length must be >= bs_padded + 1");
+  // find_req_id adds two int32 indices, so keep their sum in range.
+  TORCH_CHECK(
+      bs_padded <= std::numeric_limits<int32_t>::max() / 2, "kv_canary: bs_padded is too large, got ", bs_padded);
   if (bs_padded <= 0) {
     return;
   }
@@ -685,6 +749,25 @@ SGL_KERNEL_EXPORT void kv_canary_plan_entries(
     kernel.expected_tokens_valid_lens = valid_lens.data_ptr<int64_t>();
   }
 
+  const at::Device device = req_pool_indices.device();
+  check_same_device(
+      device,
+      {&prefix_lens,
+       &req_to_token,
+       &verify_offsets_scratch,
+       &verify_enable,
+       &out_verify_slot_indices,
+       &out_verify_expected_tokens,
+       &out_verify_expected_positions,
+       &out_verify_prev_slot_indices});
+  if (has_swa_lut) {
+    check_same_device(device, {&full_to_swa_index_mapping.value()});
+  }
+  if (has_expected_token_pool) {
+    check_same_device(
+        device, {&req_to_verify_expected_tokens.value(), &req_to_verify_expected_tokens_valid_lens.value()});
+  }
+  c10::DeviceGuard guard(device);
   auto& queue = get_current_queue();
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   SGL_KERNEL_PERF_SCOPE("kv_canary_plan_entries", queue, static_cast<double>(verify_capacity) * 44.0, 0.0);
@@ -722,6 +805,10 @@ SGL_KERNEL_EXPORT void kv_canary_verify(
     check_xpu_1d(*t, at::kLong, "verify_*");
     TORCH_CHECK(t->size(0) == verify_capacity, "kv_canary: every verify_* tensor must have verify_capacity rows");
   }
+  TORCH_CHECK(
+      verify_capacity <= std::numeric_limits<int32_t>::max(),
+      "kv_canary: verify_capacity must fit in int32, got ",
+      verify_capacity);
   check_xpu_scalar(verify_num_valid, at::kInt, "verify_num_valid");
   check_xpu_scalar(verify_enable, at::kInt, "verify_enable");
   check_xpu_scalar(slot_run_counter, at::kLong, "slot_run_counter");
@@ -750,6 +837,24 @@ SGL_KERNEL_EXPORT void kv_canary_verify(
       real_kv_hash_mode);
   kernel.check_expected_token = check_verify_expected_token;
 
+  const at::Device device = canary_buf.device();
+  check_same_device(
+      device,
+      {&verify_slot_indices,
+       &verify_expected_tokens,
+       &verify_expected_positions,
+       &verify_prev_slot_indices,
+       &verify_num_valid,
+       &verify_enable,
+       &violation_ring,
+       &violation_write_index,
+       &slot_run_counter,
+       &kernel_run_counter,
+       &real_kv_buf_0,
+       &real_kv_buf_1,
+       &real_kv_buf_2,
+       &real_kv_buf_3});
+  c10::DeviceGuard guard(device);
   auto& queue = get_current_queue();
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   SGL_KERNEL_PERF_SCOPE("kv_canary_verify", queue, static_cast<double>(verify_capacity) * 96.0, 0.0);
@@ -845,6 +950,28 @@ SGL_KERNEL_EXPORT void kv_canary_write(
       num_sources,
       real_kv_hash_mode);
 
+  const at::Device device = canary_buf.device();
+  check_same_device(
+      device,
+      {&write_offsets,
+       &write_seed_slot_indices,
+       &write_num_valid_reqs,
+       &input_ids,
+       &positions,
+       &out_cache_loc,
+       &violation_ring,
+       &violation_write_index,
+       &slot_run_counter,
+       &kernel_run_counter,
+       &enable_chain_position_assert,
+       &real_kv_buf_0,
+       &real_kv_buf_1,
+       &real_kv_buf_2,
+       &real_kv_buf_3});
+  if (enable_write_input_assert) {
+    check_same_device(device, {&expected_input_tokens.value(), &expected_input_positions.value()});
+  }
+  c10::DeviceGuard guard(device);
   auto& queue = get_current_queue();
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   SGL_KERNEL_PERF_SCOPE("kv_canary_write", queue, static_cast<double>(num_tokens) * 56.0, 0.0);

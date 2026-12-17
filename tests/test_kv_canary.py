@@ -67,15 +67,17 @@ class Source:
         )
         rows = NUM_SLOTS // self.page_size
         width = self.page_size * self.num_bytes_per_token
+        # SGLang allows a sliced KV view, so the base may sit 4 bytes off an 8-byte boundary.
+        self.offset = rng.choice([0, 4])
         full = torch.randint(0, 256, (rows, width + 32), dtype=torch.uint8, device=DEV)
-        self.tensor = full[:, :width]
+        self.tensor = full[:, self.offset : self.offset + width]
         self.host = full.cpu().tolist()
         self.mode = mode
 
     def fold(self, slot):
         n = 16 if self.mode == 1 else self.read_bytes
         row = self.host[slot // self.page_size]
-        col = (slot % self.page_size) * self.num_bytes_per_token
+        col = self.offset + (slot % self.page_size) * self.num_bytes_per_token
         acc = 0
         for off in range(0, n, 16):
             acc = splitmix64(
@@ -429,6 +431,158 @@ def test_write_matches_reference(seed):
     torch.xpu.synchronize()
     assert torch.equal(buf.cpu(), fields_to_buf(fields).cpu())
     assert_sink(sink, base_idx, ref_rows, ref_written, 1)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_write_with_repeated_slots_in_one_request(seed):
+    from sgl_kernel import kv_canary_write
+
+    rng = random.Random(seed)
+    mode = rng.choice(MODES[1:])
+    sources = [Source(rng, mode) for _ in range(rng.randint(1, 4))]
+    n = rng.randint(64, 400)
+    # Few distinct slots spread over many tokens, so one work-group stores each slot many times.
+    pool = rng.sample(range(1, NUM_SLOTS), 4)
+    locs = [rng.choice(pool) for _ in range(n)]
+    base = rng.randint(0, 100)
+    positions = [base + 1 + i for i in range(n)]
+    ids = [rng.randint(0, 50000) for _ in range(n)]
+    offsets, seeds = [0, n], [-1]
+    fields = random_fields(rng)
+
+    buf = fields_to_buf(fields)
+    ref_rows, ref_written = ref_write(
+        fields,
+        offsets,
+        seeds,
+        1,
+        ids,
+        positions,
+        locs,
+        None,
+        False,
+        sources,
+        mode,
+        kind=3,
+    )
+    sink = Sink(4096, 0)
+    bufs, params = source_abi(sources)
+    as_t = lambda v: torch.tensor(v, dtype=torch.int64, device=DEV)  # noqa: E731
+    kv_canary_write(
+        buf,
+        as_t(offsets),
+        as_t(seeds),
+        torch.ones(1, dtype=torch.int32, device=DEV),
+        as_t(ids),
+        as_t(positions),
+        as_t(locs),
+        3,
+        False,
+        None,
+        None,
+        sink.ring,
+        sink.index,
+        sink.slot_runs,
+        sink.kernel_runs,
+        torch.zeros(1, dtype=torch.int32, device=DEV),
+        *bufs,
+        params,
+        len(sources),
+        mode,
+    )
+    torch.xpu.synchronize()
+    assert torch.equal(buf.cpu(), fields_to_buf(fields).cpu())
+    assert_sink(sink, 0, ref_rows, ref_written, 1)
+
+
+def _misaligned_canary_buf():
+    flat = torch.zeros(NUM_SLOTS * SLOT_STRIDE_BYTES + 1, dtype=torch.uint8, device=DEV)
+    return flat[1:].view(NUM_SLOTS, SLOT_STRIDE_BYTES)
+
+
+@pytest.mark.parametrize(
+    "case, match",
+    [
+        ("misaligned_canary_buf", "8-byte aligned"),
+        ("read_past_token", "read_bytes must be"),
+        ("row_too_narrow", "page_size x num_bytes_per_token"),
+    ],
+)
+def test_write_rejects_bad_layout(case, match):
+    from sgl_kernel import kv_canary_write
+
+    sink = Sink(4, 0)
+    bufs, params = source_abi([])
+    num_sources, mode = 0, 0
+    canary_buf = torch.zeros(
+        NUM_SLOTS, SLOT_STRIDE_BYTES, dtype=torch.uint8, device=DEV
+    )
+    if case == "misaligned_canary_buf":
+        canary_buf = _misaligned_canary_buf()
+    else:
+        bufs[0] = torch.zeros(2, 16, dtype=torch.uint8, device=DEV)
+        # (page_size, num_bytes_per_token, read_bytes)
+        params[0] = torch.tensor(
+            [1, 16, 32] if case == "read_past_token" else [2, 16, 16]
+        )
+        num_sources, mode = 1, 2
+    empty = torch.empty(0, dtype=torch.int64, device=DEV)
+    with pytest.raises(RuntimeError, match=match):
+        kv_canary_write(
+            canary_buf,
+            torch.zeros(1, dtype=torch.int64, device=DEV),
+            empty,
+            torch.zeros(1, dtype=torch.int32, device=DEV),
+            empty,
+            empty,
+            empty,
+            0,
+            False,
+            None,
+            None,
+            sink.ring,
+            sink.index,
+            sink.slot_runs,
+            sink.kernel_runs,
+            torch.ones(1, dtype=torch.int32, device=DEV),
+            *bufs,
+            params,
+            num_sources,
+            mode,
+        )
+
+
+@pytest.mark.skipif(torch.xpu.device_count() < 2, reason="needs two XPUs")
+def test_rejects_tensors_on_another_device():
+    from sgl_kernel import kv_canary_write
+
+    sink = Sink(4, 0)
+    bufs, params = source_abi([])
+    empty = torch.empty(0, dtype=torch.int64, device=DEV)
+    with pytest.raises(RuntimeError, match="all tensors must be on"):
+        kv_canary_write(
+            torch.zeros(NUM_SLOTS, SLOT_STRIDE_BYTES, dtype=torch.uint8, device=DEV),
+            torch.zeros(1, dtype=torch.int64, device=DEV),
+            empty,
+            torch.zeros(1, dtype=torch.int32, device=DEV),
+            empty,
+            empty,
+            empty,
+            0,
+            False,
+            None,
+            None,
+            sink.ring,
+            sink.index,
+            sink.slot_runs,
+            sink.kernel_runs,
+            torch.ones(1, dtype=torch.int32, device=DEV),
+            *bufs[:3],
+            torch.empty(1, 1, dtype=torch.uint8, device="xpu:1"),
+            params,
+            0,
+            0,
+        )
 
 
 def test_write_with_no_capacity_still_counts_the_launch():

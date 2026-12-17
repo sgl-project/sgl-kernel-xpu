@@ -387,8 +387,6 @@ void mha_fwd(
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(k);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(v);
 
-  const int batch_size = cu_seqlens_q.size(0) - 1;
-
   // Non-paged (page_table == nullopt) decode sub-launch of chunkprefill. Uses
   // the decode-specific non-paged entry (decode::mha_fwd_nopage) so it can carry
   // its own parameter configuration independently of the prefill path.
@@ -425,6 +423,7 @@ void mha_fwd(
   TORCH_CHECK(cu_seqlens_k.dtype() == torch::kInt32, "cu_seqlens_k must have dtype torch.int32");
 
   [[maybe_unused]] auto const sizes = q.sizes();
+  const int batch_size = cu_seqlens_q.size(0) - 1;
   int seqlen_q = max_seqlen_q;
   int total_q = q.size(0);
   int num_heads = q.size(-2);

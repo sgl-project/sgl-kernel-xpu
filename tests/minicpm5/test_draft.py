@@ -8,7 +8,8 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from sgl_kernel import minicpm5_decode as mono
-from test_decode import assert_bf16_error, reduce_fp32
+from test_decode import reduce_fp32
+from test_numerics import assert_bf16_error
 
 
 @pytest.fixture(scope="module")

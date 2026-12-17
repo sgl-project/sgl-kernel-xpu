@@ -145,6 +145,10 @@ class Workspace:
             )
 
     def check_health(self) -> None:
+        """Read the latest completed copy of the sticky health flag.
+
+        Synchronize the producing stream before checking a specific decode step.
+        """
         if code := int(self.host_health[0]):
             raise RuntimeError(
                 "MiniCPM5 mono decode failed a device hand-off or KV metadata check "

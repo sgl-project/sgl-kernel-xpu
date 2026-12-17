@@ -1,5 +1,4 @@
 #include <ATen/ATen.h>
-#include <ATen/OpMathType.h>
 #include <ATen/Parallel.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
@@ -413,7 +412,9 @@ void launch_fused_qk_norm_or_rope(
           TORCH_CHECK(
               half_rotary_lanes >= 1 && half_rotary_lanes < kSgSize &&
                   (half_rotary_lanes & (half_rotary_lanes - 1)) == 0,
-              "half_rotary_lanes must be a power of 2 for neox style, got ",
+              "half_rotary_lanes must be a power of 2 and less than ",
+              kSgSize,
+              " for neox style, got ",
               half_rotary_lanes);
         }
         constexpr int kMaxVec = max_vec_for_elems<scalar_t, kElemsPerThread>();

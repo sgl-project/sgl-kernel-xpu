@@ -1438,6 +1438,62 @@ def test_fused_qk_norm_rope_rejects_odd_rotary_lanes():
         )
 
 
+@pytest.mark.parametrize("rotary_dim,is_neox", [(8, False), (24, False), (16, True)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_fused_qk_norm_rope_hd256_partial_rotary(rotary_dim, is_neox, dtype):
+    """head_dim=256 uses SG=32 (8 elems/lane), supporting rd=8/24 non-NeoX and rd=16 NeoX."""
+    torch.random.manual_seed(42)
+    num_tokens = 16
+    num_heads_q, num_heads_k, num_heads_v = 4, 2, 2
+    head_dim = 256
+    total_heads = num_heads_q + num_heads_k + num_heads_v
+    qkv = torch.randn(num_tokens, total_heads * head_dim, dtype=dtype, device=device)
+    q_weight = torch.randn(head_dim, dtype=dtype, device=device)
+    k_weight = torch.randn(head_dim, dtype=dtype, device=device)
+    position_ids = torch.arange(num_tokens, dtype=torch.int32, device=device)
+
+    output_ref = fused_qk_norm_rope_reference(
+        qkv.clone().float().to(ref_device),
+        num_heads_q,
+        num_heads_k,
+        num_heads_v,
+        head_dim,
+        1e-6,
+        q_weight.clone().float().to(ref_device),
+        k_weight.clone().float().to(ref_device),
+        10000.0,
+        is_neox,
+        position_ids.clone().to(ref_device),
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        rotary_dim,
+    ).to(dtype)
+
+    sgl_kernel.fused_qk_norm_rope(
+        qkv,
+        num_heads_q,
+        num_heads_k,
+        num_heads_v,
+        head_dim,
+        1e-6,
+        q_weight,
+        k_weight,
+        10000.0,
+        is_neox,
+        position_ids,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        rotary_dim,
+    )
+    atol = 1e-4 if dtype == torch.float32 else 2e-2
+    rtol = 1e-4 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(qkv.to(ref_device), output_ref, atol=atol, rtol=rtol)
+
+
 def test_fused_k_norm_rope_flashmla_offset_cache():
     """page_size=1 and 1-byte offset kvcache views must stay alignment-safe."""
     torch.random.manual_seed(42)

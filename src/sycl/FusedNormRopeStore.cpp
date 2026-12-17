@@ -7,7 +7,6 @@
 
 #include "Compress.h"
 #include "Fp4Utils.h"
-#include "Norm.h"
 #include "QuantUtils.h"
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
@@ -66,6 +65,8 @@ inline PlanSlot read_plan_slot(
     const DecodePlan* plan_d,
     const CompressPlan* plan_c,
     const index_t* out_loc,
+    int64_t out_loc_len,
+    int64_t max_pos,
     uint32_t group_id,
     uint32_t compress_ratio,
     bool is_decode) {
@@ -73,16 +74,23 @@ inline PlanSlot read_plan_slot(
   if (is_decode) {
     const DecodePlan plan = plan_d[group_id];
     if (plan.seq_len != 0 && plan.seq_len % compress_ratio == 0) {
-      r.position = static_cast<int64_t>(plan.seq_len) - static_cast<int64_t>(compress_ratio);
-      r.slot = static_cast<int64_t>(out_loc[group_id]);
-      r.active = true;
+      const int64_t pos = static_cast<int64_t>(plan.seq_len) - static_cast<int64_t>(compress_ratio);
+      if (pos >= 0 && pos < max_pos && static_cast<int64_t>(group_id) < out_loc_len) {
+        r.position = pos;
+        r.slot = static_cast<int64_t>(out_loc[group_id]);
+        r.active = true;
+      }
     }
   } else {
     const CompressPlan plan = plan_c[group_id];
     if (!plan.is_invalid()) {
-      r.position = static_cast<int64_t>(plan.seq_len) - static_cast<int64_t>(compress_ratio);
-      r.slot = static_cast<int64_t>(out_loc[static_cast<int64_t>(plan.ragged_id)]);
-      r.active = true;
+      const int64_t pos = static_cast<int64_t>(plan.seq_len) - static_cast<int64_t>(compress_ratio);
+      const int64_t rid = static_cast<int64_t>(plan.ragged_id);
+      if (pos >= 0 && pos < max_pos && rid >= 0 && rid < out_loc_len) {
+        r.position = pos;
+        r.slot = static_cast<int64_t>(out_loc[rid]);
+        r.active = true;
+      }
     }
   }
   return r;
@@ -164,7 +172,7 @@ struct FusedNormRopeIndexerKernel {
       return;
     }
 
-    const auto ps = read_plan_slot(plan_d, plan_c, out_loc, token_id, compress_ratio, is_decode);
+    const auto ps = read_plan_slot(plan_d, plan_c, out_loc, out_loc_len, max_pos, token_id, compress_ratio, is_decode);
     if (!ps.active || ps.slot < 0) {
       return;
     }
@@ -307,6 +315,8 @@ struct FusedNormRopeIndexerKernel {
   uint8_t* kvcache;
   const DecodePlan* plan_d;
   const CompressPlan* plan_c;
+  int64_t out_loc_len;
+  int64_t max_pos;
   uint32_t num_tokens;
   uint32_t compress_ratio;
   int64_t page_size;
@@ -343,6 +353,8 @@ struct FusedNormRopeFlashMLAKernel {
   uint8_t* kvcache;
   const DecodePlan* plan_d;
   const CompressPlan* plan_c;
+  int64_t out_loc_len;
+  int64_t max_pos;
   int64_t input_stride_batch;
   int64_t page_size;
   int64_t page_bits;
@@ -367,8 +379,15 @@ struct FusedNormRopeFlashMLAKernel {
     int64_t slot = -1;
     int64_t position = 0;
     if constexpr (UsePlan) {
-      const auto ps =
-          read_plan_slot(plan_d, plan_c, static_cast<const index_t*>(out_loc), token_id, compress_ratio, is_decode);
+      const auto ps = read_plan_slot(
+          plan_d,
+          plan_c,
+          static_cast<const index_t*>(out_loc),
+          out_loc_len,
+          max_pos,
+          token_id,
+          compress_ratio,
+          is_decode);
       if (!ps.active || ps.slot < 0) {
         return;
       }
@@ -380,6 +399,9 @@ struct FusedNormRopeFlashMLAKernel {
         return;
       }
       position = static_cast<int64_t>(positions[token_id]);
+      if (position < 0 || position >= max_pos) {
+        return;
+      }
     }
 
     // Load input and weight directly into registers; compute RMSNorm factor via sub-group reduction.
@@ -514,6 +536,8 @@ void launch_flashmla_store(
     uint8_t* kvcache,
     const DecodePlan* plan_d,
     const CompressPlan* plan_c,
+    int64_t out_loc_len,
+    int64_t max_pos,
     int64_t input_stride_batch,
     int64_t page_size,
     int64_t page_bits,
@@ -543,6 +567,8 @@ void launch_flashmla_store(
         kvcache,
         plan_d,
         plan_c,
+        out_loc_len,
+        max_pos,
         input_stride_batch,
         page_size,
         page_bits,
@@ -595,6 +621,14 @@ SGL_KERNEL_EXPORT void fused_norm_rope_store(
   CHECK_SHAPE(plan, num_tokens, static_cast<int64_t>(sizeof(DecodePlan)));
   TORCH_CHECK(compress_ratio > 0, "compress_ratio must be > 0");
   TORCH_CHECK(page_size > 0 && (page_size & (page_size - 1)) == 0, "page_size must be power of 2");
+  if (is_decode) {
+    TORCH_CHECK(
+        out_loc.size(0) >= num_tokens,
+        "fused_norm_rope_store: out_loc size must be >= num_tokens in decode mode, got ",
+        out_loc.size(0),
+        " vs ",
+        num_tokens);
+  }
 
   CHECK_DTYPES(input, at::ScalarType::Half, at::ScalarType::BFloat16, at::ScalarType::Float);
 
@@ -657,6 +691,8 @@ SGL_KERNEL_EXPORT void fused_norm_rope_store(
             kvcache.data_ptr<uint8_t>(),
             plan_d,
             plan_c,
+            out_loc.size(0),
+            freq_cis.size(0),
             static_cast<uint32_t>(num_tokens),
             static_cast<uint32_t>(compress_ratio),
             page_size,
@@ -685,6 +721,8 @@ SGL_KERNEL_EXPORT void fused_norm_rope_store(
           kvcache.data_ptr<uint8_t>(),
           plan_d,
           plan_c,
+          out_loc.size(0),
+          freq_cis.size(0),
           input.stride(0),
           page_size,
           page_bits,
@@ -783,6 +821,8 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
           kvcache.data_ptr<uint8_t>(),
           nullptr,
           nullptr,
+          out_loc.size(0),
+          freqs_cis.size(0),
           kv.stride(0),
           page_size,
           page_bits,

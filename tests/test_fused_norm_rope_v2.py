@@ -25,7 +25,7 @@ import sys
 
 import pytest
 import torch
-from dsv4_common import CompressorDecodePlan
+from dsv4_common import CompressorDecodePlan, CompressorPrefillPlan
 from sgl_kernel import compress_norm_rope_store, hadamard_transform
 from utils import get_device
 
@@ -503,6 +503,218 @@ def test_indexer_unaligned_views_match_ref(use_fp4: bool) -> None:
             _ref_quant_indexer(ref),
             _dequant_indexer(cache.clone(), num_tokens),
             "indexer fp8 unaligned",
+        )
+
+
+def _run_prefill(
+    head_dim: int,
+    num_tokens: int,
+    preshuffle_size: int = 0,
+    use_bf16_store: bool = False,
+    use_fp4: bool = False,
+):
+    """Store norm+rope output for ``num_tokens`` prefill compress events (is_decode=False)."""
+    torch.manual_seed(1000 + num_tokens + head_dim)
+    device = get_device()
+    total_extend = num_tokens * COMPRESS_RATIO
+    num_pages = max(1, (num_tokens + PAGE_SIZE - 1) // PAGE_SIZE)
+
+    seq_lens = torch.tensor([total_extend], dtype=torch.int64)
+    extend_lens = torch.tensor([total_extend], dtype=torch.int64)
+    req_pool_indices = torch.tensor([0], device=device, dtype=torch.int64)
+    plan = CompressorPrefillPlan.generate_legacy(
+        COMPRESS_RATIO,
+        req_pool_indices,
+        seq_lens,
+        extend_lens,
+        total_extend,
+        torch.device(device),
+    )
+    kv = torch.randn(
+        plan.plan_c.shape[0], head_dim, device=device, dtype=torch.bfloat16
+    )
+    norm_weight = torch.randn(head_dim, device=device, dtype=torch.bfloat16)
+    # In prefill mode, out_loc is indexed by plan.ragged_id (up to total_extend - 1).
+    out_loc = (
+        torch.arange(total_extend, device=device, dtype=torch.int32) // COMPRESS_RATIO
+    )
+    freqs_cis = precompute_freqs_cis(ROPE_DIM, total_extend + 1, 0, 10000, 1, 32, 1).to(
+        device
+    )
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    if use_fp4:
+        page_bytes = 68 * PAGE_SIZE
+    elif use_bf16_store:
+        page_bytes = _flashmla_bf16_page_bytes()
+    else:
+        page_bytes = _page_bytes(head_dim)
+    cache = torch.zeros(num_pages, page_bytes, device=device, dtype=torch.uint8)
+
+    compress_norm_rope_store(
+        kv,
+        plan.plan_c,
+        norm_weight=norm_weight,
+        norm_eps=NORM_EPS,
+        freq_cis=freqs_real,
+        out_loc=out_loc,
+        kvcache=cache,
+        is_decode=False,
+        compress_ratio=COMPRESS_RATIO,
+        page_size=PAGE_SIZE,
+        use_fp4=use_fp4,
+        preshuffle_size=preshuffle_size,
+        use_bf16_store=use_bf16_store,
+    )
+    positions = (
+        torch.arange(num_tokens, device=device, dtype=torch.int64) * COMPRESS_RATIO
+    )
+    return cache, kv[:num_tokens], norm_weight, freqs_cis, positions
+
+
+@pytest.mark.parametrize("num_tokens", [1, 16, 96])
+@pytest.mark.parametrize(
+    "head_dim,use_fp4,preshuffle_size,use_bf16_store",
+    [
+        (128, False, 0, False),
+        (128, True, 0, False),
+        (128, False, 16, False),
+        (512, False, 0, False),
+        (512, False, 0, True),
+    ],
+)
+def test_prefill_matches_ref(
+    num_tokens: int,
+    head_dim: int,
+    use_fp4: bool,
+    preshuffle_size: int,
+    use_bf16_store: bool,
+) -> None:
+    """Prefill path (is_decode=False) matches inline references across all store layouts."""
+    cache, kv, norm_weight, freqs_cis, positions = _run_prefill(
+        head_dim,
+        num_tokens,
+        preshuffle_size=preshuffle_size,
+        use_bf16_store=use_bf16_store,
+        use_fp4=use_fp4,
+    )
+    ref = _ref_norm_rope(kv, norm_weight, freqs_cis, positions)
+    if head_dim == 128:
+        ref = hadamard_transform(ref, scale=128**-0.5)
+        if use_fp4:
+            _assert_value_close(
+                _ref_quant_indexer_fp4(ref),
+                _dequant_indexer_fp4(cache, num_tokens),
+                "prefill indexer fp4",
+            )
+        elif preshuffle_size > 0:
+            _assert_value_close(
+                _ref_quant_indexer(ref),
+                _dequant_indexer_preshuffle(cache, num_tokens, preshuffle_size),
+                "prefill indexer preshuffle",
+            )
+        else:
+            _assert_value_close(
+                _ref_quant_indexer(ref),
+                _dequant_indexer(cache, num_tokens),
+                "prefill indexer fp8",
+            )
+    elif use_bf16_store:
+        torch.testing.assert_close(
+            _dequant_flashmla_bf16store(cache, num_tokens),
+            ref.to(torch.bfloat16).float(),
+            atol=0,
+            rtol=0,
+        )
+    else:
+        got_nope, got_rope = _dequant_flashmla(cache, num_tokens)
+        torch.testing.assert_close(
+            got_rope,
+            ref[:, _MLA_NOPE_BYTES:].to(torch.bfloat16).float(),
+            atol=0,
+            rtol=0,
+        )
+        _assert_value_close(
+            _ref_quant_flashmla_nope(ref[:, :_MLA_NOPE_BYTES]),
+            got_nope,
+            "prefill flashmla nope",
+        )
+
+
+@pytest.mark.parametrize("head_dim", [128, 512])
+def test_prefill_undersized_out_loc_does_not_crash(head_dim: int) -> None:
+    """Device-side bounds guard must prevent GPU fault when prefill out_loc is undersized."""
+    num_tokens = 16
+    total_extend = num_tokens * COMPRESS_RATIO
+    device = get_device()
+    plan = CompressorPrefillPlan.generate_legacy(
+        COMPRESS_RATIO,
+        torch.tensor([0], device=device, dtype=torch.int64),
+        torch.tensor([total_extend], dtype=torch.int64),
+        torch.tensor([total_extend], dtype=torch.int64),
+        total_extend,
+        torch.device(device),
+    )
+    kv = torch.randn(
+        plan.plan_c.shape[0], head_dim, device=device, dtype=torch.bfloat16
+    )
+    norm_weight = torch.randn(head_dim, device=device, dtype=torch.bfloat16)
+    # Intentionally undersized: ragged_id reaches total_extend - 1, out_loc has only num_tokens entries.
+    out_loc = torch.arange(num_tokens, device=device, dtype=torch.int32)
+    freqs_real = torch.zeros(
+        total_extend + 1, ROPE_DIM, device=device, dtype=torch.float32
+    )
+    cache = torch.zeros(1, _page_bytes(head_dim), device=device, dtype=torch.uint8)
+
+    compress_norm_rope_store(
+        kv,
+        plan.plan_c,
+        norm_weight=norm_weight,
+        norm_eps=NORM_EPS,
+        freq_cis=freqs_real,
+        out_loc=out_loc,
+        kvcache=cache,
+        is_decode=False,
+        compress_ratio=COMPRESS_RATIO,
+        page_size=PAGE_SIZE,
+        use_fp4=False,
+    )
+    torch.xpu.synchronize()
+
+
+def test_decode_rejects_undersized_out_loc() -> None:
+    """Decode mode validates out_loc.size(0) >= num_tokens on host."""
+    num_tokens = 8
+    device = get_device()
+    kv = torch.randn(num_tokens, 512, device=device, dtype=torch.bfloat16)
+    norm_weight = torch.randn(512, device=device, dtype=torch.bfloat16)
+    seq_lens = (
+        torch.arange(1, num_tokens + 1, device=device, dtype=torch.int64)
+        * COMPRESS_RATIO
+    )
+    plan = CompressorDecodePlan.generate_legacy(
+        COMPRESS_RATIO,
+        torch.arange(num_tokens, device=device, dtype=torch.int64),
+        seq_lens,
+    )
+    out_loc = torch.arange(num_tokens - 1, device=device, dtype=torch.int32)
+    freqs_real = torch.zeros(
+        num_tokens * COMPRESS_RATIO + 1, ROPE_DIM, device=device, dtype=torch.float32
+    )
+    cache = torch.zeros(1, _page_bytes(512), device=device, dtype=torch.uint8)
+
+    with pytest.raises(RuntimeError, match="out_loc size must be >= num_tokens"):
+        compress_norm_rope_store(
+            kv,
+            plan[1],
+            norm_weight=norm_weight,
+            norm_eps=NORM_EPS,
+            freq_cis=freqs_real,
+            out_loc=out_loc,
+            kvcache=cache,
+            is_decode=True,
+            compress_ratio=COMPRESS_RATIO,
+            page_size=PAGE_SIZE,
+            use_fp4=False,
         )
 
 

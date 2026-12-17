@@ -36,6 +36,9 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
+#include "Device.h"
+#include "SGLKernelPerf.h"
+#include "SYCLHelpers.h"
 #include "Utils.h"
 #include "comm/General.h"
 #include "sgl_kernel_export.h"
@@ -424,6 +427,9 @@ static void check_no_row_stride(int64_t row_stride, const char* name) {
 static void check_layer_ptr_table(const at::Tensor& tbl, int64_t num_layers, const char* name) {
   TORCH_CHECK(tbl.scalar_type() == at::kUInt64, name, " must be a uint64 pointer table");
   TORCH_CHECK(tbl.numel() == num_layers, name, " must have num_layers entries");
+  // The kernels read the table on the device as a contiguous array.
+  TORCH_CHECK(tbl.is_xpu(), name, " must be on the XPU device");
+  TORCH_CHECK(tbl.is_contiguous(), name, " must be contiguous");
 }
 
 // Launch the standard (non-page-head) transfer kernel.
@@ -490,13 +496,11 @@ static void launch_transfer_kv(
       .dst_row_stride_ = dst_row_stride,
   };
 
-  auto cgf = DPCPP_Q_CGF(cgh) {
-    cgh.parallel_for<decltype(kernel)>(
-        sycl::nd_range<1>(
-            sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
-        kernel);
-  };
-  get_current_queue().submit(cgf);
+  sycl_kernel_submit(
+      sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)),
+      sycl::range<1>(static_cast<size_t>(wg_size)),
+      get_current_queue(),
+      kernel);
 }
 
 // Launch the page-first transfer kernel.  Uses TransferKVPageFirstKernel.
@@ -567,13 +571,11 @@ static void launch_transfer_kv_page_first(
       .dst_row_stride_ = dst_row_stride,
   };
 
-  auto cgf = DPCPP_Q_CGF(cgh) {
-    cgh.parallel_for<decltype(kernel)>(
-        sycl::nd_range<1>(
-            sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
-        kernel);
-  };
-  get_current_queue().submit(cgf);
+  sycl_kernel_submit(
+      sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)),
+      sycl::range<1>(static_cast<size_t>(wg_size)),
+      get_current_queue(),
+      kernel);
 }
 
 template <bool IsLfToPh>
@@ -647,13 +649,11 @@ static void launch_transfer_kv_page_head(
       .lf_row_stride_ = lf_row_stride,
   };
 
-  auto cgf = DPCPP_Q_CGF(cgh) {
-    cgh.parallel_for<decltype(kernel)>(
-        sycl::nd_range<1>(
-            sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
-        kernel);
-  };
-  get_current_queue().submit(cgf);
+  sycl_kernel_submit(
+      sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)),
+      sycl::range<1>(static_cast<size_t>(wg_size)),
+      get_current_queue(),
+      kernel);
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,6 +1034,627 @@ SGL_KERNEL_EXPORT void transfer_kv_all_layer_mla_lf_pf(
 }
 
 // ===========================================================================
+// HiCache page_unified transfer (XPU counterpart of sglang's
+// kernels/ops/kvcache/hicache.py *_page_unified ops).
+//
+// One host page, in this byte order (sglang mem_cache/pool_host/page_unified.py):
+//   MHA: [head_group, layer, 2, page_size, head_in_group, head_dim]   K=0, V=1
+//   MLA: [layer, page_size, dim]
+// The order is shared with CUDA writers through L3 and pinned by the namespace
+// digest "page-unified-v1"; change the work mapping, never the addressing.
+//
+//   load      (page_unified -> lf, one layer):  TOKEN indices, host/device paired
+//   write-back(lf -> page_unified, all layers): PAGE ids, host/device paired
+//
+// Unlike CUDA, write-back stores straight into the pinned host page instead of
+// staging on the device, as the pf/ph kernels above do.
+//
+// Contract: each op is one kernel on the current queue and returns without
+// waiting. Written-back host bytes are visible to the CPU once that queue has
+// completed; the caller waits on it (sglang: the write's finish_event) before
+// reading them. The op holds no references: the caller keeps every input alive
+// until completion, including the layer buffers behind the uint64 pointer
+// tables (torch only keeps the table tensors alive). Work units are independent,
+// with no barriers or atomics, so correctness doesn't depend on scheduling.
+// ===========================================================================
+
+// Byte strides of the page_unified page; MLA is the MHA case with one head group
+// and one component.
+struct PageUnifiedGeometry {
+  int64_t group_bytes;       // one head group's row for one token: the copy unit
+  int64_t component_bytes;   // page_size * group_bytes: one K (or V) run
+  int64_t layer_bytes;       // components * component_bytes
+  int64_t head_group_bytes;  // num_layers * layer_bytes
+  int64_t bytes_per_page;    // num_groups * head_group_bytes
+};
+
+static PageUnifiedGeometry make_page_unified_geometry(
+    int64_t num_layers, int64_t num_groups, int64_t components, int64_t page_size, int64_t group_bytes) {
+  const int64_t component_bytes = page_size * group_bytes;
+  const int64_t layer_bytes = components * component_bytes;
+  const int64_t head_group_bytes = num_layers * layer_bytes;
+  return {group_bytes, component_bytes, layer_bytes, head_group_bytes, num_groups * head_group_bytes};
+}
+
+// The host page_unified buffer's shape must spell out the geometry; the kernels
+// address it by those numbers alone. A geometry argument of -1 is read from the
+// shape; any other value is checked against it.
+static void check_page_unified_host(
+    const at::Tensor& host,
+    bool is_mla,
+    int64_t& num_layers,
+    int64_t& num_groups,
+    int64_t& page_size,
+    int64_t& group_bytes) {
+  // The kernels dereference the pool on the device: pageable CPU memory would
+  // fault the GPU (DEVICE_LOST) instead of raising here.
+  TORCH_CHECK(
+      host.is_xpu() || (host.is_cpu() && host.is_pinned()),
+      "page_unified host buffer must be pinned (pin_memory()) or XPU memory");
+  TORCH_CHECK(host.is_contiguous(), "page_unified host buffer must be contiguous");
+  if (is_mla) {
+    TORCH_CHECK(host.dim() == 4, "MLA page_unified host buffer must be [page, layer, page_size, dim]");
+  } else {
+    TORCH_CHECK(
+        host.dim() == 7,
+        "MHA page_unified host buffer must be [page, head_group, layer, 2, page_size, head_in_group, head_dim]");
+    TORCH_CHECK(host.size(3) == 2, "host buffer K/V dim must be 2");
+  }
+  const int64_t elem = static_cast<int64_t>(host.element_size());
+  const int64_t shape_layers = host.size(is_mla ? 1 : 2);
+  const int64_t shape_groups = is_mla ? 1 : host.size(1);
+  const int64_t shape_page_size = host.size(is_mla ? 2 : 4);
+  const int64_t shape_group_bytes = is_mla ? host.size(3) * elem : host.size(5) * host.size(6) * elem;
+  const auto resolve = [](int64_t& value, int64_t from_shape, const char* msg) {
+    if (value == -1) value = from_shape;
+    TORCH_CHECK(value == from_shape, msg);
+  };
+  resolve(num_layers, shape_layers, "host buffer layer dim != num_layers");
+  resolve(num_groups, shape_groups, "host buffer head_group dim != num_groups");
+  resolve(page_size, shape_page_size, "host buffer page_size dim != page_size");
+  resolve(
+      group_bytes,
+      shape_group_bytes,
+      is_mla ? "host buffer row bytes != row_bytes" : "host buffer group bytes != group_bytes");
+  TORCH_CHECK(num_layers > 0 && num_groups > 0 && page_size > 0, "page_unified dims must be positive");
+  // The same 16-byte unit as sglang's PageUnifiedLayout.__post_init__; every host
+  // offset is then 16-byte aligned, which the 16-byte copies rely on.
+  TORCH_CHECK(group_bytes > 0 && group_bytes % 16 == 0, "group_bytes must be a positive multiple of 16");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(host.data_ptr()) % 16 == 0, "page_unified host buffer must be 16-byte aligned");
+}
+
+static void check_paired_indices(const at::Tensor& src, const at::Tensor& dst, const char* kind) {
+  // int32 or int64, as in CUDA's page_unified ops; both sides must match.
+  TORCH_CHECK(src.scalar_type() == at::kInt || src.scalar_type() == at::kLong, kind, " indices must be int32 or int64");
+  TORCH_CHECK(src.scalar_type() == dst.scalar_type(), kind, " indices must have the same dtype");
+  TORCH_CHECK(src.numel() == dst.numel(), kind, " index count mismatch");
+  // The kernel dereferences them; a CPU tensor would be pageable host memory.
+  TORCH_CHECK(src.is_xpu() && dst.is_xpu(), kind, " indices must be on the XPU device");
+  TORCH_CHECK(src.is_contiguous() && dst.is_contiguous(), kind, " indices must be contiguous");
+}
+
+// A load's device destination: an XPU [num_tokens, ...] buffer whose rows are
+// packed `row_bytes` and sit `row_stride` bytes apart (stride(0), which is how
+// sglang's strided per-layer views carry the unified pool's row stride).
+static void check_device_rows(const at::Tensor& t, int64_t row_bytes, int64_t row_stride, const char* name) {
+  TORCH_CHECK(t.is_xpu(), name, " must be on the XPU device");
+  TORCH_CHECK(t.dim() >= 1, name, " must be [num_tokens, ...]");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 8 == 0, name, " must be 8-byte aligned");
+  const int64_t elem = static_cast<int64_t>(t.element_size());
+  int64_t row_elems = 1;
+  for (int64_t d = t.dim() - 1; d >= 1; --d) {
+    TORCH_CHECK(t.size(d) == 1 || t.stride(d) == row_elems, name, " rows must be packed");
+    row_elems *= t.size(d);
+  }
+  TORCH_CHECK(row_elems * elem == row_bytes, name, " row is ", row_elems * elem, " bytes, expected ", row_bytes);
+  TORCH_CHECK(
+      t.size(0) <= 1 || t.stride(0) * elem == row_stride,
+      name,
+      " rows are ",
+      t.stride(0) * elem,
+      " bytes apart, expected ",
+      row_stride);
+}
+
+struct SubGroupLaunch {
+  int64_t items_per_sg;
+  int64_t num_wgs;
+  int64_t wg_size;
+};
+
+// Same sizing as launch_transfer_kv: a fixed pool of block_quota * sgs_per_wg
+// sub-groups, each taking items_per_sg work units (grid-strided for load,
+// a contiguous run for write-back).
+static int64_t sub_group_pool(int64_t block_quota, int64_t sgs_per_wg) {
+  TORCH_CHECK(sgs_per_wg > 0, "sgs_per_wg must be positive");
+  TORCH_CHECK(
+      sgs_per_wg * XPU_SG_SIZE <= device_max_work_group_size(),
+      "sgs_per_wg * ",
+      XPU_SG_SIZE,
+      " must not exceed the device's max work-group size (",
+      device_max_work_group_size(),
+      ")");
+  return (block_quota > 0 ? block_quota : 16) * sgs_per_wg;
+}
+
+static SubGroupLaunch plan_sub_group_launch(int64_t num_units, int64_t pool, int64_t sgs_per_wg) {
+  const int64_t items_per_sg = div_up(num_units, pool);
+  return {items_per_sg, div_up(num_units, items_per_sg * sgs_per_wg), sgs_per_wg * XPU_SG_SIZE};
+}
+
+template <typename Kernel>
+static void submit_sub_group_kernel(const Kernel& kernel, const SubGroupLaunch& launch) {
+  sycl_kernel_submit(
+      sycl::range<1>(static_cast<size_t>(launch.num_wgs * launch.wg_size)),
+      sycl::range<1>(static_cast<size_t>(launch.wg_size)),
+      get_current_queue(),
+      kernel);
+}
+
+// Sub-group copies of n elements of T (uint64_t, or a 16-byte pair when both
+// sides are 16-byte aligned). The K/V form loads both before storing either, so
+// both reads are in flight.
+using Word16 = sycl::vec<uint64_t, 2>;
+
+template <typename T>
+static inline void sg_copy(T* dst, const T* src, int64_t n, int64_t lane) {
+  for (int64_t w = lane; w < n; w += XPU_SG_SIZE) {
+    dst[w] = src[w];
+  }
+}
+
+template <typename T>
+static inline void sg_copy_kv(T* dk, T* dv, const T* src, int64_t v_offset, int64_t n, int64_t lane) {
+  for (int64_t w = lane; w < n; w += XPU_SG_SIZE) {
+    const T k_val = src[w];
+    const T v_val = src[w + v_offset];
+    dk[w] = k_val;
+    dv[w] = v_val;
+  }
+}
+
+static inline bool aligned16(const void* rows, int64_t stride) {
+  return ((reinterpret_cast<uintptr_t>(rows) | static_cast<uintptr_t>(stride)) % 16) == 0;
+}
+
+// Load one layer. Work unit = one token: the sub-group copies the token's whole
+// device row (all head groups), gathering each group's run from its host block.
+template <bool IsMLA, typename IdxT>
+struct TransferKVPageUnifiedLoadKernel {
+  void operator()(sycl::nd_item<1> item) const {
+    const int64_t lane = static_cast<int64_t>(item.get_local_id(0)) % XPU_SG_SIZE;
+    const int64_t sg_id =
+        static_cast<int64_t>(item.get_local_id(0)) / XPU_SG_SIZE +
+        static_cast<int64_t>(item.get_group(0)) * (static_cast<int64_t>(item.get_local_range(0)) / XPU_SG_SIZE);
+    const int64_t total_sgs =
+        static_cast<int64_t>(item.get_group_range(0)) * (static_cast<int64_t>(item.get_local_range(0)) / XPU_SG_SIZE);
+    const int64_t group_words = geo_.group_bytes / static_cast<int64_t>(sizeof(uint64_t));
+    const int64_t row_words = num_groups_ * group_words;
+    const int64_t v_words = geo_.component_bytes / static_cast<int64_t>(sizeof(uint64_t));
+
+    for (int64_t i = 0; i < items_per_sg_; ++i) {
+      // Grid-stride: at any instant neighbouring sub-groups copy neighbouring
+      // tokens. Measured faster than contiguous runs per sub-group once tokens
+      // outnumber the pool (up to 2x with the pool in device memory).
+      const int64_t token_i = sg_id + i * total_sgs;
+      if (token_i >= num_tokens_) break;
+
+      const int64_t src_token = src_indices_[token_i];
+      const int64_t dst_token = dst_indices_[token_i];
+      // page_size is a power of two in practice; shift instead of an emulated divide.
+      const int64_t src_page = page_shift_ >= 0 ? src_token >> page_shift_ : src_token / page_size_;
+      const int64_t src_slot = src_token - src_page * page_size_;
+      const char* host_token =
+          host_ + src_page * geo_.bytes_per_page + layer_id_ * geo_.layer_bytes + src_slot * geo_.group_bytes;
+      auto* dk64 = reinterpret_cast<uint64_t*>(dst_k_ + dst_token * row_stride_);
+      auto* dv64 = reinterpret_cast<uint64_t*>(IsMLA ? nullptr : dst_v_ + dst_token * row_stride_);
+
+      if (group_words >= XPU_SG_SIZE) {
+        // One head group at a time: a plain strided loop, as in the pf/ph kernels.
+        // MLA (one stream) goes 16 bytes wide when the device row is 16-byte
+        // aligned and a group still gives every lane one; the host side always is
+        // (checked on launch, and group_bytes is a multiple of 16). MHA keeps 8-byte
+        // words: with K and V in flight together, 16-byte words measured slower.
+        const bool wide = IsMLA && group_words >= 2 * XPU_SG_SIZE && aligned16(dk64, row_stride_);
+        for (int64_t g = 0; g < num_groups_; ++g) {
+          const auto* src64 = reinterpret_cast<const uint64_t*>(host_token + g * geo_.head_group_bytes);
+          auto* gk64 = dk64 + g * group_words;
+          auto* gv64 = IsMLA ? nullptr : dv64 + g * group_words;
+          if constexpr (IsMLA) {
+            if (wide) {
+              sg_copy(reinterpret_cast<Word16*>(gk64), reinterpret_cast<const Word16*>(src64), group_words / 2, lane);
+            } else {
+              sg_copy(gk64, src64, group_words, lane);
+            }
+          } else {
+            sg_copy_kv(gk64, gv64, src64, v_words, group_words, lane);
+          }
+        }
+      } else {
+        // Groups narrower than a sub-group: walk the whole row so every lane
+        // works, tracking (g, w) as j advances instead of dividing per word.
+        int64_t g = 0;
+        int64_t w = lane;
+        while (w >= group_words) {
+          w -= group_words;
+          ++g;
+        }
+        for (int64_t j = lane; j < row_words; j += XPU_SG_SIZE) {
+          const auto* src64 = reinterpret_cast<const uint64_t*>(host_token + g * geo_.head_group_bytes) + w;
+          const uint64_t k_val = src64[0];
+          if constexpr (!IsMLA) {
+            const uint64_t v_val = src64[v_words];
+            dv64[j] = v_val;
+          }
+          dk64[j] = k_val;
+          w += XPU_SG_SIZE;
+          while (w >= group_words) {  // group_words >= 2, so at most 8 steps
+            w -= group_words;
+            ++g;
+          }
+        }
+      }
+    }
+  }
+
+  const char* host_;
+  char* dst_k_;
+  char* dst_v_;
+  const IdxT* src_indices_;
+  const IdxT* dst_indices_;
+  PageUnifiedGeometry geo_;
+  int64_t layer_id_;
+  int64_t num_groups_;
+  int64_t page_size_;
+  int64_t page_shift_;  // log2(page_size), or -1 if page_size is not a power of two
+  int64_t num_tokens_;
+  int64_t items_per_sg_;
+  int64_t row_stride_;  // device row stride, >= num_groups * group_bytes
+};
+
+// Write back all layers. A run is one (page, head_group, layer, component): it is
+// contiguous on the host. Each run is split into `chunks_` pieces of whole
+// tokens, so that few large runs (a 1-page write-back of 1 head group is 64
+// runs of 256 KB) still fill the sub-group pool. Work units are (run, chunk)
+// in host byte order; each sub-group takes a contiguous range of them, so with
+// one unit per sub-group, neighbouring sub-groups store neighbouring host bytes.
+template <bool IsMLA, typename IdxT>
+struct TransferKVPageUnifiedBackupKernel {
+  void operator()(sycl::nd_item<1> item) const {
+    constexpr int64_t kComponents = IsMLA ? 1 : 2;
+    const int64_t lane = static_cast<int64_t>(item.get_local_id(0)) % XPU_SG_SIZE;
+    const int64_t sg_id =
+        static_cast<int64_t>(item.get_local_id(0)) / XPU_SG_SIZE +
+        static_cast<int64_t>(item.get_group(0)) * (static_cast<int64_t>(item.get_local_range(0)) / XPU_SG_SIZE);
+    const int64_t group_words = geo_.group_bytes / static_cast<int64_t>(sizeof(uint64_t));
+
+    for (int64_t i = 0; i < items_per_sg_; ++i) {
+      const int64_t work = sg_id * items_per_sg_ + i;
+      if (work >= num_work_) break;
+      const int64_t run = work / chunks_;
+      const int64_t chunk = work - run * chunks_;
+
+      int64_t rest = run;
+      const int64_t c = rest % kComponents;
+      rest /= kComponents;
+      const int64_t layer = rest % num_layers_;
+      rest /= num_layers_;
+      const int64_t g = rest % num_groups_;
+      const int64_t page_i = rest / num_groups_;
+
+      const int64_t src_page = src_pages_[page_i];
+      const int64_t dst_page = dst_pages_[page_i];
+      const int64_t t_begin = chunk * tokens_per_chunk_;
+      const int64_t num_chunk_tokens = sycl::min(tokens_per_chunk_, page_size_ - t_begin);
+      auto* run64 = reinterpret_cast<uint64_t*>(
+          host_ + dst_page * geo_.bytes_per_page + g * geo_.head_group_bytes + layer * geo_.layer_bytes +
+          c * geo_.component_bytes + t_begin * geo_.group_bytes);
+      const uintptr_t* tbl = (IsMLA || c == 0) ? src_k_tbl_ : src_v_tbl_;
+      const char* src_rows = reinterpret_cast<const char*>(tbl[layer]) +
+                             (src_page * page_size_ + t_begin) * row_stride_ + g * geo_.group_bytes;
+
+      if (group_words >= XPU_SG_SIZE) {
+        // The host run is 16-byte aligned; go 16 bytes wide when the device rows are.
+        const bool wide = group_words >= 2 * XPU_SG_SIZE && aligned16(src_rows, row_stride_);
+        for (int64_t t = 0; t < num_chunk_tokens; ++t) {
+          const auto* src64 = reinterpret_cast<const uint64_t*>(src_rows + t * row_stride_);
+          auto* dst64 = run64 + t * group_words;
+          if (wide) {
+            sg_copy(reinterpret_cast<Word16*>(dst64), reinterpret_cast<const Word16*>(src64), group_words / 2, lane);
+          } else {
+            sg_copy(dst64, src64, group_words, lane);
+          }
+        }
+      } else {
+        // Word j of the chunk is word w of token t, tracked incrementally as in load.
+        int64_t t = 0;
+        int64_t w = lane;
+        while (w >= group_words) {
+          w -= group_words;
+          ++t;
+        }
+        for (int64_t j = lane; j < num_chunk_tokens * group_words; j += XPU_SG_SIZE) {
+          run64[j] = reinterpret_cast<const uint64_t*>(src_rows + t * row_stride_)[w];
+          w += XPU_SG_SIZE;
+          while (w >= group_words) {
+            w -= group_words;
+            ++t;
+          }
+        }
+      }
+    }
+  }
+
+  char* host_;
+  const uintptr_t* src_k_tbl_;
+  const uintptr_t* src_v_tbl_;
+  const IdxT* src_pages_;
+  const IdxT* dst_pages_;
+  PageUnifiedGeometry geo_;
+  int64_t num_layers_;
+  int64_t num_groups_;
+  int64_t page_size_;
+  int64_t chunks_;            // pieces per run
+  int64_t tokens_per_chunk_;  // the last piece may be shorter
+  int64_t num_work_;          // runs * chunks_
+  int64_t items_per_sg_;
+  int64_t row_stride_;  // device row stride, >= num_groups * group_bytes
+};
+
+// Calls fn(IdxT{}) with the indices' element type (int32 or int64, checked).
+template <typename Fn>
+static void dispatch_index_type(const at::Tensor& indices, Fn&& fn) {
+  if (indices.scalar_type() == at::kInt) {
+    fn(int32_t{});
+  } else {
+    fn(int64_t{});
+  }
+}
+
+template <bool IsMLA>
+static void launch_page_unified_load(
+    const at::Tensor& host,
+    at::Tensor& dst_k,
+    at::Tensor* dst_v,
+    const at::Tensor& src_indices,
+    const at::Tensor& dst_indices,
+    int64_t layer_id,
+    int64_t num_layers,
+    int64_t num_groups,
+    int64_t page_size,
+    int64_t group_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t dst_row_stride) {
+  check_page_unified_host(host, IsMLA, num_layers, num_groups, page_size, group_bytes);
+  check_paired_indices(src_indices, dst_indices, "token");
+  TORCH_CHECK(layer_id >= 0 && layer_id < num_layers, "layer_id out of range");
+  dst_row_stride = resolve_row_stride(dst_row_stride, num_groups * group_bytes, "dst_row_stride");
+  check_device_rows(dst_k, num_groups * group_bytes, dst_row_stride, IsMLA ? "dst" : "dst_k");
+  if (dst_v != nullptr) {
+    check_device_rows(*dst_v, num_groups * group_bytes, dst_row_stride, "dst_v");
+    TORCH_CHECK(dst_v->sizes() == dst_k.sizes(), "dst_v must have the same shape as dst_k");
+  }
+  // A byte copy: no conversion, so a same-width dtype mismatch would be silent.
+  TORCH_CHECK(dst_k.scalar_type() == host.scalar_type(), "device buffer dtype must match the host pool's");
+  TORCH_CHECK(dst_v == nullptr || dst_v->scalar_type() == host.scalar_type(), "dst_v dtype must match the host pool's");
+
+  const int64_t num_tokens = src_indices.numel();
+  if (num_tokens == 0) return;
+  const SubGroupLaunch launch = plan_sub_group_launch(num_tokens, sub_group_pool(block_quota, sgs_per_wg), sgs_per_wg);
+  const auto make_kernel = [&](auto idx) {
+    using IdxT = decltype(idx);
+    return TransferKVPageUnifiedLoadKernel<IsMLA, IdxT>{
+        .host_ = static_cast<const char*>(host.data_ptr()),
+        .dst_k_ = static_cast<char*>(dst_k.data_ptr()),
+        .dst_v_ = dst_v == nullptr ? nullptr : static_cast<char*>(dst_v->data_ptr()),
+        .src_indices_ = src_indices.data_ptr<IdxT>(),
+        .dst_indices_ = dst_indices.data_ptr<IdxT>(),
+        .geo_ = make_page_unified_geometry(num_layers, num_groups, IsMLA ? 1 : 2, page_size, group_bytes),
+        .layer_id_ = layer_id,
+        .num_groups_ = num_groups,
+        .page_size_ = page_size,
+        .page_shift_ = (page_size & (page_size - 1)) == 0 ? static_cast<int64_t>(__builtin_ctzll(page_size)) : -1,
+        .num_tokens_ = num_tokens,
+        .items_per_sg_ = launch.items_per_sg,
+        .row_stride_ = dst_row_stride,
+    };
+  };
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  SGL_KERNEL_PERF_BEGIN(
+      perf,
+      IsMLA ? "transfer_kv_per_layer_mla_page_unified_lf" : "transfer_kv_per_layer_page_unified_lf",
+      get_current_queue());
+#endif
+  dispatch_index_type(src_indices, [&](auto idx) { submit_sub_group_kernel(make_kernel(idx), launch); });
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  // Bytes moved: every token's row, for K and V (MHA) or the one latent (MLA).
+  SGL_KERNEL_PERF_END(
+      perf, static_cast<double>(num_tokens) * static_cast<double>(num_groups * group_bytes) * (IsMLA ? 1.0 : 2.0), 0.0);
+#endif
+}
+
+template <bool IsMLA>
+static void launch_page_unified_backup(
+    const at::Tensor& src_k_layers,
+    const at::Tensor* src_v_layers,
+    at::Tensor& host,
+    const at::Tensor& src_pages,
+    const at::Tensor& dst_pages,
+    int64_t num_layers,
+    int64_t num_groups,
+    int64_t page_size,
+    int64_t group_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t src_row_stride) {
+  check_page_unified_host(host, IsMLA, num_layers, num_groups, page_size, group_bytes);
+  check_paired_indices(src_pages, dst_pages, "page");
+  check_layer_ptr_table(src_k_layers, num_layers, IsMLA ? "src_layers" : "src_k_layers");
+  if (src_v_layers != nullptr) {
+    check_layer_ptr_table(*src_v_layers, num_layers, "src_v_layers");
+  }
+  src_row_stride = resolve_row_stride(src_row_stride, num_groups * group_bytes, "src_row_stride");
+
+  const int64_t num_runs = src_pages.numel() * num_groups * num_layers * (IsMLA ? 1 : 2);
+  if (num_runs == 0) return;
+  // Split runs into whole-token chunks so (run, chunk) units fill the pool without
+  // exceeding it: rounding up would leave every sub-group two units.
+  const int64_t pool = sub_group_pool(block_quota, sgs_per_wg);
+  const int64_t wanted_chunks = std::min(page_size, std::max<int64_t>(1, pool / num_runs));
+  const int64_t tokens_per_chunk = div_up(page_size, wanted_chunks);
+  const int64_t chunks = div_up(page_size, tokens_per_chunk);
+  const SubGroupLaunch launch = plan_sub_group_launch(num_runs * chunks, pool, sgs_per_wg);
+  const auto make_kernel = [&](auto idx) {
+    using IdxT = decltype(idx);
+    return TransferKVPageUnifiedBackupKernel<IsMLA, IdxT>{
+        .host_ = static_cast<char*>(host.data_ptr()),
+        .src_k_tbl_ = src_k_layers.data_ptr<uintptr_t>(),
+        .src_v_tbl_ = src_v_layers == nullptr ? nullptr : src_v_layers->data_ptr<uintptr_t>(),
+        .src_pages_ = src_pages.data_ptr<IdxT>(),
+        .dst_pages_ = dst_pages.data_ptr<IdxT>(),
+        .geo_ = make_page_unified_geometry(num_layers, num_groups, IsMLA ? 1 : 2, page_size, group_bytes),
+        .num_layers_ = num_layers,
+        .num_groups_ = num_groups,
+        .page_size_ = page_size,
+        .chunks_ = chunks,
+        .tokens_per_chunk_ = tokens_per_chunk,
+        .num_work_ = num_runs * chunks,
+        .items_per_sg_ = launch.items_per_sg,
+        .row_stride_ = src_row_stride,
+    };
+  };
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  SGL_KERNEL_PERF_BEGIN(
+      perf,
+      IsMLA ? "transfer_kv_all_layer_mla_lf_page_unified" : "transfer_kv_all_layer_lf_page_unified",
+      get_current_queue());
+#endif
+  dispatch_index_type(src_pages, [&](auto idx) { submit_sub_group_kernel(make_kernel(idx), launch); });
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  // Bytes moved: every run is one page's worth of one group's rows.
+  SGL_KERNEL_PERF_END(perf, static_cast<double>(num_runs) * static_cast<double>(page_size * group_bytes), 0.0);
+#endif
+}
+
+// Single-layer, page_unified -> lf, K+V. src/dst indices are TOKEN ids.
+SGL_KERNEL_EXPORT void transfer_kv_per_layer_page_unified_lf(
+    const at::Tensor& src,
+    at::Tensor& dst_k,
+    at::Tensor& dst_v,
+    const at::Tensor& src_indices,
+    const at::Tensor& dst_indices,
+    int64_t layer_id,
+    int64_t num_layers,
+    int64_t num_groups,
+    int64_t page_size,
+    int64_t group_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t dst_row_stride) {
+  launch_page_unified_load<false>(
+      src,
+      dst_k,
+      &dst_v,
+      src_indices,
+      dst_indices,
+      layer_id,
+      num_layers,
+      num_groups,
+      page_size,
+      group_bytes,
+      block_quota,
+      sgs_per_wg,
+      dst_row_stride);
+}
+
+// All-layers, lf_tbl -> page_unified, K+V. src/dst indices are PAGE ids.
+SGL_KERNEL_EXPORT void transfer_kv_all_layer_lf_page_unified(
+    const at::Tensor& src_k_layers,
+    const at::Tensor& src_v_layers,
+    at::Tensor& dst,
+    const at::Tensor& src_pages,
+    const at::Tensor& dst_pages,
+    int64_t num_layers,
+    int64_t num_groups,
+    int64_t page_size,
+    int64_t group_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t src_row_stride) {
+  launch_page_unified_backup<false>(
+      src_k_layers,
+      &src_v_layers,
+      dst,
+      src_pages,
+      dst_pages,
+      num_layers,
+      num_groups,
+      page_size,
+      group_bytes,
+      block_quota,
+      sgs_per_wg,
+      src_row_stride);
+}
+
+// Single-layer, page_unified -> lf (MLA). src/dst indices are TOKEN ids.
+SGL_KERNEL_EXPORT void transfer_kv_per_layer_mla_page_unified_lf(
+    const at::Tensor& src,
+    at::Tensor& dst,
+    const at::Tensor& src_indices,
+    const at::Tensor& dst_indices,
+    int64_t layer_id,
+    int64_t num_layers,
+    int64_t page_size,
+    int64_t row_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t dst_row_stride) {
+  launch_page_unified_load<true>(
+      src,
+      dst,
+      nullptr,
+      src_indices,
+      dst_indices,
+      layer_id,
+      num_layers,
+      1,
+      page_size,
+      row_bytes,
+      block_quota,
+      sgs_per_wg,
+      dst_row_stride);
+}
+
+// All-layers, lf_tbl -> page_unified (MLA). src/dst indices are PAGE ids.
+SGL_KERNEL_EXPORT void transfer_kv_all_layer_mla_lf_page_unified(
+    const at::Tensor& src_layers,
+    at::Tensor& dst,
+    const at::Tensor& src_pages,
+    const at::Tensor& dst_pages,
+    int64_t num_layers,
+    int64_t page_size,
+    int64_t row_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t src_row_stride) {
+  launch_page_unified_backup<true>(
+      src_layers,
+      nullptr,
+      dst,
+      src_pages,
+      dst_pages,
+      num_layers,
+      1,
+      page_size,
+      row_bytes,
+      block_quota,
+      sgs_per_wg,
+      src_row_stride);
+}
+
+// ===========================================================================
 // Mamba HiCache transfer (SYCL port of sgl-kernel csrc/kvcacheio/transfer_mamba.cuh,
 // i.e. TransferMambaKernel::run_pf_lf / ::run_lf_pf)
 //
@@ -1191,14 +1812,11 @@ static void launch_mamba_load(
       .units_per_chunk_ = plan.units_per_chunk,
   };
 
-  auto cgf = DPCPP_Q_CGF(cgh) {
-    cgh.parallel_for<decltype(kernel)>(
-        sycl::nd_range<2>(
-            sycl::range<2>(static_cast<size_t>(num_items), static_cast<size_t>(chunks * kMambaWgSize)),
-            sycl::range<2>(1, static_cast<size_t>(kMambaWgSize))),
-        kernel);
-  };
-  get_current_queue().submit(cgf);
+  sycl_kernel_submit(
+      sycl::range<2>(static_cast<size_t>(num_items), static_cast<size_t>(chunks * kMambaWgSize)),
+      sycl::range<2>(1, static_cast<size_t>(kMambaWgSize)),
+      get_current_queue(),
+      kernel);
 }
 
 template <typename CopyT>
@@ -1228,17 +1846,12 @@ static void launch_mamba_backup(
       .units_per_chunk_ = plan.units_per_chunk,
   };
 
-  auto cgf = DPCPP_Q_CGF(cgh) {
-    cgh.parallel_for<decltype(kernel)>(
-        sycl::nd_range<3>(
-            sycl::range<3>(
-                static_cast<size_t>(num_items),
-                static_cast<size_t>(num_layers),
-                static_cast<size_t>(chunks * kMambaWgSize)),
-            sycl::range<3>(1, 1, static_cast<size_t>(kMambaWgSize))),
-        kernel);
-  };
-  get_current_queue().submit(cgf);
+  sycl_kernel_submit(
+      sycl::range<3>(
+          static_cast<size_t>(num_items), static_cast<size_t>(num_layers), static_cast<size_t>(chunks * kMambaWgSize)),
+      sycl::range<3>(1, 1, static_cast<size_t>(kMambaWgSize)),
+      get_current_queue(),
+      kernel);
 }
 
 // Dispatch on the runtime-chosen copy width.  The unit type carries no

@@ -804,6 +804,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "int max_slice_size, int num_slices, int num_segments, Tensor seg_indptr, Tensor weight_indices, "
       "Tensor lora_ranks, Tensor scalings, Tensor? permutation, Tensor? base_output) -> ()");
   m.impl("chunked_sgmv_lora_expand_fwd", torch::kXPU, &chunked_sgmv_lora_expand_fwd);
+  m.def(
+      "fused_moe_lora_fwd(Tensor! output, Tensor hidden_states, Tensor[] lora_a, Tensor[] lora_b, "
+      "Tensor topk_weights, Tensor sorted_token_ids, Tensor expert_ids, Tensor num_tokens_post_padded, "
+      "Tensor lora_ids, Tensor adapter_enabled, int max_lora_rank, int top_k, int block_size_m, "
+      "bool mul_routed_weight, int offset) -> ()");
+  m.impl("fused_moe_lora_fwd", torch::kXPU, &fused_moe_lora_fwd);
 
   /* NSA (Native Sparse Attention) indexer scoring */
   // fp8_mqa_logits (prefill) is implemented in pure Python via sgl_kernel.nsa.

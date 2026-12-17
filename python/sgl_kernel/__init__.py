@@ -194,6 +194,7 @@ from sgl_kernel.lora import (
     chunked_sgmv_lora_expand_fwd,
     chunked_sgmv_lora_shrink_fwd,
     embedding_lora_a_fwd,
+    fused_moe_lora,
     gate_up_lora_b_fwd,
     qkv_lora_b_fwd,
     sgemm_lora_a_fwd,

@@ -1487,12 +1487,10 @@ def _distinct_scores(rows, width, generator):
     "rows,width", [(600, 2048), (4096, 8192), (64, 16384), (8, 32768)]
 )
 @pytest.mark.parametrize("ragged", [False, True])
-def test_dsa_topk_transform_matches_radix(monkeypatch, rows, width, ragged):
-    """topk_transform / topk_transform_ragged through
-    fast_topk's DSA kernels pick the same set as the radix kernels, write the same
-    pool slots or offset positions, and pad short rows with -1 the same way."""
-    import sgl_kernel.top_k as top_k_mod
-
+def test_dsa_topk_transform_matches_radix(rows, width, ragged):
+    """topk_transform / topk_transform_ragged, which take fast_topk's DSA kernels
+    for topk 512, pick the same set as the radix kernels (topk_transform_paged)
+    and the torch references, and pad short rows with -1 the same way."""
     g = torch.Generator().manual_seed(0)
     topk, page_size = 512, 64
     scores = _distinct_scores(rows, width, g).xpu()
@@ -1500,28 +1498,27 @@ def test_dsa_topk_transform_matches_radix(monkeypatch, rows, width, ragged):
     lengths[:3] = torch.tensor([0, topk, topk + 1], dtype=torch.int32)
     lengths = lengths.xpu()
 
-    def run(dsa):
-        monkeypatch.setattr(top_k_mod, "_dsa_topk_transform", dsa)
-        if ragged:
-            out = torch.full((rows, topk), -2, dtype=torch.int32, device="xpu")
-            offsets = torch.arange(rows, dtype=torch.int32, device="xpu") * 7
-            top_k_mod.topk_transform_ragged(scores, lengths, out, offsets)
-            return (out,)
-        pages = width // page_size
-        table = torch.stack(
-            [torch.randperm(4 * pages, generator=g)[:pages] for _ in range(rows)]
-        ).to("xpu", torch.int32)
-        out_pages = torch.full((rows, topk), -2, dtype=torch.int32, device="xpu")
-        out_raw = torch.full_like(out_pages, -2)
-        top_k_mod.topk_transform(scores, lengths, table, out_pages, page_size, out_raw)
-        return out_pages, out_raw
+    def same_set(got, want):
+        assert torch.equal(torch.sort(got, -1).values, torch.sort(want, -1).values)
 
-    g_state = g.get_state()
-    want = run(False)
-    g.set_state(g_state)
-    got = run(True)
-    for w, o in zip(want, got):
-        assert torch.equal(torch.sort(o, -1).values, torch.sort(w, -1).values)
+    if ragged:
+        out = torch.full((rows, topk), -2, dtype=torch.int32, device="xpu")
+        offsets = torch.arange(rows, dtype=torch.int32, device="xpu") * 7
+        topk_transform_ragged(scores, lengths, out, offsets)
+        same_set(out, _ref_topk_transform_ragged(scores, lengths, offsets, topk))
+        return
+    pages = width // page_size
+    table = torch.stack(
+        [torch.randperm(4 * pages, generator=g)[:pages] for _ in range(rows)]
+    ).to("xpu", torch.int32)
+    out_pages = torch.full((rows, topk), -2, dtype=torch.int32, device="xpu")
+    out_raw = torch.full_like(out_pages, -2)
+    topk_transform(scores, lengths, table, out_pages, page_size, out_raw)
+    radix_pages = torch.full_like(out_pages, -2)
+    metadata = torch.empty((0,), dtype=torch.int32, device="cpu")
+    topk_transform_paged(scores, lengths, table, radix_pages, page_size, metadata)
+    same_set(out_pages, radix_pages)
+    same_set(out_raw, _ref_topk_transform(scores, lengths, table, page_size, topk)[1])
 
 
 @pytest.mark.parametrize("ragged", [False, True])
@@ -1562,15 +1559,63 @@ def test_dsa_topk_transform_graph(ragged):
         assert torch.equal(raw.sort(-1).values, want_raw.sort(-1).values)
 
 
-def test_topk_transform_fast_path_rejects_bad_page_table():
-    scores = torch.randn(4, 2048, device="xpu")
-    lengths = torch.full((4,), 2048, dtype=torch.int32, device="xpu")
-    out = torch.empty((4, 512), dtype=torch.int32, device="xpu")
+@pytest.mark.parametrize("ragged", [False, True])
+def test_dsa_topk_transform_unaligned_outputs(ragged):
+    """Outputs not 16-byte aligned take the scalar epilogue; same results."""
+    rows, width, topk, page_size = 8, 4096, 512, 64
+    g = torch.Generator().manual_seed(0)
+    scores = _distinct_scores(rows, width, g).xpu()
+    lengths = torch.full((rows,), width, dtype=torch.int32, device="xpu")
+    table = torch.arange(width // page_size, dtype=torch.int32, device="xpu")
+    table = table.repeat(rows, 1)
+    offsets = torch.arange(rows, dtype=torch.int32, device="xpu") * 7
+
+    results = []
+    for shift in (0, 1):
+        buf = torch.full((2, rows * topk + 1), -2, dtype=torch.int32, device="xpu")
+        out, raw = (b[shift : shift + rows * topk].view(rows, topk) for b in buf)
+        if ragged:
+            topk_transform_ragged(scores, lengths, out, offsets)
+        else:
+            topk_transform(scores, lengths, table, out, page_size, raw)
+        results.append((out.sort(-1).values, raw.sort(-1).values))
+    assert torch.equal(results[0][0], results[1][0])
+    assert torch.equal(results[0][1], results[1][1])
+
+
+def test_topk_transform_fast_path_rejects_bad_args():
+    """The fast path keeps the native ops' argument checks."""
+    rows, width, topk = 4, 2048, 512
+    scores = torch.randn(rows, width, device="xpu")
+    lengths = torch.full((rows,), width, dtype=torch.int32, device="xpu")
+    out = torch.empty((rows, topk), dtype=torch.int32, device="xpu")
+    table = torch.zeros((rows, width // 64), dtype=torch.int32, device="xpu")
     flat_table = torch.arange(32, dtype=torch.int32, device="xpu")
     with pytest.raises(RuntimeError, match="page_tables must be a 2D tensor"):
         topk_transform(scores, lengths, flat_table, out, 64)
     with pytest.raises(RuntimeError, match="page_tables"):
         topk_transform(scores, lengths, None, out, 64)
+    with pytest.raises(RuntimeError, match="page_tables must have shape"):
+        topk_transform(scores, lengths, table[:1], out, 64)
+    with pytest.raises(RuntimeError, match="page_tables"):
+        topk_transform(scores, lengths, table.long(), out, 64)
+    with pytest.raises(RuntimeError, match="out_page_indices"):
+        topk_transform(scores, lengths, table, out.long(), 64)
+    with pytest.raises(RuntimeError, match="out_raw_indices"):
+        topk_transform(scores, lengths, table, out, 64, out[:1].clone())
+    with pytest.raises(RuntimeError, match="page_size must be a power of 2"):
+        topk_transform(scores, lengths, table, out, 48)
+
+    offsets = torch.zeros(rows, dtype=torch.int32, device="xpu")
+    with pytest.raises(RuntimeError, match="out_offsets must have shape"):
+        topk_transform_ragged(scores, lengths, out, offsets[:1])
+    strided_offsets = torch.zeros(2 * rows, dtype=torch.int32, device="xpu")[::2]
+    with pytest.raises(RuntimeError, match="out_offsets must be contiguous"):
+        topk_transform_ragged(scores, lengths, out, strided_offsets)
+    with pytest.raises(RuntimeError, match="out_indices"):
+        topk_transform_ragged(scores, lengths, out.long(), offsets)
+    with pytest.raises(RuntimeError, match="seq_lens must have shape"):
+        topk_transform_ragged(scores, lengths[:1], out, offsets)
 
 
 if __name__ == "__main__":

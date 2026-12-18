@@ -1024,13 +1024,19 @@ SGL_KERNEL_EXPORT at::Tensor fast_topk_transform_ragged_fused(
 }
 
 namespace {
-void topk_transform_paged_launch(
+struct PagedArgs {
+  at::Tensor seq_lens;
+  int64_t topk;
+  int page_bits;
+};
+
+PagedArgs check_topk_transform_paged_args(
     const at::Tensor& scores,
     const at::Tensor& seq_lens,
-    std::optional<at::Tensor> page_tables_opt,
-    at::Tensor& out_page_indices,
+    const std::optional<at::Tensor>& page_tables_opt,
+    const at::Tensor& out_page_indices,
     int64_t page_size,
-    std::optional<at::Tensor> out_raw_indices_opt) {
+    const std::optional<at::Tensor>& out_raw_indices_opt) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, at::kFloat, scores);
 
   const int64_t B = scores.size(0);
@@ -1055,14 +1061,140 @@ void topk_transform_paged_launch(
   TORCH_CHECK(0 < topk && topk <= kMaxTopK, "topk (out_page_indices.size(1)) must be in (0, ", kMaxTopK, "]");
   TORCH_CHECK(page_size > 0, "page_size must be positive");
   TORCH_CHECK((page_size & (page_size - 1)) == 0, "page_size must be a power of 2");
-  const int page_bits = __builtin_ctzll(static_cast<uint64_t>(page_size));
 
-  int32_t* out_raw_ptr = nullptr;
   if (out_raw_indices_opt.has_value()) {
     const auto& out_raw_indices = out_raw_indices_opt.value();
     CHECK_INPUT(2, at::kInt, out_raw_indices);
     CHECK_SHAPE(out_raw_indices, B, topk);
-    out_raw_ptr = out_raw_indices.data_ptr<int32_t>();
+  }
+  return {seq_lens_flat, topk, __builtin_ctzll(static_cast<uint64_t>(page_size))};
+}
+
+int64_t check_topk_transform_ragged_args(
+    const at::Tensor& scores,
+    const at::Tensor& seq_lens,
+    const at::Tensor& out_indices,
+    const at::Tensor& out_offsets,
+    const std::optional<at::Tensor>& row_starts_opt) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, at::kFloat, scores);
+
+  const int64_t B = scores.size(0);
+
+  CHECK_INPUT(1, at::kInt, seq_lens);
+  CHECK_SHAPE(seq_lens, B);
+
+  CHECK_INPUT(1, at::kInt, out_offsets);
+  CHECK_SHAPE(out_offsets, B);
+
+  if (row_starts_opt.has_value()) {
+    const auto& row_starts = row_starts_opt.value();
+    CHECK_INPUT(1, at::kInt, row_starts);
+    CHECK_SHAPE(row_starts, B);
+  }
+
+  CHECK_INPUT(2, at::kInt, out_indices);
+  CHECK_SHAPE(out_indices, B, out_indices.size(1));
+  const int64_t topk = out_indices.size(1);
+  TORCH_CHECK(0 < topk && topk <= kMaxTopK, "topk (out_indices.size(1)) must be in (0, ", kMaxTopK, "]");
+  return topk;
+}
+
+// Writes fast_topk positions as the radix transform kernels do: pool slots through
+// the row's page table into out_pages, positions plus offsets into out_raw; -1
+// stays -1.
+template <int kVec>
+struct WriteSelectionKernel {
+  using Vec = sycl::vec<int32_t, kVec>;
+  const int32_t* positions;
+  const int32_t* page_table;
+  const int32_t* offsets;
+  int32_t* out_pages;
+  int32_t* out_raw;
+  int64_t page_stride;
+  int page_bits;
+  int64_t topk;
+
+  void operator()(sycl::nd_item<2> item) const {
+    const int64_t row = static_cast<int64_t>(item.get_global_id(0));
+    const int64_t i = row * topk + static_cast<int64_t>(item.get_global_id(1)) * kVec;
+    const Vec p = *reinterpret_cast<const Vec*>(positions + i);
+    if (out_pages) {
+      const int32_t page_mask = (1 << page_bits) - 1;
+      const int32_t* table = page_table + row * page_stride;
+      Vec slot;
+#pragma unroll
+      for (int v = 0; v < kVec; ++v)
+        slot[v] = p[v] < 0 ? -1 : (table[p[v] >> page_bits] << page_bits) | (p[v] & page_mask);
+      *reinterpret_cast<Vec*>(out_pages + i) = slot;
+    }
+    if (out_raw) {
+      const int32_t offset = offsets ? offsets[row] : 0;
+      Vec raw;
+#pragma unroll
+      for (int v = 0; v < kVec; ++v)
+        raw[v] = p[v] < 0 ? -1 : p[v] + offset;
+      *reinterpret_cast<Vec*>(out_raw + i) = raw;
+    }
+  }
+};
+
+void write_selection(
+    const at::Tensor& positions,
+    const int32_t* page_table,
+    int64_t page_stride,
+    int page_bits,
+    const int32_t* offsets,
+    int32_t* out_pages,
+    int32_t* out_raw) {
+  const int64_t topk = positions.size(1);
+  const auto aligned = [](const void* p) { return p == nullptr || reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+  auto launch = [&](auto vec_tag) {
+    constexpr int kVec = decltype(vec_tag)::value;
+    // topk is 512 or 2048, so whole work-groups tile each row.
+    const size_t cols = static_cast<size_t>(topk / kVec);
+    sycl_kernel_submit(
+        sycl::range<2>(static_cast<size_t>(positions.size(0)), cols),
+        sycl::range<2>(1, std::min<size_t>(cols, 256)),
+        at::xpu::getCurrentXPUStream().queue(),
+        WriteSelectionKernel<kVec>{
+            positions.data_ptr<int32_t>(), page_table, offsets, out_pages, out_raw, page_stride, page_bits, topk});
+  };
+  if (aligned(positions.data_ptr()) && aligned(out_pages) && aligned(out_raw)) {
+    launch(std::integral_constant<int, 4>{});
+  } else {
+    launch(std::integral_constant<int, 1>{});
+  }
+}
+
+// The DSA kernels behind fast_topk replace the radix select for these inputs.
+bool use_fast_topk(const at::Tensor& scores, int64_t topk) {
+  return is_supported_topk(topk) && scores.size(0) > 0 && scores.is_contiguous();
+}
+
+void topk_transform_paged_launch(
+    const at::Tensor& scores,
+    const at::Tensor& seq_lens,
+    std::optional<at::Tensor> page_tables_opt,
+    at::Tensor& out_page_indices,
+    int64_t page_size,
+    std::optional<at::Tensor> out_raw_indices_opt,
+    bool allow_fast_topk) {
+  const auto args = check_topk_transform_paged_args(
+      scores, seq_lens, page_tables_opt, out_page_indices, page_size, out_raw_indices_opt);
+  const int64_t B = scores.size(0);
+  int32_t* out_raw_ptr = out_raw_indices_opt.has_value() ? out_raw_indices_opt->data_ptr<int32_t>() : nullptr;
+
+  if (allow_fast_topk && page_tables_opt.has_value() && use_fast_topk(scores, args.topk)) {
+    const auto positions = fast_topk(scores, args.seq_lens, args.topk, std::nullopt);
+    write_selection(
+        positions,
+        page_tables_opt->data_ptr<int32_t>(),
+        page_tables_opt->stride(0),
+        args.page_bits,
+        nullptr,
+        out_page_indices.data_ptr<int32_t>(),
+        out_raw_ptr);
+    return;
   }
 
   auto stream = at::xpu::getCurrentXPUStream();
@@ -1070,14 +1202,14 @@ void topk_transform_paged_launch(
 
   TopKTransformPagedKernel kernel(
       scores.data_ptr<float>(),
-      seq_lens_flat.data_ptr<int32_t>(),
+      args.seq_lens.data_ptr<int32_t>(),
       page_tables_opt.has_value() ? page_tables_opt->data_ptr<int32_t>() : nullptr,
       out_page_indices.data_ptr<int32_t>(),
       out_raw_ptr,
       scores.stride(0),
       page_tables_opt.has_value() ? page_tables_opt->stride(0) : 0,
-      page_bits,
-      static_cast<int>(topk));
+      args.page_bits,
+      static_cast<int>(args.topk));
   sycl_kernel_submit(
       sycl::range<1>(static_cast<size_t>(B) * kThreadsPerBlock), sycl::range<1>(kThreadsPerBlock), queue, kernel);
 }
@@ -1095,7 +1227,8 @@ SGL_KERNEL_EXPORT void topk_transform(
   auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
   SGL_KERNEL_PERF_BEGIN(perf, "topk_transform", profiling_queue);
 #endif
-  topk_transform_paged_launch(scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices_opt);
+  topk_transform_paged_launch(
+      scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices_opt, /*allow_fast_topk=*/true);
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   const double flops = 2.0 * static_cast<double>(scores.numel());
   const double bytes =
@@ -1199,7 +1332,8 @@ SGL_KERNEL_EXPORT void topk_transform_paged(
   auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
   SGL_KERNEL_PERF_BEGIN(perf, "topk_transform_paged", profiling_queue);
 #endif
-  topk_transform_paged_launch(scores, seq_lens, page_tables_opt, out_page_indices, page_size, std::nullopt);
+  topk_transform_paged_launch(
+      scores, seq_lens, page_tables_opt, out_page_indices, page_size, std::nullopt, /*allow_fast_topk=*/false);
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   const double flops = 2.0 * static_cast<double>(scores.numel());
   const double bytes =
@@ -1215,26 +1349,15 @@ SGL_KERNEL_EXPORT void topk_transform_ragged(
     at::Tensor& out_indices,
     const at::Tensor& out_offsets,
     std::optional<at::Tensor> row_starts_opt) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, at::kFloat, scores);
-
+  const int64_t topk = check_topk_transform_ragged_args(scores, seq_lens, out_indices, out_offsets, row_starts_opt);
   const int64_t B = scores.size(0);
 
-  CHECK_INPUT(1, at::kInt, seq_lens);
-  CHECK_SHAPE(seq_lens, B);
-
-  CHECK_INPUT(1, at::kInt, out_offsets);
-  CHECK_SHAPE(out_offsets, B);
-
-  if (row_starts_opt.has_value()) {
-    const auto& row_starts = row_starts_opt.value();
-    CHECK_INPUT(1, at::kInt, row_starts);
-    CHECK_SHAPE(row_starts, B);
+  if (use_fast_topk(scores, topk)) {
+    const auto positions = fast_topk(scores, seq_lens, topk, row_starts_opt);
+    write_selection(
+        positions, nullptr, 0, 0, out_offsets.data_ptr<int32_t>(), nullptr, out_indices.data_ptr<int32_t>());
+    return;
   }
-
-  CHECK_INPUT(2, at::kInt, out_indices);
-  CHECK_SHAPE(out_indices, B, out_indices.size(1));
-  const int64_t topk = out_indices.size(1);
-  TORCH_CHECK(0 < topk && topk <= kMaxTopK, "topk (out_indices.size(1)) must be in (0, ", kMaxTopK, "]");
 
   auto stream = at::xpu::getCurrentXPUStream();
   auto& queue = stream.queue();

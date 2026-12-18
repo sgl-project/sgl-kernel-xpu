@@ -1,18 +1,18 @@
-"""The deepklox MoE's MXFP4 A operands, each written by one Triton launch.
+"""The grouped MXFP4 MoE GEMM's A operands, each written by one Triton launch.
 
-``deepklox.moe_gemm`` reads its A operand as compact expert-grouped rows
+The GEMM reads its A operand as compact expert-grouped rows
 (``m_counts`` rows per expert) and its A scales as a per-expert MN-major
-surface (geometry in ``deepklox_scale_layout``). The unfused path
+surface (geometry in ``grouped_scale_layout``). The unfused path
 gets there in three launches per GEMM: a row producer (``scatter_tokens_to_experts``
 for the first GEMM, ``silu_and_mul(_clamp)`` for the second) writes bf16 rows,
 ``sgl_per_token_group_quant_fp4`` quantizes them with row-major scales, and
-``deepklox_pack_a_scales`` moves the scales into the surface. Here one kernel
+``pack_grouped_a_scales`` moves the scales into the surface. Here one kernel
 reads the source once and writes the packed E2M1 rows and the surface:
 
-- ``gather_mxfp4_quant_deepklox``: the first GEMM's rows, gathered from the
+- ``gather_mxfp4_quant_grouped``: the first GEMM's rows, gathered from the
   tokens through ``prepare_moe_input``'s row -> token map. Bit-exact with the
   unfused path (the scatter is a copy).
-- ``swiglu_mxfp4_quant_deepklox``: the second GEMM's rows from the gate/up
+- ``swiglu_mxfp4_quant_grouped``: the second GEMM's rows from the gate/up
   output. The clamp of ``silu_and_mul_clamp`` (gate clamped above, up on both
   sides, at ``bf16(limit)``), the product rounded once to the input dtype; the
   sigmoid uses Triton's ``exp2``, so a product can differ from the SYCL kernels
@@ -31,7 +31,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .deepklox_scale_layout import deepklox_a_scale_layout, scale_a_max_elems
+from .grouped_scale_layout import a_scale_layout, scale_a_max_elems
 
 # Off by default; a framework turns them on per model (sglang does for DeepSeek-V4.1
 # on XPU), so other models keep the unfused path.
@@ -44,13 +44,12 @@ _no_host_sync = False
 # With no host sync the producers launch for every row; this caps the row
 # programs (each strides over the routed row blocks). 0 keeps one per block.
 _surface_programs = 0
-# Best cap on CRI for the DSv4.1 32K-prefill shapes (2.77 -> 1.25 ms).
 DEFAULT_SURFACE_PROGRAMS = 256
 
 
 def set_moe_fused_quant(enabled: bool) -> None:
-    """Quantize the deepklox MXFP4 MoE's A operands in one launch per GEMM
-    (``gather_mxfp4_quant_deepklox`` / ``swiglu_mxfp4_quant_deepklox``)."""
+    """Quantize the grouped MXFP4 MoE GEMM's A operands in one launch per GEMM
+    (``gather_mxfp4_quant_grouped`` / ``swiglu_mxfp4_quant_grouped``)."""
     global _fused_act_quant, _fused_gather_quant
     _fused_act_quant = _fused_gather_quant = bool(enabled)
 
@@ -73,10 +72,8 @@ _LOG2E = 1.442695040888963
 _MAX_EXPERTS = 4096
 _BLOCK_M = 16
 _GROUPS_PER_PROGRAM = 4
-# (BLOCK_M, groups per program, num_warps) per producer, swept on CRI with the
-# DSv4.1 32K-prefill EP4 shapes (49K routed rows, hidden 5120 / intermediate
-# 2304): gather 10.6 ms (all 196608 routes, 16 x 4) -> 1.23 ms (routed rows,
-# 8 x 32), SwiGLU 1.39 -> 0.91 ms. Every tiling writes the same bytes.
+# (BLOCK_M, groups per program, num_warps) per producer; every tiling writes the
+# same bytes.
 _GATHER_TILE = (8, 32, 2)
 _SWIGLU_TILE = (16, 16, 4)
 
@@ -212,7 +209,7 @@ def _mxfp4_surface_kernel(
     counts = tl.load(counts_ptr + experts, mask=experts < num_experts, other=0)
     counts = counts.to(tl.int64)
     ends = tl.cumsum(counts, 0)
-    # Expert blocks of the A-scale surface (deepklox_scale_layout): padded rows
+    # Expert blocks of the A-scale surface (grouped_scale_layout): padded rows
     # each, NUM_GROUPS * padded entries rounded up to ALIGN_ELEMS.
     padded = (counts + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
     block_elems = (padded * NUM_GROUPS + ALIGN_ELEMS - 1) // ALIGN_ELEMS * ALIGN_ELEMS
@@ -377,9 +374,9 @@ def _mxfp4_surface_values(
     return _mxfp4_quantize(val, BLOCK_M, GROUPS, EPS)
 
 
-def deepklox_surface_elems(num_rows: int, num_experts: int, num_groups: int) -> int:
+def grouped_scale_surface_elems(num_rows: int, num_experts: int, num_groups: int) -> int:
     """Entries of the E8M0 A-scale surface for ``num_rows`` rows over
-    ``num_experts`` experts, as ``_deepklox_pack_a_scales`` sizes it."""
+    ``num_experts`` experts, as ``pack_grouped_a_scales`` sizes it."""
     return scale_a_max_elems(num_rows, num_experts, num_groups, 1)
 
 
@@ -410,7 +407,7 @@ def _launch(
 
     num_groups = hidden // _GROUP
     q = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=x.device)
-    layout = deepklox_a_scale_layout()
+    layout = a_scale_layout()
     surface_len = scale_a_max_elems(rows, num_experts, num_groups, 1, layout)
     if surface is None:
         surface = torch.zeros(surface_len, dtype=torch.uint8, device=x.device)
@@ -460,24 +457,23 @@ def _launch(
     return q, surface.view(torch.float8_e8m0fnu).unsqueeze(0)
 
 
-def gather_mxfp4_quant_deepklox(
+def gather_mxfp4_quant_grouped(
     x: torch.Tensor,
     row_map: torch.Tensor,
     m_counts: torch.Tensor,
     surface: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Rows ``x[row_map[r]]`` of the tokens ``x`` ``[tokens, hidden]`` as deepklox
-    MXFP4 A operands: ``quantize(scatter_tokens_to_experts(x))`` packed for
-    ``deepklox.moe_gemm``.
+    """Rows ``x[row_map[r]]`` of the tokens ``x`` ``[tokens, hidden]`` as grouped
+    MXFP4 A operands: ``quantize(scatter_tokens_to_experts(x))`` packed for the
+    grouped MoE GEMM.
 
     ``row_map`` (int32 ``[rows]``) is ``prepare_moe_input``'s input permutation:
     the token of each expert-grouped row, valid for the first ``sum(m_counts)``
     rows. ``m_counts`` (int32 ``[E]``, device) are the rows per expert. Rows past
     ``sum(m_counts)`` are neither read nor written. Returns the packed E2M1 rows
     (uint8 ``[rows, hidden // 2]``) and the scale surface (float8_e8m0fnu
-    ``[1, deepklox_surface_elems(rows, E, hidden // 32)]``, padding entries
-    zero), the operands
-    ``deepklox.moe_gemm`` takes as ``a`` and ``a_scale``. ``surface``, when
+    ``[1, grouped_scale_surface_elems(rows, E, hidden // 32)]``, padding entries
+    zero), the GEMM's A operand and A scales. ``surface``, when
     given, is a zeroed uint8 buffer at least that long to write the scales into.
     """
     assert row_map.dim() == 1 and row_map.dtype == torch.int32, row_map.dtype
@@ -495,18 +491,18 @@ def gather_mxfp4_quant_deepklox(
     )
 
 
-def swiglu_mxfp4_quant_deepklox(
+def swiglu_mxfp4_quant_grouped(
     gate_up: torch.Tensor,
     m_counts: torch.Tensor,
     swiglu_limit: Optional[float] = None,
     surface: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """SwiGLU of ``gate_up`` ``[rows, 2 * hidden]`` (gate first) as deepklox
+    """SwiGLU of ``gate_up`` ``[rows, 2 * hidden]`` (gate first) as grouped
     MXFP4 A operands.
 
     Rows are grouped by expert in ``m_counts`` (int32 ``[E]``, device) order;
     rows past ``sum(m_counts)`` are neither read nor written. Returns what
-    ``gather_mxfp4_quant_deepklox`` returns, for ``hidden`` columns.
+    ``gather_mxfp4_quant_grouped`` returns, for ``hidden`` columns.
     """
     rows, width = gate_up.shape
     assert width % 2 == 0, width
@@ -528,8 +524,8 @@ def quantize_mxfp4_rows(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Row-major MXFP4 of the tokens ``x`` ``[tokens, hidden]`` (bf16 / fp16):
     packed E2M1 rows (uint8 ``[tokens, hidden // 2]``) and biased E8M0 exponents
     (uint8 ``[tokens, hidden // 32]``). Bit-exact with the rows and scales
-    ``gather_mxfp4_quant_deepklox`` produces, so quantizing before a token
-    all-gather and gathering with ``gather_prequant_mxfp4_deepklox`` equals
+    ``gather_mxfp4_quant_grouped`` produces, so quantizing before a token
+    all-gather and gathering with ``gather_prequant_mxfp4_grouped`` equals
     gathering bf16 tokens and quantizing after."""
     assert x.dim() == 2 and x.stride(1) == 1, x.stride()
     assert x.dtype in (torch.bfloat16, torch.float16), x.dtype
@@ -557,15 +553,15 @@ def quantize_mxfp4_rows(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return q, s
 
 
-def gather_prequant_mxfp4_deepklox(
+def gather_prequant_mxfp4_grouped(
     x_q: torch.Tensor,
     x_scales: torch.Tensor,
     row_map: torch.Tensor,
     m_counts: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``gather_mxfp4_quant_deepklox`` for tokens already quantized by
+    """``gather_mxfp4_quant_grouped`` for tokens already quantized by
     ``quantize_mxfp4_rows``: copies the packed rows ``x_q[row_map[r]]`` and writes
-    their exponents into the deepklox A-scale surface."""
+    their exponents into the grouped A-scale surface."""
     assert row_map.dim() == 1 and row_map.dtype == torch.int32, row_map.dtype
     assert row_map.is_contiguous()
     assert x_q.dtype == torch.uint8 and x_scales.dtype == torch.uint8

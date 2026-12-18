@@ -28,7 +28,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-from .deepklox_moe_act_quant import _round_to_bf16
+from .mxfp4_act_quant import _round_to_bf16
 
 GROUP = 128
 _E4M3_MAX = 448.0

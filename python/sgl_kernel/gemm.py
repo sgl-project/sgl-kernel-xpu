@@ -134,8 +134,6 @@ def mxfp8_linear_supported(n: Optional[int] = None, k: Optional[int] = None) -> 
         n, k: optional [N, K] weight shape (per rank). Without them, only the
             backend is checked.
     """
-    # TODO(deepklox): with DeepKlox moe_gemm this also needs deepklox installed
-    # and N % 64 == 0 (its B-scale N padding).
     if n is None or k is None:
         return True
     return k % _MXFP8_GROUP == 0
@@ -179,9 +177,7 @@ def mxfp8_linear(
     Returns:
         [..., N] bfloat16 ([M, N] for a tuple input).
     """
-    # TODO(deepklox): torch reference implementation; will be implemented with
-    # DeepKlox moe_gemm run as one expert (A scales packed by
-    # deepklox_scale_layout.pack_single_expert_a_scales).
+    # TODO: torch reference implementation, to be replaced by a native kernel.
     from sgl_kernel.mxfp8_act_quant import mxfp8_quantize
 
     n, k_w = weight_packed.shape[1], weight_packed.shape[2]

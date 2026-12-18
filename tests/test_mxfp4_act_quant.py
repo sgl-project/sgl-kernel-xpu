@@ -1,5 +1,5 @@
-"""gather_mxfp4_quant_deepklox / swiglu_mxfp4_quant_deepklox: the deepklox
-MoE's MXFP4 A operands (packed rows + padded per-expert scale surface) in one
+"""gather_mxfp4_quant_grouped / swiglu_mxfp4_quant_grouped: the grouped
+MoE GEMM's MXFP4 A operands (packed rows + padded per-expert scale surface) in one
 launch each.
 
 Runs on XPU, or on CPU under TRITON_INTERPRET=1."""
@@ -7,14 +7,14 @@ Runs on XPU, or on CPU under TRITON_INTERPRET=1."""
 import os
 
 import pytest
-import sgl_kernel.deepklox_scale_layout as layout_mod
+import sgl_kernel.grouped_scale_layout as layout_mod
 import torch
-from sgl_kernel.deepklox_moe_act_quant import (
-    deepklox_surface_elems,
-    gather_mxfp4_quant_deepklox,
-    gather_prequant_mxfp4_deepklox,
+from sgl_kernel.mxfp4_act_quant import (
+    grouped_scale_surface_elems,
+    gather_mxfp4_quant_grouped,
+    gather_prequant_mxfp4_grouped,
     quantize_mxfp4_rows,
-    swiglu_mxfp4_quant_deepklox,
+    swiglu_mxfp4_quant_grouped,
 )
 
 if torch.xpu.is_available():
@@ -23,20 +23,6 @@ elif os.environ.get("TRITON_INTERPRET") == "1":
     DEVICE = "cpu"
 else:
     pytest.skip("needs XPU or TRITON_INTERPRET=1", allow_module_level=True)
-
-
-@pytest.fixture(autouse=True, params=["current", "legacy"])
-def a_layout(request):
-    """Every test runs on the A-scale layout of deepklox #847 and later (rows
-    padded to 4, 64-byte aligned blocks) and on the 64-row one before it."""
-    layout = (
-        layout_mod.CURRENT_LAYOUT
-        if request.param == "current"
-        else layout_mod.LEGACY_LAYOUT
-    )
-    layout_mod.set_deepklox_a_scale_layout(layout)
-    yield layout
-    layout_mod.set_deepklox_a_scale_layout(None)
 
 
 # A gate this large saturates the sigmoid to exactly 1.0 in fp32 on any
@@ -91,14 +77,14 @@ _LADDER = [
 
 
 def _surface(scales, counts):
-    """deepklox A-scale surface, entry by entry: expert e's block holds
+    """Grouped A-scale surface, entry by entry: expert e's block holds
     G * padded_e entries (padded_e = c_e rounded up to the row alignment), rounded
     up to the block alignment; (j, k) sits at j + k * padded_e; everything else
     is zero."""
-    layout = layout_mod.deepklox_a_scale_layout()
+    layout = layout_mod.a_scale_layout()
     rows, groups = scales.shape
     out = torch.zeros(
-        deepklox_surface_elems(rows, len(counts), groups), dtype=torch.uint8
+        grouped_scale_surface_elems(rows, len(counts), groups), dtype=torch.uint8
     )
     align = layout.align_elems(1)
     row, start = 0, 0
@@ -113,7 +99,7 @@ def _surface(scales, counts):
 
 def _run(gate_up, counts, limit):
     m_counts = torch.tensor(counts, dtype=torch.int32, device=DEVICE)
-    q, s = swiglu_mxfp4_quant_deepklox(gate_up.to(DEVICE), m_counts, limit)
+    q, s = swiglu_mxfp4_quant_grouped(gate_up.to(DEVICE), m_counts, limit)
     return q.cpu(), s.view(torch.uint8).reshape(-1).cpu()
 
 
@@ -192,7 +178,7 @@ def test_unsaturated_sigmoid_is_close(limit):
 @pytest.mark.parametrize("limit", [None, 10.0])
 def test_against_unfused_path(limit):
     """Against silu_and_mul(_clamp) + sgl_per_token_group_quant_fp4 +
-    deepklox_pack_a_scales. With the clamp (the DeepSeek-V4.1 path) the bytes
+    pack_grouped_a_scales. With the clamp (the DeepSeek-V4.1 path) the bytes
     are identical. Without it, the SYCL silu_and_mul rounds differently from
     the fp32 product rounded once, so a few codes and block scales move."""
     from sgl_kernel import (
@@ -200,7 +186,7 @@ def test_against_unfused_path(limit):
         silu_and_mul,
         silu_and_mul_clamp,
     )
-    from sgl_kernel.deepklox_scale_layout import deepklox_pack_a_scales
+    from sgl_kernel.grouped_scale_layout import pack_grouped_a_scales
 
     counts, hidden = [100, 0, 37, 300, 1], 576
     torch.manual_seed(0)
@@ -212,8 +198,8 @@ def test_against_unfused_path(limit):
     else:
         silu_and_mul_clamp(gate_up, act, limit)
     q_ref, s_ref = sgl_per_token_group_quant_fp4(act, group_size=32)
-    surface_ref = deepklox_pack_a_scales(s_ref.view(torch.float8_e8m0fnu), m_counts)
-    q, surface = swiglu_mxfp4_quant_deepklox(gate_up, m_counts, limit)
+    surface_ref = pack_grouped_a_scales(s_ref.view(torch.float8_e8m0fnu), m_counts)
+    q, surface = swiglu_mxfp4_quant_grouped(gate_up, m_counts, limit)
     same_scale = surface.view(torch.uint8) == surface_ref.view(torch.uint8)
     same_byte = q == q_ref
     if limit is not None:
@@ -253,7 +239,7 @@ def test_gather_matches_reference(hidden, ep):
     row_map = torch.full((tokens * topk,), 1 << 30, dtype=torch.int32)
     row_map[: row_token.numel()] = row_token
     m_counts = torch.tensor(counts, dtype=torch.int32, device=DEVICE)
-    q, s = gather_mxfp4_quant_deepklox(x.to(DEVICE), row_map.to(DEVICE), m_counts)
+    q, s = gather_mxfp4_quant_grouped(x.to(DEVICE), row_map.to(DEVICE), m_counts)
     q, s = q.cpu(), s.view(torch.uint8).reshape(-1).cpu()
     q_ref, s_ref = _quantize(x[row_token.long()])
     full = _surface(s_ref, counts)
@@ -266,10 +252,10 @@ def test_gather_matches_reference(hidden, ep):
 @pytest.mark.parametrize("ep", [False, True])
 def test_gather_against_unfused_path(ep):
     """Bit-exact with prepare_moe_input + scatter_tokens_to_experts +
-    sgl_per_token_group_quant_fp4 + deepklox_pack_a_scales."""
+    sgl_per_token_group_quant_fp4 + pack_grouped_a_scales."""
     from sgl_kernel import moe as moe_mod
     from sgl_kernel import sgl_per_token_group_quant_fp4
-    from sgl_kernel.deepklox_scale_layout import deepklox_pack_a_scales
+    from sgl_kernel.grouped_scale_layout import pack_grouped_a_scales
 
     tokens, topk, num_experts, hidden = 300, 6, 32, 5120
     torch.manual_seed(0)
@@ -289,8 +275,8 @@ def test_gather_against_unfused_path(ep):
     rep_a = torch.empty(ids.numel(), hidden, dtype=x.dtype, device="xpu")
     moe_mod.scatter_tokens_to_experts(x, c_map, rep_a)
     q_ref, s_ref = sgl_per_token_group_quant_fp4(rep_a[:routed], group_size=32)
-    surface_ref = deepklox_pack_a_scales(s_ref.view(torch.float8_e8m0fnu), counts)
-    q, surface = gather_mxfp4_quant_deepklox(x, a_map, counts)
+    surface_ref = pack_grouped_a_scales(s_ref.view(torch.float8_e8m0fnu), counts)
+    q, surface = gather_mxfp4_quant_grouped(x, a_map, counts)
     assert torch.equal(q[:routed], q_ref)
     n = surface_ref.numel()
     assert torch.equal(
@@ -327,14 +313,14 @@ def test_prequant_gather_equals_fused_gather(hidden, ep):
     row_map[: row_token.numel()] = row_token
     row_map = row_map.to(DEVICE)
     m_counts = torch.tensor(counts, dtype=torch.int32, device=DEVICE)
-    q_ref, s_ref = gather_mxfp4_quant_deepklox(x, row_map, m_counts)
+    q_ref, s_ref = gather_mxfp4_quant_grouped(x, row_map, m_counts)
     q_rows, s_rows = quantize_mxfp4_rows(x)
     # Rows inside a wider buffer, like the packed all-gather output.
     packed = torch.cat(
         [q_rows, s_rows, torch.zeros(tokens, 48, dtype=torch.uint8, device=DEVICE)], 1
     )
     q_bytes = hidden // 2
-    q, s = gather_prequant_mxfp4_deepklox(
+    q, s = gather_prequant_mxfp4_grouped(
         packed[:, :q_bytes],
         packed[:, q_bytes : q_bytes + hidden // 32].contiguous(),
         row_map,
@@ -365,11 +351,11 @@ def test_upper_bound_launch_equals_trimmed(producer, ep):
 
     def launch(rows):
         if producer == "gather":
-            return gather_mxfp4_quant_deepklox(x, row_map[:rows], m_counts)
+            return gather_mxfp4_quant_grouped(x, row_map[:rows], m_counts)
         if producer == "prequant":
             x_q, x_s = quantize_mxfp4_rows(x)
-            return gather_prequant_mxfp4_deepklox(x_q, x_s, row_map[:rows], m_counts)
-        return swiglu_mxfp4_quant_deepklox(gate_up[:rows], m_counts, 10.0)
+            return gather_prequant_mxfp4_grouped(x_q, x_s, row_map[:rows], m_counts)
+        return swiglu_mxfp4_quant_grouped(gate_up[:rows], m_counts, 10.0)
 
     q_ref, s_ref = launch(routed)
     q, s = launch(bound)
@@ -390,7 +376,7 @@ def test_upper_bound_launch_equals_trimmed(producer, ep):
 def test_capped_row_programs_equal_one_per_block(monkeypatch, producer, programs):
     """set_moe_no_host_sync(surface_programs=...) caps an upper-bound launch's row
     programs; each strides over the routed blocks and writes the same rows."""
-    import sgl_kernel.deepklox_moe_act_quant as mod
+    import sgl_kernel.mxfp4_act_quant as mod
 
     tokens, topk, num_experts, hidden = 40, 6, 16, 128
     counts, row_token = _routing(tokens, topk, num_experts, 4, 13)
@@ -405,11 +391,11 @@ def test_capped_row_programs_equal_one_per_block(monkeypatch, producer, programs
 
     def launch():
         if producer == "gather":
-            return gather_mxfp4_quant_deepklox(x, row_map, m_counts)
+            return gather_mxfp4_quant_grouped(x, row_map, m_counts)
         if producer == "prequant":
             x_q, x_s = quantize_mxfp4_rows(x)
-            return gather_prequant_mxfp4_deepklox(x_q, x_s, row_map, m_counts)
-        return swiglu_mxfp4_quant_deepklox(gate_up, m_counts, 10.0)
+            return gather_prequant_mxfp4_grouped(x_q, x_s, row_map, m_counts)
+        return swiglu_mxfp4_quant_grouped(gate_up, m_counts, 10.0)
 
     monkeypatch.setattr(mod, "_no_host_sync", True)
     q_ref, s_ref = launch()
@@ -421,7 +407,7 @@ def test_capped_row_programs_equal_one_per_block(monkeypatch, producer, programs
 
 def test_set_flags():
     """Off by default (other models keep the unfused path); set_* turns them on."""
-    from sgl_kernel import deepklox_moe_act_quant as act_quant
+    from sgl_kernel import mxfp4_act_quant as act_quant
     from sgl_kernel import moe_combine_triton
 
     assert not act_quant.use_fused_act_quant()

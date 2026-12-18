@@ -1171,8 +1171,7 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
     position_ids : ``(T,)`` int64 rows of ``cos_sin_cache``.
     cos_sin_cache : ``(max_pos, 64)`` fp32, 32 cosines followed by 32 sines.
     """
-    # TODO(deepklox): torch reference implementation; will be implemented with
-    # DeepKlox's fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert (one launch).
+    # TODO: torch reference implementation, to be replaced by a fused kernel.
     if is_q_interleaved:
         raise NotImplementedError(
             "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert: is_q_interleaved "

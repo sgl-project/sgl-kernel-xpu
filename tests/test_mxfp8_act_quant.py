@@ -100,35 +100,25 @@ def test_mxfp8_quantize_matches_sycl(rows, hidden):
     assert _same(q, q_ref) and _same(s, s_ref)
 
 
-@pytest.mark.parametrize("layout_name", ["current", "legacy"])
 @pytest.mark.parametrize("rows", [1, 3, 5, 64, 333, 2051])
 @pytest.mark.parametrize("hidden", [576, 1280, 4096])
-def test_mxfp8_quantize_deepklox_scales(layout_name, rows, hidden):
-    """deepklox_scales=True writes the one-expert A surface moe_gemm reads with
-    uniform_m=rows: the row-major scales packed by pack_single_expert_a_scales."""
-    import sgl_kernel.deepklox_scale_layout as layout_mod
+def test_mxfp8_quantize_grouped_scales(rows, hidden):
+    """grouped_scales=True writes the one-expert A surface: the row-major
+    scales packed by pack_single_expert_a_scales."""
+    import sgl_kernel.grouped_scale_layout as layout_mod
 
-    layout = (
-        layout_mod.CURRENT_LAYOUT
-        if layout_name == "current"
-        else layout_mod.LEGACY_LAYOUT
-    )
     torch.manual_seed(rows + hidden)
     x = (torch.randn(rows, hidden) * 4).bfloat16().xpu()
-    layout_mod.set_deepklox_a_scale_layout(layout)
-    try:
-        q, surface = mxfp8_quantize(x, deepklox_scales=True)
-        q_ref, s_ref = mxfp8_quantize(x)
-        expected = layout_mod.pack_single_expert_a_scales(s_ref)
-    finally:
-        layout_mod.set_deepklox_a_scale_layout(None)
+    q, surface = mxfp8_quantize(x, grouped_scales=True)
+    q_ref, s_ref = mxfp8_quantize(x)
+    expected = layout_mod.pack_single_expert_a_scales(s_ref)
     assert _same(q, q_ref)
     assert (
         surface.shape
         == expected.shape
         == (
             1,
-            layout_mod.scale_a_block_elems(rows, hidden // 32, 1, layout),
+            layout_mod.scale_a_block_elems(rows, hidden // 32, 1),
         )
     )
     assert _same(surface, expected)

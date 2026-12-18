@@ -1,5 +1,5 @@
-"""DeepSeek-V4.1 APIs whose kernels will come from DeepKlox; until then they run
-torch implementations, checked here against independent references."""
+"""DeepSeek-V4.1 APIs that run torch implementations until native kernels land,
+checked here against independent references."""
 
 import pytest
 import torch
@@ -19,9 +19,9 @@ from sgl_kernel import (
     prepack_mxfp8_linear_weight,
     prepare_moe_weights,
 )
-from sgl_kernel.deepklox_scale_layout import (
+from sgl_kernel.grouped_scale_layout import (
     CURRENT_LAYOUT,
-    deepklox_pack_a_scales,
+    pack_grouped_a_scales,
     pack_single_expert_a_scales,
 )
 
@@ -199,11 +199,11 @@ def test_mxfp8_linear(m):
     assert cos > 0.999
 
 
-def test_deepklox_pack_a_scales_single_expert():
+def testpack_grouped_a_scales_single_expert():
     s = torch.randint(0, 255, (37, 8), dtype=torch.uint8, device=DEVICE)
     s = s.view(torch.float8_e8m0fnu)
     counts = torch.tensor([37], dtype=torch.int32, device=DEVICE)
-    packed = deepklox_pack_a_scales(s, counts, CURRENT_LAYOUT)
+    packed = pack_grouped_a_scales(s, counts, CURRENT_LAYOUT)
     single = pack_single_expert_a_scales(s, CURRENT_LAYOUT)
     n = single.numel()
     assert torch.equal(packed.view(torch.uint8)[0, :n], single.view(torch.uint8)[0])

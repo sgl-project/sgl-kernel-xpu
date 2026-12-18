@@ -18,14 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
-from .deepklox_moe_act_quant import _round_to_bf16
+from .mxfp4_act_quant import _round_to_bf16
 
 # Off by default; a framework turns it on per model (sglang does for DeepSeek-V4.1
 # on XPU).
 _triton_combine = False
 
 _MAX_TOPK = 16
-# Arbitrary; tune on CRI with the DSv4.1 hidden size.
 _BLOCK = 1024
 
 

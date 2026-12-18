@@ -15,9 +15,9 @@ import torch
 import triton
 import triton.language as tl
 
-from .deepklox_moe_act_quant import _round_to_bf16
-from .deepklox_scale_layout import (
-    deepklox_a_scale_layout,
+from .mxfp4_act_quant import _round_to_bf16
+from .grouped_scale_layout import (
+    a_scale_layout,
     scale_a_block_elems,
     scale_a_rows,
 )
@@ -196,23 +196,23 @@ def _mxfp8_rows_kernel(
 
 
 def mxfp8_quantize(
-    x: torch.Tensor, deepklox_scales: bool = False
+    x: torch.Tensor, grouped_scales: bool = False
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """MXFP8 of a bf16 / fp16 ``[M, K]`` (last dim contiguous): e4m3 ``[M, K]`` and
     float8_e8m0fnu ``[M, K // 32]``, bit-identical to ``sgl_per_token_group_quant_8bit``
     with ``group_size=32, scale_ue8m0=True``.
 
-    With ``deepklox_scales`` the scales come as deepklox ``moe_gemm``'s single-expert
-    MX A surface instead (``deepklox_scale_layout.pack_single_expert_a_scales``):
+    With ``grouped_scales`` the scales come as the grouped MoE GEMM's single-expert
+    MX A surface instead (``grouped_scale_layout.pack_single_expert_a_scales``):
     ``[1, scale_a_block_elems(M, K // 32, 1)]``, K-major over ``Mp`` = M rounded up to
-    the layout's row alignment, padding zero; pass ``uniform_m=M`` to moe_gemm."""
+    the layout's row alignment, padding zero."""
     assert x.dim() == 2 and x.stride(1) == 1, (x.shape, x.stride())
     assert x.dtype in (torch.bfloat16, torch.float16), x.dtype
     rows, hidden = x.shape
     assert hidden % _GROUP == 0, hidden
     q = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
-    if deepklox_scales:
-        layout = deepklox_a_scale_layout()
+    if grouped_scales:
+        layout = a_scale_layout()
         padded = scale_a_rows(rows, layout)
         surface = torch.zeros(
             scale_a_block_elems(rows, hidden // _GROUP, 1, layout),
@@ -225,7 +225,6 @@ def mxfp8_quantize(
         s = torch.empty((rows, hidden // _GROUP), dtype=torch.uint8, device=x.device)
         s_strides = (hidden // _GROUP, 1)
     if rows:
-        # Arbitrary tile; re-tune on CRI with benchmark/bench_mxfp8_quantize.py.
         block_m, groups = (4, 8) if rows >= 64 else (1, 16)
         grid = (triton.cdiv(rows, block_m), triton.cdiv(hidden // _GROUP, groups))
         _mxfp8_rows_kernel[grid](
@@ -239,6 +238,6 @@ def mxfp8_quantize(
             BLOCK_M=block_m,
             GROUPS=groups,
         )
-    if deepklox_scales:
+    if grouped_scales:
         return q, surface.view(torch.float8_e8m0fnu).unsqueeze(0)
     return q, s.view(torch.float8_e8m0fnu)

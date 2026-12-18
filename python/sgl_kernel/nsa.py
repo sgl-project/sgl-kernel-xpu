@@ -219,9 +219,7 @@ def _fp8_paged_mqa_logits_torch(
     block_tables: torch.Tensor,
     max_seq_len: int,
 ) -> torch.Tensor:
-    # TODO(deepklox): torch reference implementation for builds without the
-    # native kernel (Xe35); will be implemented with DeepKlox
-    # fp8_fp4_paged_mqa_logits.
+    # Torch reference implementation for builds without the native kernel.
     if q_fp8.ndim == 3:
         q_fp8 = q_fp8.unsqueeze(1)
     elif q_fp8.ndim != 4:
@@ -348,8 +346,7 @@ def fp4_paged_mqa_logits(
     """
     del zero_invalid_logits  # both implementations below always zero them
     if not _native_op_available("fp4_paged_mqa_logits"):
-        # TODO(deepklox): torch reference implementation; will be implemented
-        # with DeepKlox fp8_fp4_paged_mqa_logits.
+        # Torch reference implementation for builds without the native kernel.
         seq_lens = _normalize_seq_lens(seq_lens)
         k = _fp4_paged_k(kv_cache, block_tables, max_seq_len)
         return _paged_mqa_logits_torch(_fp4_query(q_fp4), k, None, weights, seq_lens)
@@ -393,8 +390,7 @@ def fp4_paged_sparse_mqa_logits(
     ``sparse_block_ids[:, j] * sparse_block_size + o``. Columns of invalid
     entries and of tokens >= seq_len in a row's last block are unspecified.
     """
-    # TODO(deepklox): torch reference implementation; will be implemented with
-    # DeepKlox fp8_fp4_paged_sparse_mqa_logits (Xe3P).
+    # TODO: torch reference implementation, to be replaced by a native kernel.
     rows, num_blocks = sparse_block_ids.shape
     seq_lens = _normalize_seq_lens(seq_lens)
     q = _fp4_query(q_fp4)

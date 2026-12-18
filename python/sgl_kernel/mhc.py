@@ -360,8 +360,7 @@ def mhc_pre_delayed(
     residual stream 0 when ``pre_mix`` is None (model entry). ``next_pre_mix`` is
     this block's own pre-mix.
     """
-    # TODO(deepklox): torch reference implementation; will be implemented with
-    # DeepKlox mhc_pre_delayed (one fused kernel).
+    # TODO: torch reference implementation, to be replaced by a fused kernel.
     _check_delayed_args(residual, pre_mix)
     post_mix, comb_mix, next_pre_mix = _mhc_mixes_torch(
         residual,
@@ -401,8 +400,7 @@ def mhc_fused_post_pre_delayed(
     ``pre_mix`` follows :func:`mhc_pre_delayed`. The mixes are computed from the
     fp32 post residual and ``layer_input`` from the returned bf16 one.
     """
-    # TODO(deepklox): torch reference implementation; will be implemented with
-    # DeepKlox mhc_fused_post_pre_delayed (one fused kernel).
+    # TODO: torch reference implementation, to be replaced by a fused kernel.
     _check_delayed_args(residual, pre_mix)
     post_residual = (
         torch.einsum("...ij,...ih->...jh", comb_res_mix.float(), residual.float())

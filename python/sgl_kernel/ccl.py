@@ -3,7 +3,7 @@
 Frameworks call these instead of picking a collective library themselves; this
 module chooses the backend per call:
 
-- DeepSymm (applications.ai.gpu.deepsymm): ``all_reduce`` sends large
+- DeepSymm (``deep_symm``): ``all_reduce`` sends large
   contiguous bf16/fp16/fp32 tensors to ``deep_symm.collectives.
   ring_all_reduce_inplace``, which picks a copy-engine push ring or a pull ring
   by payload size.
@@ -113,7 +113,7 @@ def _resolve_deepsymm() -> Optional[Callable[..., torch.Tensor]]:
         if _use_deepsymm:
             raise ImportError(
                 f"{DEEPSYMM_ENV_VAR}=1 requires the deep_symm package "
-                "(applications.ai.gpu.deepsymm) with ring_all_reduce_inplace."
+                "with ring_all_reduce_inplace."
             ) from exc
         if not dist.is_initialized() or dist.get_rank() == 0:
             logger.warning("DeepSymm unavailable (%s); XPU all-reduce uses XCCL", exc)
@@ -239,7 +239,7 @@ def uses_deepsymm_reduce_scatter(
         except ImportError as exc:
             raise ImportError(
                 "DeepSymm reduce-scatter requires the deep_symm package "
-                "(applications.ai.gpu.deepsymm) with push_reduce_scatter."
+                "with push_reduce_scatter."
             ) from exc
         _push_reduce_scatter = push_reduce_scatter
     return True

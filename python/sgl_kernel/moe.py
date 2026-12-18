@@ -815,11 +815,11 @@ def _canonicalize_xe2_mxfp8_zero_scales(
 
 _MOE_FP8_BLOCK = 128
 _MOE_MXFP8_MXFP4_GROUP = 32  # MXFP8 and MXFP4 use 1x32 groups on A and B.
-_DEEPKLOX_SCALE_ALIGN = 64  # cutlass::moe::kScaleAlign
-_DEEPKLOX_TENSOR_SCALE_K = 2  # cutlass::moe::kTensorScaleK
-_DEEPKLOX_TENSOR_PADDED_N = 64  # cutlass::moe::kTensorPaddedScaleN
-_DEEPKLOX_DIM_ALIGN = 32  # moe_gemm requires N % 32 == 0 and K % 32 == 0.
-_DEEPKLOX_MXFP4_K_ALIGN = 64  # Prepacked MXFP4 weights use whole 64-element K atoms.
+_GROUPED_GEMM_SCALE_ALIGN = 64  # B-scale N padding of the grouped GEMM
+_GROUPED_GEMM_TENSOR_SCALE_K = 2  # per-tensor FP8 scale copies per row
+_GROUPED_GEMM_TENSOR_PADDED_N = 64  # per-tensor FP8 scale stripe width
+_GROUPED_GEMM_DIM_ALIGN = 32  # moe_gemm requires N % 32 == 0 and K % 32 == 0.
+_GROUPED_GEMM_MXFP4_K_ALIGN = 64  # Prepacked MXFP4 weights use whole 64-element K atoms.
 _E8M0_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 
 
@@ -829,39 +829,36 @@ def _round_up(value: int, alignment: int) -> int:
 
 def prepack_moe_weights_xe3(w: torch.Tensor) -> torch.Tensor:
     """Pack fused_experts' or cutlass_fused_experts_*'s w1 or w2 for the
-    deepklox grouped GEMM, once at weight-load time.
+    grouped GEMM, once at weight-load time.
 
     Takes [E, N, K] bf16 or float8_e4m3fn, or [E, N, K/2] MXFP4 (int8 or uint8)
     weights and returns a tensor of the same shape and dtype.
     """
-    # TODO(deepklox): will be implemented with DeepKlox prepack_moe_weights_xe3
-    # (its register image); until the DeepKlox MoE backend lands the MoE kernels
-    # read the natural layout, so the torch implementation keeps it.
+    # The MoE kernels read the natural layout, so nothing is repacked yet.
     assert w.dim() == 3, w.shape
     return w
 
 
 def prepack_moe_weight_scales_xe3(scale_grid: torch.Tensor) -> torch.Tensor:
-    """Pack w1_scale or w2_scale for the deepklox grouped GEMM.
+    """Pack w1_scale or w2_scale for the grouped GEMM.
 
     Call once at weight-load time, next to prepack_moe_weights_xe3. Takes the
     scale grid the MoE entry points document ([E, ceil(N/128), K/128] float32
     for FP8 block, [E, N, K/32] E8M0 for MXFP8 and MXFP4, [E] E8M0 for
-    per-tensor FP8) and returns the flat B surface of
-    deepklox.moe_scales.pack_moe_scales_xe3, in the same dtype.
+    per-tensor FP8) and returns the grouped GEMM's flat B scale surface, in the same dtype.
     """
     if scale_grid.dim() == 1:
         # Per-tensor: one scale per expert, duplicated over the 2 x 64 stripe
         # the tensor-scaled kernel reads.
         return (
             scale_grid.view(-1, 1)
-            .expand(-1, _DEEPKLOX_TENSOR_SCALE_K * _DEEPKLOX_TENSOR_PADDED_N)
+            .expand(-1, _GROUPED_GEMM_TENSOR_SCALE_K * _GROUPED_GEMM_TENSOR_PADDED_N)
             .contiguous()
             .reshape(-1)
         )
     E, scale_n, scale_k = scale_grid.shape
     packed = torch.zeros(
-        (E, scale_k, _round_up(scale_n, _DEEPKLOX_SCALE_ALIGN)),
+        (E, scale_k, _round_up(scale_n, _GROUPED_GEMM_SCALE_ALIGN)),
         dtype=scale_grid.dtype,
         device=scale_grid.device,
     )
@@ -913,7 +910,7 @@ def _moe_weight_scale_spec(
         if weight.dtype not in (torch.int8, torch.uint8):
             raise ValueError("MXFP4 MoE weights must use int8 or uint8")
         k *= 2
-        k_alignment = _DEEPKLOX_MXFP4_K_ALIGN
+        k_alignment = _GROUPED_GEMM_MXFP4_K_ALIGN
         scale_shape = (experts, n, k // _MOE_MXFP8_MXFP4_GROUP)
         scale_dtypes = _E8M0_DTYPES
     else:
@@ -960,7 +957,7 @@ def _validate_moe_weight_inputs(
         logical_k = weight.shape[-1] * (
             2 if quantization == MoeWeightQuantization.MXFP4 else 1
         )
-        aligned = aligned and weight.shape[1] % _DEEPKLOX_DIM_ALIGN == 0
+        aligned = aligned and weight.shape[1] % _GROUPED_GEMM_DIM_ALIGN == 0
         aligned = aligned and logical_k % k_alignment == 0
     if weights[0].shape[0] != weights[1].shape[0]:
         raise ValueError("MoE weight pairs must have the same number of experts")
@@ -988,9 +985,7 @@ def get_moe_weight_plan(
         ) from exc
 
     _validate_moe_weight_inputs(quantization, weights, scales)
-    # TODO(deepklox): plan PREPACKED (when use_deepklox_api() on Xe3, without
-    # bias and with aligned shapes) once the DeepKlox MoE backend is available;
-    # the native MoE kernels read the standard layout.
+    # The native MoE kernels read the standard layout.
     del has_bias
     layout = MoeWeightLayout.STANDARD
     return MoeWeightPlan(quantization, layout, layout)

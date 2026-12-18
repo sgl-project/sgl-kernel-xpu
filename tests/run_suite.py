@@ -55,7 +55,7 @@ suites = {
         TestFile("test_store_cache_xpu.py"),
         TestFile("test_fused_store_cache_flashmla.py"),
         TestFile("test_dsv41_torch_reference_apis.py"),
-        TestFile("test_deepklox_moe_act_quant.py"),
+        TestFile("test_mxfp4_act_quant.py"),
         TestFile("test_mxfp8_act_quant.py"),
         TestFile("test_moe_combine_triton.py"),
         TestFile("test_fp8_reduce_scatter.py"),

@@ -67,11 +67,14 @@ def bench(name, n, k, dtype):
     qtype, offsets = FORMATS[name]
     kernel = lambda op: getattr(sgl_kernel, f"gguf_{name}_{op}")
     raw = make_raw(qtype, offsets, n, k)
-    prepare = lambda: kernel("prepare")(raw)
-    weight = prepare()
+    weight = kernel("prepare")(raw)
     weight_bytes = sum(p.numel() * p.element_size() for p in weight.planes)
-    dequant = lambda: kernel("dequantize")(weight, dtype=dtype)
-    dense = dequant()
+    dense = kernel("dequantize")(weight, dtype=dtype)
+    # Time the ops into the tensors allocated above, without the Python wrappers'
+    # torch.empty and checks.
+    ops = torch.ops.sgl_kernel
+    prepare = lambda: getattr(ops, f"gguf_{name}_prepare")(raw, *weight.planes)
+    dequant = lambda: getattr(ops, f"gguf_{name}_dequantize")(dense, *weight.planes)
     rows = []
     # prepare runs once at model load: it reads the raw blocks and writes the planes.
     t = time_us(prepare)

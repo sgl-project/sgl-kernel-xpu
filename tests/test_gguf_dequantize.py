@@ -197,3 +197,23 @@ def test_dequantize_rejects_output_aliasing_a_plane(fmt):
     dequantize = getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_dequantize")
     with pytest.raises(RuntimeError, match="alias"):
         dequantize(out, aliased, *planes[1:])
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_prepare_and_dequantize_replay_in_an_xpu_graph(fmt):
+    # Neither op allocates or synchronizes, so both can be captured; a replay reads
+    # what the captured raw tensor holds then.
+    first, second = (random_raw(fmt, 8, 1024, seed=s) for s in (1, 2))
+    raw = torch.from_numpy(first).to("xpu")
+    weight = prepare(fmt, first)  # warm up outside the capture
+    output = op(fmt, "dequantize")(weight, dtype=torch.bfloat16)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_prepare")(raw, *weight.planes)
+        getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_dequantize")(output, *weight.planes)
+    raw.copy_(torch.from_numpy(second))
+    graph.replay()
+    torch.xpu.synchronize()
+    expected = reference_weight(fmt, second).to(torch.bfloat16)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)

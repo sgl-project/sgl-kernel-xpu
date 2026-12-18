@@ -172,7 +172,7 @@ def benchmark_topk_among_blocks(
         expected = _torch_topk_among_blocks(scores, blocks, topk, block_size)
         torch.testing.assert_close(
             torch.sort(fn(), dim=-1).values,
-            torch.sort(expected, dim=-1).values,
+            torch.sort(expected.int(), dim=-1).values,
         )
     else:
         fn = lambda: _torch_topk_among_blocks(scores, blocks, topk, block_size)

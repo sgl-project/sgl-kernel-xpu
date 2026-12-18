@@ -988,9 +988,10 @@ def test_topk_among_blocks(
     assert lengths.is_contiguous() and blocks.is_contiguous()
 
     actual = topk_among_blocks(scores, lengths, blocks, topk, block_size)
+    assert actual.dtype == torch.int32
     expected = _topk_among_blocks_reference(scores, lengths, blocks, topk, block_size)
     torch.testing.assert_close(
-        torch.sort(actual, dim=-1).values,
+        torch.sort(actual.long(), dim=-1).values,
         torch.sort(expected, dim=-1).values,
     )
 
@@ -1003,7 +1004,7 @@ def test_topk_among_blocks(
     )
     tied_actual = topk_among_blocks(
         tied_scores, tied_lengths, tied_blocks, topk, block_size
-    )[0]
+    )[0].long()
     tied_actual = tied_actual[tied_actual >= 0]
     expected_count = min(topk, min(width, block_count * block_size))
     assert tied_actual.numel() == expected_count
@@ -1034,6 +1035,44 @@ def test_topk_among_blocks(
             topk_among_blocks(scores, lengths, blocks, int_max, block_size)
         with pytest.raises(RuntimeError, match="too many candidate positions"):
             topk_among_blocks(scores[:1], lengths[:1], blocks[:1, :1], 1, int_max)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize(
+    ("batch_size", "width", "topk"),
+    [(4, 17, 5), (32, 8256, 300), (120, 8256, 2048), (16, 66048, 1000)],
+)
+@torch.inference_mode()
+def test_topk_among_blocks_whole_rows(
+    dtype: torch.dtype, strided: bool, batch_size: int, width: int, topk: int
+) -> None:
+    torch.manual_seed(0)
+    storage = torch.randn(batch_size, width * 2, dtype=dtype, device="xpu")
+    scores = storage[:, ::2] if strided else storage[:, :width]
+    scores[1::3, :7] = float("-inf")
+    lengths = torch.randint(0, width + 1, (batch_size,), device="xpu")
+    lengths[0] = width
+    lengths[-1] = min(topk, width) - 1
+    lengths = lengths.to(torch.int32)
+    blocks = torch.arange(width, dtype=torch.int32, device="xpu").expand(batch_size, -1)
+
+    actual = topk_among_blocks(scores, lengths, None, topk).long()
+    expected = _topk_among_blocks_reference(
+        scores, lengths, blocks.contiguous(), topk, 1
+    )
+    # bf16 rows hold ties at the threshold: compare the picked scores, not positions.
+    picked = actual >= 0
+    assert torch.equal(picked.sum(1), (expected >= 0).sum(1))
+    assert (actual < lengths[:, None]).all()
+    for row in range(batch_size):
+        assert actual[row][picked[row]].unique().numel() == picked[row].sum()
+
+    def values(positions):
+        found = scores.float().gather(1, positions.clamp_min(0))
+        return found.masked_fill(positions < 0, float("inf")).sort(dim=-1).values
+
+    torch.testing.assert_close(values(actual), values(expected))
 
 
 # (bs, length) rows all satisfy length <= topk for every topk in {512, 1024, 2048},

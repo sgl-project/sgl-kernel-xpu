@@ -102,6 +102,9 @@ struct TopKProblem {
   float load(uint32_t i) const {
     return in[i];
   }
+  void write(uint32_t slot, uint32_t idx, float) const {
+    out[slot] = static_cast<int32_t>(idx);
+  }
   template <typename F>
   void for_each(const sycl::nd_item<1>& item, F&& fn) const;
 };
@@ -191,8 +194,8 @@ void TopKProblem::for_each(const sycl::nd_item<1>& item, F&& fn) const {
   for_each_input(item, in, seq_len, fn);
 }
 
-// A problem type provides out, topk, seq_len, load(i) -> float and
-// for_each(item, fn(value, index)) over its seq_len inputs.
+// A problem type provides topk, seq_len, load(i) -> float, write(slot, index,
+// value) and for_each(item, fn(value, index)) over its seq_len inputs.
 
 // Rescan the row exactly: four 8-bit radix passes find the k-th key, then two
 // passes emit the larger keys and the first ties.
@@ -232,17 +235,19 @@ inline void select_overflow(const sycl::nd_item<1>& item, const Problem& problem
   if (tx == 0) smem->count_gt = smem->count_eq = 0;
   sycl::group_barrier(group);
   for (uint32_t i = tx; i < problem.seq_len; i += kBlockSize) {
-    if (extract_exact_bin(problem.load(i)) > prefix) {
+    const float val = problem.load(i);
+    if (extract_exact_bin(val) > prefix) {
       const uint32_t pos = SlmAtomic(smem->count_gt).fetch_add(1);
-      if (pos < problem.topk) problem.out[pos] = i;
+      if (pos < problem.topk) problem.write(pos, i, val);
     }
   }
   sycl::group_barrier(group);
   const uint32_t above = smem->count_gt;
   for (uint32_t i = tx; i < problem.seq_len; i += kBlockSize) {
-    if (extract_exact_bin(problem.load(i)) == prefix) {
+    const float val = problem.load(i);
+    if (extract_exact_bin(val) == prefix) {
       const uint32_t pos = above + SlmAtomic(smem->count_eq).fetch_add(1);
-      if (pos < problem.topk) problem.out[pos] = i;
+      if (pos < problem.topk) problem.write(pos, i, val);
     }
   }
 }
@@ -265,6 +270,7 @@ inline void radix_tie_select(
 
   bool active[kTieItems];
   uint32_t key[kTieItems], idx[kTieItems], write_pos[kTieItems];
+  float value[kTieItems];
 #pragma unroll
   for (uint32_t i = 0; i < kTieItems; ++i) {
     const uint32_t t = tx + i * kBlockSize;
@@ -272,6 +278,7 @@ inline void radix_tie_select(
     const TieValue tie = active[i] ? smem->tie_values[t] : TieValue::invalid();
     key[i] = extract_exact_bin(tie.value);
     idx[i] = tie.idx;
+    value[i] = tie.value;
     write_pos[i] = topk;
   }
   uint32_t topk_remain = topk;
@@ -327,7 +334,7 @@ inline void radix_tie_select(
 
 #pragma unroll
   for (uint32_t i = 0; i < kTieItems; ++i) {
-    if (write_pos[i] < topk) problem.out[base + write_pos[i]] = idx[i];
+    if (write_pos[i] < topk) problem.write(base + write_pos[i], idx[i], value[i]);
   }
 }
 
@@ -345,9 +352,9 @@ inline void handle_tie(
   const uint32_t tx = item.get_local_linear_id();
   if (num_ties <= topk) {
     for (uint32_t t = tx; t < num_ties; t += kBlockSize)
-      problem.out[base + t] = ties[t].idx;
+      problem.write(base + t, ties[t].idx, ties[t].value);
     for (uint32_t t = num_ties + tx; t < topk; t += kBlockSize)
-      problem.out[base + t] = base + t;
+      problem.write(base + t, base + t, -std::numeric_limits<float>::infinity());
   } else if (num_ties <= 4 * kWarpSize) {
     // Each subgroup ranks its targets against all ties, one lane per tie.
     auto sg = item.get_sub_group();
@@ -357,7 +364,7 @@ inline void handle_tie(
       for (uint32_t j = tx % kWarpSize; j < num_ties; j += kWarpSize)
         rank += tie_greater(ties[j], target);
       rank = sycl::reduce_over_group(sg, rank, sycl::plus<uint32_t>());
-      if (tx % kWarpSize == 0 && rank < topk) problem.out[base + rank] = target.idx;
+      if (tx % kWarpSize == 0 && rank < topk) problem.write(base + rank, target.idx, target.value);
     }
   } else {
     radix_tie_select(item, problem, base, num_ties, topk, smem);
@@ -421,7 +428,7 @@ inline void select(const sycl::nd_item<1>& item, const Problem& problem, Smem* s
   problem.for_each(item, [&](float val, uint32_t idx) {
     if (val >= v_hi) {
       const uint32_t pos = SlmAtomic(smem->count_gt).fetch_add(1);
-      if (pos < topk) problem.out[pos] = idx;
+      if (pos < topk) problem.write(pos, idx, val);
     } else if (val >= v_lo) {
       const uint32_t pos = SlmAtomic(smem->count_eq).fetch_add(1);
       if (pos < kMaxNumTie) smem->tie_values[pos] = {val, idx};

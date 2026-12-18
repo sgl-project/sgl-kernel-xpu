@@ -229,6 +229,90 @@ def test_gated_delta_rule_verify_chain(num_spec_decodes, num_spec_tokens, dtype)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_gated_delta_rule_verify_strided_inputs(dtype):
+    device = torch.device("xpu")
+    num_spec_decodes, num_spec_tokens = 3, 4
+    inputs = _make_inputs(num_spec_decodes, num_spec_tokens, dtype, device)
+
+    q_dim = NUM_K_HEADS * HEAD_K_DIM
+    v_dim = NUM_V_HEADS * HEAD_V_DIM
+    packed_qkv = torch.empty(
+        num_spec_decodes * num_spec_tokens,
+        2 * q_dim + v_dim,
+        dtype=dtype,
+        device=device,
+    )
+    packed_qkv[:, :q_dim].copy_(inputs["q"].reshape(-1, q_dim))
+    packed_qkv[:, q_dim : 2 * q_dim].copy_(inputs["k"].reshape(-1, q_dim))
+    packed_qkv[:, 2 * q_dim :].copy_(inputs["v"].reshape(-1, v_dim))
+    inputs["q"] = packed_qkv[:, :q_dim].view(-1, NUM_K_HEADS, HEAD_K_DIM)
+    inputs["k"] = packed_qkv[:, q_dim : 2 * q_dim].view(-1, NUM_K_HEADS, HEAD_K_DIM)
+    inputs["v"] = packed_qkv[:, 2 * q_dim :].view(-1, NUM_V_HEADS, HEAD_V_DIM)
+
+    packed_ba = torch.empty(
+        num_spec_decodes * num_spec_tokens,
+        2 * NUM_V_HEADS,
+        dtype=dtype,
+        device=device,
+    )
+    packed_ba[:, :NUM_V_HEADS].copy_(inputs["b"])
+    packed_ba[:, NUM_V_HEADS:].copy_(inputs["a"])
+    inputs["b"] = packed_ba[:, :NUM_V_HEADS]
+    inputs["a"] = packed_ba[:, NUM_V_HEADS:]
+
+    assert not inputs["q"].is_contiguous()
+    assert inputs["q"].stride(0) == 2 * q_dim + v_dim
+    assert inputs["b"].stride(0) == 2 * NUM_V_HEADS
+
+    ssm_state_before = inputs["ssm_state"].clone()
+    torch.ops.sgl_kernel.gated_delta_rule_verify(
+        inputs["core_attn_out"],
+        inputs["q"],
+        inputs["k"],
+        inputs["v"],
+        inputs["b"],
+        inputs["a"],
+        inputs["A_log"],
+        inputs["dt_bias"],
+        inputs["ssm_state"],
+        inputs["cache_indices"],
+        inputs["intermediate_states_buffer"],
+        inputs["intermediate_state_indices"],
+        num_spec_tokens,
+        None,
+        None,
+    )
+    torch.xpu.synchronize()
+
+    reference, reference_snapshots = _reference_verify(
+        inputs["q"],
+        inputs["k"],
+        inputs["v"],
+        inputs["b"],
+        inputs["a"],
+        inputs["A_log"],
+        inputs["dt_bias"],
+        ssm_state_before,
+        inputs["cache_indices"],
+        num_spec_tokens,
+    )
+    rtol, atol = (3e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
+    torch.testing.assert_close(
+        inputs["core_attn_out"].float(), reference, rtol=rtol, atol=atol
+    )
+    snapshots = torch.stack(
+        [
+            inputs["intermediate_states_buffer"][int(row)]
+            for row in inputs["intermediate_state_indices"]
+        ]
+    )
+    torch.testing.assert_close(
+        snapshots.float(), reference_snapshots, rtol=rtol, atol=atol
+    )
+    torch.testing.assert_close(inputs["ssm_state"], ssm_state_before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 def test_gated_delta_rule_verify_tree(dtype, index_dtype):
     """EAGLE-style tree draft: request 0 is a depth-3 binary tree (7 nodes),

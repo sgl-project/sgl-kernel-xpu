@@ -1,4 +1,5 @@
 import itertools
+import os
 import sys
 from functools import lru_cache
 from typing import Callable, Optional
@@ -4561,7 +4562,53 @@ def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
             2,
         )
 
-    # SO-6: E=2 with expert_stride_b > 2^31 (tests int64 expert_id * expert_stride_b multiplication)
+    # SO-5: Xe2 2D block-surface height limit (2^24 rows) must be rejected before launch
+    # (uses N=1, K=1 so this per-commit guard check allocates only ~48 MiB).
+    with pytest.raises(RuntimeError, match="2\\^24"):
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+            torch.empty(((1 << 24) + 1, 1), dtype=torch.bfloat16, device="xpu"),
+            torch.empty(((1 << 24) + 1, 1), dtype=torch.int8, device="xpu"),
+            torch.ones((1,), dtype=torch.float32, device="xpu"),
+            wb_pe[:1],
+            sw_pe[:1],
+            None,
+            torch.tensor([(1 << 24) + 1], dtype=torch.int32, device="xpu"),
+            1,
+        )
+    torch.xpu.empty_cache()
+
+    # SO-6 (per-commit, cheap): unused wide stride > 2^31 catches launcher int32 truncation
+    # without allocating a >2 GiB buffer (real E=2 crossing lives in the large-memory test below).
+    wide_stride_b = (1 << 31) + 128
+    rows_e1_cheap = torch.tensor([4], dtype=torch.int32, device="xpu")
+    qa_e1 = torch.randint(-100, 100, (4, 128), dtype=torch.int8, device="xpu")
+    sa_e1 = torch.full((4, 1), 0.02, dtype=torch.float32, device="xpu")
+    wb_e1 = (
+        torch.randint(-100, 100, (1, 128, 128), dtype=torch.int8, device="xpu")
+        .transpose(1, 2)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    sw_e1 = torch.full((1, 1, 1), 0.02, dtype=torch.float32, device="xpu")
+    out_i8_ref = torch.empty((4, 128), dtype=torch.bfloat16, device="xpu")
+    out_i8_wide = torch.empty_like(out_i8_ref)
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        out_i8_ref, qa_e1, sa_e1, wb_e1, sw_e1, None, rows_e1_cheap, 1
+    )
+    wb_wide = torch.as_strided(wb_e1, (1, 128, 128), (wide_stride_b, 1, 128))
+    sw_wide = torch.as_strided(sw_e1, (1, 1, 1), (wide_stride_b, 1, 1))
+    torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+        out_i8_wide, qa_e1, sa_e1, wb_wide, sw_wide, None, rows_e1_cheap, 1
+    )
+    torch.testing.assert_close(out_i8_wide, out_i8_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not utils.is_xe2_device() or not os.environ.get("SGL_RUN_LARGE_MEM_TESTS"),
+    reason="Set SGL_RUN_LARGE_MEM_TESTS=1 on Xe2 to run >2 GiB SO-5/SO-6 tests",
+)
+def test_moe_grouped_mm_int8_w8a8_large_memory_bounds():
+    # Real E=2 >2^31 SO-6 crossing (~2 GiB backing buffer)
     wide_stride_b = (1 << 31) + 128
     rows_e2 = torch.tensor([4, 4], dtype=torch.int32, device="xpu")
     qa_e2 = torch.randint(-100, 100, (8, 128), dtype=torch.int8, device="xpu")
@@ -4573,10 +4620,10 @@ def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
         .transpose(1, 2)
     )
     sw_e2 = torch.full((2, 1, 1), 0.02, dtype=torch.float32, device="xpu")
-    out_i8_ref = torch.empty((8, 128), dtype=torch.bfloat16, device="xpu")
-    out_i8_wide = torch.empty_like(out_i8_ref)
+    out_ref = torch.empty((8, 128), dtype=torch.bfloat16, device="xpu")
+    out_wide = torch.empty_like(out_ref)
     torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
-        out_i8_ref, qa_e2, sa_e2, wb_e2, sw_e2, None, rows_e2, 2
+        out_ref, qa_e2, sa_e2, wb_e2, sw_e2, None, rows_e2, 2
     )
     backing_b = torch.empty(
         (wide_stride_b + 128 * 128,), dtype=torch.int8, device="xpu"
@@ -4584,11 +4631,35 @@ def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
     wb_wide = torch.as_strided(backing_b, (2, 128, 128), (wide_stride_b, 1, 128))
     wb_wide.copy_(wb_e2)
     torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
-        out_i8_wide, qa_e2, sa_e2, wb_wide, sw_e2, None, rows_e2, 2
+        out_wide, qa_e2, sa_e2, wb_wide, sw_e2, None, rows_e2, 2
     )
     del wb_wide, backing_b
     torch.xpu.empty_cache()
-    torch.testing.assert_close(out_i8_wide, out_i8_ref, rtol=0, atol=0)
+    torch.testing.assert_close(out_wide, out_ref, rtol=0, atol=0)
+
+    # Real N=64, K=32, M=2^24+1 SO-5 D-surface height guard (~2.5 GiB)
+    over_rows = (1 << 24) + 1
+    out_big = torch.empty((over_rows, 64), dtype=torch.bfloat16, device="xpu")
+    qa_big = torch.empty((over_rows, 32), dtype=torch.int8, device="xpu")
+    wb_64x32 = (
+        torch.zeros((1, 64, 32), dtype=torch.int8, device="xpu")
+        .transpose(1, 2)
+        .contiguous()
+        .transpose(1, 2)
+    )
+    with pytest.raises(RuntimeError, match="2\\^24"):
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(
+            out_big,
+            qa_big,
+            torch.ones((1,), dtype=torch.float32, device="xpu"),
+            wb_64x32,
+            torch.ones((1, 1), dtype=torch.float32, device="xpu"),
+            None,
+            torch.tensor([over_rows], dtype=torch.int32, device="xpu"),
+            1,
+        )
+    del out_big, qa_big
+    torch.xpu.empty_cache()
 
 
 if __name__ == "__main__":

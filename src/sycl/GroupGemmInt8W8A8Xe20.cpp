@@ -412,6 +412,9 @@ void launch_w8a8_int8(
 
 }  // namespace
 
+// Precondition when static_scale has E > 1 elements: sum(rows_per_expert) >= input.size(0)
+// (rows_per_expert lives on device, so host-side summation is avoided per OP-1 / graph capture).
+// Quantization computes rint(x * (1.0f / s)); exact .5 ties may differ by 1 INT8 LSB vs rint(x / s).
 SGL_KERNEL_EXPORT void moe_quantize_int8_rows(
     const torch::Tensor& input,
     torch::Tensor& output_q,
@@ -536,11 +539,15 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
     TORCH_CHECK(b.device() == activations.device(), "bias must be on the same device as activations");
   }
 
+  constexpr int64_t kXe2Block2DMaxDim = int64_t{1} << 24;
   TORCH_CHECK(
-      activations.size(0) <= std::numeric_limits<int32_t>::max() &&
-          activations.size(1) <= std::numeric_limits<int32_t>::max() &&
-          output.size(1) <= std::numeric_limits<int32_t>::max(),
-      "INT8 W8A8 M, N, and K must fit in int32");
+      activations.size(0) <= kXe2Block2DMaxDim,
+      "INT8 W8A8 M_total (",
+      activations.size(0),
+      ") exceeds Xe2 2D block-surface height limit (2^24)");
+  TORCH_CHECK(
+      activations.size(1) <= kXe2Block2DMaxDim && output.size(1) * 2 <= kXe2Block2DMaxDim,
+      "INT8 W8A8 K or N*2 exceeds Xe2 2D block-surface width/pitch limit (2^24 bytes)");
   TORCH_CHECK(
       activations.size(0) * output.size(1) <= std::numeric_limits<int32_t>::max() &&
           activations.size(0) * activations.size(1) <= std::numeric_limits<int32_t>::max(),
@@ -590,8 +597,8 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
   const int64_t ld_b_64 = weights_b.stride(2);
   const int64_t expert_stride_b = weights_b.stride(0);
   TORCH_CHECK(
-      ld_b_64 * gemm_k <= std::numeric_limits<int32_t>::max(),
-      "INT8 W8A8 per-expert weight extent exceeds int32 2D block-load surface limit");
+      ld_b_64 <= kXe2Block2DMaxDim && ld_b_64 * gemm_k <= std::numeric_limits<int32_t>::max(),
+      "INT8 W8A8 per-expert weight pitch/extent exceeds Xe2 2D block-load surface limit");
   const int ld_b = static_cast<int>(ld_b_64);
   const uintptr_t weights_base_addr = reinterpret_cast<uintptr_t>(weights_b.data_ptr());
   TORCH_CHECK(

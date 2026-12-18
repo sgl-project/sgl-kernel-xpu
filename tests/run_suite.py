@@ -91,6 +91,7 @@ suites = {
         TestFile("test_indexed_modulation.py"),
         TestFile("test_hisparse.py"),
         TestFile("test_kvcacheio.py"),
+        TestFile("test_page_unified_transfer.py"),
         TestFile("speculative/test_build_eagle_tree.py"),
         TestFile("speculative/test_eagle_utils.py"),
         TestFile("speculative/test_ngram_utils.py"),

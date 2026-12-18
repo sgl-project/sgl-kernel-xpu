@@ -176,9 +176,11 @@ from sgl_kernel.inkling_sconv import (
 from sgl_kernel.kvcacheio import (
     transfer_kv_all_layer,
     transfer_kv_all_layer_direct_lf_pf,
+    transfer_kv_all_layer_lf_page_unified,
     transfer_kv_all_layer_lf_pf,
     transfer_kv_all_layer_lf_ph,
     transfer_kv_all_layer_mla,
+    transfer_kv_all_layer_mla_lf_page_unified,
     transfer_kv_all_layer_mla_lf_pf,
     transfer_kv_direct,
     transfer_kv_mamba_lf_pf,
@@ -186,7 +188,9 @@ from sgl_kernel.kvcacheio import (
     transfer_kv_per_layer,
     transfer_kv_per_layer_direct_pf_lf,
     transfer_kv_per_layer_mla,
+    transfer_kv_per_layer_mla_page_unified_lf,
     transfer_kv_per_layer_mla_pf_lf,
+    transfer_kv_per_layer_page_unified_lf,
     transfer_kv_per_layer_pf_lf,
     transfer_kv_per_layer_ph_lf,
 )

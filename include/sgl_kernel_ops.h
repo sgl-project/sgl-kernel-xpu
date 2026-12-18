@@ -458,6 +458,56 @@ void transfer_kv_all_layer_mla_lf_pf(
     int64_t sgs_per_wg,
     int64_t src_row_stride,
     int64_t dst_row_stride);
+void transfer_kv_per_layer_page_unified_lf(
+    const at::Tensor& src,
+    at::Tensor& dst_k,
+    at::Tensor& dst_v,
+    const at::Tensor& src_indices,
+    const at::Tensor& dst_indices,
+    int64_t layer_id,
+    int64_t num_layers,
+    int64_t num_groups,
+    int64_t page_size,
+    int64_t group_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t dst_row_stride);
+void transfer_kv_all_layer_lf_page_unified(
+    const at::Tensor& src_k_layers,
+    const at::Tensor& src_v_layers,
+    at::Tensor& dst,
+    const at::Tensor& src_pages,
+    const at::Tensor& dst_pages,
+    int64_t num_layers,
+    int64_t num_groups,
+    int64_t page_size,
+    int64_t group_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t src_row_stride);
+void transfer_kv_per_layer_mla_page_unified_lf(
+    const at::Tensor& src,
+    at::Tensor& dst,
+    const at::Tensor& src_indices,
+    const at::Tensor& dst_indices,
+    int64_t layer_id,
+    int64_t num_layers,
+    int64_t page_size,
+    int64_t row_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t dst_row_stride);
+void transfer_kv_all_layer_mla_lf_page_unified(
+    const at::Tensor& src_layers,
+    at::Tensor& dst,
+    const at::Tensor& src_pages,
+    const at::Tensor& dst_pages,
+    int64_t num_layers,
+    int64_t page_size,
+    int64_t row_bytes,
+    int64_t block_quota,
+    int64_t sgs_per_wg,
+    int64_t src_row_stride);
 void transfer_kv_mamba_pf_lf(
     const at::Tensor& src,
     at::Tensor& dst,

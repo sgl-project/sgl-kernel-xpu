@@ -347,6 +347,34 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "int src_row_stride=0, int dst_row_stride=0) -> ()");
   m.impl("transfer_kv_all_layer_mla_lf_pf", torch::kXPU, &transfer_kv_all_layer_mla_lf_pf);
 
+  // HiCache page_unified host layout: load takes TOKEN ids, write-back takes PAGE ids.
+  m.def(
+      "transfer_kv_per_layer_page_unified_lf(Tensor src, Tensor(a!) dst_k, Tensor(b!) dst_v, "
+      "Tensor src_indices, Tensor dst_indices, int layer_id, int num_layers, "
+      "int num_groups, int page_size, int group_bytes, "
+      "int block_quota, int sgs_per_wg, int dst_row_stride=0) -> ()");
+  m.impl("transfer_kv_per_layer_page_unified_lf", torch::kXPU, &transfer_kv_per_layer_page_unified_lf);
+
+  m.def(
+      "transfer_kv_all_layer_lf_page_unified(Tensor src_k_layers, Tensor src_v_layers, "
+      "Tensor(a!) dst, Tensor src_pages, Tensor dst_pages, int num_layers, "
+      "int num_groups, int page_size, int group_bytes, "
+      "int block_quota, int sgs_per_wg, int src_row_stride=0) -> ()");
+  m.impl("transfer_kv_all_layer_lf_page_unified", torch::kXPU, &transfer_kv_all_layer_lf_page_unified);
+
+  m.def(
+      "transfer_kv_per_layer_mla_page_unified_lf(Tensor src, Tensor(a!) dst, "
+      "Tensor src_indices, Tensor dst_indices, int layer_id, int num_layers, "
+      "int page_size, int row_bytes, int block_quota, int sgs_per_wg, "
+      "int dst_row_stride=0) -> ()");
+  m.impl("transfer_kv_per_layer_mla_page_unified_lf", torch::kXPU, &transfer_kv_per_layer_mla_page_unified_lf);
+
+  m.def(
+      "transfer_kv_all_layer_mla_lf_page_unified(Tensor src_layers, Tensor(a!) dst, "
+      "Tensor src_pages, Tensor dst_pages, int num_layers, int page_size, "
+      "int row_bytes, int block_quota, int sgs_per_wg, int src_row_stride=0) -> ()");
+  m.impl("transfer_kv_all_layer_mla_lf_page_unified", torch::kXPU, &transfer_kv_all_layer_mla_lf_page_unified);
+
   // Mamba HiCache state transfer (single fused copy per page; no K/V split)
   m.def(
       "transfer_kv_mamba_pf_lf(Tensor src, Tensor(a!) dst, "

@@ -4500,6 +4500,25 @@ def test_fused_experts_int8_w8a8_dynamic_static_and_blockwise(activation):
         q_tiny == 10
     ).all(), f"Expected exact 1e-11 / 1e-12 = 10, got {q_tiny[0, :4]}"
 
+    # Static scale shape validation: [E, 1] accepted, [1, E] and wrong length rejected
+    rpe_s = torch.tensor([2, 2], dtype=torch.int32, device="xpu")
+    torch.ops.sgl_kernel.moe_quantize_int8_rows(
+        x_tiny,
+        q_tiny,
+        None,
+        torch.tensor([[1e-12], [1e-12]], dtype=torch.float32, device="xpu"),
+        rpe_s,
+    )
+    for bad_shape in ((1, 2), (3,), (0,), (1, 1, 1)):
+        with pytest.raises(RuntimeError, match="static_scale must be scalar"):
+            torch.ops.sgl_kernel.moe_quantize_int8_rows(
+                x_tiny,
+                q_tiny,
+                None,
+                torch.ones(bad_shape, dtype=torch.float32, device="xpu"),
+                rpe_s,
+            )
+
     # Large-K INT32 accumulator overflow guard (K=131072 * 128 * 128 > INT32_MAX)
     with pytest.raises(RuntimeError, match="int32 accumulation"):
         torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_int8_w8a8(

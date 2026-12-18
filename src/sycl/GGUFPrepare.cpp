@@ -38,6 +38,28 @@ class GGUFQ80PrepareKernel;
 class GGUFQ6KPrepareKernel;
 class GGUFQ5KPrepareKernel;
 
+// The planes are gguf::kPlaneAlignment-aligned and the Q8_0/Q4_K/Q5_K kernels
+// write them at offsets that are multiples of the store width, so each of their
+// plane stores is one aligned store of up to 16 bytes (the Q6_K kernel keeps byte
+// stores, which are faster there). raw has no alignment requirement (and Q8_0 and
+// Q6_K blocks are not 16-byte multiples), so it is read byte by byte.
+using Bytes16 = sycl::vec<uint8_t, 16>;
+
+inline uint16_t load_u16(const uint8_t* src) {
+  return static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8);
+}
+
+// The nibbles at `shift` of 32 raw bytes, packed two adjacent values per byte
+// (value 2i in the low nibble).
+inline Bytes16 pack_low_nibbles(const uint8_t* src, int shift) {
+  Bytes16 packed;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    packed[i] = ((src[2 * i] >> shift) & 0x0f) | (((src[2 * i + 1] >> shift) & 0x0f) << 4);
+  }
+  return packed;
+}
+
 void launch_q4_k_prepare(
     sycl::queue& queue, const uint8_t* raw, uint8_t* packed, uint8_t* metadata, int64_t rows, int64_t blocks_per_row) {
   const int64_t group_count = rows * blocks_per_row * kQ4KGroupsPerBlock;
@@ -55,20 +77,12 @@ void launch_q4_k_prepare(
           const int group = linear_group % kQ4KGroupsPerBlock;
           const int64_t row_block = linear_group / kQ4KGroupsPerBlock;
           const uint8_t* block = raw + row_block * kQ4KBytesPerBlock;
-          uint8_t* mdst = metadata + row_block * 16 + group * 2;
-          mdst[0] = block[group * 2];
-          mdst[1] = block[group * 2 + 1];
+          *reinterpret_cast<uint16_t*>(metadata + row_block * 16 + group * 2) = load_u16(block + group * 2);
 
           const int region = group / 2;
           const int shift = (group & 1) * 4;
-          const uint8_t* qsrc = block + 16 + region * kQ4KValuesPerGroup;
-          uint8_t* qdst = packed + row_block * kQ4KPackedBytesPerBlock + group * (kQ4KValuesPerGroup / 2);
-#pragma unroll
-          for (int i = 0; i < kQ4KValuesPerGroup / 2; ++i) {
-            const uint8_t q0 = (qsrc[2 * i] >> shift) & 0x0f;
-            const uint8_t q1 = (qsrc[2 * i + 1] >> shift) & 0x0f;
-            qdst[i] = q0 | (q1 << 4);
-          }
+          *reinterpret_cast<Bytes16*>(packed + row_block * kQ4KPackedBytesPerBlock + group * (kQ4KValuesPerGroup / 2)) =
+              pack_low_nibbles(block + 16 + region * kQ4KValuesPerGroup, shift);
         });
   });
 }
@@ -87,12 +101,15 @@ void launch_q8_0_prepare(
             return;
           }
           const uint8_t* src = raw + block_idx * kQ80BytesPerBlock;
-          scales[block_idx] = static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8);
-          int8_t* dst = weights + block_idx * kQ80ValuesPerBlock;
+          scales[block_idx] = load_u16(src);
+          Bytes16 codes[2];
 #pragma unroll
           for (int i = 0; i < kQ80ValuesPerBlock; ++i) {
-            dst[i] = sycl::bit_cast<int8_t>(src[i + 2]);
+            codes[i / 16][i % 16] = src[i + 2];
           }
+          Bytes16* dst = reinterpret_cast<Bytes16*>(weights + block_idx * kQ80ValuesPerBlock);
+          dst[0] = codes[0];
+          dst[1] = codes[1];
         });
   });
 }
@@ -122,17 +139,11 @@ void launch_q5_k_prepare(
           const int group = linear_group % kQ5KGroupsPerBlock;
           const int64_t row_block = linear_group / kQ5KGroupsPerBlock;
           const uint8_t* block = raw + row_block * kQ5KBytesPerBlock;
-          meta[row_block * 16 + group * 2] = block[group * 2];
-          meta[row_block * 16 + group * 2 + 1] = block[group * 2 + 1];
+          *reinterpret_cast<uint16_t*>(meta + row_block * 16 + group * 2) = load_u16(block + group * 2);
 
           const uint8_t* qh = block + 16;
-          const uint8_t* qs = block + 48 + (group / 2) * 32;
-          const int shift = (group & 1) * 4;
-          uint8_t* ldst = low + row_block * (kQ5KValuesPerBlock / 2) + group * 16;
-#pragma unroll
-          for (int i = 0; i < 16; ++i) {
-            ldst[i] = ((qs[2 * i] >> shift) & 0x0f) | (((qs[2 * i + 1] >> shift) & 0x0f) << 4);
-          }
+          *reinterpret_cast<Bytes16*>(low + row_block * (kQ5KValuesPerBlock / 2) + group * 16) =
+              pack_low_nibbles(block + 48 + (group / 2) * 32, (group & 1) * 4);
 #pragma unroll
           for (int p = 0; p < 2; ++p) {
             uint16_t bits = 0;

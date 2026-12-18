@@ -1489,8 +1489,7 @@ def test_fused_qk_norm_rope_hd256_partial_rotary(rotary_dim, is_neox, dtype):
         1.0,
         rotary_dim,
     )
-    atol = 1e-4 if dtype == torch.float32 else 2e-2
-    rtol = 1e-4 if dtype == torch.float32 else 2e-2
+    atol = rtol = precision[dtype]
     torch.testing.assert_close(qkv.to(ref_device), output_ref, atol=atol, rtol=rtol)
 
 

@@ -1041,12 +1041,13 @@ void launchFusedQKNormRopeCacheImpl(
 // `fused_inplace_qknorm_rope` above: no learned weight, and RoPE applies to
 // the *last* rope_dim elements (DSV4's [nope | rope] layout).
 //
-// Two paths, dispatched on head_dim:
-//   - Warp: one sub-group per (token, head) row. Only for head_dim in
-//     {64, 128, 192, 256} with rope_dim aligned to a lane boundary (so the
-//     real/imag pair always lands within one lane -- no cross-lane traffic).
-//   - CTA: one work-group per row, staged through local memory so the
-//     real/imag pairing works for any head_dim/rope_dim (e.g. DSV4's 512).
+// Two paths, dispatched on head_dim and rope_dim alignment:
+//   - Warp: one sub-group per (token, head) row. Uses SG=16 for head_dim in
+//     {64, 128, 192, 256} (rope_dim % (head_dim / 16) == 0) and SG=32 for
+//     head_dim == 512 (rope_dim % (head_dim / 32) == 0, e.g. DSV4's 512/64)
+//     so each real/imag pair stays within one lane -- no cross-lane traffic.
+//   - CTA: one work-group per row, staged through local memory as fallback
+//     for unaligned rope_dim or other head_dim values.
 // ============================================================================
 
 template <int64_t kHeadDim>

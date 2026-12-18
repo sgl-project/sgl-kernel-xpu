@@ -642,7 +642,8 @@ def test_prefill_matches_ref(
 
 @pytest.mark.parametrize("head_dim", [128, 512])
 def test_prefill_undersized_out_loc_does_not_crash(head_dim: int) -> None:
-    """Device-side bounds guard must prevent GPU fault when prefill out_loc is undersized."""
+    """Device-side bounds guard skips out-of-range ragged_id rows while writing in-bounds rows."""
+    torch.manual_seed(77 + head_dim)
     num_tokens = 16
     total_extend = num_tokens * COMPRESS_RATIO
     device = get_device()
@@ -659,8 +660,11 @@ def test_prefill_undersized_out_loc_does_not_crash(head_dim: int) -> None:
     )
     norm_weight = torch.randn(head_dim, device=device, dtype=torch.bfloat16)
     # Intentionally undersized: ragged_id reaches total_extend - 1, out_loc has only num_tokens entries.
-    out_loc = torch.arange(num_tokens, device=device, dtype=torch.int32)
-    freqs_real = torch.zeros(
+    # Valid ragged_id < num_tokens map to slots 0..(num_tokens // COMPRESS_RATIO - 1); remaining slots stay zero.
+    out_loc = (
+        torch.arange(num_tokens, device=device, dtype=torch.int32) // COMPRESS_RATIO
+    )
+    freqs_real = torch.ones(
         total_extend + 1, ROPE_DIM, device=device, dtype=torch.float32
     )
     cache = torch.zeros(1, _page_bytes(head_dim), device=device, dtype=torch.uint8)
@@ -679,6 +683,52 @@ def test_prefill_undersized_out_loc_does_not_crash(head_dim: int) -> None:
         use_fp4=False,
     )
     torch.xpu.synchronize()
+    in_bounds_slots = num_tokens // COMPRESS_RATIO
+    slot_bytes = _IDX_VALUE_BYTES if head_dim == 128 else _MLA_SLOT_BYTES
+    assert cache[0, : in_bounds_slots * slot_bytes].any()
+    assert not cache[0, in_bounds_slots * slot_bytes : num_tokens * slot_bytes].any()
+
+
+def test_decode_skips_out_of_range_position() -> None:
+    """In-kernel max_pos guard writes in-bounds position rows and leaves out-of-range rows untouched."""
+    torch.manual_seed(99)
+    num_tokens = 8
+    device = get_device()
+    kv = torch.randn(num_tokens, 512, device=device, dtype=torch.bfloat16)
+    norm_weight = torch.randn(512, device=device, dtype=torch.bfloat16)
+    # Positions are [0, 4, 8, 12, 16, 20, 24, 28]; freq_cis has only 10 rows -> slots 0, 1, 2 valid, 3..7 skipped.
+    seq_lens = (
+        torch.arange(1, num_tokens + 1, device=device, dtype=torch.int64)
+        * COMPRESS_RATIO
+    )
+    plan = CompressorDecodePlan.generate_legacy(
+        COMPRESS_RATIO,
+        torch.arange(num_tokens, device=device, dtype=torch.int64),
+        seq_lens,
+    )
+    out_loc = torch.arange(num_tokens, device=device, dtype=torch.int32)
+    freqs_real = torch.ones(10, ROPE_DIM, device=device, dtype=torch.float32)
+    cache = torch.zeros(1, _page_bytes(512), device=device, dtype=torch.uint8)
+
+    compress_norm_rope_store(
+        kv,
+        plan[1],
+        norm_weight=norm_weight,
+        norm_eps=NORM_EPS,
+        freq_cis=freqs_real,
+        out_loc=out_loc,
+        kvcache=cache,
+        is_decode=True,
+        compress_ratio=COMPRESS_RATIO,
+        page_size=PAGE_SIZE,
+        use_fp4=False,
+    )
+    torch.xpu.synchronize()
+    valid_slots = 3  # positions 0, 4, 8 < 10
+    assert cache[0, : valid_slots * _MLA_SLOT_BYTES].any()
+    assert not cache[
+        0, valid_slots * _MLA_SLOT_BYTES : num_tokens * _MLA_SLOT_BYTES
+    ].any()
 
 
 def test_decode_rejects_undersized_out_loc() -> None:

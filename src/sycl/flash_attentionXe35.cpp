@@ -3,6 +3,10 @@
 #include "kernels/flash_attention_v2/xe35/xe_fmha_fwd_prefill_dispatch.hpp"
 #include "sgl_kernel_export.h"
 
+namespace {
+constexpr int kDecodeMinSeqLenToSplit = 1024;
+}  // namespace
+
 SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     const at::Tensor& q,
     const at::Tensor& k,
@@ -52,6 +56,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   const bool is_paged = page_table.has_value();
 
   TORCH_CHECK(q.dim() == 3, "flash_attentionXe35: q must be (total_q, h, d)");
+  TORCH_CHECK(k.dim() >= 3 && k.size(-2) > 0, "flash_attentionXe35: num_heads_k must be positive");
   TORCH_CHECK(cu_seqlens_q.dim() == 1, "flash_attentionXe35: cu_seqlens_q must be 1D");
   TORCH_CHECK(cu_seqlens_k.dim() == 1, "flash_attentionXe35: cache_seqlens must be 1D");
   TORCH_CHECK(!seqlens_rotary_.has_value(), "flash_attentionXe35: seqlens_rotary is not supported");
@@ -161,6 +166,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   if (is_causal) {
     window_size_right = 0;
   }
+  const int orig_window_size_left = window_size_left;
   const bool is_local =
       (window_size_left >= 0 || window_size_right >= 0) && !(window_size_left < 0 && window_size_right == 0);
   const bool effective_causal = window_size_left < 0 && window_size_right == 0;
@@ -233,7 +239,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
           const int gqa_ratio = num_heads_kv > 0 ? (num_heads_q / num_heads_kv) : 1;
 
           // 1. Short sequences (< 1024 tokens) have too little work to amortize split-reduction overhead.
-          if (max_seqlen_k < 1024) {
+          if (max_seqlen_k < kDecodeMinSeqLenToSplit) {
             return 1;
           }
 
@@ -242,7 +248,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
           // 2. High GQA ratio (>= 4, e.g. Qwen 8:1) with long KV cache:
           // With high GQA, multiple Q heads independently stream the same KV head.
           // Splitting KV into chunks fills the GPU memory prefetch pipeline and
-          // drastically reduces execution stalls, boosting effective bandwidth to 850+ GB/s.
+          // drastically reduces execution stalls, improving effective memory bandwidth utilization.
           if (gqa_ratio >= 4 && is_paged) {
             if (max_seqlen_k >= 8192) {
               return is_fp8 ? std::min(4, total_blocks) : std::min(8, total_blocks);
@@ -255,7 +261,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 
           // 3. When hardware concurrency is already saturated (BS * Hkv >= 64, e.g. BS>=8, Hkv>=8),
           // and GQA ratio is small (1:1 or 2:1), do NOT split. Running a single kernel avoids reduction
-          // and redundant memory traffic, hitting peak bandwidth (850 GB/s ~ 1.05+ TB/s).
+          // and redundant memory traffic, achieving high memory bandwidth utilization.
           if (cur_parallel_d >= 64) {
             return 1;
           }
@@ -311,9 +317,12 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 
           return 1;
         };
-    int effective_seqlen_k = max_seqlen_k > 0
-                                 ? max_seqlen_k
-                                 : (is_paged ? num_pages_per_seq * page_size : static_cast<int>(k.size(0) / batch));
+    int raw_seqlen_k = max_seqlen_k > 0
+                           ? max_seqlen_k
+                           : (is_paged ? num_pages_per_seq * page_size : static_cast<int>(k.size(0) / batch));
+    int effective_seqlen_k = (orig_window_size_left >= 0 && orig_window_size_left < raw_seqlen_k)
+                                 ? (orig_window_size_left + 1)
+                                 : raw_seqlen_k;
     num_kv_splits = get_num_splits(batch, num_heads_q, num_heads_kv, effective_seqlen_k, is_paged, is_fp8);
   }
   dispatch(
@@ -347,4 +356,16 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     out.copy_(out_dense);
   }
   return {out, c10::nullopt};
+}
+
+SGL_KERNEL_EXPORT int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks) {
+  TORCH_CHECK(head_size_v > 0, "mha_decode_max_nosplit_seqlen_k: head_size_v must be positive, got ", head_size_v);
+  TORCH_CHECK(
+      page_size == 1 || page_size == 64 || page_size == 128,
+      "mha_decode_max_nosplit_seqlen_k: supported page_size values are 1, 64, or 128, got ",
+      page_size);
+  if (has_sinks) {
+    return -1;
+  }
+  return kDecodeMinSeqLenToSplit - 1;
 }

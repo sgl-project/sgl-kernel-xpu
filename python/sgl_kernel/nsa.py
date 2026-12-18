@@ -196,18 +196,22 @@ def _paged_mqa_logits_torch(
     logits = (dots * weights.view(batch, next_n, heads, 1).float()).sum(dim=2)
     if k_scale is not None:
         logits = logits * k_scale.unsqueeze(1)
-    logits = logits.reshape(batch * next_n, -1)
+    logits = logits.reshape(batch * next_n, logits.shape[-1])
     limits = _valid_logit_limits(seq_lens, next_n)
     positions = torch.arange(logits.shape[-1], device=logits.device)
     return logits.masked_fill_(positions.unsqueeze(0) >= limits.unsqueeze(1), 0)
 
 
 def _paged_token_slots(
-    block_tables: torch.Tensor, page_size: int, max_seq_len: int
+    block_tables: torch.Tensor, seq_lens: torch.Tensor, page_size: int, max_seq_len: int
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Page id and in-page offset ``[B, max_seq_len]`` of every context position."""
+    """Page id and in-page offset ``[B, max_seq_len]`` of every context position;
+    positions at or past a row's ``seq_lens`` read page 0, so unused table
+    entries are never dereferenced."""
     positions = torch.arange(max_seq_len, device=block_tables.device)
-    pages = block_tables.long()[:, positions // page_size]
+    cols = (positions // page_size).clamp_max(block_tables.shape[1] - 1)
+    live = positions.unsqueeze(0) < seq_lens.unsqueeze(1)
+    pages = torch.where(live, block_tables.long()[:, cols], 0)
     return pages, (positions % page_size).expand_as(pages)
 
 
@@ -231,7 +235,7 @@ def _fp8_paged_mqa_logits_torch(
     page_size = kv_cache.shape[1]
     # Each token record is D e4m3 bytes followed by one fp32 scale.
     records = kv_cache.view(torch.uint8).reshape(kv_cache.shape[0], page_size, -1)
-    pages, offsets = _paged_token_slots(block_tables, page_size, max_seq_len)
+    pages, offsets = _paged_token_slots(block_tables, seq_lens, page_size, max_seq_len)
     tokens = records[pages, offsets]
     k = tokens[..., :head_dim].view(torch.float8_e4m3fn).float()
     k_scale = tokens[..., head_dim : head_dim + 4].contiguous().view(torch.float32)
@@ -240,7 +244,10 @@ def _fp8_paged_mqa_logits_torch(
 
 
 def _fp4_paged_k(
-    kv_cache: torch.Tensor, block_tables: torch.Tensor, max_seq_len: int
+    kv_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_seq_len: int,
 ) -> torch.Tensor:
     """Dequantized keys ``[B, max_seq_len, 128]`` of an FP4 paged cache whose pages
     hold ``page_size * 64`` E2M1 bytes followed by ``page_size * 4`` UE8M0 bytes."""
@@ -250,7 +257,7 @@ def _fp4_paged_k(
     )
     payload = page_bytes[:, : page_size * 64].reshape(num_pages, page_size, 64)
     scales = page_bytes[:, page_size * 64 :].reshape(num_pages, page_size, 4)
-    pages, offsets = _paged_token_slots(block_tables, page_size, max_seq_len)
+    pages, offsets = _paged_token_slots(block_tables, seq_lens, page_size, max_seq_len)
     return _dequant_mxfp4(payload[pages, offsets], scales[pages, offsets])
 
 
@@ -348,7 +355,7 @@ def fp4_paged_mqa_logits(
     if not _native_op_available("fp4_paged_mqa_logits"):
         # Torch reference implementation for builds without the native kernel.
         seq_lens = _normalize_seq_lens(seq_lens)
-        k = _fp4_paged_k(kv_cache, block_tables, max_seq_len)
+        k = _fp4_paged_k(kv_cache, block_tables, seq_lens, max_seq_len)
         return _paged_mqa_logits_torch(_fp4_query(q_fp4), k, None, weights, seq_lens)
 
     q_fp4, q_scale = q_fp4
@@ -398,7 +405,7 @@ def fp4_paged_sparse_mqa_logits(
         raise ValueError("fp4_paged_sparse_mqa_logits takes one query per row")
     page_size = kv_cache.shape[1]
     max_seq_len = block_tables.shape[1] * page_size
-    k = _fp4_paged_k(kv_cache, block_tables, max_seq_len)
+    k = _fp4_paged_k(kv_cache, block_tables, seq_lens, max_seq_len)
     weights = weights.to(torch.bfloat16)
     dense = _paged_mqa_logits_torch(q, k, None, weights, seq_lens)
     offsets = torch.arange(sparse_block_size, device=dense.device)

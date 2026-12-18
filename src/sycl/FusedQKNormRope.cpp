@@ -1777,12 +1777,11 @@ void launchFusedQRope(
         head_dim,
         rope_dim,
         in_place};
-    queue.submit([&](sycl::handler& cgh) {
-      cgh.parallel_for(
-          sycl::nd_range<1>(
-              sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
-          kernel);
-    });
+    sycl_kernel_submit(
+        sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)),
+        sycl::range<1>(static_cast<size_t>(wg_size)),
+        queue,
+        kernel);
   };
   switch (vec_size) {
     case 8:
@@ -2386,12 +2385,11 @@ void launchFusedKNormRopeFlashMLAV41(
       page_bits,
       num_tokens,
       eps};
-  queue.submit([&](sycl::handler& cgh) {
-    cgh.parallel_for(
-        sycl::nd_range<1>(
-            sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)), sycl::range<1>(static_cast<size_t>(wg_size))),
-        kernel);
-  });
+  sycl_kernel_submit(
+      sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)),
+      sycl::range<1>(static_cast<size_t>(wg_size)),
+      queue,
+      kernel);
 }
 
 SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(

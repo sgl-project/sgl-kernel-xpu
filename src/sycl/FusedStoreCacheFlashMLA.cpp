@@ -26,6 +26,7 @@
 #include "Device.h"
 #include "FlashMLAKVCache.h"
 #include "SGLKernelPerf.h"
+#include "SYCLHelpers.h"
 #include "Utils.h"
 #include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
@@ -145,9 +146,11 @@ void launch_store_vec(
       .page_bits = page_bits,
   };
   auto queue = get_current_queue();
-  queue.submit([&](sycl::handler& cgh) {
-    cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(num_groups * wg_size), sycl::range<1>(wg_size)), kernel);
-  });
+  sycl_kernel_submit(
+      sycl::range<1>(static_cast<size_t>(num_groups * wg_size)),
+      sycl::range<1>(static_cast<size_t>(wg_size)),
+      queue,
+      kernel);
 }
 
 template <typename scalar_t, typename index_t, StoreLayout kLayout>

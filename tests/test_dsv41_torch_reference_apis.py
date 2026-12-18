@@ -161,6 +161,43 @@ def test_fp4_paged_mqa_logits_torch_matches_native(monkeypatch):
     torch.testing.assert_close(torch_impl, native, **FP32_LOGITS_TOL)
 
 
+def test_paged_mqa_logits_torch_ignores_unused_pages_and_empty_batch(monkeypatch):
+    from sgl_kernel import nsa
+
+    monkeypatch.setattr(nsa, "_native_op_available", lambda name: False)
+    batch, heads, page_size, pages = 2, 32, 64, 2
+    kv_cache = _fp4_cache(pages, page_size, 2)
+    torch.manual_seed(2)
+    q = torch.randint(0, 256, (batch, heads, 64), dtype=torch.uint8, device=DEVICE)
+    q_scale = torch.randint(125, 129, (batch, heads, 4), dtype=torch.uint8)
+    q_scale = q_scale.view(torch.int32).squeeze(-1).to(DEVICE)
+    weights = torch.randn(batch, heads, device=DEVICE)
+    seq_lens = torch.tensor([64, 100], dtype=torch.int32, device=DEVICE)
+    good = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32, device=DEVICE)
+    # Row 0 never reaches its second page: a garbage id there must not be read.
+    bad = good.clone()
+    bad[0, 1] = 1 << 20
+    max_len = pages * page_size
+    want = fp4_paged_mqa_logits(
+        (q, q_scale), kv_cache, weights, seq_lens, good, None, max_len
+    )
+    got = fp4_paged_mqa_logits(
+        (q, q_scale), kv_cache, weights, seq_lens, bad, None, max_len
+    )
+    torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+    empty = fp4_paged_mqa_logits(
+        (q[:0], q_scale[:0]),
+        kv_cache,
+        weights[:0],
+        seq_lens[:0],
+        good[:0],
+        None,
+        max_len,
+    )
+    assert empty.shape == (0, max_len)
+
+
 def test_fp4_paged_sparse_mqa_logits_matches_dense():
     rows, heads, page_size, pages, block_size, n = 3, 32, 64, 8, 64, 4
     kv_cache = _fp4_cache(pages, page_size, 0)

@@ -56,6 +56,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   const bool is_paged = page_table.has_value();
 
   TORCH_CHECK(q.dim() == 3, "flash_attentionXe35: q must be (total_q, h, d)");
+  TORCH_CHECK(k.dim() >= 3 && k.size(-2) > 0, "flash_attentionXe35: num_heads_k must be positive");
   TORCH_CHECK(cu_seqlens_q.dim() == 1, "flash_attentionXe35: cu_seqlens_q must be 1D");
   TORCH_CHECK(cu_seqlens_k.dim() == 1, "flash_attentionXe35: cache_seqlens must be 1D");
   TORCH_CHECK(!seqlens_rotary_.has_value(), "flash_attentionXe35: seqlens_rotary is not supported");
@@ -247,7 +248,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
           // 2. High GQA ratio (>= 4, e.g. Qwen 8:1) with long KV cache:
           // With high GQA, multiple Q heads independently stream the same KV head.
           // Splitting KV into chunks fills the GPU memory prefetch pipeline and
-          // drastically reduces execution stalls, boosting effective bandwidth to 850+ GB/s.
+          // drastically reduces execution stalls, improving effective memory bandwidth utilization.
           if (gqa_ratio >= 4 && is_paged) {
             if (max_seqlen_k >= 8192) {
               return is_fp8 ? std::min(4, total_blocks) : std::min(8, total_blocks);
@@ -260,7 +261,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
 
           // 3. When hardware concurrency is already saturated (BS * Hkv >= 64, e.g. BS>=8, Hkv>=8),
           // and GQA ratio is small (1:1 or 2:1), do NOT split. Running a single kernel avoids reduction
-          // and redundant memory traffic, hitting peak bandwidth (850 GB/s ~ 1.05+ TB/s).
+          // and redundant memory traffic, achieving high memory bandwidth utilization.
           if (cur_parallel_d >= 64) {
             return 1;
           }

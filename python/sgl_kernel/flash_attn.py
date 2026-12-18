@@ -66,6 +66,9 @@ def get_decode_max_nosplit_seqlen_k(
     attention stays on the single-stage non-split kernel for the loaded
     XPU target architecture:
 
+    Requires ``page_size`` to be one of ``1``, ``64``, or ``128`` and
+    ``head_size_v > 0``. The underlying op raises ``RuntimeError`` otherwise.
+
     - ``> 0``: single-stage non-split for ``[1, threshold]``; may use split-KV
       above ``threshold`` depending on occupancy.
     - ``0``: no guaranteed non-split short regime (may split at any length).
@@ -93,7 +96,9 @@ def get_decode_context_tier_limits(
     denotes full (unwindowed) attention. The result is ``(("short", min_threshold),)``
     when at least one layer has a usable non-split threshold below its effective
     context bound, or ``()`` when no such threshold applies. The tuple return
-    shape is retained for possible additional tiers.
+    shape is retained for possible additional tiers. ``page_size`` must be one
+    of ``1``, ``64``, or ``128``, and each ``v_head_dim`` must be positive;
+    invalid values are rejected by the underlying op with ``RuntimeError``.
     """
     threshold_set = set()
     for shape in layer_shapes:
@@ -277,10 +282,11 @@ def flash_attn_with_kvcache(
         k [optional]: (batch_size, seqlen_new, nheads_k, headdim). If not None, we concatenate
             k with k_cache, starting at the indices specified by cache_seqlens.
         v [optional]: (batch_size, seqlen_new, nheads_k, headdim_v). Similar to k.
-        cu_seqlens_q [optional]: cumulative query sequence offsets with shape
-            (batch_size + 1,). They must be non-decreasing and end at q.size(0).
-            This is a caller precondition; values are not copied to the host for
-            validation so the path remains XPUGraph-capture safe.
+        cu_seqlens_q [optional]: int32 cumulative query sequence offsets with shape
+            (batch_size + 1,). Must be non-decreasing with cu_seqlens_q[-1] <= q.size(0);
+            rows past cu_seqlens_q[-1] are padding and are left untouched. Out-of-bounds
+            or non-monotonic offsets are not validated on the host (no D2H sync, to stay
+            XPUGraph-capture safe) and are unsupported.
         qv [optional]: (batch_size, seqlen, nheads, headdim_v)
         rotary_cos [optional]: (seqlen_ro, rotary_dim / 2). If not None, we apply rotary embedding
             to k and q. Only applicable if k and v are passed in. rotary_dim must be divisible by 16.

@@ -4434,12 +4434,7 @@ def test_flash_attn_fp8_zero_seqlen_q_sentinel_slots():
     [
         (-1, -1),
         (255, 0),
-        pytest.param(
-            (2**31 - 1, 0),
-            marks=pytest.mark.skipif(
-                not is_cri_device(), reason="INT_MAX window overflow is Xe35-specific"
-            ),
-        ),
+        (2**31 - 1, 0),
     ],
 )
 def test_flash_attn_decode_and_xpu_graph_zero_seqlen_q_slots(
@@ -4671,8 +4666,8 @@ def test_flash_attn_chunkprefill_negative_seqlens_q_are_skipped():
     v_cache = torch.randn_like(k_cache)
     page_table = torch.tensor([[0], [1], [2]], dtype=torch.int32, device=device)
     cache_seqlens = torch.tensor([37, 48, 0], dtype=torch.int32, device=device)
-    # Deliberately malformed metadata: only slot 0 owns Q rows; slots 1 and 2
-    # have negative and zero lengths and must be masked before row offsets are used.
+    # Deliberately unsupported metadata: this locks down skip-mask defense for
+    # negative/zero lengths without corrupting valid rows or the canary tail.
     cu_seqlens_q = torch.tensor([0, 4, 2, 2], dtype=torch.int32, device=device)
     canary_val = 7.0
     out_backing = torch.full(
@@ -4761,8 +4756,6 @@ def test_flash_attn_paged_empty_batch_rejected(max_seqlen_q, num_splits):
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
 @pytest.mark.parametrize("max_seqlen_q", [1, 2])
 def test_flash_attn_zero_kv_heads_rejected(max_seqlen_q):
-    if is_cri_device():
-        pytest.skip("This guard protects the Xe20 head-ratio dispatch")
     from sgl_kernel.flash_attn import flash_attn_with_kvcache
 
     q = torch.empty((max_seqlen_q, 8, 128), dtype=torch.bfloat16, device=device)

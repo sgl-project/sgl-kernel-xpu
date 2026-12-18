@@ -530,7 +530,7 @@ void mha_fwd(
       }
 
       int const effective_seqlen_k =
-          window_size_left >= 0 ? std::min(max_seqlen_k, window_size_left + 1) : max_seqlen_k;
+          (window_size_left >= 0 && window_size_left < max_seqlen_k) ? (window_size_left + 1) : max_seqlen_k;
       int const effective_blocks = (effective_seqlen_k + block_size - 1) / block_size;
       if (effective_blocks <= kDecodeMinBlocksToSplit && head_size_v < kDecodeAlwaysSplitHeadSizeV) {
         return 1;
@@ -1506,8 +1506,10 @@ void mha_fwd(
   int64_t batch_size = cu_seqlens_q.size(0) - 1;
   TORCH_CHECK(batch_size >= 0, "cu_seqlens_q must have at least 1 element.");
 
-  // Caller precondition: cu_seqlens_q is non-decreasing and ends at q.size(0).
-  // Host-side D2H validation is intentionally omitted to stay XPUGraph-capture safe.
+  // Caller precondition: cu_seqlens_q is int32, length batch_size + 1, non-decreasing,
+  // with cu_seqlens_q[-1] <= q.size(0) (rows past cu_seqlens_q[-1] are padding and
+  // left untouched). Offsets outside q/out are not validated (no D2H by design, to
+  // remain XPUGraph-capture safe) and are unsupported.
   auto seqlens_q = cu_seqlens_q.slice(0, 1, batch_size + 1).sub(cu_seqlens_q.slice(0, 0, batch_size));
   // Zero-length sentinel slots (seqlens_q <= 0, e.g. padded request slots in
   // full prefill graphs) own no query or output rows and must be skipped by
@@ -1738,11 +1740,11 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   } else if (!page_table.has_value() || is_uniform_qlen) {
     // Pure prefill path
     //
-    // For ragged Q, q.size(0) == sum(seqlen_q). Since every
-    // seqlen_q <= max_seqlen_q, equality with
-    // batch_size * max_seqlen_q implies that every query length
-    // equals max_seqlen_q. Since max_seqlen_q > 1 on this branch,
-    // every row is prefill.
+    // Non-paged requests use pure prefill directly. Paged prefill requests with
+    // q.size(0) equal to the bucket capacity (batch_size * max_seqlen_q) also
+    // use this path. The live offsets may end before that capacity and include
+    // zero-length slots; prefill::mha_fwd skips them and leaves rows after
+    // cu_seqlens_q[-1] untouched.
     //
     // This condition is sufficient but not necessary: a non-uniform
     // all-prefill batch falls through to chunkprefill, which is still correct.

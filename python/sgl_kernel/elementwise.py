@@ -1064,17 +1064,18 @@ def _k_norm_rope_store_v41_new(
     num_tokens = kv.shape[0]
     if num_tokens == 0:
         return
-    assert kv.dim() == 2 and kv.shape[1] == 512 and kv.stride(1) == 1, (
-        kv.shape,
-        kv.stride(),
-    )
+    if kv.dim() != 2 or kv.shape[1] != 512 or kv.stride(1) != 1:
+        raise ValueError(
+            f'fused_k_norm_rope_flashmla(layout="v41_new") needs [T, 512] kv with a '
+            f"contiguous last dim, got shape {tuple(kv.shape)} strides {kv.stride()}"
+        )
     # Row i of kv pairs with positions[i] and out_loc[i]; longer (padded) index
     # tensors are fine.
-    assert positions.shape[0] >= num_tokens and out_loc.shape[0] >= num_tokens, (
-        num_tokens,
-        positions.shape,
-        out_loc.shape,
-    )
+    if positions.shape[0] < num_tokens or out_loc.shape[0] < num_tokens:
+        raise ValueError(
+            f"positions ({positions.shape[0]}) and out_loc ({out_loc.shape[0]}) "
+            f"must cover all {num_tokens} kv rows"
+        )
     normed = rmsnorm(
         kv,
         kv_weight,

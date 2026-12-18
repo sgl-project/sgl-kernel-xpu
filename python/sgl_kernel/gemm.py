@@ -192,8 +192,8 @@ def mxfp8_linear(
     else:
         lead = input.shape[:-1]
         x = input.reshape(-1, input.shape[-1])
-        if x.dtype != torch.bfloat16:
-            x = x.to(torch.bfloat16)
+        if x.dtype not in (torch.bfloat16, torch.float16):
+            raise TypeError(f"mxfp8_linear input must be bf16 or fp16, got {x.dtype}")
         q_input, x_scale = mxfp8_quantize(x.contiguous())
     a = _dequant_mxfp8(q_input, x_scale)
     w = _dequant_mxfp8(weight_packed[0], weight_scale.t())

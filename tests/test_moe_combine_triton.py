@@ -51,7 +51,7 @@ def _routes(m, topk, rows, drop, generator):
 @pytest.mark.parametrize("drop", [False, True])
 @pytest.mark.parametrize("hidden", [96, 1500])
 def test_matches_reference(dtype, scale, drop, hidden):
-    """Bit-exact with the fp32 reference, including a token whose routes are all
+    """Matches the fp32 reference, including a token whose routes are all
     dropped (written as zeros) and a hidden size that is not a multiple of the
     column block."""
     g = torch.Generator().manual_seed(0)
@@ -62,7 +62,11 @@ def test_matches_reference(dtype, scale, drop, hidden):
     out = torch.full((m, hidden), float("nan"), dtype=dtype, device=DEVICE)
     moe_combine(src.to(DEVICE), out, routes.to(DEVICE), weights.to(DEVICE), scale)
     want = _reference(src, routes, weights, 1.0 if scale is None else scale, dtype)
-    assert torch.equal(out.cpu(), want)
+    # FMA contraction perturbs the fp32 sum by < 1 fp32 ulp per route, which can
+    # flip the final rounding: at most 1 ulp (<= eps * |x|) of the output dtype.
+    torch.testing.assert_close(
+        out.cpu().float(), want.float(), rtol=torch.finfo(dtype).eps, atol=0
+    )
     if drop:
         assert torch.equal(out[0].cpu(), torch.zeros(hidden, dtype=dtype))
 

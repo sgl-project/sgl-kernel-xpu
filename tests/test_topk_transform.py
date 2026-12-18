@@ -1524,5 +1524,54 @@ def test_dsa_topk_transform_matches_radix(monkeypatch, rows, width, ragged):
         assert torch.equal(torch.sort(o, -1).values, torch.sort(w, -1).values)
 
 
+@pytest.mark.parametrize("ragged", [False, True])
+@torch.inference_mode()
+def test_dsa_topk_transform_graph(ragged):
+    rows, width, topk, page_size = 64, 4096, 512, 64
+    g = torch.Generator().manual_seed(0)
+    scores = _distinct_scores(rows, width, g).xpu()
+    lengths = torch.randint(0, width + 1, (rows,), generator=g, dtype=torch.int32)
+    lengths = lengths.xpu()
+    pages = width // page_size
+    table = torch.arange(pages, dtype=torch.int32, device="xpu").repeat(rows, 1)
+    offsets = torch.arange(rows, dtype=torch.int32, device="xpu") * 7
+    out = torch.empty((rows, topk), dtype=torch.int32, device="xpu")
+    raw = torch.empty_like(out)
+
+    def step(out, raw):
+        if ragged:
+            topk_transform_ragged(scores, lengths, out, offsets)
+        else:
+            topk_transform(scores, lengths, table, out, page_size, raw)
+
+    for _ in range(3):
+        step(out, raw)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        step(out, raw)
+    scores.neg_()
+    lengths.copy_(torch.randint(0, width + 1, (rows,), generator=g, dtype=torch.int32))
+    graph.replay()
+
+    want = torch.empty_like(out)
+    want_raw = torch.empty_like(out)
+    step(want, want_raw)
+    assert torch.equal(out.sort(-1).values, want.sort(-1).values)
+    if not ragged:
+        assert torch.equal(raw.sort(-1).values, want_raw.sort(-1).values)
+
+
+def test_topk_transform_fast_path_rejects_bad_page_table():
+    scores = torch.randn(4, 2048, device="xpu")
+    lengths = torch.full((4,), 2048, dtype=torch.int32, device="xpu")
+    out = torch.empty((4, 512), dtype=torch.int32, device="xpu")
+    flat_table = torch.arange(32, dtype=torch.int32, device="xpu")
+    with pytest.raises(RuntimeError, match="page_tables must be a 2D tensor"):
+        topk_transform(scores, lengths, flat_table, out, 64)
+    with pytest.raises(RuntimeError, match="page_tables"):
+        topk_transform(scores, lengths, None, out, 64)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

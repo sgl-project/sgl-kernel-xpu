@@ -104,7 +104,12 @@ def topk_transform(
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
-    if _use_fast_topk(scores, out_page_indices.shape[1]):
+    # Anything else goes to the op, which reports a bad page table clearly.
+    if (
+        isinstance(page_tables, torch.Tensor)
+        and page_tables.dim() == 2
+        and _use_fast_topk(scores, out_page_indices.shape[1])
+    ):
         _write_selection(
             positions=_fast_topk_positions(scores, seq_lens, out_page_indices.shape[1]),
             page_tables=page_tables,

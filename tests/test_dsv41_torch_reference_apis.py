@@ -24,9 +24,24 @@ from sgl_kernel.grouped_scale_layout import (
     pack_grouped_a_scales,
     pack_single_expert_a_scales,
 )
+from sgl_kernel.mxfp8_act_quant import mxfp8_quantize
 
 DEVICE = "xpu"
 HC = 4
+
+# fp32 results of the same math in another reduction order (4096-term GEMM / dots).
+FP32_REORDER_TOL = dict(atol=2e-3, rtol=2e-3)
+# fp32 mixes computed from a bf16-rounded residual on one side only.
+FP32_FROM_BF16_TOL = dict(atol=5e-3, rtol=5e-3)
+# bf16 values of O(1) after up to two bf16 roundings (eps 2**-7) on one side.
+BF16_TOL = dict(atol=2e-2, rtol=2e-2)
+# One bf16 rounding of both sides.
+BF16_ONE_ROUNDING_TOL = dict(atol=1e-2, rtol=1e-2)
+# e4m3 keeps 3 mantissa bits: half-ulp relative error 2**-4; atol covers values
+# flushed near the block scale floor.
+E4M3_TOL = dict(atol=1e-1, rtol=7e-2)
+# fp32 logits of 64-wide FP4 dots, summed over heads in another order.
+FP32_LOGITS_TOL = dict(atol=1e-3, rtol=1e-3)
 
 
 def _mhc_inputs(num_tokens, hidden_size, seed=0):
@@ -56,14 +71,12 @@ def test_mhc_pre_delayed(num_tokens, carried):
     post, comb, layer_input, next_pre = mhc_pre_delayed(*common, pre_mix)
     ref_post, ref_comb, _ = mhc_pre(*common)
     assert post.shape == (num_tokens, HC, 1) and next_pre.shape == (num_tokens, HC)
-    torch.testing.assert_close(post.squeeze(-1), ref_post, atol=2e-3, rtol=2e-3)
-    torch.testing.assert_close(comb, ref_comb, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(post.squeeze(-1), ref_post, **FP32_REORDER_TOL)
+    torch.testing.assert_close(comb, ref_comb, **FP32_REORDER_TOL)
     torch.testing.assert_close(layer_input, _collapse(residual, pre_mix))
     # Without the delay, the block's own pre-mix gives mhc_pre's layer input.
     _, _, own_input = mhc_pre(*common)
-    torch.testing.assert_close(
-        _collapse(residual, next_pre), own_input, atol=2e-2, rtol=2e-2
-    )
+    torch.testing.assert_close(_collapse(residual, next_pre), own_input, **BF16_TOL)
 
 
 def test_mhc_fused_post_pre_delayed():
@@ -77,11 +90,11 @@ def test_mhc_fused_post_pre_delayed():
     pre_mix = torch.rand(num_tokens, HC, device=DEVICE)
     res, post, comb, layer_input, _ = mhc_fused_post_pre_delayed(*args, pre_mix)
     ref_res, ref_post, ref_comb, _ = mhc_fused_post_pre(*args, 0, None, None)
-    torch.testing.assert_close(res, ref_res, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res, ref_res, **BF16_TOL)
     torch.testing.assert_close(
-        post.reshape(ref_post.shape), ref_post, atol=5e-3, rtol=5e-3
+        post.reshape(ref_post.shape), ref_post, **FP32_FROM_BF16_TOL
     )
-    torch.testing.assert_close(comb, ref_comb, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(comb, ref_comb, **FP32_FROM_BF16_TOL)
     torch.testing.assert_close(layer_input, _collapse(res, pre_mix))
 
 
@@ -114,9 +127,7 @@ def test_qnorm_rope_kv_insert_mxfp8_records():
         rec = cache[slot // block, (slot % block) * 528 :][:528]
         data = rec[:512].view(torch.float8_e4m3fn).float().view(16, 32)
         scale = torch.exp2(rec[512:].float() - 127)
-        torch.testing.assert_close(
-            (data * scale[:, None]).flatten(), k[t], atol=1e-1, rtol=7e-2
-        )
+        torch.testing.assert_close((data * scale[:, None]).flatten(), k[t], **E4M3_TOL)
 
 
 def _fp4_cache(pages, page_size, seed):
@@ -147,7 +158,7 @@ def test_fp4_paged_mqa_logits_torch_matches_native(monkeypatch):
     native = fp4_paged_mqa_logits((q, q_scale), *args)
     monkeypatch.setattr(nsa, "_native_op_available", lambda name: False)
     torch_impl = fp4_paged_mqa_logits((q, q_scale), *args)
-    torch.testing.assert_close(torch_impl, native, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(torch_impl, native, **FP32_LOGITS_TOL)
 
 
 def test_fp4_paged_sparse_mqa_logits_matches_dense():
@@ -177,7 +188,7 @@ def test_fp4_paged_sparse_mqa_logits_matches_dense():
                 continue
             got = sparse[r, j * block_size : j * block_size + stop - start].float()
             ref = dense[r, start:stop].bfloat16().float()
-            torch.testing.assert_close(got, ref, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got, ref, **BF16_ONE_ROUNDING_TOL)
 
 
 @pytest.mark.parametrize("m", [1, 37])
@@ -193,13 +204,20 @@ def test_mxfp8_linear(m):
     w_ref = w.float() * torch.exp2(
         w_scale.view(torch.uint8).float().t() - 127
     ).repeat_interleave(32, 1)
-    ref = x.float() @ w_ref.t()
+    q, s = mxfp8_quantize(x)
+    a_ref = q.float() * torch.exp2(s.view(torch.uint8).float() - 127).repeat_interleave(
+        32, 1
+    )
+    ref = a_ref @ w_ref.t()
     assert out.dtype == torch.bfloat16 and out.shape == (m, n)
-    cos = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.flatten(), 0)
-    assert cos > 0.999
+    # Same quantized operands: fp32 accumulation over k terms, then one bf16 rounding.
+    atol = k * 2**-24 * (a_ref.abs() @ w_ref.abs().t()).max().item()
+    torch.testing.assert_close(
+        out.float(), ref, rtol=torch.finfo(torch.bfloat16).eps, atol=atol
+    )
 
 
-def testpack_grouped_a_scales_single_expert():
+def test_pack_grouped_a_scales_single_expert():
     s = torch.randint(0, 255, (37, 8), dtype=torch.uint8, device=DEVICE)
     s = s.view(torch.float8_e8m0fnu)
     counts = torch.tensor([37], dtype=torch.int32, device=DEVICE)

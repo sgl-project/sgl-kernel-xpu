@@ -1738,27 +1738,6 @@ struct FusedQRopeKernel {
   }
 };
 
-// Largest power-of-two width <= max_vec_size that divides elems_per_thread and to
-// which every pointer (in bytes) and stride (in elements) is aligned; 1 otherwise.
-inline int64_t pickAlignedVecSize(
-    int64_t max_vec_size,
-    int64_t elem_size,
-    std::initializer_list<const void*> ptrs,
-    int64_t elems_per_thread,
-    std::initializer_list<int64_t> elem_strides = {}) {
-  for (int64_t vec_size = max_vec_size; vec_size > 1; vec_size >>= 1) {
-    if (elems_per_thread % vec_size != 0) continue;
-    const int64_t align_bytes = elem_size * vec_size;
-    bool ok = true;
-    for (const void* p : ptrs)
-      ok = ok && reinterpret_cast<uintptr_t>(p) % align_bytes == 0;
-    for (int64_t stride : elem_strides)
-      ok = ok && stride % vec_size == 0;
-    if (ok) return vec_size;
-  }
-  return 1;
-}
-
 template <typename scalar_t, typename IdType>
 void launchFusedQRope(
     const scalar_t* q_ptr,
@@ -1773,14 +1752,9 @@ void launchFusedQRope(
     int64_t num_heads,
     int64_t head_dim,
     int64_t rope_dim,
+    int vec_size,
     sycl::queue& queue) {
   const bool in_place = q_ptr == out_ptr;
-  const int64_t vec_size = pickAlignedVecSize(
-      16 / static_cast<int64_t>(sizeof(scalar_t)),
-      sizeof(scalar_t),
-      {q_ptr, out_ptr},
-      std::gcd(head_dim, rope_dim),
-      {q_token_stride, q_head_stride, out_token_stride, out_head_stride});
   TORCH_CHECK(
       vec_size >= 2, "fused_q_norm_rope(apply_norm=False): q rows must be aligned to two elements (one RoPE pair)");
 
@@ -1920,6 +1894,8 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
       using scalar_t = typename decltype(scalar_tag)::type;
       dispatchFusedQKNormRopePositionsType(positions.scalar_type(), "fused_q_norm_rope", [&](auto id_tag) {
         using IdType = typename decltype(id_tag)::type;
+        const int max_vec =
+            static_cast<int>(std::gcd<int64_t>(max_vec_size<scalar_t>(), std::gcd(head_dim, rope_dim)));
         launchFusedQRope<scalar_t, IdType>(
             static_cast<const scalar_t*>(q_input.data_ptr()),
             static_cast<scalar_t*>(q_output.data_ptr()),
@@ -1933,6 +1909,7 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
             num_heads,
             head_dim,
             rope_dim,
+            get_vec_size(max_vec, {q_input, q_output}),
             queue);
       });
     });

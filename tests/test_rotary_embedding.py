@@ -490,5 +490,20 @@ def test_deepseek_v2_rope():
             torch.testing.assert_close(k_pe, k_pe_clone, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_rope_rejects_float64(ndim: int):
+    """rotary_embedding only supports fp16/bf16/fp32 (fp64 is intentionally unsupported)."""
+    head_size = 64
+    positions = torch.arange(4, device=device, dtype=torch.int64)
+    shape = (4, 2 * head_size) if ndim == 2 else (4, 2, head_size)
+    query = torch.randn(shape, dtype=torch.float64, device=device)
+    key = torch.randn(shape, dtype=torch.float64, device=device)
+    cos_sin_cache = torch.randn(16, head_size, dtype=torch.float64, device=device)
+    with pytest.raises(RuntimeError, match="not implemented for 'Double'"):
+        torch.ops.sgl_kernel.rotary_embedding(
+            positions, query, key, head_size, cos_sin_cache, True
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

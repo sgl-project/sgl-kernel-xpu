@@ -179,6 +179,33 @@ using sycl_type_t = typename sycl_type<T>::type;
     TORCH_CHECK(false, "Unsupported vector size: ", _vec, " (max_vec = ", _max_vec, ")"); \
   }(std::integral_constant<uint32_t, (MAX_VEC)>{})
 
+#define _SGL_DISPATCH_VEC_CASE_NO2(MAX_VEC, W, ...) \
+  if constexpr ((MAX_VEC) >= (W)) {                 \
+    if constexpr (_max_vec >= (W)) {                \
+      if (_vec == (W)) {                            \
+        constexpr uint32_t VEC_SIZE = (W);          \
+        return (__VA_ARGS__)();                     \
+      }                                             \
+    }                                               \
+  }
+
+// Variant of DISPATCH_ALIGNED_VEC_SIZE that prunes VEC_SIZE == 2 (clamping 2 -> 1)
+// and guards MAX_VEC at outer template substitution time as well.
+#define DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2(MAX_VEC, VEC, ...)                              \
+  [&](auto _max_vec_tag) {                                                                \
+    constexpr uint32_t _max_vec = decltype(_max_vec_tag)::value;                          \
+    static_assert(                                                                        \
+        _max_vec >= 1 && _max_vec <= 16 && (_max_vec & (_max_vec - 1)) == 0,              \
+        "MAX_VEC must be a power of two in [1, 16]");                                     \
+    const auto _raw_vec = (VEC);                                                          \
+    const auto _vec = (_raw_vec == 2) ? decltype(_raw_vec)(1) : _raw_vec;                 \
+    _SGL_DISPATCH_VEC_CASE_NO2(MAX_VEC, 16, __VA_ARGS__)                                  \
+    _SGL_DISPATCH_VEC_CASE_NO2(MAX_VEC, 8, __VA_ARGS__)                                   \
+    _SGL_DISPATCH_VEC_CASE_NO2(MAX_VEC, 4, __VA_ARGS__)                                   \
+    _SGL_DISPATCH_VEC_CASE_NO2(MAX_VEC, 1, __VA_ARGS__)                                   \
+    TORCH_CHECK(false, "Unsupported vector size: ", _vec, " (max_vec = ", _max_vec, ")"); \
+  }(std::integral_constant<uint32_t, (MAX_VEC)>{})
+
 #define CUTLASS_CHECK(status)                                                       \
   {                                                                                 \
     cutlass::Status error = status;                                                 \

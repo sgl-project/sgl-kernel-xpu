@@ -1271,7 +1271,7 @@ def fused_k_norm_rope_flashmla_reference(
 
 
 @pytest.mark.parametrize("batch_size", [1, 7, 32, 128])
-@pytest.mark.parametrize("page_size", [16, 256])
+@pytest.mark.parametrize("page_size", [1, 16, 256])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_fused_k_norm_rope_flashmla(batch_size, page_size, dtype):
     """Test fused K norm + RoPE + FlashMLA paged cache store kernel against reference."""
@@ -1383,6 +1383,147 @@ def test_fused_k_norm_rope_flashmla_zero_batch():
 
     sgl_kernel.fused_k_norm_rope_flashmla(
         kv, kv_weight, freqs_real, positions, out_loc, kvcache, 1e-6, 16
+    )
+
+
+@pytest.mark.parametrize("head_dim,rope_dim", [(256, 64), (512, 32), (128, 64)])
+def test_fused_k_norm_rope_flashmla_rejects_unsupported_dims(head_dim, rope_dim):
+    """fused_k_norm_rope_flashmla only supports FlashMLA's fixed (head_dim=512, rope_dim=64) layout."""
+    kv = torch.randn(4, head_dim, dtype=torch.bfloat16, device=device)
+    kv_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device)
+    freqs_real = torch.randn(16, rope_dim, dtype=torch.float32, device=device)
+    positions = torch.arange(4, dtype=torch.int32, device=device)
+    out_loc = torch.arange(4, dtype=torch.int32, device=device)
+    kvcache = torch.zeros((4, 584 * 16), dtype=torch.uint8, device=device)
+
+    with pytest.raises(
+        RuntimeError,
+        match="fused_k_norm_rope_flashmla expects head_dim=512, rope_dim=64",
+    ):
+        sgl_kernel.fused_k_norm_rope_flashmla(
+            kv, kv_weight, freqs_real, positions, out_loc, kvcache, 1e-6, 16
+        )
+
+
+def test_fused_qk_norm_rope_rejects_odd_rotary_lanes():
+    """NeoX rotary_dim=24 with head_dim=256 has 3 rotary lanes (odd) and must be rejected."""
+    num_tokens = 4
+    num_heads_q, num_heads_k, num_heads_v = 4, 2, 2
+    head_dim = 256
+    total_heads = num_heads_q + num_heads_k + num_heads_v
+    qkv = torch.randn(
+        num_tokens, total_heads * head_dim, dtype=torch.bfloat16, device=device
+    )
+    q_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device)
+    k_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device)
+    position_ids = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="2 \\* numElemsPerThread"):
+        sgl_kernel.fused_qk_norm_rope(
+            qkv,
+            num_heads_q,
+            num_heads_k,
+            num_heads_v,
+            head_dim,
+            1e-6,
+            q_weight,
+            k_weight,
+            10000.0,
+            True,
+            position_ids,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            24,
+        )
+
+
+@pytest.mark.parametrize("rotary_dim,is_neox", [(8, False), (24, False), (16, True)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_fused_qk_norm_rope_hd256_partial_rotary(rotary_dim, is_neox, dtype):
+    """head_dim=256 uses SG=32 (8 elems/lane), supporting rd=8/24 non-NeoX and rd=16 NeoX."""
+    torch.random.manual_seed(42)
+    num_tokens = 16
+    num_heads_q, num_heads_k, num_heads_v = 4, 2, 2
+    head_dim = 256
+    total_heads = num_heads_q + num_heads_k + num_heads_v
+    qkv = torch.randn(num_tokens, total_heads * head_dim, dtype=dtype, device=device)
+    q_weight = torch.randn(head_dim, dtype=dtype, device=device)
+    k_weight = torch.randn(head_dim, dtype=dtype, device=device)
+    position_ids = torch.arange(num_tokens, dtype=torch.int32, device=device)
+
+    output_ref = fused_qk_norm_rope_reference(
+        qkv.clone().float().to(ref_device),
+        num_heads_q,
+        num_heads_k,
+        num_heads_v,
+        head_dim,
+        1e-6,
+        q_weight.clone().float().to(ref_device),
+        k_weight.clone().float().to(ref_device),
+        10000.0,
+        is_neox,
+        position_ids.clone().to(ref_device),
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        rotary_dim,
+    ).to(dtype)
+
+    sgl_kernel.fused_qk_norm_rope(
+        qkv,
+        num_heads_q,
+        num_heads_k,
+        num_heads_v,
+        head_dim,
+        1e-6,
+        q_weight,
+        k_weight,
+        10000.0,
+        is_neox,
+        position_ids,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        rotary_dim,
+    )
+    atol = rtol = precision[dtype]
+    torch.testing.assert_close(qkv.to(ref_device), output_ref, atol=atol, rtol=rtol)
+
+
+def test_fused_k_norm_rope_flashmla_offset_cache():
+    """page_size=1 and 1-byte offset kvcache views must stay alignment-safe."""
+    torch.random.manual_seed(42)
+    batch_size, page_size, max_pos = 8, 1, 64
+    head_dim, rope_dim, eps = 512, 64, 1e-6
+    kv = torch.randn(batch_size, head_dim, dtype=torch.bfloat16, device=device)
+    kv_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device)
+    freqs_cis = torch.randn(
+        max_pos, rope_dim // 2, dtype=torch.complex64, device=device
+    )
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    positions = torch.randint(
+        0, max_pos, (batch_size,), dtype=torch.int32, device=device
+    )
+    out_loc = torch.arange(batch_size, dtype=torch.int32, device=device)
+
+    k_page_bytes = page_size * 584
+    raw = torch.zeros(batch_size * k_page_bytes + 1, dtype=torch.uint8, device=device)
+    kvcache_test = raw[1:].view(batch_size, k_page_bytes)
+    kvcache_ref = torch.zeros(
+        (batch_size, k_page_bytes), dtype=torch.uint8, device=device
+    )
+
+    sgl_kernel.fused_k_norm_rope_flashmla(
+        kv, kv_weight, freqs_real, positions, out_loc, kvcache_test, eps, page_size
+    )
+    fused_k_norm_rope_flashmla_reference(
+        kv, kv_weight, freqs_real, positions, out_loc, kvcache_ref, eps, page_size
+    )
+    torch.testing.assert_close(
+        kvcache_test.float(), kvcache_ref.float(), rtol=1e-2, atol=1.0
     )
 
 

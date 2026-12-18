@@ -1,81 +1,80 @@
 #include <ATen/ATen.h>
-#include <ATen/OpMathType.h>
 #include <ATen/Parallel.h>
-#include <ATen/core/Array.h>
 #include <c10/xpu/XPUStream.h>
+#include <torch/all.h>
+
+#include <cstdint>
+#include <optional>
+#include <sycl/sycl.hpp>
+#include <vector>
 
 #include "SGLKernelPerf.h"
+#include "SYCLHelpers.h"
 #include "Utils.h"
 #include "comm/General.h"
+#include "comm/Numerics.h"
 #include "sgl_kernel_export.h"
 
 namespace at::native::xpu {
 
-enum class EmbeddingAlgorithm { RotateHalf = 0, RotateInterleave = 1 };
+namespace {
 
-template <typename scalar_t, EmbeddingAlgorithm algo = EmbeddingAlgorithm::RotateHalf>
-inline void apply_token_rotary_embedding(
-    scalar_t* data,
-    const scalar_t* cos_cache,
-    const scalar_t* sin_cache,
-    int rot_offset,
-    [[maybe_unused]] int embed_dim) {
-  using accscalar = at::opmath_type<scalar_t>;
-  int x_idx, y_idx;
-  accscalar cos_val, sin_val;
-  if constexpr (algo == EmbeddingAlgorithm::RotateHalf) {
-    x_idx = rot_offset;
-    y_idx = rot_offset + embed_dim;
-    cos_val = cos_cache[x_idx];
-    sin_val = sin_cache[x_idx];
+template <typename scalar_t, bool is_neox>
+inline void apply_rotary_pair(scalar_t* data, float cos_val, float sin_val, int64_t rot_idx, int64_t half_dim) {
+  int64_t x_idx, y_idx;
+  if constexpr (is_neox) {
+    x_idx = rot_idx;
+    y_idx = rot_idx + half_dim;
   } else {
-    x_idx = 2 * rot_offset;
-    y_idx = 2 * rot_offset + 1;
-    cos_val = cos_cache[x_idx / 2];
-    sin_val = sin_cache[x_idx / 2];
+    x_idx = 2 * rot_idx;
+    y_idx = x_idx + 1;
   }
-  accscalar x = data[x_idx];
-  accscalar y = data[y_idx];
-  data[x_idx] = x * cos_val - y * sin_val;
-  data[y_idx] = x * sin_val + y * cos_val;
+  const float x = static_cast<float>(data[x_idx]);
+  const float y = static_cast<float>(data[y_idx]);
+  data[x_idx] = static_cast<scalar_t>(x * cos_val - y * sin_val);
+  data[y_idx] = static_cast<scalar_t>(x * sin_val + y * cos_val);
 }
 
-template <typename scalar_t, EmbeddingAlgorithm algo = EmbeddingAlgorithm::RotateHalf, bool has_cache_offset = true>
+template <typename scalar_t, bool is_neox>
 struct RotaryEmbeddingBatched {
   void operator()(sycl::nd_item<1> item) const {
-    using accscalar [[maybe_unused]] = at::opmath_type<scalar_t>;
-    int32_t token_id = item.get_group(0);
-    int32_t start_idx = item.get_local_id(0);
-    int64_t pos = positions_[token_id];
-    int64_t cos_sin_offset = 0;
-    if constexpr (has_cache_offset) cos_sin_offset = cos_sin_cache_offsets_[token_id];
-    scalar_t* cos_cache = cos_sin_cache_ + (pos + cos_sin_offset) * rot_dim_;
-    int32_t embed_dim = rot_dim_ / 2;
-    scalar_t* sin_cache = cos_cache + embed_dim;
+    const int64_t token_id = static_cast<int64_t>(item.get_group(0));
+    const int32_t start_idx = static_cast<int32_t>(item.get_local_id(0));
+    const int64_t pos = positions_[token_id];
+    const scalar_t* cos_cache = cos_sin_cache_ + pos * rot_dim_;
+    const int32_t embed_dim = static_cast<int32_t>(rot_dim_ / 2);
+    const scalar_t* sin_cache = cos_cache + embed_dim;
     scalar_t* query_base = query_ + token_id * query_stride_;
     scalar_t* key_base = key_ + token_id * key_stride_;
-    int32_t q_num = num_heads_ * embed_dim;
-    int32_t k_num = num_kv_heads_ * embed_dim;
-    int32_t local_range = item.get_local_range(0);
-    for (int i = start_idx; i < q_num; i += local_range) {
-      int32_t head_id = i / embed_dim;
-      int32_t rot_offset = i % embed_dim;
-      scalar_t* query_st = query_base + head_id * head_size_;
+    const int32_t q_num = static_cast<int32_t>(num_heads_) * embed_dim;
+    const int32_t k_num = static_cast<int32_t>(num_kv_heads_) * embed_dim;
+    const int32_t local_range = static_cast<int32_t>(item.get_local_range(0));
 
-      apply_token_rotary_embedding<scalar_t, algo>(query_st, cos_cache, sin_cache, rot_offset, embed_dim);
+    for (int32_t i = start_idx; i < q_num; i += local_range) {
+      const int32_t head_id = i / embed_dim;
+      const int32_t rot_offset = i % embed_dim;
+      apply_rotary_pair<scalar_t, is_neox>(
+          query_base + static_cast<int64_t>(head_id) * head_size_,
+          static_cast<float>(cos_cache[rot_offset]),
+          static_cast<float>(sin_cache[rot_offset]),
+          rot_offset,
+          embed_dim);
     }
 
-    for (int i = start_idx; i < k_num; i += local_range) {
-      int32_t head_id = i / embed_dim;
-      int32_t rot_offset = i % embed_dim;
-      scalar_t* key_st = key_base + head_id * head_size_;
-      apply_token_rotary_embedding<scalar_t, algo>(key_st, cos_cache, sin_cache, rot_offset, embed_dim);
+    for (int32_t i = start_idx; i < k_num; i += local_range) {
+      const int32_t head_id = i / embed_dim;
+      const int32_t rot_offset = i % embed_dim;
+      apply_rotary_pair<scalar_t, is_neox>(
+          key_base + static_cast<int64_t>(head_id) * head_size_,
+          static_cast<float>(cos_cache[rot_offset]),
+          static_cast<float>(sin_cache[rot_offset]),
+          rot_offset,
+          embed_dim);
     }
   }
 
-  int64_t* positions_;
-  scalar_t* cos_sin_cache_;
-  int64_t* cos_sin_cache_offsets_;
+  const int64_t* positions_;
+  const scalar_t* cos_sin_cache_;
   scalar_t* query_;
   scalar_t* key_;
   int64_t num_heads_;
@@ -86,94 +85,54 @@ struct RotaryEmbeddingBatched {
   int64_t rot_dim_;
 };
 
-namespace DSRotaryEmbedding {
-template <typename T, int64_t rotary_dim, bool is_neox>
+template <typename T, bool is_neox>
 struct FusedDSRotaryEmbeddingQK {
   static constexpr int sg_size = 16;
-  static constexpr int64_t sg_no = 1;
-  FusedDSRotaryEmbeddingQK(
-      const int64_t* positions,
-      const T* query,
-      const T* key,
-      const int64_t* offsets,
-      const T* cos_sin_cache,
-      T* query_out,
-      T* key_out,
-      const int64_t batch,
-      const int64_t q_num_head,
-      const int64_t k_num_head,
-      const int64_t head_size,
-      const int64_t q_num_head_d,
-      const int64_t q_batch_d,
-      const int64_t k_num_head_d,
-      const int64_t k_batch_d)
-      : positions(positions),
-        query(query),
-        key(key),
-        offsets(offsets),
-        cos_sin_cache(cos_sin_cache),
-        query_out(query_out),
-        key_out(key_out),
-        batch(batch),
-        q_num_head(q_num_head),
-        k_num_head(k_num_head),
-        head_size(head_size),
-        q_num_head_d(q_num_head_d),
-        q_batch_d(q_batch_d),
-        k_num_head_d(k_num_head_d),
-        k_batch_d(k_batch_d) {}
 
   static inline sycl::nd_range<3>
   get_nd_range(const int64_t batch, const int64_t q_num_head, const int64_t k_num_head) {
     const int64_t sg_per_heads = divup(q_num_head + k_num_head, sg_size);
-    // const int64_t thd_per_heads = sg_per_heads * sg_size;
     sycl::range<3> local(1, sg_per_heads, sg_size);
     sycl::range<3> global(batch, sg_per_heads, sg_size);
     return sycl::nd_range<3>(global, local);
   }
 
-  void rotary_emb_kern(const int64_t position, const T* pe, const T* cos_sin_cache, T* res) const {
-    constexpr int64_t half_rotary_dim = rotary_dim / 2;
-    constexpr int64_t vec_2_len = 2;
-    using v2_type = sycl::vec<T, vec_2_len>;
+  void rotary_emb_kern(const int64_t position, const T* pe, const T* cache, T* res) const {
+    const int64_t half_rotary_dim = rotary_dim / 2;
     const int64_t cache_idx = position * rotary_dim;
-    const T* cos_cache_offset = &cos_sin_cache[cache_idx];
+    const T* cos_cache_offset = &cache[cache_idx];
     const T* sin_cache_offset = cos_cache_offset + half_rotary_dim;
     if constexpr (is_neox) {
-      // repeat & rotate mul add
       for (int64_t i = 0; i < half_rotary_dim; ++i) {
-        int64_t j = i + half_rotary_dim;
-        T cv = cos_cache_offset[i];
-        T sv = sin_cache_offset[i];
-        res[i] = pe[i] * cv - pe[j] * sv;
-        res[j] = pe[j] * cv + pe[i] * sv;
+        const int64_t j = i + half_rotary_dim;
+        const float cv = static_cast<float>(cos_cache_offset[i]);
+        const float sv = static_cast<float>(sin_cache_offset[i]);
+        const float x = static_cast<float>(pe[i]);
+        const float y = static_cast<float>(pe[j]);
+        res[i] = static_cast<T>(x * cv - y * sv);
+        res[j] = static_cast<T>(y * cv + x * sv);
       }
     } else {
-      // interleave & rotate mul add, unfortunately no prefetch in sycl
-      const v2_type* pe_2 = reinterpret_cast<const v2_type*>(pe);
-      v2_type* res_2 = reinterpret_cast<v2_type*>(res);
       for (int64_t h = 0; h < half_rotary_dim; ++h) {
-        T c = cos_cache_offset[h];
-        T s = sin_cache_offset[h];
-        v2_type c2 = {c, c};
-        v2_type s2 = {s, s};
-        v2_type t = pe_2[h];
-        v2_type* dst = &res_2[h];
-        v2_type tr = {-t[1], t[0]};
-        *dst = t * c2 + tr * s2;
+        const float cv = static_cast<float>(cos_cache_offset[h]);
+        const float sv = static_cast<float>(sin_cache_offset[h]);
+        const float x = static_cast<float>(pe[2 * h]);
+        const float y = static_cast<float>(pe[2 * h + 1]);
+        res[2 * h] = static_cast<T>(x * cv - y * sv);
+        res[2 * h + 1] = static_cast<T>(y * cv + x * sv);
       }
     }
   }
 
   [[sycl::reqd_sub_group_size(sg_size)]] void operator()(sycl::nd_item<3> idx) const {
-    int64_t batch_idx = idx.get_global_id(0);
-    int64_t sg_idx = idx.get_local_id(1);
-    int64_t local_id = idx.get_global_id(2);
-    int64_t head_idx = sg_idx * sg_size + local_id;
-    int64_t qo_idx = batch_idx * q_num_head * head_size + head_idx * head_size;
-    int64_t ko_idx = batch_idx * k_num_head * head_size + (head_idx - q_num_head) * head_size;
-    int64_t qi_idx = batch_idx * q_batch_d + head_idx * q_num_head_d;
-    int64_t ki_idx = batch_idx * k_batch_d + (head_idx - q_num_head) * k_num_head_d;
+    const int64_t batch_idx = static_cast<int64_t>(idx.get_global_id(0));
+    const int64_t sg_idx = static_cast<int64_t>(idx.get_local_id(1));
+    const int64_t local_id = static_cast<int64_t>(idx.get_global_id(2));
+    const int64_t head_idx = sg_idx * sg_size + local_id;
+    const int64_t qo_idx = batch_idx * q_num_head * head_size + head_idx * head_size;
+    const int64_t ko_idx = batch_idx * k_num_head * head_size + (head_idx - q_num_head) * head_size;
+    const int64_t qi_idx = batch_idx * q_batch_d + head_idx * q_num_head_d;
+    const int64_t ki_idx = batch_idx * k_batch_d + (head_idx - q_num_head) * k_num_head_d;
     if (head_idx < q_num_head) {
       rotary_emb_kern(positions[batch_idx], &query[qi_idx], cos_sin_cache, &query_out[qo_idx]);
     } else if (head_idx < q_num_head + k_num_head) {
@@ -184,224 +143,71 @@ struct FusedDSRotaryEmbeddingQK {
   const int64_t* positions;
   const T* query;
   const T* key;
-  const int64_t* offsets;
   const T* cos_sin_cache;
   T* query_out;
   T* key_out;
-  const int64_t batch;
-  const int64_t q_num_head;
-  const int64_t k_num_head;
-  const int64_t head_size;
-  const int64_t q_num_head_d;
-  const int64_t q_batch_d;
-  const int64_t k_num_head_d;
-  const int64_t k_batch_d;
+  int64_t batch;
+  int64_t q_num_head;
+  int64_t k_num_head;
+  int64_t head_size;
+  int64_t rotary_dim;
+  int64_t q_num_head_d;
+  int64_t q_batch_d;
+  int64_t k_num_head_d;
+  int64_t k_batch_d;
 };
 
-template <typename T, int64_t rotary_dim, bool is_neox>
-void launch_rotary_embedding(
-    sycl::queue& Q,
-    const int64_t* positions,
-    const T* query,
-    const T* key,
-    const int64_t* offsets,
-    const T* cos_sin_cache,
-    T* query_out,
-    T* key_out,
-    const int64_t batch,
-    const int64_t q_num_head,
-    const int64_t k_num_head,
-    const int64_t head_size,
-    const int64_t q_num_head_d,
-    const int64_t q_batch_d,
-    const int64_t k_num_head_d,
-    const int64_t k_batch_d) {
-  using Kernel = FusedDSRotaryEmbeddingQK<T, rotary_dim, is_neox>;
-  auto range = Kernel::get_nd_range(batch, q_num_head, k_num_head);
-  auto cgf = DPCPP_Q_CGF(cgh) {
-    Kernel task(
-        positions,
-        query,
-        key,
-        offsets,
-        cos_sin_cache,
-        query_out,
-        key_out,
-        batch,
-        q_num_head,
-        k_num_head,
-        head_size,
-        q_num_head_d,
-        q_batch_d,
-        k_num_head_d,
-        k_batch_d);
-    cgh.parallel_for(range, task);
-  };
-  Q.submit(cgf);
-}
-
-template <typename T>
-using LAUNCH_FUNC = void (*)(
-    sycl::queue&,
-    const int64_t*,
-    const T*,
-    const T*,
-    const int64_t*,
-    const T*,
-    T*,
-    T*,
-    const int64_t,
-    const int64_t,
-    const int64_t,
-    const int64_t,
-    const int64_t,
-    const int64_t,
-    const int64_t,
-    const int64_t);
-
-#define DEFINE_DS_ROTEMB_FUNC(T, n, b) &launch_rotary_embedding<T, n, b>
-
-template <typename T>
-void launch_rotary_embedding(
-    const int64_t* positions,
-    const T* query,
-    const T* key,
-    const int64_t* offsets,
-    const T* cos_sin_cache,
-    T* query_out,
-    T* key_out,
-    const int64_t batch,
-    const int64_t q_num_head,
-    const int64_t k_num_head,
-    const int64_t head_size,
-    const int64_t rotary_dim,
-    bool is_neox_style,
-    const int64_t q_num_head_d,
-    const int64_t q_batch_d,
-    const int64_t k_num_head_d,
-    const int64_t k_batch_d) {
-  auto& queue = get_current_queue();
-
-  constexpr int dim_size = 5;
-  constexpr std::array<int, dim_size> allowed_dim = {32, 64, 96, 128, 256};
-  int rot_idx = -1;
-  int neox_idx = is_neox_style ? 1 : 0;
-  for (int i = 0; i < allowed_dim.size(); ++i) {
-    if (allowed_dim[i] == rotary_dim) {
-      rot_idx = i;
-    }
-  }
-  TORCH_CHECK(rot_idx >= 0, "wrong values for rotary_dim (%ld) only support 32,64,96,128,256\n", rotary_dim);
-  TORCH_CHECK(rotary_dim == head_size, "rotary_dim (%ld)should be equal to head_size (%ld)", rotary_dim, head_size);
-  int funcIndex = neox_idx * allowed_dim.size() + rot_idx;
-  constexpr int func_size = dim_size * 2;
-  static constexpr std::array<LAUNCH_FUNC<T>, func_size> launch_funcs = {
-      DEFINE_DS_ROTEMB_FUNC(T, 32, false),
-      DEFINE_DS_ROTEMB_FUNC(T, 64, false),
-      DEFINE_DS_ROTEMB_FUNC(T, 96, false),
-      DEFINE_DS_ROTEMB_FUNC(T, 128, false),
-      DEFINE_DS_ROTEMB_FUNC(T, 256, false),
-      DEFINE_DS_ROTEMB_FUNC(T, 32, true),
-      DEFINE_DS_ROTEMB_FUNC(T, 64, true),
-      DEFINE_DS_ROTEMB_FUNC(T, 96, true),
-      DEFINE_DS_ROTEMB_FUNC(T, 128, true),
-      DEFINE_DS_ROTEMB_FUNC(T, 256, true),
-  };
-  launch_funcs[funcIndex](
-      queue,
-      positions,
-      query,
-      key,
-      offsets,
-      cos_sin_cache,
-      query_out,
-      key_out,
-      batch,
-      q_num_head,
-      k_num_head,
-      head_size,
-      q_num_head_d,
-      q_batch_d,
-      k_num_head_d,
-      k_batch_d);
-}
-}  // namespace DSRotaryEmbedding
-
 void rotary_embedding_2D_kernel_impl(
-    const at::Tensor& positions,  //[batch_size, seqlen] or [num_tokens]
-    const at::Tensor& query,      // [(bs, seq)/num_tokens, num_head * head_dim]
-    const at::Tensor& key,        // [(bs, seq)/num_tokens, num_kv_head * head_dim]
+    const at::Tensor& positions,
+    const at::Tensor& query,
+    const at::Tensor& key,
     int64_t head_size,
-    const at::Tensor& cos_sin_cache,  // [max_position, rot_dim]
+    const at::Tensor& cos_sin_cache,
     bool is_neox,
     int64_t rot_dim) {
-  int64_t num_tokens = positions.view(-1).size(0);
-  int64_t num_heads = query.size(-1) / head_size;
-  int64_t num_kv_heads = key.size(-1) / head_size;
-  int64_t query_stride = query.stride(-2);
-  int64_t key_stride = key.stride(-2);
-  auto queue = get_current_queue();
-  auto dev_id = current_device_id();
-  int64_t max_wg_size = device_max_work_group_size(dev_id);
-  [[maybe_unused]] int64_t max_group_num = device_max_work_items_per_tile(dev_id) / max_wg_size;
-  int64_t num_groups = num_tokens;
-  int64_t num_eus = device_eu_count(dev_id);
+  const int64_t num_tokens = positions.view(-1).size(0);
+  if (num_tokens == 0) {
+    return;
+  }
+  const int64_t num_heads = query.size(-1) / head_size;
+  const int64_t num_kv_heads = key.size(-1) / head_size;
+  const int64_t embed_dim = rot_dim / 2;
+  TORCH_CHECK(
+      num_heads * embed_dim <= INT32_MAX && num_kv_heads * embed_dim <= INT32_MAX,
+      "rotary_embedding_2D: per-token rotary extent exceeds int32");
+  const int64_t query_stride = query.stride(-2);
+  const int64_t key_stride = key.stride(-2);
+  auto& queue = get_current_queue();
+  const auto dev_id = current_device_id();
+  const int64_t max_wg_size = device_max_work_group_size(dev_id);
+  const int64_t num_eus = device_eu_count(dev_id);
   int64_t group_size = std::min(max_wg_size, query.size(-1));
-
   if (num_tokens >= num_eus) {
     group_size = std::min<int64_t>(std::min<int64_t>(num_heads * rot_dim / 2, 512), max_wg_size);
   }
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::kHalf, at::kBFloat16, query.scalar_type(), "rotary_embedding_2D_kernel_impl", [=]() {
-        auto cgf = DPCPP_Q_CGF(cgh) {
-          if (is_neox) {
-            RotaryEmbeddingBatched<scalar_t, EmbeddingAlgorithm::RotateHalf, false> kernel = {
-                .positions_ = positions.data_ptr<int64_t>(),
-                .cos_sin_cache_ = cos_sin_cache.data_ptr<scalar_t>(),
-                .cos_sin_cache_offsets_ = nullptr,
-                .query_ = query.data_ptr<scalar_t>(),
-                .key_ = key.data_ptr<scalar_t>(),
-                .num_heads_ = num_heads,
-                .num_kv_heads_ = num_kv_heads,
-                .query_stride_ = query_stride,
-                .key_stride_ = key_stride,
-                .head_size_ = head_size,
-                .rot_dim_ = rot_dim,
-            };
-            cgh.parallel_for<decltype(kernel)>(
-                sycl::nd_range<1>(sycl::range<1>(num_groups * group_size), sycl::range<1>(group_size)), kernel);
-          } else {
-            RotaryEmbeddingBatched<scalar_t, EmbeddingAlgorithm::RotateInterleave, false> kernel = {
-                .positions_ = positions.data_ptr<int64_t>(),
-                .cos_sin_cache_ = cos_sin_cache.data_ptr<scalar_t>(),
-                .cos_sin_cache_offsets_ = nullptr,
-                .query_ = query.data_ptr<scalar_t>(),
-                .key_ = key.data_ptr<scalar_t>(),
-                .num_heads_ = num_heads,
-                .num_kv_heads_ = num_kv_heads,
-                .query_stride_ = query_stride,
-                .key_stride_ = key_stride,
-                .head_size_ = head_size,
-                .rot_dim_ = rot_dim,
-            };
-            cgh.parallel_for<decltype(kernel)>(
-                sycl::nd_range<1>(sycl::range<1>(num_groups * group_size), sycl::range<1>(group_size)), kernel);
-          }
-        };
-        get_current_queue().submit(cgf);
-      });
+  AT_DISPATCH_FLOATING_TYPES_V2(query.scalar_type(), "rotary_embedding_2D_kernel_impl", [&]() {
+    SGL_DISPATCH_BOOL(is_neox, IS_NEOX, [&]() {
+      RotaryEmbeddingBatched<scalar_t, IS_NEOX> kernel{
+          positions.data_ptr<int64_t>(),
+          cos_sin_cache.data_ptr<scalar_t>(),
+          query.data_ptr<scalar_t>(),
+          key.data_ptr<scalar_t>(),
+          num_heads,
+          num_kv_heads,
+          query_stride,
+          key_stride,
+          head_size,
+          rot_dim};
+      sycl_kernel_submit(
+          sycl::range<1>(static_cast<size_t>(num_tokens * group_size)),
+          sycl::range<1>(static_cast<size_t>(group_size)),
+          queue,
+          kernel);
+    });
+  });
 }
 
-/**
- * @brief Perform deepseek rotary embedding with q&k.
- * @param positions index of embedding [batch]
- * @param query query to be processed [batch, num_head, head_dim]
- * @param key key to be processed [batch, num_head, head_dim]
- * @param cos_sin_cache shared cache with cos/sin
- * @param is_neox_style choose interleave or half.
- * @return A tuple of tensors (query_out, key_out).
- */
 std::tuple<at::Tensor, at::Tensor> rotary_embedding_3D_kernel_impl(
     const at::Tensor& positions,
     const at::Tensor& query,
@@ -411,45 +217,123 @@ std::tuple<at::Tensor, at::Tensor> rotary_embedding_3D_kernel_impl(
     bool is_neox_style) {
   auto query_out = at::empty_like(query);
   auto key_out = at::empty_like(key);
+  if (query.numel() == 0 && key.numel() == 0) {
+    return {query_out, key_out};
+  }
 
-  auto q_shape = query.sizes();
-  auto q_stride = query.strides();
-  int64_t head_size = q_shape[2];
-  int64_t q_num_head = q_shape[1];
-  int64_t batch = q_shape[0];
-  int64_t q_num_head_d = q_stride[1];
-  int64_t q_batch_d = q_stride[0];
-  auto k_shape = key.sizes();
-  auto k_stride = key.strides();
-  int64_t k_num_head = k_shape[1];
-  int64_t k_num_head_d = k_stride[1];
-  int64_t k_batch_d = k_stride[0];
-  TORCH_CHECK(cos_sin_cache.sizes()[1] == head_size, "Rotary dim doesn't match query head_size");
-  TORCH_CHECK(cos_sin_cache.sizes()[1] == k_shape[2], "Rotary dim doesn't match key head_size");
-  int64_t* offsets_ptr = nullptr;
-  SYCL_DISPATCH_FLOATING_TYPES_V3(query.scalar_type(), "rotary_embedding_3D_kernel_impl", [&]() {
-    DSRotaryEmbedding::launch_rotary_embedding<scalar_t>(
-        reinterpret_cast<int64_t*>(positions.data_ptr()),
-        reinterpret_cast<scalar_t*>(query.data_ptr()),
-        reinterpret_cast<scalar_t*>(key.data_ptr()),
-        reinterpret_cast<int64_t*>(offsets_ptr),
-        reinterpret_cast<scalar_t*>(cos_sin_cache.data_ptr()),
-        reinterpret_cast<scalar_t*>(query_out.data_ptr()),
-        reinterpret_cast<scalar_t*>(key_out.data_ptr()),
-        batch,
-        q_num_head,
-        k_num_head,
-        head_size,
-        rotary_dim,
-        is_neox_style,
-        q_num_head_d,
-        q_batch_d,
-        k_num_head_d,
-        k_batch_d);
+  const int64_t batch = query.size(0);
+  const int64_t q_num_head = query.size(1);
+  const int64_t head_size = query.size(2);
+  const int64_t k_num_head = key.size(1);
+  TORCH_CHECK(cos_sin_cache.size(1) == head_size, "Rotary dim doesn't match query head_size");
+  TORCH_CHECK(cos_sin_cache.size(1) == key.size(2), "Rotary dim doesn't match key head_size");
+  TORCH_CHECK(rotary_dim == head_size, "rotary_dim (", rotary_dim, ") should be equal to head_size (", head_size, ")");
+  TORCH_CHECK(rotary_dim > 0 && rotary_dim % 2 == 0, "rotary_dim must be positive and even");
+
+  auto& queue = get_current_queue();
+  SYCL_DISPATCH_FLOATING_TYPES_V2(query.scalar_type(), "rotary_embedding_3D_kernel_impl", [&]() {
+    SGL_DISPATCH_BOOL(is_neox_style, IS_NEOX, [&]() {
+      using Kernel = FusedDSRotaryEmbeddingQK<scalar_t, IS_NEOX>;
+      Kernel task{
+          positions.data_ptr<int64_t>(),
+          static_cast<const scalar_t*>(query.data_ptr()),
+          static_cast<const scalar_t*>(key.data_ptr()),
+          static_cast<const scalar_t*>(cos_sin_cache.data_ptr()),
+          static_cast<scalar_t*>(query_out.data_ptr()),
+          static_cast<scalar_t*>(key_out.data_ptr()),
+          batch,
+          q_num_head,
+          k_num_head,
+          head_size,
+          rotary_dim,
+          query.stride(1),
+          query.stride(0),
+          key.stride(1),
+          key.stride(0)};
+      auto range = Kernel::get_nd_range(batch, q_num_head, k_num_head);
+      sycl_kernel_submit(range.get_global_range(), range.get_local_range(), queue, task);
+    });
   });
 
   return {query_out, key_out};
 }
+
+constexpr int kMRopeSgSize = 32;
+
+template <typename scalar_t, bool is_neox>
+struct MRoPEKernel {
+  [[sycl::reqd_sub_group_size(kMRopeSgSize)]]
+  void operator()(sycl::nd_item<2> item) const {
+    const int64_t token_id = static_cast<int64_t>(item.get_global_id(0));
+    const int64_t rot = static_cast<int64_t>(item.get_global_id(1));
+
+    if (token_id >= num_tokens_ || rot >= half_rotary_dim_) {
+      return;
+    }
+
+    const int64_t t_pos = positions_[token_id];
+    const int64_t h_pos = positions_[positions_stride_ + token_id];
+    const int64_t w_pos = positions_[2 * positions_stride_ + token_id];
+
+    bool h_mask = false, w_mask = false;
+    if (is_interleaved_) {
+      h_mask = ((rot % 3) == 1) && (rot < 3 * section_h_);
+      w_mask = ((rot % 3) == 2) && (rot < 3 * section_w_);
+    } else {
+      const int64_t t_end = section_t_;
+      const int64_t h_end = t_end + section_h_;
+      h_mask = (t_end <= rot) && (rot < h_end);
+      w_mask = (h_end <= rot) && (rot < half_rotary_dim_);
+    }
+
+    const int64_t chosen_pos = h_mask ? h_pos : (w_mask ? w_pos : t_pos);
+    const int64_t cache_base = chosen_pos * rotary_dim_;
+
+    float cos_v, sin_v;
+    if (cache_is_fp32_) {
+      const auto* cache = static_cast<const float*>(cos_sin_cache_);
+      cos_v = cache[cache_base + rot];
+      sin_v = cache[cache_base + rot + half_rotary_dim_];
+    } else {
+      const auto* cache = static_cast<const scalar_t*>(cos_sin_cache_);
+      cos_v = static_cast<float>(cache[cache_base + rot]);
+      sin_v = static_cast<float>(cache[cache_base + rot + half_rotary_dim_]);
+    }
+
+    const int64_t max_heads = (num_q_heads_ > num_k_heads_) ? num_q_heads_ : num_k_heads_;
+    for (int64_t head_id = 0; head_id < max_heads; ++head_id) {
+      if (head_id < num_q_heads_) {
+        apply_rotary_pair<scalar_t, is_neox>(
+            query_ + token_id * q_stride_ + head_id * head_size_, cos_v, sin_v, rot, half_rotary_dim_);
+      }
+      if (head_id < num_k_heads_) {
+        apply_rotary_pair<scalar_t, is_neox>(
+            key_ + token_id * k_stride_ + head_id * head_size_, cos_v, sin_v, rot, half_rotary_dim_);
+      }
+    }
+  }
+
+  scalar_t* query_;
+  scalar_t* key_;
+  const void* cos_sin_cache_;
+  const int64_t* positions_;
+  int64_t q_stride_;
+  int64_t k_stride_;
+  int64_t positions_stride_;
+  int64_t num_tokens_;
+  int64_t num_q_heads_;
+  int64_t num_k_heads_;
+  int64_t head_size_;
+  int64_t rotary_dim_;
+  int64_t half_rotary_dim_;
+  int64_t section_t_;
+  int64_t section_h_;
+  int64_t section_w_;
+  bool cache_is_fp32_;
+  bool is_interleaved_;
+};
+
+}  // namespace
 
 SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor> rotary_embedding(
     at::Tensor& positions,
@@ -459,34 +343,112 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, at::Tensor> rotary_embedding(
     at::Tensor& cos_sin_cache,
     bool is_neox) {
   const auto input_dim = query.dim();
-  int64_t rotary_dim = cos_sin_cache.size(1);
+  const int64_t rotary_dim = cos_sin_cache.size(1);
   TORCH_CHECK(
       input_dim == 2 || input_dim == 3,
       " Query/Key must be 2D [num_tokens, num_heads*head_size] or 3D [num_tokens, num_heads, head_size] tensor");
 
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  // RoPE is memory-bound: rotate each element pair, sin/cos read per position.
-  // Result tensors are either the query/key aliases (2D) or empty_like(query)/empty_like(key)
-  // returns from rotary_embedding_3D_kernel_impl, so their numel/element_size match query/key.
-  const double flops = 0.0;
-  const double bytes = static_cast<double>(query.numel()) * static_cast<double>(query.element_size()) +
-                       static_cast<double>(key.numel()) * static_cast<double>(key.element_size()) +
-                       static_cast<double>(cos_sin_cache.numel()) * static_cast<double>(cos_sin_cache.element_size()) +
-                       static_cast<double>(query.numel()) * static_cast<double>(query.element_size()) +
-                       static_cast<double>(key.numel()) * static_cast<double>(key.element_size());
-  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
-  SGL_KERNEL_PERF_SCOPE("rope", profiling_queue, bytes, flops);
-#endif
+  SGL_PERF_SCOPE(
+      "rope",
+      get_current_queue(),
+      2.0 * static_cast<double>(query.numel()) * query.element_size() +
+          2.0 * static_cast<double>(key.numel()) * key.element_size() +
+          static_cast<double>(cos_sin_cache.numel()) * cos_sin_cache.element_size(),
+      0.0);
 
-  std::tuple<at::Tensor, at::Tensor> result;
   if (input_dim == 2) {
     rotary_embedding_2D_kernel_impl(positions, query, key, head_size, cos_sin_cache, is_neox, rotary_dim);
-    result = {query, key};
-  } else {
-    result = rotary_embedding_3D_kernel_impl(positions, query, key, cos_sin_cache, rotary_dim, is_neox);
+    return {query, key};
+  }
+  return rotary_embedding_3D_kernel_impl(positions, query, key, cos_sin_cache, rotary_dim, is_neox);
+}
+
+SGL_KERNEL_EXPORT void multimodal_rotary_embedding(
+    at::Tensor& query,
+    at::Tensor& key,
+    const at::Tensor& cos_sin_cache,
+    const at::Tensor& positions,
+    const std::vector<int64_t>& mrope_section,
+    int64_t head_size,
+    int64_t rotary_dim,
+    bool mrope_interleaved,
+    bool mrope_interleaved_glm,
+    bool is_neox_style,
+    [[maybe_unused]] const std::optional<at::Tensor>& axis_map) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, query);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, key);
+  CHECK_DTYPES(query, at::kFloat, at::kHalf, at::kBFloat16);
+  TORCH_CHECK(key.scalar_type() == query.scalar_type(), "query and key must have the same dtype");
+  CHECK_INPUT(2, cos_sin_cache);
+  TORCH_CHECK(
+      cos_sin_cache.scalar_type() == at::kFloat || cos_sin_cache.scalar_type() == query.scalar_type(),
+      "cos_sin_cache must be float32 or have the query dtype");
+  CHECK_INPUT(2, at::kLong, positions);
+  TORCH_CHECK(mrope_section.size() == 3, "mrope_section must have 3 elements [t, h, w]");
+
+  const int64_t section_t = mrope_section[0];
+  const int64_t section_h = mrope_section[1];
+  const int64_t section_w = mrope_section[2];
+  TORCH_CHECK(section_t >= 0 && section_h >= 0 && section_w >= 0, "mrope_section values must be non-negative");
+  if (!mrope_interleaved) {
+    TORCH_CHECK(
+        section_t + section_h + section_w == rotary_dim / 2,
+        "for non-interleaved mrope, sum(mrope_section) must equal rotary_dim/2");
   }
 
-  return result;
+  const int64_t num_tokens = query.size(0);
+  TORCH_CHECK(key.size(0) == num_tokens, "query and key token count mismatch");
+  TORCH_CHECK(positions.size(0) == 3, "positions first dimension must be 3");
+  TORCH_CHECK(positions.size(1) == num_tokens, "positions second dimension must equal num_tokens");
+  TORCH_CHECK(mrope_interleaved_glm == false, "glm style rope is not supported");
+
+  const int64_t num_q_heads = query.size(1) / head_size;
+  const int64_t num_k_heads = key.size(1) / head_size;
+  if (num_tokens == 0 || (num_q_heads == 0 && num_k_heads == 0)) {
+    return;
+  }
+
+  SGL_PERF_SCOPE(
+      "multimodal_rotary_embedding",
+      get_current_queue(),
+      2.0 * static_cast<double>(num_tokens) * num_q_heads * rotary_dim * query.element_size() +
+          2.0 * static_cast<double>(num_tokens) * num_k_heads * rotary_dim * key.element_size() +
+          static_cast<double>(num_tokens) * rotary_dim * cos_sin_cache.element_size(),
+      4.0 * static_cast<double>(num_tokens) * (num_q_heads + num_k_heads) * rotary_dim);
+
+  const int64_t half_rotary_dim = rotary_dim / 2;
+  const int64_t local_rotary_dim = RoundUp(half_rotary_dim, static_cast<int64_t>(kMRopeSgSize));
+  const int64_t global_rotary_dim = RoundUp(half_rotary_dim, local_rotary_dim);
+  const bool cache_is_fp32 = (cos_sin_cache.scalar_type() == at::kFloat);
+
+  AT_DISPATCH_FLOATING_TYPES_V2(query.scalar_type(), "multimodal_rotary_embedding", [&] {
+    SGL_DISPATCH_BOOL(is_neox_style, IS_NEOX, [&] {
+      MRoPEKernel<scalar_t, IS_NEOX> kernel{
+          query.data_ptr<scalar_t>(),
+          key.data_ptr<scalar_t>(),
+          cos_sin_cache.data_ptr(),
+          positions.data_ptr<int64_t>(),
+          query.stride(0),
+          key.stride(0),
+          positions.stride(0),
+          num_tokens,
+          num_q_heads,
+          num_k_heads,
+          head_size,
+          rotary_dim,
+          half_rotary_dim,
+          section_t,
+          section_h,
+          section_w,
+          cache_is_fp32,
+          mrope_interleaved};
+      sycl_kernel_submit(
+          sycl::range<2>(static_cast<size_t>(num_tokens), static_cast<size_t>(global_rotary_dim)),
+          sycl::range<2>(1, static_cast<size_t>(local_rotary_dim)),
+          get_current_queue(),
+          kernel);
+    });
+  });
 }
 
 }  // namespace at::native::xpu

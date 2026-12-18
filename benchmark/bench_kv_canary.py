@@ -1,9 +1,10 @@
-"""Benchmark the kv-canary plan-entries, verify and write kernels on XPU.
+"""Benchmark the kv-canary plan-entries, verify, write and info kernels on XPU.
 
 Each case builds real canary state the way SGLang does in one forward: write
 seeds every request's chain, plan entries turns the prefix into a verify plan,
 and verify checks it. Any violation fails the run, so the numbers are for the
-no-violation path SGLang runs in production.
+no-violation path SGLang runs in production. Info runs once per sampled token,
+on a canary buffer larger than the LLC.
 
 Usage:
   python benchmark/bench_kv_canary.py
@@ -17,7 +18,12 @@ import os
 import pandas as pd
 import torch
 import triton
-from sgl_kernel import kv_canary_plan_entries, kv_canary_verify, kv_canary_write
+from sgl_kernel import (
+    kv_canary_info,
+    kv_canary_plan_entries,
+    kv_canary_verify,
+    kv_canary_write,
+)
 
 DEVICE = "xpu"
 SEED = 42
@@ -36,6 +42,8 @@ REAL_KV_LABELS = {
 BATCH_SIZES = [1, 16, 64]
 CTX_LENS = [512, 4096]
 KV_ROW_BYTES = 2048
+INFO_NUM_SLOTS = 1 << 20
+INFO_DRAFT_TOKENS = [1, 4]
 
 # These kernels hash and compare; there is no multiply-accumulate work to count,
 # so achieved bandwidth against the device spec sheet is the useful figure. The
@@ -270,6 +278,32 @@ def run_case(bs, ctx, real_kv, kv_row_bytes, with_decode):
     torch.xpu.empty_cache()
 
 
+def run_info(bs, draft_tokens):
+    torch.manual_seed(SEED)
+    buf = torch.randint(
+        0, 256, (INFO_NUM_SLOTS, SLOT_BYTES), dtype=torch.uint8, device=DEVICE
+    )
+    shape = (bs, draft_tokens)
+    loc = torch.randint(1, INFO_NUM_SLOTS, shape, dtype=torch.int64, device=DEVICE)
+    tok = torch.randint(0, 150000, shape, dtype=torch.int32, device=DEVICE)
+    accept_lens = torch.full((bs,), draft_tokens, dtype=torch.int32, device=DEVICE)
+    temps, top_ps, min_ps = (torch.rand(bs, device=DEVICE) for _ in range(3))
+    top_ks = torch.randint(1, 50, (bs,), dtype=torch.int32, device=DEVICE)
+    out = torch.empty(shape, dtype=torch.int64, device=DEVICE)
+    has_accept = int(draft_tokens > 1)
+    ms = _bench_ms(
+        lambda: kv_canary_info(
+            buf, loc, tok, accept_lens, has_accept, temps, top_ps, top_ks, min_ps, out
+        )
+    )
+    # Slot, token and output per sampled token, three canary fields, sampling params per row.
+    moved = bs * draft_tokens * (8 + 4 + 8 + 24) + bs * (16 + 4 * has_accept)
+    case = "decode" if draft_tokens == 1 else f"spec, {draft_tokens} draft"
+    _record("kv_canary_info", case, bs, draft_tokens, 0, ms, moved)
+    del buf
+    torch.xpu.empty_cache()
+
+
 def _report_bandwidth(df, title):
     """Print achieved bandwidth against device peak for one kernel."""
     if df.empty:
@@ -350,6 +384,8 @@ if __name__ == "__main__":
         for i, ctx in enumerate(args.ctx):
             # Decode write does not depend on ctx, so time it once per bs.
             run_case(bs, ctx, real_kv, args.kv_row_bytes, i == 0)
+    for draft_tokens, bs in itertools.product(INFO_DRAFT_TOKENS, args.bs + [256]):
+        run_info(bs, draft_tokens)
 
     df = pd.DataFrame(all_results)
     df["time_us"] = df["time_us"].round(2)

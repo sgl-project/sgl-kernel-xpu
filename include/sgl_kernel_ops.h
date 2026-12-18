@@ -372,6 +372,17 @@ void kv_canary_write(
     const at::Tensor& real_kv_source_params,
     int64_t num_sources,
     int64_t real_kv_hash_mode);
+void kv_canary_info(
+    const at::Tensor& canary_buf,
+    const at::Tensor& out_cache_loc,
+    const at::Tensor& next_token_ids,
+    const at::Tensor& accept_lens,
+    int64_t has_accept_lens,
+    const at::Tensor& temperatures,
+    const at::Tensor& top_ps,
+    const at::Tensor& top_ks,
+    const at::Tensor& min_ps,
+    at::Tensor& out);
 void biased_topk(
     const at::Tensor& input,
     const std::optional<at::Tensor>& bias,

@@ -174,6 +174,7 @@ from sgl_kernel.inkling_sconv import (
     update_sconv_cache,
 )
 from sgl_kernel.kv_canary import (
+    kv_canary_info,
     kv_canary_plan_entries,
     kv_canary_verify,
     kv_canary_write,

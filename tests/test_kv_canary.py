@@ -1,12 +1,13 @@
-"""Tests for the kv-canary plan-entries, verify and write kernels.
+"""Tests for the kv-canary plan-entries, verify, write and info kernels.
 
 The scalar references below mirror SGLang's CUDA kernels in
 python/sglang/kernels/jit/csrc/kv_canary/ and its torch references
-(plan_ref.py, verify_ref.py, write_ref.py). Violation rows are appended with
+(plan_ref.py, verify_ref.py, write_ref.py, canary_info_ref.py). Violation rows are appended with
 device atomics, so rows are compared as a multiset.
 """
 
 import random
+import struct
 import subprocess
 import sys
 import textwrap
@@ -765,7 +766,7 @@ def test_plan_entries_aborts_when_plan_exceeds_capacity():
 
 _CHILD_PRELUDE = """
 import torch
-from sgl_kernel import kv_canary_plan_entries, kv_canary_verify, kv_canary_write
+from sgl_kernel import kv_canary_info, kv_canary_plan_entries, kv_canary_verify, kv_canary_write
 
 DEV = "xpu"
 i64 = lambda v: torch.tensor(v, dtype=torch.int64, device=DEV)
@@ -813,6 +814,13 @@ def write(locs, offsets=None):
             "torch.ones((1, 16), dtype=torch.int32, device=DEV), None, i64([0, 24]), "
             "i32([1]), None, None, *outs, 0, 0)",
             "request row or position is outside req_to_token",
+        ),
+        (
+            "info_slot",
+            "p = torch.zeros(1, device=DEV)\n"
+            "kv_canary_info(canary, i64([[67]]), i32([[5]]), i32([1]), 0, p, p, i32([1]), p, "
+            "torch.zeros(1, 1, dtype=torch.int64, device=DEV))",
+            "out_cache_loc slot is outside canary_buf",
         ),
     ],
 )
@@ -923,6 +931,128 @@ def test_negative_violation_index_never_writes_below_the_ring():
     assert bool((guard == -7).all()), "a violation row was written outside the ring"
 
 
+# ------------------------------------------------------------------------------------------------
+# Info: per sampled token, hash the slot's chain hash with the token and the sampling params.
+
+
+def f32_bits(x):
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def ref_info(fields, locs, tokens, accept_lens, temps, top_ps, top_ks, min_ps):
+    out = []
+    for row, (loc_row, tok_row) in enumerate(zip(locs, tokens)):
+        sampling = splitmix64(ANCHOR ^ 1)
+        for v in (
+            f32_bits(temps[row]),
+            f32_bits(top_ps[row]),
+            top_ks[row],
+            f32_bits(min_ps[row]),
+        ):
+            sampling = splitmix64(sampling ^ (v & U64))
+        out.append(
+            [
+                (
+                    s64(mix3(slot_hash(fields, slot), tok, sampling))
+                    if (accept_lens is None or col < accept_lens[row]) and slot >= 0
+                    else 0
+                )
+                for col, (slot, tok) in enumerate(zip(loc_row, tok_row))
+            ]
+        )
+    return out
+
+
+def _info_inputs(rng, rows, cols):
+    locs = [[rng.randint(-2, NUM_SLOTS - 1) for _ in range(cols)] for _ in range(rows)]
+    tokens = [[rng.randint(-5, 200000) for _ in range(cols)] for _ in range(rows)]
+    # Round through float32 so the reference hashes the bits the kernel reads.
+    f32 = lambda: struct.unpack("<f", struct.pack("<f", rng.random()))[0]  # noqa: E731
+    temps = [0.0 if r % 4 == 0 else f32() * 2 for r in range(rows)]
+    top_ps = [f32() for _ in range(rows)]
+    top_ks = [rng.randint(-1, 100) for _ in range(rows)]
+    min_ps = [f32() for _ in range(rows)]
+    return locs, tokens, temps, top_ps, top_ks, min_ps
+
+
+def _run_info(buf, locs, tokens, accept_lens, temps, top_ps, top_ks, min_ps):
+    from sgl_kernel import kv_canary_info
+
+    shape = (len(locs), len(locs[0]) if locs else 1)
+    loc_t = torch.tensor(locs, dtype=torch.int64, device=DEV).view(shape)
+    tok_t = torch.tensor(tokens, dtype=torch.int32, device=DEV).view(shape)
+    out = torch.full_like(loc_t, GARBAGE)
+    acc_t = (
+        torch.tensor(accept_lens, dtype=torch.int32, device=DEV)
+        if accept_lens is not None
+        else tok_t
+    )
+    kv_canary_info(
+        buf,
+        loc_t,
+        tok_t,
+        acc_t,
+        int(accept_lens is not None),
+        torch.tensor(temps, dtype=torch.float32, device=DEV),
+        torch.tensor(top_ps, dtype=torch.float32, device=DEV),
+        torch.tensor(top_ks, dtype=torch.int32, device=DEV),
+        torch.tensor(min_ps, dtype=torch.float32, device=DEV),
+        out,
+    )
+    torch.xpu.synchronize()
+    return out.tolist()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_info_matches_reference(seed):
+    rng = random.Random(seed)
+    fields = random_fields(rng)
+    rows, cols = rng.randint(1, 300), rng.randint(1, 5)
+    locs, tokens, temps, top_ps, top_ks, min_ps = _info_inputs(rng, rows, cols)
+    accept_lens = [rng.randint(0, cols) for _ in range(rows)] if seed % 2 else None
+    want = ref_info(fields, locs, tokens, accept_lens, temps, top_ps, top_ks, min_ps)
+    got = _run_info(
+        fields_to_buf(fields), locs, tokens, accept_lens, temps, top_ps, top_ks, min_ps
+    )
+    assert got == want
+
+
+def test_info_with_no_rows_is_a_no_op():
+    buf = fields_to_buf(random_fields(random.Random(0)))
+    assert _run_info(buf, [], [], None, [], [], [], []) == []
+
+
+@pytest.mark.parametrize(
+    "case, match",
+    [
+        ("shape", "same shape"),
+        ("token_dtype", "next_token_ids must be int32"),
+        ("sampling_rows", "sampling params must have num_rows entries"),
+        ("accept_lens_rows", "accept_lens must have num_rows entries"),
+    ],
+)
+def test_info_rejects_bad_arguments(case, match):
+    from sgl_kernel import kv_canary_info
+
+    buf = torch.zeros(8, 32, dtype=torch.uint8, device=DEV)
+    loc = torch.zeros(2, 3, dtype=torch.int64, device=DEV)
+    tok = torch.zeros(2, 3, dtype=torch.int32, device=DEV)
+    out = torch.zeros(2, 3, dtype=torch.int64, device=DEV)
+    acc = torch.zeros(2, dtype=torch.int32, device=DEV)
+    f = torch.zeros(2, device=DEV)
+    k = torch.zeros(2, dtype=torch.int32, device=DEV)
+    if case == "shape":
+        out = torch.zeros(2, 2, dtype=torch.int64, device=DEV)
+    elif case == "token_dtype":
+        tok = tok.long()
+    elif case == "sampling_rows":
+        f = torch.zeros(3, device=DEV)
+    else:
+        acc = torch.zeros(3, dtype=torch.int32, device=DEV)
+    with pytest.raises(RuntimeError, match=match):
+        kv_canary_info(buf, loc, tok, acc, 1, f, f, k, f, out)
+
+
 # Produced by SGLang's own torch references (write_ref.py, verify_ref.py) rather than by the
 # transcription above, so a hash or field-order slip shared by both sides still fails here.
 GOLDEN_ANCHOR_HASH = -2414019407054260458
@@ -933,6 +1063,11 @@ GOLDEN_WRITE_ROWS = [
     [13, 7, -8076345805669484235, 8987733504769999745],
 ]
 GOLDEN_WRITE_RING = [[3, 4, 6, 12, 99, -453996543071616193, 6, 8]]
+GOLDEN_INFO = [
+    [6570070385642789909, -1210344053439319445],
+    [5328008794746078339, 0],
+    [9025204507243656768, 0],
+]
 GOLDEN_VERIFY_RING = [
     [3, 4, 42, 12, 12, -453996543071616193, -453996543071616193, 2],
     [3, 5, 7, 13, 13, -8076345805669484235, -6795198605661553023, 1],
@@ -1004,6 +1139,23 @@ def test_matches_sglang_golden_vectors():
     )
     torch.xpu.synchronize()
     assert sorted(sink.ring[: int(sink.index.item())].tolist()) == GOLDEN_VERIFY_RING
+
+
+def test_info_matches_sglang_golden_vector():
+    fields = torch.zeros(8, 4, dtype=torch.int64)
+    fields[3:6] = torch.tensor(GOLDEN_WRITE_ROWS)
+    buf = fields.view(torch.uint8).reshape(8, 32).to(DEV)
+    got = _run_info(
+        buf,
+        [[3, 4], [5, -1], [4, 3]],
+        [[100, 101], [102, 103], [104, 105]],
+        [2, 2, 1],
+        [0.7, 0.0, 1.3],
+        [0.9, 1.0, 0.5],
+        [20, -1, 3],
+        [0.0, 0.05, 0.1],
+    )
+    assert got == GOLDEN_INFO
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1089,3 +1241,37 @@ def test_verify_and_write_replay_in_xpu_graph():
     assert int(eager_sink.kernel_runs.item()) == 20
     rows = lambda s: Counter(map(tuple, s.ring.cpu().tolist()))  # noqa: E731
     assert rows(graph_sink) == rows(eager_sink)
+
+
+def test_info_replays_in_xpu_graph():
+    from sgl_kernel import kv_canary_info
+
+    rng = random.Random(0)
+    fields = random_fields(rng)
+    buf = fields_to_buf(fields)
+    rows, cols = 16, 3
+    loc = torch.zeros(rows, cols, dtype=torch.int64, device=DEV)
+    tok = torch.zeros(rows, cols, dtype=torch.int32, device=DEV)
+    acc = torch.zeros(rows, dtype=torch.int32, device=DEV)
+    temps, top_ps, min_ps = (torch.zeros(rows, device=DEV) for _ in range(3))
+    top_ks = torch.zeros(rows, dtype=torch.int32, device=DEV)
+    out = torch.zeros(rows, cols, dtype=torch.int64, device=DEV)
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        kv_canary_info(buf, loc, tok, acc, 1, temps, top_ps, top_ks, min_ps, out)
+    for seed in range(1, 6):
+        r = random.Random(seed)
+        locs, tokens, t, p, k, m = _info_inputs(r, rows, cols)
+        lens = [r.randint(0, cols) for _ in range(rows)]
+        loc.copy_(torch.tensor(locs))
+        tok.copy_(torch.tensor(tokens, dtype=torch.int32))
+        acc.copy_(torch.tensor(lens, dtype=torch.int32))
+        temps.copy_(torch.tensor(t))
+        top_ps.copy_(torch.tensor(p))
+        top_ks.copy_(torch.tensor(k, dtype=torch.int32))
+        min_ps.copy_(torch.tensor(m))
+        out.fill_(GARBAGE)
+        graph.replay()
+        torch.xpu.synchronize()
+        assert out.tolist() == ref_info(fields, locs, tokens, lens, t, p, k, m)

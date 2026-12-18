@@ -157,3 +157,36 @@ def kv_canary_write(
         int(num_sources),
         int(real_kv_hash_mode),
     )
+
+
+def kv_canary_info(
+    canary_buf: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    next_token_ids: torch.Tensor,
+    accept_lens: torch.Tensor,
+    has_accept_lens: int,
+    temperatures: torch.Tensor,
+    top_ps: torch.Tensor,
+    top_ks: torch.Tensor,
+    min_ps: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Hash each sampled token with its slot's chain hash and sampling params.
+
+    Matches SGLang's ``canary_info_cuda``: ``out`` is 0 where the slot is
+    negative or the column is past ``accept_lens[row]`` (when
+    ``has_accept_lens``). ``accept_lens`` is ignored, so any int32 tensor can be
+    passed, when ``has_accept_lens == 0``.
+    """
+    torch.ops.sgl_kernel.kv_canary_info.default(
+        canary_buf,
+        out_cache_loc,
+        next_token_ids,
+        accept_lens,
+        int(has_accept_lens),
+        temperatures,
+        top_ps,
+        top_ks,
+        min_ps,
+        out,
+    )

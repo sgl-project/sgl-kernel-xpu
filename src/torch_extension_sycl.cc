@@ -300,6 +300,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor real_kv_buf_1, Tensor real_kv_buf_2, Tensor real_kv_buf_3, Tensor real_kv_source_params, "
       "int num_sources, int real_kv_hash_mode) -> ()");
   m.impl("kv_canary_write", torch::kXPU, &at::native::xpu::kv_canary_write);
+  m.def(
+      "kv_canary_info(Tensor canary_buf, Tensor out_cache_loc, Tensor next_token_ids, Tensor accept_lens, "
+      "int has_accept_lens, Tensor temperatures, Tensor top_ps, Tensor top_ks, Tensor min_ps, Tensor(a!) out) -> ()");
+  m.impl("kv_canary_info", torch::kXPU, &at::native::xpu::kv_canary_info);
 
   // KV cache transfer ops
   m.def(

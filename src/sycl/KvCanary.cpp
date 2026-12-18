@@ -1,5 +1,5 @@
 // Ports of SGLang's CUDA kv-canary kernels (python/sglang/kernels/jit/csrc/kv_canary/). Nothing here
-// reads device memory on the host, so all three launches can be captured in an XPU graph.
+// reads device memory on the host, so every launch can be captured in an XPU graph.
 
 #include <ATen/ATen.h>
 #include <c10/core/DeviceGuard.h>
@@ -576,6 +576,56 @@ struct WriteKernel {
   RealKvSources sources;
 };
 
+constexpr uint64_t kCanaryInfoSamplingDigestSalt = 1ULL;
+constexpr int64_t kInfoGroupSize = 128;
+
+struct InfoKernel {
+  void operator()(sycl::nd_item<1> item) const {
+    const int64_t flat = static_cast<int64_t>(item.get_global_linear_id());
+    if (flat >= num_rows * num_draft_tokens) {
+      return;
+    }
+    const int64_t row = flat / num_draft_tokens;
+    const int64_t col = flat % num_draft_tokens;
+    if (accept_lens != nullptr && col >= accept_lens[row]) {
+      out[flat] = 0;
+      return;
+    }
+    const int64_t slot = out_cache_loc[flat];
+    if (slot < 0) {
+      out[flat] = 0;
+      return;
+    }
+    if (slot >= num_slots) {
+      SYCL_KERNEL_ASSERT(slot < num_slots && "kv-canary info: out_cache_loc slot is outside canary_buf");
+      out[flat] = 0;
+      return;
+    }
+    uint64_t sampling = splitmix64(kCanaryChainAnchor ^ kCanaryInfoSamplingDigestSalt);
+    sampling = splitmix64(sampling ^ static_cast<uint64_t>(sycl::bit_cast<uint32_t>(temperatures[row])));
+    sampling = splitmix64(sampling ^ static_cast<uint64_t>(sycl::bit_cast<uint32_t>(top_ps[row])));
+    sampling = splitmix64(sampling ^ static_cast<uint64_t>(static_cast<int64_t>(top_ks[row])));
+    sampling = splitmix64(sampling ^ static_cast<uint64_t>(sycl::bit_cast<uint32_t>(min_ps[row])));
+    const uint64_t prefix = compute_slot_hash(canary_buf, slot_stride_bytes, slot);
+    const uint64_t token = static_cast<uint64_t>(static_cast<int64_t>(next_token_ids[flat]));
+    out[flat] = static_cast<int64_t>(splitmix64_mix3(prefix, token, sampling));
+  }
+
+  const uint8_t* canary_buf;
+  int64_t num_slots;
+  int64_t slot_stride_bytes;
+  const int64_t* out_cache_loc;
+  const int32_t* next_token_ids;
+  const int32_t* accept_lens;
+  const float* temperatures;
+  const float* top_ps;
+  const int32_t* top_ks;
+  const float* min_ps;
+  int64_t* out;
+  int64_t num_rows;
+  int64_t num_draft_tokens;
+};
+
 inline void check_same_device(const at::Device& device, std::initializer_list<const at::Tensor*> tensors) {
   for (const at::Tensor* t : tensors) {
     TORCH_CHECK(t->device() == device, "kv_canary: all tensors must be on ", device, ", got ", t->device());
@@ -1066,6 +1116,78 @@ SGL_KERNEL_EXPORT void kv_canary_write(
   // At least one work-group so kernel_run_counter is bumped even when the plan has no capacity.
   const int64_t group_size = std::min<int64_t>(kWriteGroupSize, device_max_work_group_size());
   sycl_kernel_submit(std::max<int64_t>(write_req_capacity, 1) * group_size, group_size, queue, kernel);
+}
+
+SGL_KERNEL_EXPORT void kv_canary_info(
+    const at::Tensor& canary_buf,
+    const at::Tensor& out_cache_loc,
+    const at::Tensor& next_token_ids,
+    const at::Tensor& accept_lens,
+    int64_t has_accept_lens,
+    const at::Tensor& temperatures,
+    const at::Tensor& top_ps,
+    const at::Tensor& top_ks,
+    const at::Tensor& min_ps,
+    at::Tensor& out) {
+  using namespace kv_canary;
+  check_canary_buf(canary_buf);
+  for (const at::Tensor* t : std::initializer_list<const at::Tensor*>{&out_cache_loc, &next_token_ids, &out}) {
+    TORCH_CHECK(t->is_xpu(), "kv_canary: out_cache_loc/next_token_ids/out must be on XPU");
+    TORCH_CHECK(t->dim() == 2, "kv_canary: out_cache_loc/next_token_ids/out must be 2-D [num_rows, num_draft_tokens]");
+    TORCH_CHECK(t->is_contiguous(), "kv_canary: out_cache_loc/next_token_ids/out must be contiguous");
+  }
+  TORCH_CHECK(
+      next_token_ids.sizes() == out_cache_loc.sizes() && out.sizes() == out_cache_loc.sizes(),
+      "kv_canary: out_cache_loc, next_token_ids and out must have the same shape");
+  TORCH_CHECK(out_cache_loc.scalar_type() == at::kLong, "kv_canary: out_cache_loc must be int64");
+  TORCH_CHECK(next_token_ids.scalar_type() == at::kInt, "kv_canary: next_token_ids must be int32");
+  TORCH_CHECK(out.scalar_type() == at::kLong, "kv_canary: out must be int64");
+  const int64_t num_rows = out_cache_loc.size(0);
+  const int64_t num_draft_tokens = out_cache_loc.size(1);
+  check_xpu_1d(temperatures, at::kFloat, "temperatures");
+  check_xpu_1d(top_ps, at::kFloat, "top_ps");
+  check_xpu_1d(top_ks, at::kInt, "top_ks");
+  check_xpu_1d(min_ps, at::kFloat, "min_ps");
+  for (const at::Tensor* t : {&temperatures, &top_ps, &top_ks, &min_ps}) {
+    TORCH_CHECK(t->size(0) == num_rows, "kv_canary: sampling params must have num_rows entries");
+  }
+  if (has_accept_lens != 0) {
+    check_xpu_1d(accept_lens, at::kInt, "accept_lens");
+    TORCH_CHECK(accept_lens.size(0) == num_rows, "kv_canary: accept_lens must have num_rows entries");
+  }
+
+  const at::Device device = canary_buf.device();
+  check_same_device(device, {&out_cache_loc, &next_token_ids, &temperatures, &top_ps, &top_ks, &min_ps, &out});
+  if (has_accept_lens != 0) {
+    check_same_device(device, {&accept_lens});
+  }
+  const int64_t total = num_rows * num_draft_tokens;
+  if (total == 0) {
+    return;
+  }
+
+  InfoKernel kernel{};
+  kernel.canary_buf = canary_buf.data_ptr<uint8_t>();
+  kernel.num_slots = canary_buf.size(0);
+  kernel.slot_stride_bytes = canary_buf.size(1);
+  kernel.out_cache_loc = out_cache_loc.data_ptr<int64_t>();
+  kernel.next_token_ids = next_token_ids.data_ptr<int32_t>();
+  kernel.accept_lens = has_accept_lens != 0 ? accept_lens.data_ptr<int32_t>() : nullptr;
+  kernel.temperatures = temperatures.data_ptr<float>();
+  kernel.top_ps = top_ps.data_ptr<float>();
+  kernel.top_ks = top_ks.data_ptr<int32_t>();
+  kernel.min_ps = min_ps.data_ptr<float>();
+  kernel.out = out.data_ptr<int64_t>();
+  kernel.num_rows = num_rows;
+  kernel.num_draft_tokens = num_draft_tokens;
+
+  c10::DeviceGuard guard(device);
+  auto& queue = get_current_queue();
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  SGL_KERNEL_PERF_SCOPE("kv_canary_info", queue, static_cast<double>(total) * 52.0, 0.0);
+#endif
+  const int64_t num_groups = (total + kInfoGroupSize - 1) / kInfoGroupSize;
+  sycl_kernel_submit(num_groups * kInfoGroupSize, kInfoGroupSize, queue, kernel);
 }
 
 }  // namespace at::native::xpu

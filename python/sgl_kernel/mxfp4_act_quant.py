@@ -404,6 +404,7 @@ def _launch(
         assert x.dtype in (torch.bfloat16, torch.float16), x.dtype
     assert hidden % _GROUP == 0, hidden
     assert m_counts.dim() == 1 and m_counts.dtype == torch.int32, m_counts.dtype
+    assert m_counts.is_contiguous()
     num_experts = m_counts.numel()
     assert 0 < num_experts <= _MAX_EXPERTS, num_experts
 
@@ -446,7 +447,7 @@ def _launch(
             IS_BF16=x.dtype == torch.bfloat16,
             # Masked experts have no rows. Floor of 16: the SWIGLU variant fails
             # to compile ("failed to translate module to LLVM IR") at E_BLOCK=4
-            # with the XPU Triton in cri_1126 (2, 8 and 16 compile).
+            # with the XPU Triton backend (2, 8 and 16 compile).
             E_BLOCK=max(16, triton.next_power_of_2(num_experts)),
             ROW_ALIGN=layout.row_align,
             ALIGN_ELEMS=layout.align_elems(1),

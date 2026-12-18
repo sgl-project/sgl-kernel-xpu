@@ -428,3 +428,10 @@ def test_set_flags():
         act_quant.set_moe_fused_quant(False)
         act_quant.set_moe_no_host_sync(False, surface_programs=0)
         moe_combine_triton.set_triton_combine(False)
+
+
+def test_rejects_strided_counts():
+    counts = torch.tensor([1, 99, 1, 99], dtype=torch.int32, device=DEVICE)[::2]
+    gate_up = torch.randn(2, 128, device=DEVICE).bfloat16()
+    with pytest.raises(AssertionError):
+        swiglu_mxfp4_quant_grouped(gate_up, counts, None)

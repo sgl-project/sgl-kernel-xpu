@@ -905,6 +905,17 @@ def test_topk_transform(
         max_permit_error=5,
     )
 
+    if with_raw:
+        assert_equal(
+            score,
+            torch.sort(ref_raw, dim=-1).values,
+            torch.sort(out_raw, dim=-1).values,
+            bs,
+            topk,
+            seq_len,
+            max_permit_error=5,
+        )
+
 
 def _topk_among_blocks_reference(
     scores: torch.Tensor,
@@ -1035,6 +1046,68 @@ def test_topk_among_blocks(
             topk_among_blocks(scores, lengths, blocks, int_max, block_size)
         with pytest.raises(RuntimeError, match="too many candidate positions"):
             topk_among_blocks(scores[:1], lengths[:1], blocks[:1, :1], 1, int_max)
+        for bad in (torch.float32, torch.bool, torch.int8):
+            with pytest.raises(RuntimeError, match="lengths must be int32 or int64"):
+                topk_among_blocks(scores, lengths.to(bad), blocks, topk, block_size)
+            with pytest.raises(RuntimeError, match="blocks must be int32 or int64"):
+                topk_among_blocks(scores, lengths, blocks.to(bad), topk, block_size)
+        # int64 values outside int32 must clamp, not wrap.
+        wide_lengths = lengths.long()
+        wide_lengths[0] = -(2**32) + 17
+        wide_blocks = blocks.long()
+        wide_blocks[1, 0] = 2**32 + 1
+        wide_actual = topk_among_blocks(
+            scores, wide_lengths, wide_blocks, topk, block_size
+        ).long()
+        wide_expected = _topk_among_blocks_reference(
+            scores, wide_lengths.clamp(0, int_max), wide_blocks, topk, block_size
+        )
+        assert (wide_actual[0] == -1).all()
+        torch.testing.assert_close(
+            torch.sort(wide_actual, dim=-1).values,
+            torch.sort(wide_expected, dim=-1).values,
+        )
+
+
+@pytest.mark.parametrize("use_blocks", [True, False])
+@torch.inference_mode()
+def test_topk_among_blocks_graph(use_blocks: bool) -> None:
+    torch.manual_seed(0)
+    batch_size, block_count, block_size, topk = 32, 64, 8, 128
+    width = block_count * block_size
+    scores = torch.randn(batch_size, width, device="xpu")
+    lengths = torch.randint(0, width + 1, (batch_size,), device="xpu").to(torch.int32)
+    blocks = (
+        torch.randperm(block_count, device="xpu")
+        .to(torch.int32)
+        .expand(batch_size, -1)
+        .contiguous()
+    )
+    blocks[1::3, block_count // 2 :] = -1
+    if not use_blocks:
+        blocks = torch.arange(width, dtype=torch.int32, device="xpu").expand(
+            batch_size, -1
+        )
+        block_size = 1
+    blocks_arg = blocks.contiguous() if use_blocks else None
+
+    for _ in range(3):
+        topk_among_blocks(scores, lengths, blocks_arg, topk, block_size)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        output = topk_among_blocks(scores, lengths, blocks_arg, topk, block_size)
+    scores.neg_()
+    lengths.copy_(torch.randint(0, width + 1, (batch_size,), device="xpu"))
+    graph.replay()
+
+    expected = _topk_among_blocks_reference(
+        scores, lengths, blocks.contiguous(), topk, block_size
+    )
+    torch.testing.assert_close(
+        torch.sort(output.long(), dim=-1).values,
+        torch.sort(expected, dim=-1).values,
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

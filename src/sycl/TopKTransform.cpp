@@ -1119,9 +1119,11 @@ SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
       "scores must be float32, float16, or bfloat16");
   CHECK_INPUT(lengths);
   CHECK_SHAPE(lengths, scores.size(0));
+  TORCH_CHECK(
+      lengths.scalar_type() == at::kInt || lengths.scalar_type() == at::kLong, "lengths must be int32 or int64");
   constexpr int64_t kIntMax = std::numeric_limits<int>::max();
-  // int32 ids and lengths in the kernel; only other dtypes pay a conversion.
-  const auto lengths_i32 = lengths.scalar_type() == at::kInt ? lengths : lengths.clamp_max(kIntMax).to(at::kInt);
+  // int32 ids and lengths in the kernel; only int64 inputs pay a conversion.
+  const auto lengths_i32 = lengths.scalar_type() == at::kInt ? lengths : lengths.clamp(0, kIntMax).to(at::kInt);
   const int64_t max_loop_extent = kIntMax - (kThreadsPerBlock - 1);
   TORCH_CHECK(topk >= 0 && topk <= max_loop_extent, "invalid topk");
   const c10::DeviceGuard guard(scores.device());
@@ -1154,8 +1156,9 @@ SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
   TORCH_CHECK(scores.device() == blocks.device(), "inputs must share a device");
   CHECK_INPUT(blocks);
   CHECK_DIM(2, blocks);
+  TORCH_CHECK(blocks.scalar_type() == at::kInt || blocks.scalar_type() == at::kLong, "blocks must be int32 or int64");
   TORCH_CHECK(blocks.size(0) == scores.size(0), "blocks.size(0) must equal scores.size(0)");
-  const auto blocks_i32 = blocks.scalar_type() == at::kInt ? blocks : blocks.clamp_max(kIntMax).to(at::kInt);
+  const auto blocks_i32 = blocks.scalar_type() == at::kInt ? blocks : blocks.clamp(-1, kIntMax).to(at::kInt);
   TORCH_CHECK(block_size > 0 && block_size <= kIntMax, "invalid block_size");
   TORCH_CHECK(blocks.size(1) <= max_loop_extent / block_size, "too many candidate positions");
   if (scores.size(0) == 0 || topk == 0) return output;

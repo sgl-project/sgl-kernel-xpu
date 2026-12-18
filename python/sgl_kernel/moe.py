@@ -1013,8 +1013,6 @@ def prepare_moe_weights(
         w2_zp,
         w1_g_idx_perm,
         w2_g_idx_perm,
-        a1_scale,
-        a2_scale,
         block_shape,
         gemm1_limit,
         swiglu_limit,
@@ -1041,6 +1039,9 @@ def prepare_moe_weights(
                 for s in (w1_scale, w2_scale):
                     if s is not None and not _is_valid_w8a16_scale_layout(s):
                         s.data = s.contiguous()
+                for a in (a1_scale, a2_scale):
+                    if a is not None and not a.is_contiguous():
+                        a.data = a.contiguous()
         return
 
     if w1.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
@@ -1284,11 +1285,7 @@ def _quantize_moe_int8_activations(
             "static INT8 activation scale is only supported for scalar or per-channel "
             "weight scales (not K-grouped block scales)"
         )
-        assert a_scale.numel() in (1, expert_offsets.numel()), (
-            "static INT8 activation scale (a1_scale/a2_scale) must have 1 or "
-            f"num_experts ({expert_offsets.numel()}) elements, got shape {tuple(a_scale.shape)}"
-        )
-        s_static = a_scale.contiguous().view(-1)
+        s_static = a_scale if a_scale.is_contiguous() else a_scale.contiguous()
         torch.ops.sgl_kernel.moe_quantize_int8_rows(
             act,
             q_act,
@@ -1296,7 +1293,7 @@ def _quantize_moe_int8_activations(
             s_static,
             expert_offsets if s_static.numel() > 1 else None,
         )
-        return q_act, s_static
+        return q_act, s_static.view(-1)
 
     if num_k_groups > 1:
         group_size = cols // num_k_groups

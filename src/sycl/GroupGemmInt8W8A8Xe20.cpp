@@ -432,7 +432,6 @@ SGL_KERNEL_EXPORT void moe_quantize_int8_rows(
   const int64_t num_rows = input.size(0);
   const int64_t cols = input.size(1);
   TORCH_CHECK(cols > 0, "moe_quantize_int8_rows requires positive cols, got ", cols);
-  if (num_rows == 0) return;
 
   float* out_s_ptr = nullptr;
   const float* static_s_ptr = nullptr;
@@ -451,14 +450,24 @@ SGL_KERNEL_EXPORT void moe_quantize_int8_rows(
       TORCH_CHECK(rows_per_expert.has_value(), "per-expert static_scale requires rows_per_expert");
       const auto& rpe = *rows_per_expert;
       TORCH_CHECK(
-          rpe.device() == input.device() && rpe.scalar_type() == at::kInt && rpe.is_contiguous() &&
-              rpe.numel() == ss_numel,
-          "rows_per_expert must be contiguous int32 matching per-expert static_scale");
+          rpe.device() == input.device() && rpe.scalar_type() == at::kInt && rpe.is_contiguous() && rpe.dim() == 1,
+          "rows_per_expert must be 1D contiguous int32 on the input device");
+      const bool valid_per_expert_shape = (ss.dim() == 1 && ss.size(0) == rpe.numel()) ||
+                                          (ss.dim() == 2 && ss.size(0) == rpe.numel() && ss.size(1) == 1);
+      TORCH_CHECK(
+          valid_per_expert_shape,
+          "static_scale must be scalar (numel == 1, dim <= 2) or per-expert [E] / [E, 1] matching num_experts (E=",
+          rpe.numel(),
+          "), got shape ",
+          ss.sizes());
       rows_ptr = rpe.data_ptr<int32_t>();
       num_experts = static_cast<int32_t>(ss_numel);
       static_per_expert = true;
     } else {
-      TORCH_CHECK(ss_numel == 1, "static_scale must have 1 or E elements");
+      TORCH_CHECK(
+          ss_numel == 1 && ss.dim() <= 2,
+          "static_scale must be scalar (numel == 1, dim <= 2) or per-expert [E] / [E, 1], got shape ",
+          ss.sizes());
     }
     static_s_ptr = ss.data_ptr<float>();
     if (output_s.has_value()) {
@@ -477,6 +486,8 @@ SGL_KERNEL_EXPORT void moe_quantize_int8_rows(
         "output_s must be contiguous float32 with num_rows elements");
     out_s_ptr = os.data_ptr<float>();
   }
+
+  if (num_rows == 0) return;
 
   auto queue = at::xpu::getCurrentXPUStream().queue();
   const auto* in_ptr = reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(input.data_ptr());

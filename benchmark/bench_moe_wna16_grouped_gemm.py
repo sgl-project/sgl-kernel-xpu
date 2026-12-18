@@ -356,7 +356,7 @@ def benchmark_w8(num_experts, avg_m, gemm_n, gemm_k, scale_layout, provider):
     tflops = flop / (ms / 1e3) / 1e12
     W8_RESULTS.append(
         {
-            "provider": provider,
+            "provider": "w8a8_int8_fused" if inputs.get("is_int8_w8a8") else provider,
             "num_experts": num_experts,
             "avg_m": avg_m,
             "gemm_n": gemm_n,

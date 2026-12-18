@@ -67,7 +67,10 @@
  *   - `per_tensor_quant_fp8`: parallel on [num_elements], async 2-stage (AbsMax -> Quant) on current queue.
  *
  *  [NB]: Xe3P (CRI SKU4/SKU1, SYCL_INTEL_TARGET == 35):
- *   - All 4 FP8 ops use SG=16 + cute::Xe_Quantize_Optimized (hardware fcvt).
+ *   - Group-quant FP8 ops (v1/v2) use SG=16 + cute::Xe_Quantize_Optimized (hardware fcvt)
+ *     when one quant group fills the entire 16-lane sub-group (threads_per_group == 16).
+ *   - Per-token and per-tensor FP8 ops use direct FP32->E4M3 RTNE (SG=32) to avoid the
+ *     FP32->FP16->E4M3 double rounding in the hardware atom.
  *   - All kernels stay in 256-GRF budget (<= 64B/lane reg cache) for full occupancy on DRAM.
  */
 
@@ -147,14 +150,14 @@ struct QuantizeVal;
 template <>
 struct QuantizeVal<cutlass::float_e4m3_t> {
   static inline uint8_t apply(float val, float inv_scale, float min_8bit, float max_8bit) {
-    return cvt_float_to_fp8_e4m3(sycl::fmin(sycl::fmax(val * inv_scale, min_8bit), max_8bit));
+    return cvt_float_to_fp8_e4m3(sycl::fmax(sycl::fmin(val * inv_scale, max_8bit), min_8bit));
   }
 };
 
 template <>
 struct QuantizeVal<int8_t> {
   static inline uint8_t apply(float val, float inv_scale, float min_8bit, float max_8bit) {
-    return static_cast<uint8_t>(static_cast<int8_t>(sycl::fmin(sycl::fmax(val * inv_scale, min_8bit), max_8bit)));
+    return static_cast<uint8_t>(static_cast<int8_t>(sycl::fmax(sycl::fmin(val * inv_scale, max_8bit), min_8bit)));
   }
 };
 
@@ -580,13 +583,14 @@ struct PerTokenGroupQuantFP4Kernel {
 // 4. Per-token dynamic FP8 E4M3 quantization
 // ============================================================================
 
-constexpr int kPerTokenSubGroupSize = kFP8SubGroupSize;
+// Always use direct FP32->E4M3 RTNE (SG=32) rather than Xe_Quantize_Optimized
+// so per-token quantization avoids FP32->FP16->E4M3 double rounding and preserves
+// the [-448, 448] saturation clamp.
+constexpr int kPerTokenSubGroupSize = kDefaultSubGroupSize;
 constexpr int kPerTokenTokensPerWG = 256 / kPerTokenSubGroupSize;
 
 template <typename scalar_t, int VEC_SIZE>
 struct PerTokenQuantFP8WarpKernel {
-  static constexpr bool USE_XE35_FAST_FP8 = kUseXe35FastFP8<cutlass::float_e4m3_t, VEC_SIZE, kPerTokenSubGroupSize>;
-
   const scalar_t* input;
   uint8_t* output_q;
   float* output_s;
@@ -633,16 +637,14 @@ struct PerTokenQuantFP8WarpKernel {
       for (int j = 0; j < VEC_SIZE; ++j) {
         vals[j] = static_cast<float>(in[j]);
       }
-      out_vecs[i] = QuantizeVec<cutlass::float_e4m3_t, VEC_SIZE, USE_XE35_FAST_FP8>::apply(
-          vals, scale_inv, -kFP8E4M3Max, kFP8E4M3Max);
+      out_vecs[i] =
+          QuantizeVec<cutlass::float_e4m3_t, VEC_SIZE, false>::apply(vals, scale_inv, -kFP8E4M3Max, kFP8E4M3Max);
     }
   }
 };
 
 template <typename scalar_t, int VEC_SIZE, int CACHED_ITERS = 0>
 struct PerTokenQuantFP8BlockKernel {
-  static constexpr bool USE_XE35_FAST_FP8 = kUseXe35FastFP8<cutlass::float_e4m3_t, VEC_SIZE, kPerTokenSubGroupSize>;
-
   const scalar_t* input;
   uint8_t* output_q;
   float* output_s;
@@ -699,8 +701,8 @@ struct PerTokenQuantFP8BlockKernel {
           for (int j = 0; j < VEC_SIZE; ++j) {
             vals[j] = static_cast<float>(cached[it][j]);
           }
-          out_vecs[i] = QuantizeVec<cutlass::float_e4m3_t, VEC_SIZE, USE_XE35_FAST_FP8>::apply(
-              vals, scale_inv, -kFP8E4M3Max, kFP8E4M3Max);
+          out_vecs[i] =
+              QuantizeVec<cutlass::float_e4m3_t, VEC_SIZE, false>::apply(vals, scale_inv, -kFP8E4M3Max, kFP8E4M3Max);
         }
       }
     } else {
@@ -727,8 +729,8 @@ struct PerTokenQuantFP8BlockKernel {
         for (int j = 0; j < VEC_SIZE; ++j) {
           vals[j] = static_cast<float>(in[j]);
         }
-        out_vecs[i] = QuantizeVec<cutlass::float_e4m3_t, VEC_SIZE, USE_XE35_FAST_FP8>::apply(
-            vals, scale_inv, -kFP8E4M3Max, kFP8E4M3Max);
+        out_vecs[i] =
+            QuantizeVec<cutlass::float_e4m3_t, VEC_SIZE, false>::apply(vals, scale_inv, -kFP8E4M3Max, kFP8E4M3Max);
       }
     }
   }
@@ -786,14 +788,12 @@ struct PerTensorAbsMaxKernel {
 
 template <typename scalar_t, int VEC_SIZE>
 struct PerTensorQuantFP8Kernel {
-  static constexpr bool USE_XE35_FAST_FP8 = kUseXe35FastFP8<cutlass::float_e4m3_t, VEC_SIZE, kFP8SubGroupSize>;
-
   const scalar_t* input;
   uint8_t* output_q;
   const float* scale;
   int64_t num_elements;
 
-  [[sycl::reqd_sub_group_size(kFP8SubGroupSize)]] void operator()(sycl::nd_item<1> item) const {
+  [[sycl::reqd_sub_group_size(kDefaultSubGroupSize)]] void operator()(sycl::nd_item<1> item) const {
     const int64_t gid = static_cast<int64_t>(item.get_global_id(0));
     const int64_t grid_size = static_cast<int64_t>(item.get_global_range(0));
     const int64_t num_vec_elems = num_elements / VEC_SIZE;
@@ -811,8 +811,8 @@ struct PerTensorQuantFP8Kernel {
       for (int j = 0; j < VEC_SIZE; ++j) {
         vals[j] = static_cast<float>(in[j]);
       }
-      out_vecs[i] = QuantizeVec<cutlass::float_e4m3_t, VEC_SIZE, USE_XE35_FAST_FP8>::apply(
-          vals, scale_val, -kFP8E4M3Max, kFP8E4M3Max);
+      out_vecs[i] =
+          QuantizeVec<cutlass::float_e4m3_t, VEC_SIZE, false>::apply(vals, scale_val, -kFP8E4M3Max, kFP8E4M3Max);
     }
 
     const int64_t remaining_start = num_vec_elems * VEC_SIZE;
@@ -859,6 +859,13 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit(
 
   const int64_t num_groups = input.numel() / group_size;
   if (num_groups == 0) return;
+
+  const int64_t required_scale_bytes = num_groups * (scale_ue8m0 ? 1 : static_cast<int64_t>(sizeof(float)));
+  TORCH_CHECK(
+      output_s.numel() * static_cast<int64_t>(output_s.element_size()) >= required_scale_bytes,
+      "output_s is too small for ",
+      num_groups,
+      " groups");
 
   const c10::DeviceGuard device_guard(input.device());
 
@@ -947,9 +954,18 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit(
   AT_DISPATCH_FLOATING_TYPES_V2(input.scalar_type(), "sgl_per_token_group_quant_8bit", [&] {
     using sycl_scalar_t = sycl_type_t<scalar_t>;
     if (dst_type == at::kChar) {
-      launch.template operator()<sycl_scalar_t, int8_t, 32>();
+      launch.template operator()<sycl_scalar_t, int8_t, kDefaultSubGroupSize>();
     } else {
-      launch.template operator()<sycl_scalar_t, cutlass::float_e4m3_t, kFP8SubGroupSize>();
+      // On Xe35, cute::Xe_Quantize_Optimized broadcasts lane-0's scale across all
+      // 16 lanes of the sub-group, so only use SG=16 when one quant group fills
+      // the full 16-lane sub-group (threads_per_group == 16).
+      constexpr int kVecSize = kArchMaxVecBytes / sizeof(sycl_scalar_t);
+      const bool one_group_per_sg16 = (group_size / kVecSize) >= 16;
+      if (one_group_per_sg16) {
+        launch.template operator()<sycl_scalar_t, cutlass::float_e4m3_t, kFP8SubGroupSize>();
+      } else {
+        launch.template operator()<sycl_scalar_t, cutlass::float_e4m3_t, kDefaultSubGroupSize>();
+      }
     }
   });
 }
@@ -988,7 +1004,42 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit_v2(
   if (masked_layout) {
     CHECK_INPUT(masked_m.value());
     CHECK_DTYPE(at::kInt, masked_m.value());
+    TORCH_CHECK(input.dim() == 3 && output_q.dim() == 3, "masked layout requires 3D input and output_q");
+    TORCH_CHECK(
+        masked_m->dim() == 1 && masked_m->size(0) == input.size(0),
+        "masked_m must be 1D with length == num_experts (",
+        input.size(0),
+        ")");
   }
+  TORCH_CHECK(input.dim() == output_q.dim(), "input and output_q must have the same rank");
+  for (int64_t d = 0; d < output_q.dim() - 1; ++d) {
+    TORCH_CHECK(
+        input.size(d) == output_q.size(d),
+        "input and output_q must match on leading dim ",
+        d,
+        " (",
+        input.size(d),
+        " vs ",
+        output_q.size(d),
+        ")");
+  }
+  TORCH_CHECK(
+      output_q.size(-1) % group_size == 0,
+      "output_q last dimension (",
+      output_q.size(-1),
+      ") must be divisible by group_size (",
+      group_size,
+      ")");
+  const int64_t width_mult = fuse_silu_and_mul ? 2 : 1;
+  TORCH_CHECK(
+      input.size(-1) == output_q.size(-1) * width_mult,
+      "input last dimension (",
+      input.size(-1),
+      ") must equal output_q last dimension * ",
+      width_mult,
+      " (",
+      output_q.size(-1) * width_mult,
+      ")");
   TORCH_CHECK(output_s.dim() == (masked_layout ? 3 : 2));
   CHECK_EQ(input.numel() % group_size, 0);
 
@@ -1008,7 +1059,14 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit_v2(
   const int64_t num_local_experts = masked_layout ? input.size(0) : 1;
   const bool is_column_major = output_s.stride(-2) < output_s.stride(-1);
   const int64_t hidden_dim_num_groups = output_q.size(-1) / group_size;
-  const int64_t num_tokens_per_expert = output_q.size(-2);
+  const int64_t num_tokens_per_expert = masked_layout ? output_q.size(1) : (output_q.numel() / output_q.size(-1));
+  const int64_t total_groups = num_local_experts * num_tokens_per_expert * hidden_dim_num_groups;
+  const int64_t required_scale_bytes = total_groups * (scale_ue8m0 ? 1 : static_cast<int64_t>(sizeof(float)));
+  TORCH_CHECK(
+      output_s.numel() * static_cast<int64_t>(output_s.element_size()) >= required_scale_bytes,
+      "output_s is too small for ",
+      total_groups,
+      " groups");
   const int64_t scale_expert_stride = masked_layout ? output_s.stride(0) : 0;
   const int64_t scale_hidden_stride = output_s.stride(-1);
   const bool idx_fits_u32 =
@@ -1326,6 +1384,8 @@ sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor outpu
     using sycl_scalar_t = sycl_type_t<scalar_t>;
     DISPATCH_ALIGNED_VEC_SIZE(max_vec_size<sycl_scalar_t>(), vec_size, [&] {
       if constexpr (VEC_SIZE != 2) {
+        // get_current_queue() is an in-order SYCL queue, so PerTensorQuantFP8Kernel
+        // observes output_s written by PerTensorAbsMaxKernel without host sync.
         if (!is_static) {
           at::native::xpu::PerTensorAbsMaxKernel<sycl_scalar_t, VEC_SIZE> absmax_kernel{
               static_cast<const sycl_scalar_t*>(input.data_ptr()), output_s.data_ptr<float>(), num_elements};

@@ -85,6 +85,11 @@ suites = {
         BenchFile("bench_moe_fused_gate.py", tee_log="moe_fused_gate.py.log"),
         BenchFile("bench_moe_wna16_grouped_gemm.py"),
         BenchFile(
+            "bench_minicpm5_w8a16.py",
+            args=["--tp", "2", "--tokens", "1", "8", "256"],
+            estimated_time=10,
+        ),
+        BenchFile(
             "bench_fp8_linear.py",
             # One model's shapes keep the per-commit run short.
             args=["--models", "Qwen3.6-35B-A3B-TP2"],

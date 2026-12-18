@@ -519,10 +519,18 @@ void dispatch_flags(
         SGL_PTGQV2_CALL(false, true, true, false);
       }
     } else {
-      SGL_PTGQV2_CALL(false, true, false, false);
+      if (fuse_silu_and_mul) {
+        SGL_PTGQV2_CALL(false, true, false, true);
+      } else {
+        SGL_PTGQV2_CALL(false, true, false, false);
+      }
     }
   } else {
-    SGL_PTGQV2_CALL(false, false, false, false);
+    if (fuse_silu_and_mul) {
+      SGL_PTGQV2_CALL(false, false, false, true);
+    } else {
+      SGL_PTGQV2_CALL(false, false, false, false);
+    }
   }
 #undef SGL_PTGQV2_CALL
 }

@@ -58,6 +58,11 @@ constexpr int kRealKvSourceFieldPageSize = 0;
 constexpr int kRealKvSourceFieldNumBytesPerToken = 1;
 constexpr int kRealKvSourceFieldReadBytes = 2;
 
+// Slot, row and position indices come from device tensors, so the host cannot check them without a
+// sync. Out of range means SGLang's own bookkeeping is broken (its torch reference raises IndexError),
+// so the kernels abort instead of touching memory outside the tensor. SYCL_KERNEL_ASSERT is PyTorch's
+// c10 macro, live in release builds; it aborts on the host after the kernel ends, so every site also
+// skips the access.
 constexpr int64_t kVerifyGroupSize = 512;
 constexpr int64_t kVerifyGroups = 64;
 constexpr int64_t kPlanEntriesGroupSize = 128;
@@ -152,8 +157,10 @@ inline void record_violation(
     int64_t stored_chain_hash,
     int64_t expected_aux,
     int64_t fail_reason_bits) {
+  // The index is zeroed once and only grows, so it goes negative only if a caller seeds it so or it
+  // wraps past INT32_MAX; the ring is full by then, so drop the row instead of writing below the ring.
   const int32_t seq = atomic_add<int32_t>(sink.write_index, 1);
-  if (seq < sink.ring_capacity) {
+  if (seq >= 0 && seq < sink.ring_capacity) {
     int64_t* dst = sink.ring + static_cast<int64_t>(seq) * kViolationFields;
     dst[kViolationFieldKernelKind] = static_cast<int64_t>(sink.kernel_kind);
     dst[kViolationFieldSlotIdx] = slot_idx;
@@ -174,6 +181,8 @@ inline void canary_store_field(uint8_t* buf, int64_t slot_idx, int64_t slot_stri
   reinterpret_cast<int64_t*>(buf + slot_idx * slot_stride_bytes)[field] = value;
 }
 
+// Relaxed is enough because the only reader of this field is a later kernel launch, and the launch
+// boundary makes the store visible.
 inline void
 canary_store_field_atomic(uint8_t* buf, int64_t slot_idx, int64_t slot_stride_bytes, int field, int64_t value) {
   sycl::atomic_ref<
@@ -228,11 +237,13 @@ struct PlanEntriesKernel {
       return;
     }
     // The offsets kernel clears verify_enable whenever total_verify exceeds verify_capacity, so this
-    // only fires if that contract breaks. Abort like CUDA's __trap(); the assert does not stop this
-    // work-item, so also return before writing past the plan.
-    SYCL_KERNEL_ASSERT(
-        total_verify <= verify_capacity && "kv-canary plan_entries: total_verify exceeds verify_capacity");
+    // only fires if that contract breaks. Abort like CUDA's __trap(), from one work-item so the error
+    // prints once.
     if (total_verify > verify_capacity) {
+      if (item.get_global_linear_id() == 0) {
+        SYCL_KERNEL_ASSERT(
+            total_verify <= verify_capacity && "kv-canary plan_entries: total_verify exceeds verify_capacity");
+      }
       return;
     }
 
@@ -246,6 +257,12 @@ struct PlanEntriesKernel {
       const int64_t window_start =
           (swa_window_size > 0) ? (prefix_len - swa_window_size > 0 ? prefix_len - swa_window_size : 0) : 0;
       const int64_t out_position = window_start + entry_idx;
+      if (rp < 0 || rp >= req_to_token_rows || out_position >= req_to_token_stride0) {
+        SYCL_KERNEL_ASSERT(
+            rp >= 0 && rp < req_to_token_rows && out_position < req_to_token_stride0 &&
+            "kv-canary plan_entries: request row or position is outside req_to_token");
+        continue;
+      }
 
       const int64_t row_base = rp * req_to_token_stride0;
       const int64_t slot_raw = static_cast<int64_t>(req_to_token[row_base + out_position]);
@@ -261,6 +278,12 @@ struct PlanEntriesKernel {
       if (has_expected_token_pool) {
         const int64_t sot_pos = out_position + kv_token_id_vs_position_offset;
         if (sot_pos >= 0 && sot_pos < expected_tokens_valid_lens[req_id]) {
+          if (rp >= expected_tokens_rows || sot_pos >= expected_tokens_stride0) {
+            SYCL_KERNEL_ASSERT(
+                rp < expected_tokens_rows && sot_pos < expected_tokens_stride0 &&
+                "kv-canary plan_entries: expected-token index is outside req_to_verify_expected_tokens");
+            continue;
+          }
           out_expected_input_id = static_cast<int64_t>(expected_tokens[rp * expected_tokens_stride0 + sot_pos]);
         }
       }
@@ -286,7 +309,9 @@ struct PlanEntriesKernel {
   int64_t* out_verify_prev_slot_indices;
   int32_t bs_padded;
   int64_t verify_capacity;
+  int64_t req_to_token_rows;
   int64_t req_to_token_stride0;
+  int64_t expected_tokens_rows;
   int64_t expected_tokens_stride0;
   int64_t lut_len;
   int32_t kv_token_id_vs_position_offset;
@@ -319,6 +344,13 @@ struct VerifyKernel {
       const int64_t expected_input_id = check_expected_token ? verify_expected_tokens[entry_idx] : -1;
 
       if (slot_idx == kTokenToKvSlotPadding) {
+        continue;
+      }
+      // A negative prev slot is the chain anchor, so only its upper end needs a bound.
+      if (slot_idx < 0 || slot_idx >= num_slots || prev_slot_idx >= num_slots) {
+        SYCL_KERNEL_ASSERT(
+            slot_idx >= 0 && slot_idx < num_slots && prev_slot_idx < num_slots &&
+            "kv-canary verify: slot index is outside canary_buf");
         continue;
       }
 
@@ -371,6 +403,7 @@ struct VerifyKernel {
   }
 
   const uint8_t* canary_buf;
+  int64_t num_slots;
   int64_t slot_stride_bytes;
   const int64_t* verify_slot_indices;
   const int64_t* verify_expected_tokens;
@@ -405,6 +438,14 @@ struct WriteKernel {
     if (entry_count <= 0) {
       return;
     }
+    if (entry_start < 0 || entry_start + entry_count > num_tokens) {
+      if (lid == 0) {
+        SYCL_KERNEL_ASSERT(
+            entry_start >= 0 && entry_start + entry_count <= num_tokens &&
+            "kv-canary write: write_offsets run past input_ids");
+      }
+      return;
+    }
 
     // The chain below never reads the real-KV field, so these stores need no barrier. A slot repeated in
     // one request is stored by several work-items, hence the atomic store.
@@ -412,7 +453,8 @@ struct WriteKernel {
     if (fold_real_kv) {
       for (int64_t entry_offset = lid; entry_offset < entry_count; entry_offset += group_size) {
         const int64_t slot = out_cache_loc[entry_start + entry_offset];
-        if (slot >= 0) {
+        // An out-of-range slot is reported by the chain loop below, which sees every slot.
+        if (slot >= 0 && slot < num_slots) {
           canary_store_field_atomic(
               canary_buf,
               slot,
@@ -427,6 +469,10 @@ struct WriteKernel {
     }
 
     const int64_t seed_slot_idx = write_seed_slot_indices[r];
+    if (seed_slot_idx >= num_slots) {
+      SYCL_KERNEL_ASSERT(seed_slot_idx < num_slots && "kv-canary write: seed slot is outside canary_buf");
+      return;
+    }
     uint64_t running_prev_hash = compute_slot_hash(canary_buf, slot_stride_bytes, seed_slot_idx);
 
     // Assumes EAGLE topk=1 (a linear chain); a draft tree would give siblings the same position.
@@ -437,10 +483,15 @@ struct WriteKernel {
     }
 
     int64_t entries_written = 0;
+    bool slot_out_of_range = false;
     for (int64_t entry_offset = 0; entry_offset < entry_count; ++entry_offset) {
       const int64_t entry_idx = entry_start + entry_offset;
       const int64_t slot = out_cache_loc[entry_idx];
       if (slot < 0) {
+        continue;
+      }
+      if (slot >= num_slots) {
+        slot_out_of_range = true;
         continue;
       }
       ++entries_written;
@@ -499,15 +550,19 @@ struct WriteKernel {
           splitmix64_mix3(running_prev_hash, static_cast<uint64_t>(token), static_cast<uint64_t>(position));
     }
 
+    // Asserting after the loop keeps the assert call out of the serial chain.
+    SYCL_KERNEL_ASSERT(!slot_out_of_range && "kv-canary write: out_cache_loc slot is outside canary_buf");
     atomic_add<int64_t>(slot_run_counter, entries_written);
   }
 
   uint8_t* canary_buf;
+  int64_t num_slots;
   int64_t slot_stride_bytes;
   const int64_t* write_offsets;
   const int64_t* write_seed_slot_indices;
   const int32_t* write_num_valid_reqs;
   int64_t write_req_capacity;
+  int64_t num_tokens;
   const int64_t* input_ids;
   const int64_t* positions;
   const int64_t* out_cache_loc;
@@ -525,6 +580,16 @@ inline void check_same_device(const at::Device& device, std::initializer_list<co
   for (const at::Tensor* t : tensors) {
     TORCH_CHECK(t->device() == device, "kv_canary: all tensors must be on ", device, ", got ", t->device());
   }
+}
+
+inline int32_t checked_int32(int64_t value, const char* name) {
+  TORCH_CHECK(
+      value >= std::numeric_limits<int32_t>::min() && value <= std::numeric_limits<int32_t>::max(),
+      "kv_canary: ",
+      name,
+      " must fit in int32, got ",
+      value);
+  return static_cast<int32_t>(value);
 }
 
 inline void check_xpu_1d(const at::Tensor& t, at::ScalarType dtype, const char* name) {
@@ -576,7 +641,7 @@ make_sink(const at::Tensor& violation_ring, const at::Tensor& violation_write_in
   sink.ring = violation_ring.data_ptr<int64_t>();
   sink.write_index = violation_write_index.data_ptr<int32_t>();
   sink.ring_capacity = static_cast<int32_t>(violation_ring.size(0));
-  sink.kernel_kind = static_cast<int32_t>(kernel_kind);
+  sink.kernel_kind = checked_int32(kernel_kind, "kernel_kind");
   return sink;
 }
 
@@ -587,7 +652,8 @@ inline RealKvSources make_sources(
     const at::Tensor& real_kv_buf_3,
     const at::Tensor& real_kv_source_params,
     int64_t num_sources,
-    int64_t real_kv_hash_mode) {
+    int64_t real_kv_hash_mode,
+    int64_t num_slots) {
   TORCH_CHECK(
       num_sources >= 0 && num_sources <= kMaxRealKvSources,
       "kv_canary: num_sources must be in [0, ",
@@ -653,6 +719,17 @@ inline RealKvSources make_sources(
           buf.size(1),
           " bytes but page_size x num_bytes_per_token needs ",
           static_cast<int64_t>(src.page_size) * src.num_bytes_per_token);
+      // The kernels bound every slot by num_slots, so this also bounds the row each slot maps to.
+      TORCH_CHECK(
+          (num_slots + src.page_size - 1) / src.page_size <= buf.size(0),
+          "kv_canary: real_kv source ",
+          i,
+          " has ",
+          buf.size(0),
+          " rows but ",
+          num_slots,
+          " canary slots need ",
+          (num_slots + src.page_size - 1) / src.page_size);
     }
   }
   s.num_sources = static_cast<int32_t>(num_sources);
@@ -723,14 +800,18 @@ SGL_KERNEL_EXPORT void kv_canary_plan_entries(
   kernel.out_verify_prev_slot_indices = out_verify_prev_slot_indices.data_ptr<int64_t>();
   kernel.bs_padded = static_cast<int32_t>(bs_padded);
   kernel.verify_capacity = verify_capacity;
+  kernel.req_to_token_rows = req_to_token.size(0);
   kernel.req_to_token_stride0 = req_to_token.size(1);
-  kernel.kv_token_id_vs_position_offset = static_cast<int32_t>(kv_token_id_vs_position_offset);
-  kernel.swa_window_size = static_cast<int32_t>(swa_window_size);
+  kernel.kv_token_id_vs_position_offset =
+      checked_int32(kv_token_id_vs_position_offset, "kv_token_id_vs_position_offset");
+  kernel.swa_window_size = checked_int32(swa_window_size, "swa_window_size");
   kernel.has_swa_lut = has_swa_lut;
   kernel.has_expected_token_pool = has_expected_token_pool;
   if (has_swa_lut) {
     const at::Tensor& lut = full_to_swa_index_mapping.value();
     check_xpu_1d(lut, at::kLong, "full_to_swa_index_mapping");
+    // swa_translate clamps to the last entry, as CUDA does, so it needs at least one.
+    TORCH_CHECK(lut.size(0) > 0, "kv_canary: full_to_swa_index_mapping must not be empty");
     kernel.full_to_swa_lut = lut.data_ptr<int64_t>();
     kernel.lut_len = lut.size(0);
   }
@@ -745,6 +826,7 @@ SGL_KERNEL_EXPORT void kv_canary_plan_entries(
         valid_lens.size(0) == bs_padded,
         "kv_canary: req_to_verify_expected_tokens_valid_lens must have bs_padded rows");
     kernel.expected_tokens = pool.data_ptr<int32_t>();
+    kernel.expected_tokens_rows = pool.size(0);
     kernel.expected_tokens_stride0 = pool.size(1);
     kernel.expected_tokens_valid_lens = valid_lens.data_ptr<int64_t>();
   }
@@ -816,6 +898,7 @@ SGL_KERNEL_EXPORT void kv_canary_verify(
 
   VerifyKernel kernel{};
   kernel.canary_buf = canary_buf.data_ptr<uint8_t>();
+  kernel.num_slots = canary_buf.size(0);
   kernel.slot_stride_bytes = canary_buf.size(1);
   kernel.verify_slot_indices = verify_slot_indices.data_ptr<int64_t>();
   kernel.verify_expected_tokens = verify_expected_tokens.data_ptr<int64_t>();
@@ -834,7 +917,8 @@ SGL_KERNEL_EXPORT void kv_canary_verify(
       real_kv_buf_3,
       real_kv_source_params,
       num_sources,
-      real_kv_hash_mode);
+      real_kv_hash_mode,
+      canary_buf.size(0));
   kernel.check_expected_token = check_verify_expected_token;
 
   const at::Device device = canary_buf.device();
@@ -917,11 +1001,13 @@ SGL_KERNEL_EXPORT void kv_canary_write(
 
   WriteKernel kernel{};
   kernel.canary_buf = canary_buf.data_ptr<uint8_t>();
+  kernel.num_slots = canary_buf.size(0);
   kernel.slot_stride_bytes = canary_buf.size(1);
   kernel.write_offsets = write_offsets.data_ptr<int64_t>();
   kernel.write_seed_slot_indices = write_seed_slot_indices.data_ptr<int64_t>();
   kernel.write_num_valid_reqs = write_num_valid_reqs.data_ptr<int32_t>();
   kernel.write_req_capacity = write_req_capacity;
+  kernel.num_tokens = num_tokens;
   kernel.input_ids = input_ids.data_ptr<int64_t>();
   kernel.positions = positions.data_ptr<int64_t>();
   kernel.out_cache_loc = out_cache_loc.data_ptr<int64_t>();
@@ -948,7 +1034,8 @@ SGL_KERNEL_EXPORT void kv_canary_write(
       real_kv_buf_3,
       real_kv_source_params,
       num_sources,
-      real_kv_hash_mode);
+      real_kv_hash_mode,
+      canary_buf.size(0));
 
   const at::Device device = canary_buf.device();
   check_same_device(

@@ -26,7 +26,12 @@ SLOT_BYTES = 32
 VIOLATION_FIELDS = 8
 RING = 1024
 KERNEL_KIND = 0
-REAL_KV_MODES = {"none": 0, "all": 2}
+REAL_KV_MODES = {"none": 0, "partial": 1, "all": 2}
+REAL_KV_LABELS = {
+    "none": "real-kv off",
+    "partial": "real-kv partial",
+    "all": "real-kv on",
+}
 
 BATCH_SIZES = [1, 16, 64]
 CTX_LENS = [512, 4096]
@@ -55,7 +60,9 @@ class Case:
     def __init__(self, bs, ctx, real_kv, kv_row_bytes):
         self.bs, self.ctx = bs, ctx
         self.mode = REAL_KV_MODES[real_kv]
-        self.kv_row_bytes = kv_row_bytes if self.mode else 0
+        self.label = REAL_KV_LABELS[real_kv]
+        # Partial mode hashes only the first 16 bytes of each token's row.
+        self.kv_row_bytes = {0: 0, 1: 16, 2: kv_row_bytes}[self.mode]
         # Slot 0 is SGLang's padding slot, which verify skips.
         num_slots = bs * (ctx + 1) + 1
         self.canary_buf = torch.zeros(
@@ -214,7 +221,7 @@ def run_case(bs, ctx, real_kv, kv_row_bytes, with_decode):
     torch.manual_seed(SEED)
     case = Case(bs, ctx, real_kv, kv_row_bytes)
     kv = case.kv_row_bytes
-    real_kv_case = "real-kv on" if kv else "real-kv off"
+    real_kv_case = case.label
     case.write(case.prefill)
     case.write(case.decode)
     case.plan_entries()
@@ -272,7 +279,8 @@ def _report_bandwidth(df, title):
     print(f"Achieved Bandwidth — {title}")
     print("=" * 80)
     if peak:
-        print(f"\nDevice peak: {peak:.0f} GB/s")
+        # LLC-resident shapes (B60 has 18 MiB) can read above the DRAM peak.
+        print(f"\nDevice DRAM peak: {peak:.0f} GB/s")
         print(
             f"Best:    {df['GB_s'].max():.2f} GB/s ({df['pct_peak'].max():.1f}% peak)"
         )

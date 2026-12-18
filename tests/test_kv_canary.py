@@ -506,6 +506,7 @@ def _misaligned_canary_buf():
         ("misaligned_canary_buf", "8-byte aligned"),
         ("read_past_token", "read_bytes must be"),
         ("row_too_narrow", "page_size x num_bytes_per_token"),
+        ("too_few_rows", "canary slots need"),
     ],
 )
 def test_write_rejects_bad_layout(case, match):
@@ -523,7 +524,11 @@ def test_write_rejects_bad_layout(case, match):
         bufs[0] = torch.zeros(2, 16, dtype=torch.uint8, device=DEV)
         # (page_size, num_bytes_per_token, read_bytes)
         params[0] = torch.tensor(
-            [1, 16, 32] if case == "read_past_token" else [2, 16, 16]
+            {
+                "read_past_token": [1, 16, 32],
+                "row_too_narrow": [2, 16, 16],
+                "too_few_rows": [1, 16, 16],
+            }[case]
         )
         num_sources, mode = 1, 2
     empty = torch.empty(0, dtype=torch.int64, device=DEV)
@@ -756,6 +761,249 @@ def test_plan_entries_aborts_when_plan_exceeds_capacity():
     )
     assert result.returncode != 0
     assert "total_verify exceeds verify_capacity" in result.stderr + result.stdout
+
+
+_CHILD_PRELUDE = """
+import torch
+from sgl_kernel import kv_canary_plan_entries, kv_canary_verify, kv_canary_write
+
+DEV = "xpu"
+i64 = lambda v: torch.tensor(v, dtype=torch.int64, device=DEV)
+i32 = lambda v: torch.tensor(v, dtype=torch.int32, device=DEV)
+canary = torch.zeros(64, 32, dtype=torch.uint8, device=DEV)
+sink = (
+    torch.zeros(4, 8, dtype=torch.int64, device=DEV),
+    i32([0]),
+    i64([0]),
+    i64([0]),
+)
+params = torch.zeros(4, 3, dtype=torch.int32)
+dummy = torch.empty(1, 1, dtype=torch.uint8, device=DEV)
+
+
+def write(locs, offsets=None):
+    n = len(locs)
+    kv_canary_write(
+        canary, i64(offsets or [0, n]), i64([-1]), i32([1]), i64(list(range(n))),
+        i64(list(range(1, n + 1))), i64(locs), 3, False, None, None, *sink, i32([0]),
+        *(dummy,) * 4, params, 0, 0,
+    )
+"""
+
+
+@pytest.mark.parametrize(
+    "case, body, message",
+    [
+        ("write_slot", "write([67])", "out_cache_loc slot is outside canary_buf"),
+        (
+            "write_offsets",
+            "write([3], offsets=[0, 5])",
+            "write_offsets run past input_ids",
+        ),
+        (
+            "verify_slot",
+            "kv_canary_verify(canary, i64([67]), i64([-1]), i64([1]), i64([-1]), "
+            "i32([1]), i32([1]), 3, *sink, *(dummy,) * 4, params, 0, 0, False)",
+            "slot index is outside canary_buf",
+        ),
+        (
+            "plan_position",
+            "outs = [torch.zeros(32, dtype=torch.int64, device=DEV) for _ in range(4)]\n"
+            "kv_canary_plan_entries(i64([0]), i64([24]), "
+            "torch.ones((1, 16), dtype=torch.int32, device=DEV), None, i64([0, 24]), "
+            "i32([1]), None, None, *outs, 0, 0)",
+            "request row or position is outside req_to_token",
+        ),
+    ],
+)
+def test_out_of_range_device_index_aborts(case, body, message):
+    # The host cannot read these indices without a sync, so the kernel aborts. The abort kills the
+    # process, so run it in a child.
+    script = _CHILD_PRELUDE + body + "\ntorch.xpu.synchronize()\n"
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert message in result.stderr + result.stdout
+
+
+def _plan_args(**overrides):
+    i64 = lambda v: torch.tensor(v, dtype=torch.int64, device=DEV)  # noqa: E731
+    args = dict(
+        req_pool_indices=i64([1]),
+        prefix_lens=i64([4]),
+        req_to_token=torch.ones((2, 16), dtype=torch.int32, device=DEV),
+        full_to_swa_index_mapping=None,
+        verify_offsets_scratch=i64([0, 4]),
+        verify_enable=torch.ones(1, dtype=torch.int32, device=DEV),
+        req_to_verify_expected_tokens=None,
+        req_to_verify_expected_tokens_valid_lens=None,
+        outs=[torch.zeros(4, dtype=torch.int64, device=DEV) for _ in range(4)],
+        kv_token_id_vs_position_offset=0,
+        swa_window_size=0,
+    )
+    args.update(overrides)
+    outs = args.pop("outs")
+    values = list(args.values())
+    return values[:8] + outs + values[8:]
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        (
+            dict(
+                full_to_swa_index_mapping=torch.empty(0, dtype=torch.int64, device=DEV)
+            ),
+            "full_to_swa_index_mapping must not be empty",
+        ),
+        (dict(swa_window_size=1 << 31), "swa_window_size must fit in int32"),
+        (
+            dict(kv_token_id_vs_position_offset=-(1 << 31) - 1),
+            "kv_token_id_vs_position_offset must fit in int32",
+        ),
+    ],
+)
+def test_plan_entries_rejects_bad_arguments(overrides, match):
+    from sgl_kernel import kv_canary_plan_entries
+
+    with pytest.raises(RuntimeError, match=match):
+        kv_canary_plan_entries(*_plan_args(**overrides))
+
+
+def _write_one(sink, kernel_kind=3, slot_runs=None):
+    from sgl_kernel import kv_canary_write
+
+    as_t = lambda v: torch.tensor(v, dtype=torch.int64, device=DEV)  # noqa: E731
+    bufs, params = source_abi([])
+    # The expected-input check flags the one token, so this records exactly one violation.
+    kv_canary_write(
+        torch.zeros(NUM_SLOTS, SLOT_STRIDE_BYTES, dtype=torch.uint8, device=DEV),
+        as_t([0, 1]),
+        as_t([-1]),
+        torch.ones(1, dtype=torch.int32, device=DEV),
+        as_t([7]),
+        as_t([1]),
+        as_t([3]),
+        kernel_kind,
+        True,
+        as_t([8]),
+        as_t([1]),
+        sink.ring,
+        sink.index,
+        sink.slot_runs if slot_runs is None else slot_runs,
+        sink.kernel_runs,
+        torch.zeros(1, dtype=torch.int32, device=DEV),
+        *bufs,
+        params,
+        0,
+        0,
+    )
+
+
+def test_write_rejects_kernel_kind_past_int32():
+    with pytest.raises(RuntimeError, match="kernel_kind must fit in int32"):
+        _write_one(Sink(4, 0), kernel_kind=1 << 31)
+
+
+def test_rejects_cpu_tensor_for_device_argument():
+    # Runs on one card, unlike the cross-card test below.
+    with pytest.raises(RuntimeError, match="must be on XPU"):
+        _write_one(Sink(4, 0), slot_runs=torch.zeros(1, dtype=torch.int64))
+
+
+def test_negative_violation_index_never_writes_below_the_ring():
+    guard = torch.full((16 * 8,), -7, dtype=torch.int64, device=DEV)
+    sink = Sink(4, 0)
+    sink.ring = guard[8 * 8 : 12 * 8].view(4, 8)
+    sink.index.fill_(-1)
+    _write_one(sink)
+    torch.xpu.synchronize()
+    assert int(sink.index.item()) == 0
+    assert bool((guard == -7).all()), "a violation row was written outside the ring"
+
+
+# Produced by SGLang's own torch references (write_ref.py, verify_ref.py) rather than by the
+# transcription above, so a hash or field-order slip shared by both sides still fails here.
+GOLDEN_ANCHOR_HASH = -2414019407054260458
+GOLDEN_MIX3_1_2_3 = -6531381404024494923
+GOLDEN_WRITE_ROWS = [
+    [11, 5, -2414019407054260458, -1353794123255166205],
+    [12, 6, -453996543071616193, 7884025106681739074],
+    [13, 7, -8076345805669484235, 8987733504769999745],
+]
+GOLDEN_WRITE_RING = [[3, 4, 6, 12, 99, -453996543071616193, 6, 8]]
+GOLDEN_VERIFY_RING = [
+    [3, 4, 42, 12, 12, -453996543071616193, -453996543071616193, 2],
+    [3, 5, 7, 13, 13, -8076345805669484235, -6795198605661553023, 1],
+]
+
+
+def test_matches_sglang_golden_vectors():
+    from sgl_kernel import kv_canary_verify, kv_canary_write
+
+    assert s64(splitmix64(ANCHOR)) == GOLDEN_ANCHOR_HASH
+    assert s64(mix3(1, 2, 3)) == GOLDEN_MIX3_1_2_3
+
+    i64 = lambda v: torch.tensor(v, dtype=torch.int64, device=DEV)  # noqa: E731
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32, device=DEV)  # noqa: E731
+    kv = (torch.arange(8 * 32, dtype=torch.int64) * 37 % 251).to(torch.uint8)
+    kv = kv.view(8, 32).to(DEV)
+    params = torch.zeros(4, 3, dtype=torch.int32)
+    params[0] = torch.tensor([1, 32, 32])
+    bufs = [kv] + [torch.empty(1, 1, dtype=torch.uint8, device=DEV)] * 3
+    buf = torch.zeros(8, 32, dtype=torch.uint8, device=DEV)
+
+    sink = Sink(8, 0)
+    kv_canary_write(
+        buf,
+        i64([0, 3]),
+        i64([-1]),
+        i32([1]),
+        i64([11, 12, 13]),
+        i64([5, 6, 7]),
+        i64([3, 4, 5]),
+        3,
+        True,
+        i64([11, 99, 13]),
+        i64([5, 6, 7]),
+        sink.ring,
+        sink.index,
+        sink.slot_runs,
+        sink.kernel_runs,
+        i32([1]),
+        *bufs,
+        params,
+        1,
+        2,
+    )
+    torch.xpu.synchronize()
+    assert buf.view(torch.int64)[3:6].tolist() == GOLDEN_WRITE_ROWS
+    assert sink.ring[: int(sink.index.item())].tolist() == GOLDEN_WRITE_RING
+
+    buf.view(torch.int64)[4, 1] = 42
+    sink = Sink(8, 0)
+    kv_canary_verify(
+        buf,
+        i64([3, 4, 5]),
+        i64([11, 12, 13]),
+        i64([5, 6, 7]),
+        i64([-1, 3, 4]),
+        i32([3]),
+        i32([1]),
+        3,
+        sink.ring,
+        sink.index,
+        sink.slot_runs,
+        sink.kernel_runs,
+        *bufs,
+        params,
+        1,
+        2,
+        True,
+    )
+    torch.xpu.synchronize()
+    assert sorted(sink.ring[: int(sink.index.item())].tolist()) == GOLDEN_VERIFY_RING
 
 
 # ------------------------------------------------------------------------------------------------

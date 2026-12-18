@@ -1894,8 +1894,7 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
       using scalar_t = typename decltype(scalar_tag)::type;
       dispatchFusedQKNormRopePositionsType(positions.scalar_type(), "fused_q_norm_rope", [&](auto id_tag) {
         using IdType = typename decltype(id_tag)::type;
-        const int max_vec =
-            static_cast<int>(std::gcd<int64_t>(max_vec_size<scalar_t>(), std::gcd(head_dim, rope_dim)));
+        const int max_vec = static_cast<int>(std::gcd<int64_t>(max_vec_size<scalar_t>(), std::gcd(head_dim, rope_dim)));
         launchFusedQRope<scalar_t, IdType>(
             static_cast<const scalar_t*>(q_input.data_ptr()),
             static_cast<scalar_t*>(q_output.data_ptr()),

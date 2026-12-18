@@ -819,7 +819,9 @@ _GROUPED_GEMM_SCALE_ALIGN = 64  # B-scale N padding of the grouped GEMM
 _GROUPED_GEMM_TENSOR_SCALE_K = 2  # per-tensor FP8 scale copies per row
 _GROUPED_GEMM_TENSOR_PADDED_N = 64  # per-tensor FP8 scale stripe width
 _GROUPED_GEMM_DIM_ALIGN = 32  # moe_gemm requires N % 32 == 0 and K % 32 == 0.
-_GROUPED_GEMM_MXFP4_K_ALIGN = 64  # Prepacked MXFP4 weights use whole 64-element K atoms.
+_GROUPED_GEMM_MXFP4_K_ALIGN = (
+    64  # Prepacked MXFP4 weights use whole 64-element K atoms.
+)
 _E8M0_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 
 

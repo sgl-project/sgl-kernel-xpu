@@ -15,12 +15,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .grouped_scale_layout import a_scale_layout, scale_a_block_elems, scale_a_rows
 from .mxfp4_act_quant import _round_to_bf16
-from .grouped_scale_layout import (
-    a_scale_layout,
-    scale_a_block_elems,
-    scale_a_rows,
-)
 
 _GROUP = 32
 

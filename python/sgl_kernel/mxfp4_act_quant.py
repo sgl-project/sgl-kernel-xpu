@@ -374,7 +374,9 @@ def _mxfp4_surface_values(
     return _mxfp4_quantize(val, BLOCK_M, GROUPS, EPS)
 
 
-def grouped_scale_surface_elems(num_rows: int, num_experts: int, num_groups: int) -> int:
+def grouped_scale_surface_elems(
+    num_rows: int, num_experts: int, num_groups: int
+) -> int:
     """Entries of the E8M0 A-scale surface for ``num_rows`` rows over
     ``num_experts`` experts, as ``pack_grouped_a_scales`` sizes it."""
     return scale_a_max_elems(num_rows, num_experts, num_groups, 1)

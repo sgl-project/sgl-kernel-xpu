@@ -10,9 +10,9 @@ import pytest
 import sgl_kernel.grouped_scale_layout as layout_mod
 import torch
 from sgl_kernel.mxfp4_act_quant import (
-    grouped_scale_surface_elems,
     gather_mxfp4_quant_grouped,
     gather_prequant_mxfp4_grouped,
+    grouped_scale_surface_elems,
     quantize_mxfp4_rows,
     swiglu_mxfp4_quant_grouped,
 )
@@ -407,8 +407,8 @@ def test_capped_row_programs_equal_one_per_block(monkeypatch, producer, programs
 
 def test_set_flags():
     """Off by default (other models keep the unfused path); set_* turns them on."""
-    from sgl_kernel import mxfp4_act_quant as act_quant
     from sgl_kernel import moe_combine_triton
+    from sgl_kernel import mxfp4_act_quant as act_quant
 
     assert not act_quant.use_fused_act_quant()
     assert not act_quant.use_fused_gather_quant()

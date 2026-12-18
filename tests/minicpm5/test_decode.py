@@ -38,6 +38,8 @@ class Inputs:
         shard_rank=None,
         *,
         seed=7,
+        start=None,
+        page_size=64,
     ):
         self.tp, self.dense, self.rows = tp, dense, rows
         self.dtype = torch.bfloat16
@@ -76,22 +78,27 @@ class Inputs:
                 self.expert_scales,
             ]
         self.weights += [*self.gate_up, *self.down]
-        start = 62 if verify else 66
+        if start is None:
+            start = 62 if verify else 66
         self.positions = torch.arange(start, start + rows, device=self.device)
         if verify:
             self.blocks = torch.tensor([[1, 2]], device=self.device, dtype=torch.int32)
-            self.slots = 64 + self.positions
+            self.slots = page_size + self.positions
             pages = 3
         else:
             self.blocks = torch.arange(
                 1, 1 + 2 * rows, device=self.device, dtype=torch.int32
             ).reshape(rows, 2)
-            self.slots = self.blocks[:, 1].long() * 64 + self.positions % 64
+            row = torch.arange(rows, device=self.device)
+            self.slots = (
+                self.blocks[row, self.positions // page_size].long() * page_size
+                + self.positions % page_size
+            )
             pages = 1 + 2 * rows
         self.lengths = (self.positions + 1).int()
-        self.keys = self.rand((pages, 64, self.kvheads, HEAD)) * 0.1
+        self.keys = self.rand((pages, page_size, self.kvheads, HEAD)) * 0.1
         self.values = self.rand(self.keys.shape) * 0.1
-        phase = self.rand((128, 64)).float() * 0.1
+        phase = self.rand((max(128, start + rows), 64)).float() * 0.1
         self.rope = torch.cat((phase.cos(), phase.sin()), dim=-1).to(self.dtype)
 
     def rand(self, shape):
@@ -166,11 +173,10 @@ class Inputs:
         out = self.project(F.silu(g) * u, self.down)
         ids = None
         if not self.dense:
-            # Match both BF16 boundaries leading into exact top-k selection.
+            # Both addends arrive in BF16 before the device rounds their sum.
+            router_residual = (o.bfloat16().float() + h.bfloat16().float()).bfloat16()
             router_input = (
-                F.rms_norm(
-                    res_out.bfloat16().float(), (HIDDEN,), self.norm1.float(), 1e-6
-                )
+                F.rms_norm(router_residual.float(), (HIDDEN,), self.norm1.float(), 1e-6)
                 .bfloat16()
                 .float()
             )
@@ -286,9 +292,23 @@ def test_moe(rows, groups):
 
 
 @pytest.mark.parametrize("groups", [20, 32])
-@pytest.mark.parametrize("seed", [9, 31])
-def test_moe_router_alternate_seed(groups, seed):
-    Inputs(1, 0, dense=False, channelwise=True, rows=4, seed=seed).compare(groups)
+@pytest.mark.parametrize(("rows", "seed"), [(1, 57), (4, 9), (4, 31), (4, 111), (8, 9)])
+def test_moe_router_alternate_seed(groups, rows, seed):
+    Inputs(1, 0, dense=False, channelwise=True, rows=rows, seed=seed).compare(groups)
+
+
+@pytest.mark.parametrize("dense", [True, False])
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize("cross_page", [False, True], ids=["first-token", "cross-page"])
+def test_decode_kv_page_boundaries(dense, page_size, cross_page):
+    Inputs(
+        1,
+        0,
+        dense=dense,
+        channelwise=True,
+        start=page_size if cross_page else 0,
+        page_size=page_size,
+    ).compare()
 
 
 def test_decode_step_layer_range():
@@ -643,6 +663,27 @@ def test_decode_step_rejects_invalid_row_count(rows):
     workspace = mono.Workspace(device=data.device, dtype=data.dtype, layers=1, tp=1)
     with pytest.raises(RuntimeError, match="requires 1–8 rows"):
         data.step(workspace, table, rows=rows)
+
+
+def test_decode_invalid_kv_length_is_sticky():
+    data = Inputs(1, 0, dense=True, channelwise=False, start=0)
+    if not mono.work_groups(data.device):
+        pytest.skip("requires a supported Xe2 grid")
+    table = mono.LayerTable([data.weights], [True], 1)
+    workspace = mono.Workspace(device=data.device, dtype=data.dtype, layers=1, tp=1)
+    keys, values = data.keys.clone(), data.values.clone()
+
+    for length in (0, 1):
+        data.lengths.fill_(length)
+        data.step(workspace, table)
+        torch.xpu.synchronize()
+        with pytest.raises(
+            RuntimeError, match=r"sticky=0x0000013c.*point=KV metadata/12"
+        ):
+            workspace.check_health()
+        assert workspace.counters[0, 0, EPOCH].item() == 0
+        assert torch.equal(data.keys, keys)
+        assert torch.equal(data.values, values)
 
 
 def test_tp2():

@@ -48,10 +48,13 @@ except ImportError:
     from sgl_kernel._arch import load_backend
 
     common_ops = load_backend()
+from sgl_kernel import ccl
 from sgl_kernel.allreduce import *
 from sgl_kernel.attention import (
+    FlashMlaFeatures,
     flash_mla_decode,
     flash_mla_decode_get_workspace_size,
+    flash_mla_features,
     flash_mla_get_workspace_size,
     flash_mla_prefill,
     flash_mla_prefill_get_workspace_size,
@@ -80,6 +83,7 @@ from sgl_kernel.elementwise import (
     fused_qk_rope,
     fused_qk_rope_with_cos_sin_cache_inplace,
     fused_sigmoid_mul,
+    fused_store_cache_flashmla,
     gelu_and_mul,
     gelu_tanh_and_mul,
     gemma_fused_add_rmsnorm,
@@ -133,6 +137,9 @@ from sgl_kernel.gemm import (
     fp8_linear_supported,
     fp8_scaled_mm,
     int8_scaled_mm,
+    mxfp8_linear,
+    mxfp8_linear_supported,
+    prepack_mxfp8_linear_weight,
     qserve_w4a8_per_chn_gemm,
     qserve_w4a8_per_group_gemm,
     scaled_fp4_experts_quant,
@@ -212,13 +219,19 @@ from sgl_kernel.mhc import (
     hc_pre_big_fuse,
     hc_pre_gemm_sqr_sum,
     hc_split_sinkhorn,
+    mhc_fused_post_pre_delayed,
+    mhc_post,
     mhc_pre,
+    mhc_pre_delayed,
 )
 
 fused_hc_head = torch.ops.sgl_kernel.fused_hc_head.default
 mhc_fused_post_pre = torch.ops.sgl_kernel.mhc_fused_post_pre.default
 from sgl_kernel.minimax import minimax_decode_topk, minimax_decode_topk_page_table
 from sgl_kernel.moe import (
+    FusedExpertsFeatures,
+    MoeWeightPlan,
+    MoeWeightQuantization,
     apply_shuffle_mul_sum,
     biased_topk,
     cutlass_fp4_group_mm,
@@ -226,6 +239,8 @@ from sgl_kernel.moe import (
     cutlass_fused_experts_mxfp4,
     fp8_blockwise_scaled_grouped_mm,
     fused_experts,
+    fused_experts_features,
+    get_moe_weight_plan,
     hash_topk,
     moe_align_block_size,
     moe_fused_gate,
@@ -241,7 +256,12 @@ from sgl_kernel.moe import (
     topk_sigmoid,
     topk_softmax,
 )
-from sgl_kernel.nsa import fp4_paged_mqa_logits, fp8_mqa_logits, fp8_paged_mqa_logits
+from sgl_kernel.nsa import (
+    fp4_paged_mqa_logits,
+    fp4_paged_sparse_mqa_logits,
+    fp8_mqa_logits,
+    fp8_paged_mqa_logits,
+)
 from sgl_kernel.qsa_prepare import (
     qsa_index_k_compress_store,
     qsa_index_q_norm_rope_store,
@@ -276,6 +296,7 @@ from sgl_kernel.top_k import (
     fast_topk_transform_fused,
     fast_topk_transform_ragged_fused,
     fast_topk_v2,
+    topk_among_blocks,
     topk_transform,
     topk_transform_paged,
     topk_transform_ragged,

@@ -39,6 +39,20 @@ def _same(a, b):
     return torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
+def _dequant(q, s):
+    scale = s.float().repeat_interleave(32, dim=1)
+    return q.float() * scale, scale
+
+
+def _assert_dequant_close(q, s, x):
+    """Each MXFP8 value is within half an e4m3 step (3 mantissa bits) of x, or of
+    the e4m3 subnormal spacing at its block scale."""
+    deq, scale = _dequant(q, s)
+    err = (deq - x.float()).abs()
+    bound = x.float().abs() * 2.0**-4 + scale * 2.0**-10
+    assert bool((err <= bound).all()), (err - bound).max().item()
+
+
 @pytest.mark.parametrize("rows", [1, 16, 37])
 @pytest.mark.parametrize("hidden", [576, 2048])
 @pytest.mark.parametrize("limit", [10.0, None])
@@ -59,6 +73,13 @@ def test_swiglu_mxfp8_matches_unfused(rows, hidden, limit):
     else:
         # silu_and_mul rounds differently from the fp32 product rounded once.
         assert (q.view(torch.uint8) == q_ref.view(torch.uint8)).float().mean() > 0.95
+        assert (s.view(torch.uint8) == s_ref.view(torch.uint8)).float().mean() > 0.99
+        # Both roundings are at most one bf16 ulp of act away.
+        act_hi = act.float() * (1 + 2.0**-7)
+        act_lo = act.float() * (1 - 2.0**-7)
+        deq, scale = _dequant(q, s)
+        bound = act_hi.abs() * 2.0**-4 + scale * 2.0**-10 + (act_hi - act_lo).abs()
+        assert bool(((deq - act.float()).abs() <= bound).all())
 
 
 @pytest.mark.parametrize("rows", [1, 16, 37])
@@ -77,6 +98,8 @@ def test_rmsnorm_mxfp8_matches_unfused(rows, hidden):
     # The row sum is reduced in another order, so a few bf16 outputs may move by an ulp.
     same_y = (y == y_ref).float().mean().item()
     assert same_y > 0.995, same_y
+    torch.testing.assert_close(y, y_ref, rtol=2.0**-7, atol=0.0)
+    _assert_dequant_close(q, s, y)
     assert (q.view(torch.uint8) == q_ref.view(torch.uint8)).float().mean() > 0.99
     assert (s.view(torch.uint8) == s_ref.view(torch.uint8)).float().mean() > 0.99
     q_from_y, s_from_y = _mxfp8(y)

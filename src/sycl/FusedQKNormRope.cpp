@@ -2306,6 +2306,7 @@ struct FusedKNormRopeFlashMLAV41Kernel {
   const int32_t* out_loc;
   uint8_t* kvcache_ptr;
   int64_t kv_stride_batch;
+  int64_t num_pages;
   int64_t page_bytes;
   int64_t page_size;
   int32_t page_bits;
@@ -2319,7 +2320,9 @@ struct FusedKNormRopeFlashMLAV41Kernel {
     const int64_t token = static_cast<int64_t>(item.get_group(0)) * kV41TokensPerWorkGroup + sg.get_group_linear_id();
     if (token >= num_tokens) return;  // uniform across the sub-group
     const int64_t loc = out_loc[token];
-    if (loc < 0) return;  // uniform across the sub-group
+    const int64_t page = loc >> page_bits;
+    // Skipped slots, and slots past the cache: uniform across the sub-group.
+    if (loc < 0 || page >= num_pages) return;
 
     const scalar_t* row = kv_ptr + token * kv_stride_batch + lane * kElemsPerLane;
     const scalar_t* weight = kv_weight_ptr + lane * kElemsPerLane;
@@ -2351,7 +2354,7 @@ struct FusedKNormRopeFlashMLAV41Kernel {
       }
     }
 
-    store_lane_v41(kvcache_ptr + (loc >> page_bits) * page_bytes, page_size, loc & (page_size - 1), lane, v);
+    store_lane_v41(kvcache_ptr + page * page_bytes, page_size, loc & (page_size - 1), lane, v);
   }
 };
 
@@ -2364,6 +2367,7 @@ void launchFusedKNormRopeFlashMLAV41(
     const int32_t* out_loc,
     uint8_t* kvcache_ptr,
     int64_t kv_stride_batch,
+    int64_t num_pages,
     int64_t page_bytes,
     int64_t page_size,
     int32_t page_bits,
@@ -2380,6 +2384,7 @@ void launchFusedKNormRopeFlashMLAV41(
       out_loc,
       kvcache_ptr,
       kv_stride_batch,
+      num_pages,
       page_bytes,
       page_size,
       page_bits,
@@ -2493,6 +2498,7 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
             static_cast<const int32_t*>(out_loc.data_ptr()),
             static_cast<uint8_t*>(kvcache.data_ptr()),
             kv.stride(0),
+            kvcache.size(0),
             page_bytes,
             page_size,
             page_bits,

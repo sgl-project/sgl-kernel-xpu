@@ -41,8 +41,8 @@ from .utils import is_xe3_arch
 _fused_act_quant = False
 _fused_gather_quant = False
 # Large eager MoE calls keep every row instead of reading the routed row count
-# back to the host (sgl_kernel.moe._routed_rows). That read drains the queue once
-# per MoE layer, after which the short kernels that follow are launch-bound.
+# back to the host. That read drains the queue once per MoE layer, after which
+# the short kernels that follow are launch-bound.
 _no_host_sync = False
 # With no host sync the producers launch for every row; this caps the row
 # programs (each strides over the routed row blocks). 0 keeps one per block.
@@ -52,7 +52,9 @@ DEFAULT_SURFACE_PROGRAMS = 256
 
 def set_moe_fused_quant(enabled: bool) -> None:
     """Quantize the grouped MXFP4 MoE GEMM's A operands in one launch per GEMM
-    (``gather_mxfp4_quant_grouped`` / ``swiglu_mxfp4_quant_grouped``)."""
+    (``gather_mxfp4_quant_grouped`` / ``swiglu_mxfp4_quant_grouped``).
+    Only a build whose ``fused_experts`` consumes MXFP4 activations
+    (``fused_experts_features().mxfp4_act_input``) reads this switch."""
     global _fused_act_quant, _fused_gather_quant
     _fused_act_quant = _fused_gather_quant = bool(enabled)
 
@@ -61,7 +63,9 @@ def set_moe_no_host_sync(
     enabled: bool, surface_programs: int = DEFAULT_SURFACE_PROGRAMS
 ) -> None:
     """Keep every expert-grouped row of large eager MoE calls instead of reading
-    the routed row count back to the host; buffers are sized for all rows."""
+    the routed row count back to the host; buffers are sized for all rows.
+    Only a build whose ``fused_experts`` consumes MXFP4 activations
+    (``fused_experts_features().mxfp4_act_input``) reads this switch."""
     global _no_host_sync, _surface_programs
     if surface_programs < 0:
         raise ValueError(f"surface_programs must be >= 0, got {surface_programs}")
@@ -363,6 +367,10 @@ def _mxfp4_surface_values(
         gate = tl.load(x_ptr + offs, mask=ok, other=0.0).to(tl.float32)
         up = tl.load(x_ptr + offs + HIDDEN, mask=ok, other=0.0).to(tl.float32)
         if HAS_LIMIT:
+            if not IS_BF16:
+                # silu_and_mul_clamp rounds both operands to bf16 before clamping.
+                gate = _round_to_bf16(gate)
+                up = _round_to_bf16(up)
             # bf16 min / max of bf16 operands are exact: no re-rounding needed.
             gate = tl.minimum(gate, limit)
             up = tl.minimum(tl.maximum(up, -limit), limit)
@@ -439,9 +447,16 @@ def _launch(
         surface = torch.zeros(surface_len, dtype=torch.uint8, device=x.device)
     else:
         # Caller-zeroed uint8 scratch; the padding entries must stay zero.
-        if not (surface.dtype == torch.uint8 and surface.numel() >= surface_len):
+        # The kernel indexes it as a dense byte array.
+        if not (
+            surface.dtype == torch.uint8
+            and surface.dim() == 1
+            and surface.is_contiguous()
+            and surface.numel() >= surface_len
+        ):
             raise ValueError(
-                "expected surface.dtype == torch.uint8 and surface.numel() >= surface_len"
+                "expected a contiguous 1-D uint8 surface of at least "
+                f"{surface_len} bytes, got {(surface.dtype, tuple(surface.shape), surface.stride())}"
             )
         surface = surface[:surface_len]
     if rows:

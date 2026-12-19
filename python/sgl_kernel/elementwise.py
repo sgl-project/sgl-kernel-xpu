@@ -1013,7 +1013,8 @@ def fused_k_norm_rope_flashmla(
     positions: torch.Tensor
         Shape ``(B,)``, int32 or int64.
     out_loc: torch.Tensor
-        Shape ``(B,)``, int32 cache slot indices. Negative values skip store.
+        Shape ``(B,)``, int32 cache slot indices. Negative values skip store;
+        with ``layout="v41"``, so do slots past the last page.
     kvcache: torch.Tensor
         Shape ``(npages, kPageBytes)``, uint8 tensor.
     eps: float

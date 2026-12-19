@@ -125,3 +125,25 @@ def test_fp8_blocks_match_combine_then_quantize(own):
         target.q[other].view(torch.uint8).cpu(), q_ref[other].view(torch.uint8).cpu()
     )
     assert torch.equal(target.s[other].cpu(), s_ref[other].cpu())
+
+
+def test_fp8_target_buffers_are_validated():
+    """The FP8 combine writes q and s as dense buffers: a short or strided
+    scale target is rejected before launching."""
+    g = torch.Generator().manual_seed(2)
+    m, topk, rows, hidden = 4, 2, 8, 256
+    src = torch.randn(rows, hidden, generator=g).bfloat16().to(DEVICE)
+    routes = _routes(m, topk, rows, False, g).to(DEVICE)
+    weights = torch.rand(m, topk, generator=g).to(DEVICE)
+    q = torch.zeros((m, hidden), dtype=torch.float8_e4m3fn, device=DEVICE)
+    bad_scales = {
+        "shape": torch.zeros((m - 1, hidden // 128), device=DEVICE),
+        "contiguous": torch.zeros((m, 2 * hidden // 128), device=DEVICE)[:, ::2],
+        "fp32": torch.zeros((m, hidden // 128), dtype=torch.bfloat16, device=DEVICE),
+    }
+    for match, s in bad_scales.items():
+        target = Fp8BlockTarget(q=q, s=s, own_start=0, own_end=1)
+        out = torch.empty((m, hidden), dtype=torch.bfloat16, device=DEVICE)
+        with combine_to_fp8_blocks(target):
+            with pytest.raises(ValueError, match=match):
+                moe_combine(src, out, routes, weights)

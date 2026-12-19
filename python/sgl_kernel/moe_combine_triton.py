@@ -34,7 +34,9 @@ def use_triton_combine() -> bool:
 
 def set_triton_combine(enabled: bool) -> None:
     """Run the MoE weighted combine as this Triton kernel instead of the SYCL
-    ``apply_shuffle_mul_sum``."""
+    ``apply_shuffle_mul_sum``.
+    Only a build whose ``fused_experts`` consumes MXFP4 activations
+    (``fused_experts_features().mxfp4_act_input``) reads this switch."""
     global _triton_combine
     _triton_combine = bool(enabled)
 
@@ -64,7 +66,10 @@ def _fp8_stacks() -> Tuple[List[Fp8BlockTarget], List[bool]]:
 def combine_to_fp8_blocks(target: Fp8BlockTarget) -> Iterator[List[bool]]:
     """The next ``moe_combine`` in the block, on this thread, writes ``target``;
     the yielded flag list holds True once it did (a rank with no routed rows
-    never combines)."""
+    never combines). Only a ``fused_experts`` that combines with this kernel
+    (``use_triton_combine()`` in a build with
+    ``fused_experts_features().mxfp4_act_input``) writes it, so callers check that
+    first: otherwise the flag stays False for every rank."""
     targets, written_stack = _fp8_stacks()
     written: List[bool] = []
     targets.append(target)
@@ -162,10 +167,23 @@ def moe_combine(
     targets, written_stack = _fp8_stacks()
     if targets and not written_stack[-1]:
         t = targets[-1]
-        if not (t.q.shape == out.shape and hidden % 128 == 0):
+        if not (
+            hidden % 128 == 0
+            and t.q.shape == out.shape
+            and t.s.shape == (m, hidden // 128)
+        ):
             raise ValueError(
-                f"expected t.q.shape == out.shape and hidden % 128 == 0, got {(t.q.shape, out.shape)}"
+                "expected hidden % 128 == 0, t.q.shape == out.shape and "
+                f"t.s.shape == (m, hidden // 128), got {(t.q.shape, t.s.shape, out.shape)}"
             )
+        # The kernel writes both as dense row-major buffers.
+        if not (
+            t.q.dtype == torch.float8_e4m3fn
+            and t.s.dtype == torch.float32
+            and t.q.is_contiguous()
+            and t.s.is_contiguous()
+        ):
+            raise ValueError("expected contiguous e4m3 t.q and fp32 t.s")
         # The kernel rounds the sum to bf16 before quantizing; other dtypes would
         # quantize the fp32 sum instead of the combine result.
         if not (out.dtype == torch.bfloat16):

@@ -18,18 +18,26 @@ from sgl_kernel.mxfp4_act_quant import (
 )
 
 if torch.xpu.is_available():
-    from sgl_kernel.utils import is_xe3_arch
-
-    if not is_xe3_arch():
-        pytest.skip(
-            "the grouped MXFP4 producers are supported on Xe3 only",
-            allow_module_level=True,
-        )
     DEVICE = "xpu"
 elif os.environ.get("TRITON_INTERPRET") == "1":
     DEVICE = "cpu"
 else:
     pytest.skip("needs XPU or TRITON_INTERPRET=1", allow_module_level=True)
+
+
+def _producers_supported() -> bool:
+    if DEVICE != "xpu":
+        return True  # the Triton interpreter runs them anywhere
+    from sgl_kernel.utils import is_xe3_arch
+
+    return is_xe3_arch()
+
+
+# A mark, not a module-level skip: run_suite treats "no tests collected" as a failure.
+pytestmark = pytest.mark.skipif(
+    not _producers_supported(),
+    reason="the grouped MXFP4 producers are supported on Xe3 only",
+)
 
 
 # A gate this large saturates the sigmoid to exactly 1.0 in fp32 on any
@@ -39,10 +47,12 @@ SATURATED_GATE = 60.0
 
 
 def _activation(gate_up, limit):
-    """silu_and_mul(_clamp): clamp at bf16(limit), fp32 product, rounded once."""
+    """silu_and_mul(_clamp): clamp bf16 operands at bf16(limit), fp32 product,
+    rounded once."""
     hidden = gate_up.shape[1] // 2
     gate, up = gate_up[:, :hidden].float(), gate_up[:, hidden:].float()
     if limit is not None:
+        gate, up = gate.bfloat16().float(), up.bfloat16().float()
         lim = torch.tensor(limit, dtype=torch.bfloat16).float()
         gate = torch.minimum(gate, lim)
         up = torch.clamp(up, -lim, lim)
@@ -102,6 +112,47 @@ def _surface(scales, counts):
                 out[start + k * padded + j] = scales[row + j, k]
         row, start = row + c, start + -(-groups * padded // align) * align
     return out
+
+
+def _unsurface(surface, counts, groups):
+    """Inverse of _surface: the [rows, groups] scale bytes."""
+    layout = layout_mod.a_scale_layout()
+    align = layout.align_elems(1)
+    surface = surface.view(torch.uint8).reshape(-1).cpu()
+    blocks, start = [], 0
+    for c in counts:
+        padded = -(-c // layout.row_align) * layout.row_align
+        block = surface[start : start + groups * padded].reshape(groups, padded)
+        blocks.append(block[:, :c].t())
+        start += -(-groups * padded // align) * align
+    return torch.cat(blocks)
+
+
+_E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+
+
+def _dequant(packed, exp):
+    """[rows, hidden // 2] packed E2M1 and [rows, hidden // 32] E8M0 bytes ->
+    (fp32 [rows, hidden] values, fp32 [rows, hidden] block scales)."""
+    packed = packed.cpu().to(torch.int32)
+    codes = torch.stack([packed & 0xF, packed >> 4], dim=-1).reshape(
+        packed.shape[0], -1
+    )
+    values = _E2M1[codes & 7] * (1 - 2 * (codes >> 3)).float()
+    scale = torch.ldexp(torch.ones(exp.shape), exp.cpu().to(torch.int32) - 127)
+    scale = scale.repeat_interleave(32, dim=1)
+    return values * scale, scale
+
+
+def _assert_close_to_reference(q, s_rows, q_ref, s_ref):
+    """Block exponents differ by at most one, and each value by at most one
+    E2M1 step (2 at the larger block scale) from the reference."""
+    s_rows, s_ref = s_rows.cpu(), s_ref.cpu()
+    assert bool(((s_rows.int() - s_ref.int()).abs() <= 1).all())
+    deq, scale = _dequant(q, s_rows)
+    deq_ref, scale_ref = _dequant(q_ref, s_ref)
+    err = (deq - deq_ref).abs()
+    assert bool((err <= 2 * torch.maximum(scale, scale_ref)).all()), err.max().item()
 
 
 def _run(gate_up, counts, limit):
@@ -179,15 +230,19 @@ def test_unsaturated_sigmoid_is_close(limit):
     q_ref, s_ref = _quantize(_activation(gate_up, limit))
     assert (s == _surface(s_ref, counts)).float().mean().item() > 0.999
     assert (q == q_ref).float().mean().item() > 0.99
+    _assert_close_to_reference(q, _unsurface(s, counts, hidden // 32), q_ref, s_ref)
 
 
 @pytest.mark.skipif(DEVICE != "xpu", reason="compares with the SYCL kernels")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("limit", [None, 10.0])
-def test_against_unfused_path(limit):
+def test_against_unfused_path(limit, dtype):
     """Against silu_and_mul(_clamp) + sgl_per_token_group_quant_fp4 +
     pack_grouped_a_scales. With the clamp (the DeepSeek-V4.1 path) the bytes
-    are identical. Without it, the SYCL silu_and_mul rounds differently from
-    the fp32 product rounded once, so a few codes and block scales move."""
+    are identical, also for fp16 operands that bf16 cannot represent (both round
+    them to bf16 before clamping). Without it, the SYCL silu_and_mul rounds
+    differently from the fp32 product rounded once, so a few codes and block
+    scales move."""
     from sgl_kernel import (
         sgl_per_token_group_quant_fp4,
         silu_and_mul,
@@ -197,7 +252,9 @@ def test_against_unfused_path(limit):
 
     counts, hidden = [100, 0, 37, 300, 1], 576
     torch.manual_seed(0)
-    gate_up = (torch.randn(sum(counts), 2 * hidden) * 3).bfloat16().xpu()
+    gate_up = (torch.randn(sum(counts), 2 * hidden) * 3).to(dtype).xpu()
+    if dtype == torch.float16:
+        assert not torch.equal(gate_up, gate_up.bfloat16().half())
     m_counts = torch.tensor(counts, dtype=torch.int32, device="xpu")
     act = gate_up.new_empty(gate_up.shape[0], hidden)
     if limit is None:
@@ -214,6 +271,9 @@ def test_against_unfused_path(limit):
     else:
         assert same_scale.float().mean().item() > 0.99
         assert same_byte.float().mean().item() > 0.99
+        _assert_close_to_reference(
+            q, _unsurface(surface, counts, hidden // 32), q_ref, s_ref.view(torch.uint8)
+        )
 
 
 def _routing(tokens, topk, num_experts, local_experts, seed):
@@ -410,6 +470,21 @@ def test_capped_row_programs_equal_one_per_block(monkeypatch, producer, programs
     q, s = launch()
     assert torch.equal(q[:routed].cpu(), q_ref[:routed].cpu())
     assert torch.equal(s.view(torch.uint8).cpu(), s_ref.view(torch.uint8).cpu())
+
+
+def test_rejects_strided_surface():
+    """A caller surface is indexed as a dense byte array."""
+    counts, hidden = [1], 64
+    gate_up = _saturated(1, hidden, 1.0).to(DEVICE)
+    m_counts = torch.tensor(counts, dtype=torch.int32, device=DEVICE)
+    elems = 4096  # far more than one row needs
+    storage = torch.zeros(2 * elems, dtype=torch.uint8, device=DEVICE)
+    with pytest.raises(ValueError, match="contiguous 1-D uint8 surface"):
+        swiglu_mxfp4_quant_grouped(gate_up, m_counts, None, surface=storage[::2])
+    with pytest.raises(ValueError, match="contiguous 1-D uint8 surface"):
+        swiglu_mxfp4_quant_grouped(
+            gate_up, m_counts, None, surface=storage.view(2, elems)
+        )
 
 
 def test_set_flags():

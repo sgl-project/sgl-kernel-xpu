@@ -917,17 +917,18 @@ def test_topk_transform(
         )
 
 
-def _topk_among_blocks_reference(
+def _topk_among_blocks_candidates(
     scores: torch.Tensor,
     lengths: torch.Tensor,
     blocks: torch.Tensor,
-    topk: int,
     block_size: int,
-) -> torch.Tensor:
+) -> list:
+    """Per row, the int64 positions a selection may pick: in a valid block,
+    below the row length and not -inf."""
     batch_size, width = scores.shape
-    result = torch.full((batch_size, topk), -1, dtype=torch.int64, device=scores.device)
     lengths_cpu = lengths.cpu().tolist()
     blocks_cpu = blocks.cpu().tolist()
+    candidates = []
     for row in range(batch_size):
         positions = [
             block * block_size + offset
@@ -936,13 +937,52 @@ def _topk_among_blocks_reference(
             for offset in range(block_size)
             if block * block_size + offset < min(width, lengths_cpu[row])
         ]
-        if not positions:
-            continue
-        candidate_positions = torch.tensor(positions, device=scores.device)
+        positions = torch.tensor(positions, dtype=torch.int64, device=scores.device)
+        if positions.numel():
+            positions = positions[scores[row, positions].float() != float("-inf")]
+        candidates.append(positions)
+    return candidates
+
+
+def _assert_valid_topk_selection(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    scores: torch.Tensor,
+    candidates: list,
+) -> None:
+    """Scores can tie at the cutoff, so compare what was selected, not which
+    tied position: per row the same count of distinct candidate positions with
+    the same multiset of scores as the reference; every other entry is -1."""
+    for row, candidate_positions in enumerate(candidates):
+        picked = actual[row].long()
+        assert bool((picked >= -1).all()), picked
+        picked = picked[picked >= 0]
+        count = picked.numel()
+        ref = expected[row][expected[row] >= 0]
+        assert count == ref.numel(), (row, count, ref.numel())
+        assert picked.unique().numel() == count
+        assert bool(torch.isin(picked, candidate_positions).all())
+        torch.testing.assert_close(
+            torch.sort(scores[row, picked].float()).values,
+            torch.sort(scores[row, ref].float()).values,
+            rtol=0.0,
+            atol=0.0,
+        )
+
+
+def _topk_among_blocks_reference(
+    scores: torch.Tensor,
+    lengths: torch.Tensor,
+    blocks: torch.Tensor,
+    topk: int,
+    block_size: int,
+) -> torch.Tensor:
+    batch_size = scores.shape[0]
+    result = torch.full((batch_size, topk), -1, dtype=torch.int64, device=scores.device)
+    for row, candidate_positions in enumerate(
+        _topk_among_blocks_candidates(scores, lengths, blocks, block_size)
+    ):
         candidate_scores = scores[row, candidate_positions].float()
-        valid = candidate_scores != float("-inf")
-        candidate_positions = candidate_positions[valid]
-        candidate_scores = candidate_scores[valid]
         selected_count = min(topk, candidate_positions.numel())
         if selected_count:
             selected = torch.topk(
@@ -1001,9 +1041,11 @@ def test_topk_among_blocks(
     actual = topk_among_blocks(scores, lengths, blocks, topk, block_size)
     assert actual.dtype == torch.int32
     expected = _topk_among_blocks_reference(scores, lengths, blocks, topk, block_size)
-    torch.testing.assert_close(
-        torch.sort(actual.long(), dim=-1).values,
-        torch.sort(expected, dim=-1).values,
+    _assert_valid_topk_selection(
+        actual,
+        expected,
+        scores,
+        _topk_among_blocks_candidates(scores, lengths, blocks, block_size),
     )
 
     tied_storage = torch.zeros((1, width * 2), dtype=dtype, device="xpu")
@@ -1059,13 +1101,18 @@ def test_topk_among_blocks(
         wide_actual = topk_among_blocks(
             scores, wide_lengths, wide_blocks, topk, block_size
         ).long()
+        clamped_lengths = wide_lengths.clamp(0, int_max)
         wide_expected = _topk_among_blocks_reference(
-            scores, wide_lengths.clamp(0, int_max), wide_blocks, topk, block_size
+            scores, clamped_lengths, wide_blocks, topk, block_size
         )
         assert (wide_actual[0] == -1).all()
-        torch.testing.assert_close(
-            torch.sort(wide_actual, dim=-1).values,
-            torch.sort(wide_expected, dim=-1).values,
+        _assert_valid_topk_selection(
+            wide_actual,
+            wide_expected,
+            scores,
+            _topk_among_blocks_candidates(
+                scores, clamped_lengths, wide_blocks, block_size
+            ),
         )
 
 
@@ -1104,9 +1151,11 @@ def test_topk_among_blocks_graph(use_blocks: bool) -> None:
     expected = _topk_among_blocks_reference(
         scores, lengths, blocks.contiguous(), topk, block_size
     )
-    torch.testing.assert_close(
-        torch.sort(output.long(), dim=-1).values,
-        torch.sort(expected, dim=-1).values,
+    _assert_valid_topk_selection(
+        output,
+        expected,
+        scores,
+        _topk_among_blocks_candidates(scores, lengths, blocks.contiguous(), block_size),
     )
 
 

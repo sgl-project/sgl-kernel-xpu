@@ -88,3 +88,25 @@ def test_dequant_sum_add_equals_sum_then_add():
     want = dequant_sum(own, q, s, 1, torch.empty_like(own)) + add
     got = dequant_sum(own, q, s, 1, torch.empty_like(own), add=add)
     assert torch.equal(got.cpu(), want.cpu())
+
+
+def test_dequant_sum_rejects_strided_and_unsupported_buffers():
+    """The kernel indexes every buffer as dense row-major and rounds through
+    bf16 / fp16 only."""
+    world, rows, hidden = 2, 3, 256
+    x = torch.randn(world * rows, hidden).bfloat16().to(DEVICE)
+    q, s = quantize_blocks(x)
+    q, s = q.view(world, rows, hidden), s.view(world, rows, hidden // GROUP)
+    own = x.view(world, rows, hidden)[0]
+    padded = torch.zeros(rows, 2 * hidden, dtype=torch.bfloat16, device=DEVICE)
+    with pytest.raises(ValueError, match="contiguous"):
+        dequant_sum(padded[:, :hidden], q, s, 0, torch.empty_like(own))
+    with pytest.raises(ValueError, match="contiguous"):
+        dequant_sum(own, q, s, 0, padded[:, :hidden])
+    with pytest.raises(ValueError, match="bf16 / fp16 out"):
+        dequant_sum(own.float(), q, s, 0, torch.empty_like(own, dtype=torch.float32))
+    q_odd = torch.zeros(world, rows, 129, dtype=torch.float8_e4m3fn, device=DEVICE)
+    s_odd = torch.zeros(world, rows, 1, device=DEVICE)
+    own_odd = torch.zeros(rows, 129, dtype=torch.bfloat16, device=DEVICE)
+    with pytest.raises(ValueError, match="GROUP"):
+        dequant_sum(own_odd, q_odd, s_odd, 0, torch.empty_like(own_odd))

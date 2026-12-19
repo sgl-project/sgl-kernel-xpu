@@ -1894,6 +1894,44 @@ def test_fused_k_norm_rope_flashmla_v41(batch_size, page_size, dtype, position_d
     torch.testing.assert_close(test_vals, ref_vals, rtol=0.13, atol=1e-6)
 
 
+def test_fused_k_norm_rope_flashmla_v41_skips_slots_past_cache():
+    """out_loc entries past the last page are skipped, like negative ones."""
+    page_size, npages = 64, 2
+    kv = torch.randn(3, 512, dtype=torch.bfloat16, device=device)
+    weight = torch.ones(512, dtype=torch.bfloat16, device=device)
+    angles = torch.rand(16, 32, device=device) * 6.28
+    freqs = torch.view_as_real(torch.polar(torch.ones_like(angles), angles)).flatten(-2)
+    positions = torch.arange(3, device=device)
+    # One page past the cache stays untouched; the first and last entries are past it.
+    storage = torch.full(
+        (npages + 1, _v41_page_bytes(page_size)), 0xA5, dtype=torch.uint8, device=device
+    )
+    cache = storage[:npages]
+    out_loc = torch.tensor(
+        [npages * page_size, 5, (npages + 7) * page_size + 3],
+        dtype=torch.int32,
+        device=device,
+    )
+    sgl_kernel.fused_k_norm_rope_flashmla(
+        kv, weight, freqs, positions, out_loc, cache, 1e-6, page_size, "v41"
+    )
+    ref = torch.full_like(cache, 0xA5)
+    kept = torch.tensor([-1, 5, -1], dtype=torch.int32, device=device)
+    fused_k_norm_rope_flashmla_v41_reference(
+        kv, weight, freqs, positions, kept, ref, 1e-6, page_size
+    )
+    torch.xpu.synchronize()
+    assert bool((storage[npages] == 0xA5).all())
+    written = _v41_written_mask(cache, kept, page_size)
+    assert torch.equal(cache[~written], ref[~written])
+    torch.testing.assert_close(
+        _dequant_v41(cache, kept, page_size),
+        _dequant_v41(ref, kept, page_size),
+        rtol=0.13,
+        atol=1e-6,
+    )
+
+
 def test_fused_k_norm_rope_flashmla_v41_errors():
     kv = torch.randn(2, 512, dtype=torch.bfloat16, device=device)
     weight = torch.ones(512, dtype=torch.bfloat16, device=device)

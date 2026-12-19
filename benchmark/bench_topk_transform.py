@@ -170,9 +170,12 @@ def benchmark_topk_among_blocks(
     if provider == "sgl_kernel":
         fn = lambda: topk_among_blocks(scores, lengths, blocks, topk, block_size)
         expected = _torch_topk_among_blocks(scores, blocks, topk, block_size)
+        # Scores can tie at the cutoff: compare the selected scores, not positions.
         torch.testing.assert_close(
-            torch.sort(fn(), dim=-1).values,
-            torch.sort(expected.int(), dim=-1).values,
+            torch.sort(scores.float().gather(1, fn().long()), dim=-1).values,
+            torch.sort(scores.float().gather(1, expected), dim=-1).values,
+            rtol=0.0,
+            atol=0.0,
         )
     else:
         fn = lambda: _torch_topk_among_blocks(scores, blocks, topk, block_size)

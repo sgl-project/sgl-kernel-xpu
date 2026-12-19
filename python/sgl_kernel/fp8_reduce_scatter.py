@@ -141,14 +141,30 @@ def dequant_sum(
     add: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """out = own + sum_{src != rank} q[src] * s[src] (fp32 accumulation) (+ add).
-    own / out / add [rows, H]; q [world, rows, H] e4m3; s [world, rows, H // 128] fp32.
+    own / out / add [rows, H] bf16 / fp16; q [world, rows, H] e4m3;
+    s [world, rows, H // 128] fp32; all contiguous, H a multiple of 128.
     """
     world, rows, h = q.shape
     if not (
-        own.shape == out.shape == (rows, h) and s.shape == (world, rows, h // GROUP)
+        h % GROUP == 0
+        and own.shape == out.shape == (rows, h)
+        and s.shape == (world, rows, h // GROUP)
     ):
         raise ValueError(
-            "expected own.shape == out.shape == (rows, h) and s.shape == (world, rows, h // GROUP)"
+            "expected h % GROUP == 0 and own.shape == out.shape == (rows, h) and "
+            f"s.shape == (world, rows, h // GROUP), got {(own.shape, q.shape, s.shape, out.shape)}"
+        )
+    # The kernel indexes every buffer as dense row-major.
+    if not all(t.is_contiguous() for t in (own, q, s, out)):
+        raise ValueError("expected own, q, s and out to be contiguous")
+    if not (
+        out.dtype in (torch.bfloat16, torch.float16)
+        and q.dtype == torch.float8_e4m3fn
+        and s.dtype == torch.float32
+    ):
+        raise ValueError(
+            "expected bf16 / fp16 out, e4m3 q and fp32 s, "
+            f"got {(out.dtype, q.dtype, s.dtype)}"
         )
     if not (add is None or (add.shape == out.shape and add.is_contiguous())):
         raise ValueError(

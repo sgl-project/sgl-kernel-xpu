@@ -1,0 +1,135 @@
+"""Shared helpers for the GGUF kernel tests: random raw blocks, the gguf
+package's reference dequantization, and an independent NumPy derivation of the
+prepared planes (see src/sycl/kernels/gguf/gguf_formats.hpp)."""
+
+import numpy as np
+import pytest
+import sgl_kernel.gguf as gguf_ops
+import torch
+
+# A missing gguf package skips the test modules that import this one.
+gguf = pytest.importorskip("gguf")
+GGMLQuantizationType, dequantize = gguf.GGMLQuantizationType, gguf.dequantize
+
+FORMATS = ["q8_0", "q4_k", "q5_k", "q6_k"]
+BLOCK_BYTES = {"q8_0": 34, "q4_k": 144, "q5_k": 176, "q6_k": 210}
+BLOCK_VALUES = {"q8_0": 32, "q4_k": 256, "q5_k": 256, "q6_k": 256}
+GGML_TYPE = {
+    "q8_0": GGMLQuantizationType.Q8_0,
+    "q4_k": GGMLQuantizationType.Q4_K,
+    "q5_k": GGMLQuantizationType.Q5_K,
+    "q6_k": GGMLQuantizationType.Q6_K,
+}
+# Byte offsets of the FP16 fields of a block, with their random ranges.
+_FP16_FIELDS = {
+    "q8_0": [(0, 0.002, 0.02)],
+    "q4_k": [(0, 0.002, 0.02), (2, 0.001, 0.01)],
+    "q5_k": [(0, 0.002, 0.02), (2, 0.001, 0.01)],
+    "q6_k": [(208, 0.002, 0.02)],
+}
+
+
+def op(fmt: str, name: str):
+    return getattr(gguf_ops, f"gguf_{fmt}_{name}")
+
+
+def random_raw(fmt: str, n: int, k: int, seed: int) -> np.ndarray:
+    """Random raw GGUF blocks [n, k / block_values * block_bytes] with sane scales."""
+    rng = np.random.default_rng(seed)
+    blocks = k // BLOCK_VALUES[fmt]
+    raw = rng.integers(0, 256, size=(n, blocks, BLOCK_BYTES[fmt]), dtype=np.uint8)
+    for offset, low, high in _FP16_FIELDS[fmt]:
+        values = rng.uniform(low, high, size=(n, blocks)).astype(np.float16)
+        raw[..., offset : offset + 2] = values.view(np.uint8).reshape(n, blocks, 2)
+    return raw.reshape(n, -1)
+
+
+def reference_weight(fmt: str, raw: np.ndarray) -> torch.Tensor:
+    """The gguf package's float32 dequantization [n, k]."""
+    return torch.from_numpy(dequantize(raw, GGML_TYPE[fmt]).astype(np.float32))
+
+
+def _pack_nibbles(codes: np.ndarray) -> np.ndarray:
+    return (codes[..., 0::2] | (codes[..., 1::2] << 4)).astype(np.uint8)
+
+
+def _high_words(bits: np.ndarray, width: int, dtype) -> np.ndarray:
+    """[n, blocks, 256] high-bit fields -> [n, blocks, 2 (parity), 8 (group)] words
+    whose field i is value 32 * group + 2 * i + parity."""
+    n, blocks, _ = bits.shape
+    fields = bits.reshape(n, blocks, 8, 16, 2).astype(
+        np.uint64
+    )  # [.., group, i, parity]
+    shifts = (np.arange(16, dtype=np.uint64) * width)[None, None, None, :, None]
+    words = (fields << shifts).sum(axis=3)  # [.., group, parity]
+    return words.transpose(0, 1, 3, 2).astype(dtype)
+
+
+def reference_planes(fmt: str, raw: np.ndarray) -> list[np.ndarray]:
+    """The prepared planes of raw blocks [n, ...], derived from the GGUF block layout."""
+    n = raw.shape[0]
+    blocks = raw.reshape(n, -1, BLOCK_BYTES[fmt])
+    if fmt == "q8_0":
+        weights = blocks[..., 2:].copy().view(np.int8).reshape(n, -1)
+        scales = blocks[..., :2].copy().view(np.float16).reshape(n, -1)
+        return [weights, scales]
+    if fmt in ("q4_k", "q5_k"):
+        qs = blocks[..., 16:144] if fmt == "q4_k" else blocks[..., 48:176]
+        # group g: low (g even) or high nibbles of the 32 bytes qs[g // 2]
+        qs = qs.reshape(n, -1, 4, 32)
+        codes = np.stack((qs & 0x0F, qs >> 4), axis=3).reshape(n, -1, 256)
+        planes = [
+            _pack_nibbles(codes).reshape(n, -1),
+            blocks[..., :16].reshape(n, -1).copy(),
+        ]
+        if fmt == "q5_k":
+            qh = blocks[..., 16:48]  # value 32g + i: bit g of qh[i]
+            bits = (
+                qh[:, :, None, :] >> np.arange(8, dtype=np.uint8)[None, None, :, None]
+            ) & 1
+            words = _high_words(bits.reshape(n, -1, 256), 1, np.uint16)
+            planes.append(words.reshape(n, -1).view(np.uint8))
+        return planes
+    # q6_k: two 128-value halves; value 32j + l of a half has its low nibble in
+    # ql[32 * (j & 1) + l] (shift 4 * (j >> 1)) and high bits in qh[l] (shift 2j).
+    ql = blocks[..., :128].reshape(n, -1, 2, 2, 32)  # [half, j & 1, l]
+    qh = blocks[..., 128:192].reshape(n, -1, 2, 32)  # [half, l]
+    j = np.arange(4)
+    low = (
+        ql[:, :, :, j & 1, :]
+        >> (4 * (j >> 1))[None, None, None, :, None].astype(np.uint8)
+    ) & 0x0F
+    high = (
+        qh[:, :, :, None, :] >> (2 * j)[None, None, None, :, None].astype(np.uint8)
+    ) & 0x03
+    low = low.reshape(n, -1, 256)
+    high = high.reshape(n, -1, 256)
+    scales = blocks[..., 192:208].copy().view(np.int8).reshape(n, -1)
+    d = blocks[..., 208:210].copy().view(np.float16).reshape(n, -1)
+    words = _high_words(high, 2, np.uint32)
+    return [
+        _pack_nibbles(low).reshape(n, -1),
+        scales,
+        words.reshape(n, -1).view(np.uint8),
+        d,
+    ]
+
+
+def prepare(fmt: str, raw: np.ndarray, device: str = "xpu") -> gguf_ops.PreparedWeight:
+    return op(fmt, "prepare")(torch.from_numpy(raw).to(device))
+
+
+def split_k(plane: torch.Tensor, slices: int) -> torch.Tensor:
+    """[N, X] -> split-K slices [S, N, X / S]."""
+    n, width = plane.shape
+    return plane.view(n, slices, width // slices).transpose(0, 1).contiguous()
+
+
+def at_byte_offset(plane: torch.Tensor, offset: int) -> torch.Tensor:
+    """A tensor like `plane` (same values, shape, dtype) whose base address is
+    `offset` bytes past a 64-byte aligned one."""
+    nbytes = plane.numel() * plane.element_size()
+    flat = torch.zeros(nbytes + 128, dtype=torch.uint8, device=plane.device)
+    view = flat[offset : offset + nbytes].view(plane.dtype).view(plane.shape)
+    view.copy_(plane)
+    return view

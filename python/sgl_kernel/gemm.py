@@ -146,10 +146,10 @@ def mxfp8_linear_supported(n: Optional[int] = None, k: Optional[int] = None) -> 
 def prepack_mxfp8_linear_weight(weight: torch.Tensor) -> torch.Tensor:
     """Pack an [N, K] float8_e4m3fn weight for ``mxfp8_linear``, once at load
     time, as one expert: [1, N, K]."""
-    assert weight.dim() == 2 and weight.dtype == torch.float8_e4m3fn, (
-        weight.shape,
-        weight.dtype,
-    )
+    if not (weight.dim() == 2 and weight.dtype == torch.float8_e4m3fn):
+        raise ValueError(
+            f"expected weight.dim() == 2 and weight.dtype == torch.float8_e4m3fn, got {( weight.shape, weight.dtype, )}"
+        )
     # The torch reference reads the natural layout, so nothing is repacked.
     return weight.unsqueeze(0)
 
@@ -186,12 +186,21 @@ def mxfp8_linear(
 
     n, k_w = weight_packed.shape[1], weight_packed.shape[2]
     # [N, K / 32] has as many entries as [K / 32, N], so check the orientation.
-    assert weight_scale.shape == (k_w // _MXFP8_GROUP, n), weight_scale.shape
-    assert weight_scale.dtype == torch.float8_e8m0fnu, weight_scale.dtype
+    if not (weight_scale.shape == (k_w // _MXFP8_GROUP, n)):
+        raise ValueError(
+            f"expected weight_scale.shape == (k_w // _MXFP8_GROUP, n), got {weight_scale.shape}"
+        )
+    if not (weight_scale.dtype == torch.float8_e8m0fnu):
+        raise ValueError(
+            f"expected weight_scale.dtype == torch.float8_e8m0fnu, got {weight_scale.dtype}"
+        )
     if isinstance(input, tuple):
         q_input, x_scale = input
         m, k = q_input.shape
-        assert x_scale.shape == (m, k // _MXFP8_GROUP), x_scale.shape
+        if not (x_scale.shape == (m, k // _MXFP8_GROUP)):
+            raise ValueError(
+                f"expected x_scale.shape == (m, k // _MXFP8_GROUP), got {x_scale.shape}"
+            )
         lead = q_input.shape[:-1]
     else:
         lead = input.shape[:-1]

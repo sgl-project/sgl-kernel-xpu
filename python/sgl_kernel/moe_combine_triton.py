@@ -144,21 +144,32 @@ def moe_combine(
     m, hidden = out.shape
     if m == 0:
         return out
-    assert routes.numel() % m == 0, "routes must hold m * topk entries"
+    if not (routes.numel() % m == 0):
+        raise ValueError("routes must hold m * topk entries")
     topk = routes.numel() // m
-    assert 1 <= topk <= _MAX_TOPK, f"topk must be in [1, {_MAX_TOPK}], got {topk}"
-    assert src.shape[1] == hidden and src.stride(1) == 1 and src.stride(0) == hidden
-    assert out.is_contiguous() and routes.dtype == torch.int32
-    assert weights.numel() == m * topk
+    if not (1 <= topk <= _MAX_TOPK):
+        raise ValueError(f"topk must be in [1, {_MAX_TOPK}], got {topk}")
+    if not (src.shape[1] == hidden and src.stride(1) == 1 and src.stride(0) == hidden):
+        raise ValueError(
+            "expected src.shape[1] == hidden and src.stride(1) == 1 and src.stride(0) == hidden"
+        )
+    if not (out.is_contiguous() and routes.dtype == torch.int32):
+        raise ValueError("expected out.is_contiguous() and routes.dtype == torch.int32")
+    if not (weights.numel() == m * topk):
+        raise ValueError("expected weights.numel() == m * topk")
     scale = 1.0 if routed_scaling_factor is None else float(routed_scaling_factor)
     fp8 = {}
     targets, written_stack = _fp8_stacks()
     if targets and not written_stack[-1]:
         t = targets[-1]
-        assert t.q.shape == out.shape and hidden % 128 == 0, (t.q.shape, out.shape)
+        if not (t.q.shape == out.shape and hidden % 128 == 0):
+            raise ValueError(
+                f"expected t.q.shape == out.shape and hidden % 128 == 0, got {(t.q.shape, out.shape)}"
+            )
         # The kernel rounds the sum to bf16 before quantizing; other dtypes would
         # quantize the fp32 sum instead of the combine result.
-        assert out.dtype == torch.bfloat16, "FP8 combine output needs a bf16 out"
+        if not (out.dtype == torch.bfloat16):
+            raise ValueError("FP8 combine output needs a bf16 out")
         fp8 = dict(Q=t.q, S=t.s, own_start=t.own_start, own_end=t.own_end, FP8_OUT=True)
         written_stack[-1] = True
     _combine_kernel[(m, triton.cdiv(hidden, _BLOCK))](

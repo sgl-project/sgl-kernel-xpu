@@ -404,17 +404,32 @@ def _launch(
             "the grouped MXFP4 producers are supported on Xe3 only "
             "(their Triton kernel does not compile for Xe2)"
         )
-    assert x.dim() == 2 and x.stride(1) == 1, x.stride()
+    if not (x.dim() == 2 and x.stride(1) == 1):
+        raise ValueError(
+            f"expected x.dim() == 2 and x.stride(1) == 1, got {x.stride()}"
+        )
     prequant = x_scales is not None
     if prequant:
-        assert x.dtype == torch.uint8 and row_map is not None, x.dtype
+        if not (x.dtype == torch.uint8 and row_map is not None):
+            raise ValueError(
+                f"expected x.dtype == torch.uint8 and row_map is not None, got {x.dtype}"
+            )
     else:
-        assert x.dtype in (torch.bfloat16, torch.float16), x.dtype
-    assert hidden % _GROUP == 0, hidden
-    assert m_counts.dim() == 1 and m_counts.dtype == torch.int32, m_counts.dtype
-    assert m_counts.is_contiguous()
+        if x.dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(
+                f"expected x.dtype in (torch.bfloat16, torch.float16), got {x.dtype}"
+            )
+    if hidden % _GROUP:
+        raise ValueError(f"expected hidden % _GROUP == 0, got {hidden}")
+    if not (m_counts.dim() == 1 and m_counts.dtype == torch.int32):
+        raise ValueError(
+            f"expected m_counts.dim() == 1 and m_counts.dtype == torch.int32, got {m_counts.dtype}"
+        )
+    if not m_counts.is_contiguous():
+        raise ValueError("expected m_counts.is_contiguous()")
     num_experts = m_counts.numel()
-    assert 0 < num_experts <= _MAX_EXPERTS, num_experts
+    if not (0 < num_experts <= _MAX_EXPERTS):
+        raise ValueError(f"expected 0 < num_experts <= _MAX_EXPERTS, got {num_experts}")
 
     num_groups = hidden // _GROUP
     q = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=x.device)
@@ -424,7 +439,10 @@ def _launch(
         surface = torch.zeros(surface_len, dtype=torch.uint8, device=x.device)
     else:
         # Caller-zeroed uint8 scratch; the padding entries must stay zero.
-        assert surface.dtype == torch.uint8 and surface.numel() >= surface_len
+        if not (surface.dtype == torch.uint8 and surface.numel() >= surface_len):
+            raise ValueError(
+                "expected surface.dtype == torch.uint8 and surface.numel() >= surface_len"
+            )
         surface = surface[:surface_len]
     if rows:
         groups = min(groups_per_program, triton.next_power_of_2(num_groups))
@@ -487,8 +505,12 @@ def gather_mxfp4_quant_grouped(
     zero), the GEMM's A operand and A scales. ``surface``, when
     given, is a zeroed uint8 buffer at least that long to write the scales into.
     """
-    assert row_map.dim() == 1 and row_map.dtype == torch.int32, row_map.dtype
-    assert row_map.is_contiguous()
+    if not (row_map.dim() == 1 and row_map.dtype == torch.int32):
+        raise ValueError(
+            f"expected row_map.dim() == 1 and row_map.dtype == torch.int32, got {row_map.dtype}"
+        )
+    if not row_map.is_contiguous():
+        raise ValueError("expected row_map.is_contiguous()")
     return _launch(
         x,
         row_map,
@@ -516,8 +538,12 @@ def swiglu_mxfp4_quant_grouped(
     ``gather_mxfp4_quant_grouped`` returns, for ``hidden`` columns.
     """
     rows, width = gate_up.shape
-    assert width % 2 == 0, width
-    assert swiglu_limit is None or swiglu_limit > 0, swiglu_limit
+    if width % 2:
+        raise ValueError(f"expected width % 2 == 0, got {width}")
+    if not (swiglu_limit is None or swiglu_limit > 0):
+        raise ValueError(
+            f"expected swiglu_limit is None or swiglu_limit > 0, got {swiglu_limit}"
+        )
     return _launch(
         gate_up,
         None,
@@ -538,10 +564,17 @@ def quantize_mxfp4_rows(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     ``gather_mxfp4_quant_grouped`` produces, so quantizing before a token
     all-gather and gathering with ``gather_prequant_mxfp4_grouped`` equals
     gathering bf16 tokens and quantizing after."""
-    assert x.dim() == 2 and x.stride(1) == 1, x.stride()
-    assert x.dtype in (torch.bfloat16, torch.float16), x.dtype
+    if not (x.dim() == 2 and x.stride(1) == 1):
+        raise ValueError(
+            f"expected x.dim() == 2 and x.stride(1) == 1, got {x.stride()}"
+        )
+    if x.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(
+            f"expected x.dtype in (torch.bfloat16, torch.float16), got {x.dtype}"
+        )
     rows, hidden = x.shape
-    assert hidden % _GROUP == 0, hidden
+    if hidden % _GROUP:
+        raise ValueError(f"expected hidden % _GROUP == 0, got {hidden}")
     num_groups = hidden // _GROUP
     q = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=x.device)
     s = torch.empty((rows, num_groups), dtype=torch.uint8, device=x.device)
@@ -573,12 +606,25 @@ def gather_prequant_mxfp4_grouped(
     """``gather_mxfp4_quant_grouped`` for tokens already quantized by
     ``quantize_mxfp4_rows``: copies the packed rows ``x_q[row_map[r]]`` and writes
     their exponents into the grouped A-scale surface."""
-    assert row_map.dim() == 1 and row_map.dtype == torch.int32, row_map.dtype
-    assert row_map.is_contiguous()
-    assert x_q.dtype == torch.uint8 and x_scales.dtype == torch.uint8
-    assert x_scales.is_contiguous() and x_scales.shape[0] == x_q.shape[0]
+    if not (row_map.dim() == 1 and row_map.dtype == torch.int32):
+        raise ValueError(
+            f"expected row_map.dim() == 1 and row_map.dtype == torch.int32, got {row_map.dtype}"
+        )
+    if not row_map.is_contiguous():
+        raise ValueError("expected row_map.is_contiguous()")
+    if not (x_q.dtype == torch.uint8 and x_scales.dtype == torch.uint8):
+        raise ValueError(
+            "expected x_q.dtype == torch.uint8 and x_scales.dtype == torch.uint8"
+        )
+    if not (x_scales.is_contiguous() and x_scales.shape[0] == x_q.shape[0]):
+        raise ValueError(
+            "expected x_scales.is_contiguous() and x_scales.shape[0] == x_q.shape[0]"
+        )
     hidden = x_q.shape[1] * 2
-    assert x_scales.shape[1] == hidden // _GROUP, (x_scales.shape, hidden)
+    if not (x_scales.shape[1] == hidden // _GROUP):
+        raise ValueError(
+            f"expected x_scales.shape[1] == hidden // _GROUP, got {(x_scales.shape, hidden)}"
+        )
     return _launch(
         x_q,
         row_map,

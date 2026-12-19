@@ -5,9 +5,6 @@ build reports as unsupported."""
 import pytest
 import torch
 from sgl_kernel import (
-    MoeWeightLayout,
-    MoeWeightPlan,
-    MoeWeightQuantization,
     flash_mla_features,
     flash_mla_with_kvcache,
     fp4_paged_mqa_logits,
@@ -241,25 +238,23 @@ def test_moe_weight_plan_standard_roundtrip():
     s1 = torch.zeros(2, 64, 4, dtype=torch.uint8, device=DEVICE)
     s2 = torch.zeros(2, 128, 1, dtype=torch.uint8, device=DEVICE)
     plan = get_moe_weight_plan("mxfp8", (w1, w2), (s1, s2))
-    assert plan.weight_layout == plan.scale_layout == MoeWeightLayout.STANDARD
     weights, scales = prepare_moe_weights(plan, (w1, w2), (s1, s2))
     assert weights[0] is w1 and scales[1] is s2
     with pytest.raises(ValueError):
         get_moe_weight_plan("int4", (w1, w2), (s1, s2))
 
 
-def test_moe_weight_plan_prepacked_is_rejected():
+def test_moe_weight_plan_validates_inputs():
     w1 = torch.zeros(2, 64, 128, device=DEVICE).to(torch.float8_e4m3fn)
-    w2 = torch.zeros(2, 128, 64, device=DEVICE).to(torch.float8_e4m3fn)
+    w2 = torch.zeros(2, 128, 32, device=DEVICE).to(torch.float8_e4m3fn)
     s1 = torch.zeros(2, 64, 4, dtype=torch.uint8, device=DEVICE)
-    s2 = torch.zeros(2, 128, 2, dtype=torch.uint8, device=DEVICE)
-    plan = MoeWeightPlan(
-        MoeWeightQuantization.MXFP8,
-        MoeWeightLayout.PREPACKED,
-        MoeWeightLayout.PREPACKED,
-    )
-    with pytest.raises(NotImplementedError):
-        prepare_moe_weights(plan, (w1, w2), (s1, s2))
+    s2 = torch.zeros(2, 128, 1, dtype=torch.uint8, device=DEVICE)
+    plan = get_moe_weight_plan("mxfp8", (w1, w2), (s1, s2))
+    bad_shape = torch.zeros(2, 64, 3, dtype=torch.uint8, device=DEVICE)
+    with pytest.raises(ValueError, match="shape"):
+        prepare_moe_weights(plan, (w1, w2), (bad_shape, s2))
+    with pytest.raises(ValueError, match="experts"):
+        prepare_moe_weights(plan, (w1, w2[:1]), (s1, s2[:1]))
 
 
 # Optional capabilities: this build reports them unsupported and rejects the

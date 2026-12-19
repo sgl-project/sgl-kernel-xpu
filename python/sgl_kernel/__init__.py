@@ -230,7 +230,6 @@ mhc_fused_post_pre = torch.ops.sgl_kernel.mhc_fused_post_pre.default
 from sgl_kernel.minimax import minimax_decode_topk, minimax_decode_topk_page_table
 from sgl_kernel.moe import (
     FusedExpertsFeatures,
-    MoeWeightLayout,
     MoeWeightPlan,
     MoeWeightQuantization,
     apply_shuffle_mul_sum,

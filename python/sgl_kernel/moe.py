@@ -815,10 +815,6 @@ def _canonicalize_xe2_mxfp8_zero_scales(
 
 _MOE_FP8_BLOCK = 128
 _MOE_MXFP8_MXFP4_GROUP = 32  # MXFP8 and MXFP4 use 1x32 groups on A and B.
-_GROUPED_GEMM_DIM_ALIGN = 32  # moe_gemm requires N % 32 == 0 and K % 32 == 0.
-_GROUPED_GEMM_MXFP4_K_ALIGN = (
-    64  # Prepacked MXFP4 weights use whole 64-element K atoms.
-)
 _E8M0_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 
 
@@ -832,20 +828,19 @@ class MoeWeightQuantization(str, Enum):
     MXFP4 = "mxfp4"
 
 
-class MoeWeightLayout(str, Enum):
-    STANDARD = "standard"
-    PREPACKED = "prepacked"
-
-
 class MoeWeightPlan(NamedTuple):
+    """What :func:`get_moe_weight_plan` decided for one MoE layer's weights.
+
+    Callers pass it to :func:`prepare_moe_weights` without reading its fields;
+    a build whose MoE kernels read another weight layout records it here.
+    """
+
     quantization: MoeWeightQuantization
-    weight_layout: MoeWeightLayout
-    scale_layout: MoeWeightLayout
 
 
 def _moe_weight_scale_spec(
     quantization: MoeWeightQuantization, weight: torch.Tensor
-) -> Tuple[Tuple[int, int, int], Tuple[torch.dtype, ...], int]:
+) -> Tuple[Tuple[int, int, int], Tuple[torch.dtype, ...]]:
     if weight.ndim != 3:
         raise ValueError(f"MoE weights must be rank 3, got shape {tuple(weight.shape)}")
 
@@ -853,7 +848,6 @@ def _moe_weight_scale_spec(
     if quantization == MoeWeightQuantization.FP8_BLOCK:
         if weight.dtype != torch.float8_e4m3fn:
             raise ValueError("FP8 block MoE weights must use float8_e4m3fn")
-        k_alignment = _MOE_FP8_BLOCK
         scale_shape = (
             experts,
             _round_up(n, _MOE_FP8_BLOCK) // _MOE_FP8_BLOCK,
@@ -863,14 +857,12 @@ def _moe_weight_scale_spec(
     elif quantization == MoeWeightQuantization.MXFP8:
         if weight.dtype != torch.float8_e4m3fn:
             raise ValueError("MXFP8 MoE weights must use float8_e4m3fn")
-        k_alignment = _MOE_MXFP8_MXFP4_GROUP
         scale_shape = (experts, n, k // _MOE_MXFP8_MXFP4_GROUP)
         scale_dtypes = _E8M0_DTYPES
     elif quantization == MoeWeightQuantization.MXFP4:
         if weight.dtype not in (torch.int8, torch.uint8):
             raise ValueError("MXFP4 MoE weights must use int8 or uint8")
         k *= 2
-        k_alignment = _GROUPED_GEMM_MXFP4_K_ALIGN
         scale_shape = (experts, n, k // _MOE_MXFP8_MXFP4_GROUP)
         scale_dtypes = _E8M0_DTYPES
     else:
@@ -885,25 +877,22 @@ def _moe_weight_scale_spec(
         raise ValueError(
             f"{quantization.value} MoE K dimension {k} must be divisible by {group_size}"
         )
-    return scale_shape, scale_dtypes, k_alignment
+    return scale_shape, scale_dtypes
 
 
 def _validate_moe_weight_inputs(
     quantization: MoeWeightQuantization,
     weights: Tuple[torch.Tensor, torch.Tensor],
     scales: Tuple[torch.Tensor, torch.Tensor],
-) -> bool:
+) -> None:
     if len(weights) != 2 or len(scales) != 2:
         raise ValueError("MoE weight preparation requires two weights and two scales")
 
-    aligned = True
     device = weights[0].device
     for weight, scale in zip(weights, scales):
         if weight.device != device or scale.device != device:
             raise ValueError("MoE weights and scales must be on the same device")
-        scale_shape, scale_dtypes, k_alignment = _moe_weight_scale_spec(
-            quantization, weight
-        )
+        scale_shape, scale_dtypes = _moe_weight_scale_spec(quantization, weight)
         if scale.dtype not in scale_dtypes:
             expected = ", ".join(str(dtype) for dtype in scale_dtypes)
             raise ValueError(
@@ -914,14 +903,8 @@ def _validate_moe_weight_inputs(
                 f"{quantization.value} MoE scales must have shape {scale_shape}, "
                 f"got {tuple(scale.shape)}"
             )
-        logical_k = weight.shape[-1] * (
-            2 if quantization == MoeWeightQuantization.MXFP4 else 1
-        )
-        aligned = aligned and weight.shape[1] % _GROUPED_GEMM_DIM_ALIGN == 0
-        aligned = aligned and logical_k % k_alignment == 0
     if weights[0].shape[0] != weights[1].shape[0]:
         raise ValueError("MoE weight pairs must have the same number of experts")
-    return aligned
 
 
 def get_moe_weight_plan(
@@ -945,10 +928,10 @@ def get_moe_weight_plan(
         ) from exc
 
     _validate_moe_weight_inputs(quantization, weights, scales)
-    # The native MoE kernels read the standard layout.
+    # The native MoE kernels read the weights as given.
+    # TODO: will be optimized with kernel libs.
     del has_bias
-    layout = MoeWeightLayout.STANDARD
-    return MoeWeightPlan(quantization, layout, layout)
+    return MoeWeightPlan(quantization)
 
 
 def _prepare_moe_weights_with_plan(
@@ -956,19 +939,8 @@ def _prepare_moe_weights_with_plan(
     weights: Tuple[torch.Tensor, torch.Tensor],
     scales: Tuple[torch.Tensor, torch.Tensor],
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
-    aligned = _validate_moe_weight_inputs(plan.quantization, weights, scales)
-    if plan.weight_layout != plan.scale_layout:
-        raise ValueError("MoE weight and scale layouts must match")
-    if plan.weight_layout == MoeWeightLayout.STANDARD:
-        return weights, scales
-    if plan.weight_layout != MoeWeightLayout.PREPACKED:
-        raise ValueError(f"Unsupported MoE weight layout: {plan.weight_layout}")
-    if not aligned:
-        raise ValueError("The supplied tensors do not satisfy the planned MoE layout")
-    # get_moe_weight_plan never plans PREPACKED here: the MoE kernels of this
-    # build read the standard layout only.
-    # TODO: will be optimized with kernel libs.
-    raise NotImplementedError("the prepacked MoE weight layout is not supported")
+    _validate_moe_weight_inputs(plan.quantization, weights, scales)
+    return weights, scales
 
 
 def prepare_moe_weights(
@@ -1019,8 +991,9 @@ def prepare_moe_weights(
       or non-XPU tensors.
 
     Plan form: ``prepare_moe_weights(plan, (w1, w2), (w1_scale, w2_scale))``
-    with a :class:`MoeWeightPlan` from :func:`get_moe_weight_plan` returns
-    ``((w1, w2), (w1_scale, w2_scale))`` prepared for the plan as new tensors.
+    with a :class:`MoeWeightPlan` from :func:`get_moe_weight_plan` validates them
+    and returns ``((w1, w2), (w1_scale, w2_scale))`` in the plan's layout; this
+    build's MoE kernels read them as given, so the same tensors come back.
     """
     if isinstance(w1, MoeWeightPlan):
         return _prepare_moe_weights_with_plan(w1, w2, scales)

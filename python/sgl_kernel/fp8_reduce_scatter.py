@@ -111,7 +111,10 @@ def _dequant_sum_kernel(
 
 def quantize_blocks(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """[N, H] bf16 / fp16 -> (e4m3 [N, H], fp32 scales [N, H // 128])."""
-    assert x.dim() == 2 and x.is_contiguous() and x.shape[1] % GROUP == 0, x.shape
+    if not (x.dim() == 2 and x.is_contiguous() and x.shape[1] % GROUP == 0):
+        raise ValueError(
+            f"expected x.dim() == 2 and x.is_contiguous() and x.shape[1] % GROUP == 0, got {x.shape}"
+        )
     n, h = x.shape
     q = torch.empty((n, h), dtype=torch.float8_e4m3fn, device=x.device)
     s = torch.empty((n, h // GROUP), dtype=torch.float32, device=x.device)
@@ -141,8 +144,16 @@ def dequant_sum(
     own / out / add [rows, H]; q [world, rows, H] e4m3; s [world, rows, H // 128] fp32.
     """
     world, rows, h = q.shape
-    assert own.shape == out.shape == (rows, h) and s.shape == (world, rows, h // GROUP)
-    assert add is None or (add.shape == out.shape and add.is_contiguous())
+    if not (
+        own.shape == out.shape == (rows, h) and s.shape == (world, rows, h // GROUP)
+    ):
+        raise ValueError(
+            "expected own.shape == out.shape == (rows, h) and s.shape == (world, rows, h // GROUP)"
+        )
+    if not (add is None or (add.shape == out.shape and add.is_contiguous())):
+        raise ValueError(
+            "expected add is None or (add.shape == out.shape and add.is_contiguous())"
+        )
     if rows:
         _dequant_sum_kernel[(triton.cdiv(rows, _BLOCK_M), h // GROUP)](
             own,
@@ -173,7 +184,8 @@ def fp8_push_reduce_scatter(
     """
     world = dist.get_world_size(group)
     rows, h = out.shape
-    assert input.shape == (world * rows, h) and h % GROUP == 0
+    if not (input.shape == (world * rows, h) and h % GROUP == 0):
+        raise ValueError("expected input.shape == (world * rows, h) and h % GROUP == 0")
     q, s = quantize_blocks(input)
     rank = dist.get_rank(group)
     return fp8_push_reduce_scatter_quantized(
@@ -197,7 +209,10 @@ def fp8_push_reduce_scatter_quantized(
 
     world = dist.get_world_size(group)
     rows, h = out.shape
-    assert q.shape == (world * rows, h) and own.shape == out.shape and h % GROUP == 0
+    if not (q.shape == (world * rows, h) and own.shape == out.shape and h % GROUP == 0):
+        raise ValueError(
+            "expected q.shape == (world * rows, h) and own.shape == out.shape and h % GROUP == 0"
+        )
     groups = h // GROUP
     value_bytes = world * rows * h
     ws = get_symm_mem_workspace(

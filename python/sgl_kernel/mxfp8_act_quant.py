@@ -76,11 +76,18 @@ def silu_and_mul_clamp_mxfp8(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """MXFP8 of ``silu_and_mul_clamp(gate_up, limit)`` for ``gate_up`` bf16
     ``[M, 2 * N]`` (gate first): e4m3 ``[M, N]`` and float8_e8m0fnu ``[M, N // 32]``."""
-    assert gate_up.dim() == 2 and gate_up.stride(1) == 1
-    assert gate_up.dtype == torch.bfloat16, gate_up.dtype
+    if not (gate_up.dim() == 2 and gate_up.stride(1) == 1):
+        raise ValueError("expected gate_up.dim() == 2 and gate_up.stride(1) == 1")
+    if not (gate_up.dtype == torch.bfloat16):
+        raise ValueError(
+            f"expected gate_up.dtype == torch.bfloat16, got {gate_up.dtype}"
+        )
     rows, width = gate_up.shape
     hidden = width // 2
-    assert width % 2 == 0 and hidden % _GROUP == 0, width
+    if not (width % 2 == 0 and hidden % _GROUP == 0):
+        raise ValueError(
+            f"expected width % 2 == 0 and hidden % _GROUP == 0, got {width}"
+        )
     q = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=gate_up.device)
     s = torch.empty((rows, hidden // _GROUP), dtype=torch.uint8, device=gate_up.device)
     if rows:
@@ -140,11 +147,18 @@ def rmsnorm_mxfp8(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``rmsnorm(x, weight, eps)`` for ``x`` bf16 ``[M, K]``, returned both as bf16
     and as its MXFP8 (e4m3 ``[M, K]``, float8_e8m0fnu ``[M, K // 32]``)."""
-    assert x.dim() == 2 and x.stride(1) == 1 and x.dtype == torch.bfloat16
+    if not (x.dim() == 2 and x.stride(1) == 1 and x.dtype == torch.bfloat16):
+        raise ValueError(
+            "expected x.dim() == 2 and x.stride(1) == 1 and x.dtype == torch.bfloat16"
+        )
     rows, hidden = x.shape
-    assert hidden % _GROUP == 0 and weight.shape == (hidden,), (hidden, weight.shape)
+    if not (hidden % _GROUP == 0 and weight.shape == (hidden,)):
+        raise ValueError(
+            f"expected hidden % _GROUP == 0 and weight.shape == (hidden,), got {(hidden, weight.shape)}"
+        )
     # The kernel reads the weight without its stride.
-    assert weight.is_contiguous(), "rmsnorm_mxfp8 needs a contiguous weight"
+    if not weight.is_contiguous():
+        raise ValueError("rmsnorm_mxfp8 needs a contiguous weight")
     y = torch.empty((rows, hidden), dtype=x.dtype, device=x.device)
     q = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
     s = torch.empty((rows, hidden // _GROUP), dtype=torch.uint8, device=x.device)
@@ -202,10 +216,17 @@ def mxfp8_quantize(
     MX A surface instead (``grouped_scale_layout.pack_single_expert_a_scales``):
     ``[1, scale_a_block_elems(M, K // 32, 1)]``, K-major over ``Mp`` = M rounded up to
     the layout's row alignment, padding zero."""
-    assert x.dim() == 2 and x.stride(1) == 1, (x.shape, x.stride())
-    assert x.dtype in (torch.bfloat16, torch.float16), x.dtype
+    if not (x.dim() == 2 and x.stride(1) == 1):
+        raise ValueError(
+            f"expected x.dim() == 2 and x.stride(1) == 1, got {(x.shape, x.stride())}"
+        )
+    if x.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(
+            f"expected x.dtype in (torch.bfloat16, torch.float16), got {x.dtype}"
+        )
     rows, hidden = x.shape
-    assert hidden % _GROUP == 0, hidden
+    if hidden % _GROUP:
+        raise ValueError(f"expected hidden % _GROUP == 0, got {hidden}")
     q = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
     if grouped_scales:
         layout = a_scale_layout()

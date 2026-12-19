@@ -73,7 +73,8 @@ def pack_single_expert_a_scales(
 ) -> torch.Tensor:
     """Row-major ``[m, scale_k]`` scales (1- or 4-byte) as the one-expert A surface
     ``[1, scale_a_block_elems(m)]``."""
-    assert a_scale.dim() == 2, a_scale.shape
+    if not (a_scale.dim() == 2):
+        raise ValueError(f"expected a_scale.dim() == 2, got {a_scale.shape}")
     layout = layout or a_scale_layout()
     m, scale_k = a_scale.shape
     store = a_scale.view(torch.uint8) if a_scale.element_size() == 1 else a_scale

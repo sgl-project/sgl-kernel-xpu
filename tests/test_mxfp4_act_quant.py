@@ -440,5 +440,5 @@ def test_set_flags():
 def test_rejects_strided_counts():
     counts = torch.tensor([1, 99, 1, 99], dtype=torch.int32, device=DEVICE)[::2]
     gate_up = torch.randn(2, 128, device=DEVICE).bfloat16()
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="is_contiguous"):
         swiglu_mxfp4_quant_grouped(gate_up, counts, None)

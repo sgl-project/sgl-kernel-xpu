@@ -1,7 +1,7 @@
 import itertools
 import sys
 from functools import lru_cache
-from typing import Callable
+from typing import Callable, Optional
 
 import pytest
 import torch
@@ -1131,18 +1131,26 @@ def test_fp8_moe_rejects_external_activation_scales():
         fused_experts(**inputs, use_fp8_w8a8=True, a1_scale=torch.ones(1, 1))
 
 
-def test_fp8_moe_accepts_only_128_by_128_block_metadata():
+def test_fp8_moe_validates_block_shape_metadata():
     inputs = _make_fp8_api_validation_inputs()
-    with pytest.raises(AssertionError, match=r"block_shape=\[128, 128\]"):
+    # Scale shape (8, 2, 1) corresponds to [128, 128] for w1 (8, 256, 128), not [64, 128]
+    with pytest.raises(
+        AssertionError, match=r"block_shape=\[64, 128\] must have shape"
+    ):
         fused_experts(**inputs, use_fp8_w8a8=True, block_shape=[64, 128])
+    # Non-power-of-two block_n and block_k < 32 must be rejected
+    with pytest.raises(AssertionError, match="block_n must be a power of two"):
+        fused_experts(**inputs, use_fp8_w8a8=True, block_shape=[48, 128])
+    with pytest.raises(AssertionError, match="block_k must be a power of two >= 32"):
+        fused_experts(**inputs, use_fp8_w8a8=True, block_shape=[128, 16])
 
 
 def test_fp8_moe_rejects_contradictory_block_shape_metadata():
     inputs = _make_fp8_api_validation_inputs()
-    # 1. Standard FP8 block scale (FP32 3D) with MXFP8 block_shape [1, 32]
+    # 1. Standard FP8 128x128 block scale (8, 2, 1) with mismatched block_shape [1, 32]
     with pytest.raises(
         AssertionError,
-        match=r"Standard FP8 block scales require block_shape=\[128, 128\]",
+        match=r"block_shape=\[1, 32\] must have shape",
     ):
         fused_experts(**inputs, use_fp8_w8a8=True, block_shape=[1, 32])
 
@@ -1167,10 +1175,13 @@ def test_fp8_moe_rejects_contradictory_block_shape_metadata():
         fused_experts(**inputs_scalar, use_fp8_w8a8=True, block_shape=[128, 128])
 
 
-def test_fp8_moe_rejects_non_block_w8a8_scales():
+def test_fp8_moe_rejects_mismatched_channel_and_block_scales():
     inputs = _make_fp8_api_validation_inputs()
-    inputs["w1_scale"] = torch.ones((8, 256, 1), dtype=torch.float32)
-    with pytest.raises(AssertionError, match="w1_scale block scales"):
+    inputs["w1_scale"] = torch.ones((8, 256, 1), dtype=torch.float32)  # channel
+    with pytest.raises(
+        AssertionError,
+        match="w1_scale and w2_scale must use the same scalar, channel, MXFP8, or block layout",
+    ):
         fused_experts(**inputs, use_fp8_w8a8=True)
 
 
@@ -1182,7 +1193,7 @@ def test_fp8_moe_rejects_incompatible_scale_layouts():
     )  # Standard Block FP8
     with pytest.raises(
         AssertionError,
-        match="w1_scale and w2_scale must use the same scalar, MXFP8, or 128x128 block layout",
+        match="w1_scale and w2_scale must use the same scalar, channel, MXFP8, or block layout",
     ):
         fused_experts(**inputs, use_fp8_w8a8=True)
 
@@ -2356,6 +2367,21 @@ def test_layout_b_square_matrix_non_mutation_and_xpu_graph():
     torch.testing.assert_close(out_gpt_prep, out_gpt_legacy, rtol=0, atol=0)
 
 
+def _dequant_general_block_fp32(
+    w_q: torch.Tensor,
+    scale: torch.Tensor,
+    block_n: int,
+    block_k: int,
+) -> torch.Tensor:
+    _, n_dim, k_dim = w_q.shape
+    s_exp = (
+        scale.float()
+        .repeat_interleave(block_n, dim=1)[:, :n_dim, :]
+        .repeat_interleave(block_k, dim=2)[:, :, :k_dim]
+    )
+    return (w_q.float() * s_exp).to(torch.bfloat16)
+
+
 def _reference_moe_general(
     x: torch.Tensor,
     w1_bf16: torch.Tensor,
@@ -2363,25 +2389,394 @@ def _reference_moe_general(
     topk_w: torch.Tensor,
     topk_i: torch.Tensor,
     activation: str = "silu",
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     out = torch.zeros_like(x, dtype=torch.float32)
     inter = w2_bf16.shape[2]
-    for tok in range(x.shape[0]):
-        a_tok = x[tok : tok + 1].float()
-        for slot in range(topk_i.shape[1]):
-            exp_id = int(topk_i[tok, slot].item())
-            weight = float(topk_w[tok, slot].item())
-            gu = a_tok @ w1_bf16[exp_id].float().t()
+    num_experts = w1_bf16.shape[0]
+    for slot in range(topk_i.shape[1]):
+        for exp_id in range(num_experts):
+            mask = topk_i[:, slot] == exp_id
+            if not mask.any():
+                continue
+            gu = x[mask].float() @ w1_bf16[exp_id].float().t()
             gate, up = gu[:, :inter], gu[:, inter:]
-            if activation == "silu":
+            if activation == "silu" and swiglu_limit is not None:
+                gate_c = gate.clamp(max=swiglu_limit).to(torch.bfloat16).float()
+                up_c = (
+                    up.clamp(min=-swiglu_limit, max=swiglu_limit)
+                    .to(torch.bfloat16)
+                    .float()
+                )
+                act = (F.silu(gate_c) * up_c).to(torch.bfloat16).float()
+            elif activation == "silu":
                 act = (F.silu(gate) * up).to(torch.bfloat16).float()
             elif activation in ("gelu", "gelu_tanh"):
                 act = (F.gelu(gate, approximate="tanh") * up).to(torch.bfloat16).float()
+            elif activation == "gelu_erf":
+                act = (F.gelu(gate, approximate="none") * up).to(torch.bfloat16).float()
             else:
                 raise ValueError(activation)
             down = act @ w2_bf16[exp_id].float().t()
-            out[tok : tok + 1] += down * weight
+            out[mask] += down * topk_w[mask, slot : slot + 1]
     return out.to(torch.bfloat16)
+
+
+@pytest.mark.skipif(
+    not utils.is_xe2_device(), reason="W8A16 general scale tests require Xe2"
+)
+@pytest.mark.parametrize(
+    "hidden,inter,w1_block,w2_block",
+    [
+        (288, 160, [32, 32], [32, 32]),
+        (256, 192, [64, 128], [128, 64]),
+        (256, 96, [32, 128], [128, 32]),
+        (256, 128, [1, 64], [1, 64]),
+    ],
+)
+@pytest.mark.parametrize("num_tokens", [19, 48, 192, 384])
+def test_fused_experts_general_block_and_channel_scales(
+    hidden, inter, w1_block, w2_block, num_tokens
+):
+    torch.manual_seed(517)
+    torch.xpu.manual_seed_all(517)
+    num_experts, topk = 6, 2
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="xpu") * 0.3
+    scores = torch.softmax(
+        torch.randn((num_tokens, num_experts), dtype=torch.float32, device="xpu"),
+        dim=-1,
+    )
+    topk_w, topk_i = torch.topk(scores, topk, dim=-1)
+
+    w1_fp8 = (torch.randn((num_experts, 2 * inter, hidden), device="xpu") * 2.0).to(
+        torch.float8_e4m3fn
+    )
+    w2_fp8 = (torch.randn((num_experts, hidden, inter), device="xpu") * 2.0).to(
+        torch.float8_e4m3fn
+    )
+    for scale_dt in (torch.float32, torch.bfloat16):
+        s1 = (
+            torch.rand(
+                (
+                    num_experts,
+                    (2 * inter + w1_block[0] - 1) // w1_block[0],
+                    hidden // w1_block[1],
+                ),
+                dtype=torch.float32,
+                device="xpu",
+            )
+            * 0.08
+            + 0.02
+        ).to(scale_dt)
+        s2 = (
+            torch.rand(
+                (
+                    num_experts,
+                    (hidden + w2_block[0] - 1) // w2_block[0],
+                    inter // w2_block[1],
+                ),
+                dtype=torch.float32,
+                device="xpu",
+            )
+            * 0.08
+            + 0.02
+        ).to(scale_dt)
+
+        out = fused_experts(
+            x,
+            w1_fp8.clone(),
+            w2_fp8.clone(),
+            topk_w,
+            topk_i,
+            use_fp8_w8a8=True,
+            w1_scale=s1,
+            w2_scale=s2,
+            block_shape=w1_block,
+            w2_block_shape=w2_block,
+        )
+        ref = _reference_moe_general(
+            x,
+            _dequant_general_block_fp32(w1_fp8, s1, w1_block[0], w1_block[1]),
+            _dequant_general_block_fp32(w2_fp8, s2, w2_block[0], w2_block[1]),
+            topk_w,
+            topk_i,
+        )
+        torch.testing.assert_close(
+            out, ref, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+        )
+
+    # Verify Per-Channel FP8 ([E, N] 2D and [E, N, 1] 3D) and BF16 scales
+    for scale_dt in (torch.float32, torch.bfloat16):
+        sc1_2d = (
+            torch.rand((num_experts, 2 * inter), dtype=torch.float32, device="xpu")
+            * 0.08
+            + 0.02
+        ).to(scale_dt)
+        sc2_2d = (
+            torch.rand((num_experts, hidden), dtype=torch.float32, device="xpu") * 0.08
+            + 0.02
+        ).to(scale_dt)
+        ref_ch = _reference_moe_general(
+            x,
+            (w1_fp8.float() * sc1_2d.float().unsqueeze(-1)).to(torch.bfloat16),
+            (w2_fp8.float() * sc2_2d.float().unsqueeze(-1)).to(torch.bfloat16),
+            topk_w,
+            topk_i,
+        )
+        for sc1, sc2 in (
+            (sc1_2d, sc2_2d),
+            (sc1_2d.unsqueeze(-1), sc2_2d.unsqueeze(-1)),
+        ):
+            out_ch = fused_experts(
+                x,
+                w1_fp8.clone(),
+                w2_fp8.clone(),
+                topk_w,
+                topk_i,
+                use_fp8_w8a8=True,
+                w1_scale=sc1,
+                w2_scale=sc2,
+            )
+            torch.testing.assert_close(
+                out_ch, ref_ch, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+            )
+
+
+@pytest.mark.skipif(
+    not utils.is_xe2_device(), reason="W8A16 activation tests require Xe2"
+)
+def test_fused_experts_gelu_erf_and_arbitrary_swiglu_limit():
+    torch.manual_seed(619)
+    torch.xpu.manual_seed_all(619)
+    num_experts, num_tokens, topk, hidden, inter = 4, 24, 2, 128, 128
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="xpu") * 0.45
+    scores = torch.softmax(
+        torch.randn((num_tokens, num_experts), dtype=torch.float32, device="xpu"),
+        dim=-1,
+    )
+    topk_w, topk_i = torch.topk(scores, topk, dim=-1)
+
+    w1_fp8 = (torch.randn((num_experts, 2 * inter, hidden), device="xpu") * 1.5).to(
+        torch.float8_e4m3fn
+    )
+    w2_fp8 = (torch.randn((num_experts, hidden, inter), device="xpu") * 1.5).to(
+        torch.float8_e4m3fn
+    )
+    s1 = torch.full((num_experts, 1), 0.125, dtype=torch.float32, device="xpu")
+    s2 = torch.full((num_experts, 1), 0.125, dtype=torch.float32, device="xpu")
+    w1_bf16 = (w1_fp8.float() * 0.125).to(torch.bfloat16)
+    w2_bf16 = (w2_fp8.float() * 0.125).to(torch.bfloat16)
+
+    ref_erf = _reference_moe_general(
+        x, w1_bf16, w2_bf16, topk_w, topk_i, activation="gelu_erf"
+    )
+    ref_tanh = _reference_moe_general(
+        x, w1_bf16, w2_bf16, topk_w, topk_i, activation="gelu_tanh"
+    )
+    assert (ref_erf.float() - ref_tanh.float()).abs().max().item() > 3e-3
+    out_fp8_erf = fused_experts(
+        x,
+        w1_fp8,
+        w2_fp8,
+        topk_w,
+        topk_i,
+        activation="gelu_erf",
+        use_fp8_w8a8=True,
+        w1_scale=s1,
+        w2_scale=s2,
+    )
+    out_fp8_tanh = fused_experts(
+        x,
+        w1_fp8,
+        w2_fp8,
+        topk_w,
+        topk_i,
+        activation="gelu_tanh",
+        use_fp8_w8a8=True,
+        w1_scale=s1,
+        w2_scale=s2,
+    )
+    out_bf16_erf = fused_experts(
+        x, w1_bf16, w2_bf16, topk_w, topk_i, activation="gelu_erf"
+    )
+    torch.testing.assert_close(
+        out_fp8_erf, ref_erf, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
+    torch.testing.assert_close(
+        out_bf16_erf, ref_erf, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
+    torch.testing.assert_close(
+        out_fp8_tanh, ref_tanh, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+    )
+
+    for limit in (1.5, 5.0, 10.0, 14.5):
+        ref_clamp = _reference_moe_general(
+            x, w1_bf16, w2_bf16, topk_w, topk_i, activation="silu", swiglu_limit=limit
+        )
+        out_fp8_clamp = fused_experts(
+            x,
+            w1_fp8,
+            w2_fp8,
+            topk_w,
+            topk_i,
+            activation="silu",
+            use_fp8_w8a8=True,
+            w1_scale=s1,
+            w2_scale=s2,
+            swiglu_limit=limit,
+        )
+        out_bf16_clamp = fused_experts(
+            x,
+            w1_bf16.clone(),
+            w2_bf16.clone(),
+            topk_w,
+            topk_i,
+            activation="silu",
+            swiglu_limit=limit,
+        )
+        torch.testing.assert_close(
+            out_fp8_clamp, ref_clamp, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+        )
+        torch.testing.assert_close(
+            out_bf16_clamp, ref_clamp, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+        )
+
+    # Verify positional `no_combine` argument order is preserved (w2_block_shape appended at end)
+    out_pos = fused_experts(
+        x,
+        w1_bf16.clone(),
+        w2_bf16.clone(),
+        topk_w,
+        topk_i,
+        None,
+        None,
+        False,
+        "silu",
+        False,
+        False,
+        False,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,  # positional no_combine
+    )
+    assert out_pos.shape == x.shape
+
+    # Verify relaxed swiglu_limit != 10 remains restricted to Xe2 (Xe3 BF16 still enforces 10)
+    from unittest.mock import patch
+
+    import sgl_kernel.moe as moe_mod
+
+    with patch.object(moe_mod, "_query_xpu_device_arch", return_value=(False, True)):
+        with pytest.raises(AssertionError, match="swiglu_limit=10 on Xe3"):
+            fused_experts(
+                x,
+                w1_bf16.clone(),
+                w2_bf16.clone(),
+                topk_w,
+                topk_i,
+                activation="silu",
+                swiglu_limit=5.0,
+            )
+
+
+@pytest.mark.skipif(
+    not utils.is_xe2_device(), reason="W8A16 extreme-scale tests require Xe2"
+)
+@pytest.mark.parametrize("avg_m", [1, 64])
+def test_w8a16_general_block_and_channel_extreme_scales(avg_m):
+    """Verify 3-regime range-safe fallback on general 2D block (64x64) and PerChannelN ([E, N], [E, N, 1]) across FP32/BF16 scales."""
+    num_experts = 4
+    total_m = num_experts * avg_m
+    rows = torch.full((num_experts,), avg_m, dtype=torch.int32, device="xpu")
+    a_ext = torch.zeros((total_m, 128), dtype=torch.bfloat16, device="xpu")
+    a_ext[:, 0] = 2.0**126
+    w_ext = torch.zeros((num_experts, 128, 128), dtype=torch.bfloat16, device="xpu")
+    w_ext[:, :, 0] = 8.0
+    w_ext_b = w_ext.to(torch.float8_e4m3fn).transpose(1, 2).contiguous().transpose(1, 2)
+    expected_2048 = torch.full(
+        (total_m, 128), 2048.0, dtype=torch.bfloat16, device="xpu"
+    )
+    for scale_dt in (torch.float32, torch.bfloat16):
+        for scale_shape in (
+            (num_experts, 2, 2),
+            (num_experts, 1, 2),
+            (num_experts, 128),
+            (num_experts, 128, 1),
+        ):
+            s_ext = torch.full(scale_shape, 2.0**-118, dtype=scale_dt, device="xpu")
+            out_ext = torch.empty((total_m, 128), dtype=torch.bfloat16, device="xpu")
+            torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+                out_ext, a_ext, w_ext_b, s_ext, None, rows, num_experts
+            )
+            torch.testing.assert_close(out_ext, expected_2048, rtol=0, atol=0)
+
+    # Cover N % 32 == 16 (N=80), s_n == 1 && s_k > 1 ([E, 1, 2]), and BF16 scalar scales
+    # ([E, 1], [E, 2]) across both avg_m=1 (tile 0) and avg_m=64 (tile 2)
+    n_80, k_128 = 80, 128
+    a_80 = torch.randn((total_m, k_128), dtype=torch.bfloat16, device="xpu") * 0.25
+    w_80 = (torch.randn((num_experts, n_80, k_128), device="xpu") * 2.0).to(
+        torch.float8_e4m3fn
+    )
+    w_80_b = w_80.transpose(1, 2).contiguous().transpose(1, 2)
+    for s_case, s_exp in (
+        (
+            (
+                torch.rand((num_experts, 1, 2), dtype=torch.float32, device="xpu")
+                * 0.08
+                + 0.02
+            ),
+            lambda s: s.repeat_interleave(n_80, dim=1).repeat_interleave(64, dim=2),
+        ),
+        (
+            (
+                torch.rand((num_experts, 1), dtype=torch.float32, device="xpu") * 0.08
+                + 0.02
+            ).to(torch.bfloat16),
+            lambda s: s.float().unsqueeze(-1),
+        ),
+        (
+            (
+                torch.rand((num_experts, 2), dtype=torch.float32, device="xpu") * 0.08
+                + 0.02
+            ).to(torch.bfloat16),
+            lambda s: s.float().repeat_interleave(n_80 // 2, dim=1).unsqueeze(-1),
+        ),
+    ):
+        out_80 = torch.empty((total_m, n_80), dtype=torch.bfloat16, device="xpu")
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+            out_80, a_80, w_80_b, s_case, None, rows, num_experts
+        )
+        w_80_dq = w_80.float() * s_exp(s_case)
+        ref_80 = torch.cat(
+            [
+                a_80[e * avg_m : (e + 1) * avg_m].float() @ w_80_dq[e].t()
+                for e in range(num_experts)
+            ],
+            dim=0,
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(
+            out_80, ref_80, rtol=_XE2_MOE_BF16_RTOL, atol=_XE2_MOE_BF16_ATOL
+        )
+
+    if avg_m == 1:
+        # Verify relaxed N >= 64 && N % 16 == 0 precondition rejects N < 64 and N % 16 != 0
+        for bad_n in (48, 68):
+            w_bad = torch.zeros(
+                (num_experts, bad_n, 128), dtype=torch.float8_e4m3fn, device="xpu"
+            )
+            s_bad = torch.ones((num_experts, 1), dtype=torch.float32, device="xpu")
+            out_bad = torch.empty((total_m, bad_n), dtype=torch.bfloat16, device="xpu")
+            with pytest.raises(RuntimeError, match="N >= 64 divisible by 16"):
+                torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+                    out_bad, a_80, w_bad, s_bad, None, rows, num_experts
+                )
 
 
 @pytest.mark.skipif(
@@ -2608,8 +3003,8 @@ def test_moe_guard_rails_and_parameter_wrapping():
             w2_bf16,
             topk_w,
             topk_i,
-            activation="gelu_tanh",
-            swiglu_limit=10.0,
+            activation="gelu_erf",
+            swiglu_limit=5.0,
         )
     with pytest.raises(AssertionError, match="cannot be combined with swiglu_limit"):
         fused_experts(
@@ -2620,10 +3015,10 @@ def test_moe_guard_rails_and_parameter_wrapping():
             topk_i,
             gemm1_alpha=1.702,
             gemm1_limit=7.0,
-            swiglu_limit=10.0,
+            swiglu_limit=5.0,
         )
-    with pytest.raises(AssertionError, match="swiglu_limit=10"):
-        fused_experts(x, w1_bf16, w2_bf16, topk_w, topk_i, swiglu_limit=5.0)
+    with pytest.raises(AssertionError, match="swiglu_limit > 0"):
+        fused_experts(x, w1_bf16, w2_bf16, topk_w, topk_i, swiglu_limit=0.0)
 
     # #8: Unaligned ld_b strided Layout-B view is rejected by C++ kernel
     raw_bad = torch.empty(

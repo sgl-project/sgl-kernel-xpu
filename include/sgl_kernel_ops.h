@@ -140,7 +140,12 @@ std::tuple<Tensor, Tensor> rmsnorm_tanh_gate_residual_rmsnorm_scale(
     const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, double, bool);
 void qwen4_gate_value(torch::Tensor& output, torch::Tensor& gate, torch::Tensor& value);
 void qwen4_gate_reduce(torch::Tensor& output, torch::Tensor& key, torch::Tensor& query, torch::Tensor& value);
-void fused_sigmoid_mul(torch::Tensor& output, torch::Tensor& input, torch::Tensor& gate);
+void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
+void silu_and_mul_clamp(torch::Tensor& out, torch::Tensor& input, double swiglu_limit);
+void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
+void gelu_and_mul(torch::Tensor& out, torch::Tensor& input);
+void fused_sigmoid_mul(torch::Tensor& output, torch::Tensor& input, torch::Tensor& gate, bool round_sigmoid = false);
+at::Tensor swiglu_gpt_oss_sigmoid_alpha(at::Tensor input, double alpha, double limit);
 void qwen4_hc_silu(torch::Tensor& output, const torch::Tensor& input, int64_t hc_count);
 void qwen4_hc_gate_mix(torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& gate, int64_t hc_count);
 void qwen4_hc_combine(
@@ -479,10 +484,6 @@ void transfer_kv_mamba_lf_pf(
     int64_t item_size,
     int64_t dst_layout_dim,
     int64_t num_layers);
-void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
-void silu_and_mul_clamp(torch::Tensor& out, torch::Tensor& input, double swiglu_limit);
-void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
-void gelu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void apply_rope_pos_ids_cos_sin_cache(
     at::Tensor q,
     at::Tensor k,
@@ -812,8 +813,6 @@ void topk_sigmoid(
     const std::optional<torch::Tensor>& correction_bias,
     double routed_scaling_factor = 1.0,
     int64_t num_fused_shared_experts = 0);
-torch::Tensor swiglu_gpt_oss_sigmoid_alpha(torch::Tensor x, double alpha, double limit);
-
 std::vector<at::Tensor> moe_fused_gate(
     at::Tensor& input,
     const std::optional<at::Tensor>& bias,
@@ -898,9 +897,10 @@ void moe_grouped_mm_nt_xe20_w4a16(
     const int64_t group_size);
 
 // W8A16 grouped GEMM. Activations are BF16, weights are 8-bit (FP8 E4M3),
-// and weight_scales is 1D [E] / 2D [E, 1] / [E, 2] for float32 per-expert scalar scales,
-// 3D [E, ceil(N/128), K/128] for 128x128 float32 block scales, or
-// 3D [E, N, K/32] uint8/float8_e8m0fnu for MXFP8 (1x32 UE8M0) block scales.
+// and weight_scales supports scalar ([E] / [E, 1] / [E, 2], epilogue-scaled over
+// unscaled FP32 accumulation for float32/bfloat16), per-channel ([E, N] / [E, N, 1]),
+// power-of-two 2D block ([E, ceil(N/block_n), K/block_k]), K-group ([E, N, K/G]),
+// and MXFP8 1x32 UE8M0 scales.
 void moe_grouped_mm_nt_xe20_w8a16(
     torch::Tensor& output,
     const torch::Tensor& activations,

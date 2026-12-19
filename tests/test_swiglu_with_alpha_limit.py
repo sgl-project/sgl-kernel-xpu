@@ -144,6 +144,30 @@ def test_swiglu_vector_tail(batch_size, hidden, dtype):
     torch.testing.assert_close(output, output_ref, rtol=rtol, atol=atol)
 
 
+@pytest.mark.parametrize(
+    "batch_size, hidden", [(1, 1), (1, 5), (3, 7), (1, 61), (2, 253)]
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_swiglu_8b_aligned_input_view(batch_size, hidden, dtype):
+    """8 B-aligned contiguous view -> exercises the kMaxVec/2 tier (N=4 for 2B, N=2 for 4B)."""
+    alpha, limit = 1.702, 7.0
+    elem_bytes = torch.empty((), dtype=dtype).element_size()
+    # Start from a 16 B-aligned allocation and shift by 8 B so ptr % 16 == 8.
+    offset = 8 // elem_bytes
+    torch.manual_seed(0)
+    big = torch.randn((batch_size * hidden * 2 + 16,), dtype=dtype, device="xpu")
+    assert big.data_ptr() % 16 == 0
+    x = big[offset : offset + batch_size * hidden * 2].view(batch_size, hidden * 2)
+    assert x.is_contiguous()
+    assert x.data_ptr() % 16 == 8
+
+    output = swiglu_gpt_oss_sigmoid_alpha(x, alpha, limit)
+    output_ref = swiglu_gpt_oss_sigmoid_alpha_ref_fp32(x, alpha, limit)
+
+    rtol, atol = TIGHT_TOL[dtype]
+    torch.testing.assert_close(output, output_ref, rtol=rtol, atol=atol)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_swiglu_unaligned_input_view(dtype):
     """Contiguous view with an odd storage_offset -> unvectorizable input.

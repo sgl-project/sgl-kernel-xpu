@@ -74,6 +74,9 @@ class W8A16Kernel {
     int64_t scale_n_stride;
     int64_t scale_k_stride;
     int32_t scale_mode;
+    int32_t group_size;
+    int32_t n_block_shift = 0;
+    bool scale_is_bf16 = false;
     bool static_scheduler = false;
   };
 
@@ -113,7 +116,7 @@ class W8A16Kernel {
 
     const int32_t mode = params.scale_mode;
     const bool is_mxfp8 = (mode == static_cast<int32_t>(ScaleMode::BlockMXFP8));
-    const int scale_elem_bytes = is_mxfp8 ? 1 : 4;
+    const int scale_elem_bytes = is_mxfp8 ? 1 : (params.scale_is_bf16 ? 2 : 4);
 
     int64_t pre_rows = 0;
     int pre_tiles = 0;
@@ -165,7 +168,10 @@ class W8A16Kernel {
             thr_id,
             ptr_Bias_curr_batch,
             N,
-            params.scale_mode);
+            params.scale_mode,
+            params.group_size,
+            params.n_block_shift,
+            params.scale_is_bf16);
 
         if (params.static_scheduler) {
           group_id += group_range;

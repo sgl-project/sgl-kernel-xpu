@@ -782,10 +782,10 @@ params = torch.zeros(4, 3, dtype=torch.int32)
 dummy = torch.empty(1, 1, dtype=torch.uint8, device=DEV)
 
 
-def write(locs, offsets=None):
+def write(locs, offsets=None, seed=-1):
     n = len(locs)
     kv_canary_write(
-        canary, i64(offsets or [0, n]), i64([-1]), i32([1]), i64(list(range(n))),
+        canary, i64(offsets or [0, n]), i64([seed]), i32([1]), i64(list(range(n))),
         i64(list(range(1, n + 1))), i64(locs), 3, False, None, None, *sink, i32([0]),
         *(dummy,) * 4, params, 0, 0,
     )
@@ -802,6 +802,12 @@ def write(locs, offsets=None):
             "write_offsets run past input_ids",
         ),
         (
+            "write_offsets_overflow",
+            "write([3], offsets=[-10, (1 << 63) - 1])",
+            "write_offsets run past input_ids",
+        ),
+        ("write_seed", "write([3], seed=67)", "seed slot is outside canary_buf"),
+        (
             "verify_slot",
             "kv_canary_verify(canary, i64([67]), i64([-1]), i64([1]), i64([-1]), "
             "i32([1]), i32([1]), 3, *sink, *(dummy,) * 4, params, 0, 0, False)",
@@ -812,6 +818,14 @@ def write(locs, offsets=None):
             "outs = [torch.zeros(32, dtype=torch.int64, device=DEV) for _ in range(4)]\n"
             "kv_canary_plan_entries(i64([0]), i64([24]), "
             "torch.ones((1, 16), dtype=torch.int32, device=DEV), None, i64([0, 24]), "
+            "i32([1]), None, None, *outs, 0, 0)",
+            "request row or position is outside req_to_token",
+        ),
+        (
+            "plan_negative_position",
+            "outs = [torch.zeros(8, dtype=torch.int64, device=DEV) for _ in range(4)]\n"
+            "kv_canary_plan_entries(i64([1]), i64([8]), "
+            "torch.ones((2, 16), dtype=torch.int32, device=DEV), None, i64([4, 8]), "
             "i32([1]), None, None, *outs, 0, 0)",
             "request row or position is outside req_to_token",
         ),
@@ -872,9 +886,19 @@ def _plan_args(**overrides):
         ),
     ],
 )
-def test_plan_entries_rejects_bad_arguments(overrides, match):
+@pytest.mark.parametrize("empty_batch", [False, True])
+def test_plan_entries_rejects_bad_arguments(overrides, match, empty_batch):
     from sgl_kernel import kv_canary_plan_entries
 
+    if empty_batch:
+        # An empty batch launches nothing, but its arguments are still checked.
+        empty = torch.empty(0, dtype=torch.int64, device=DEV)
+        overrides = dict(
+            overrides,
+            req_pool_indices=empty,
+            prefix_lens=empty,
+            verify_offsets_scratch=torch.zeros(1, dtype=torch.int64, device=DEV),
+        )
     with pytest.raises(RuntimeError, match=match):
         kv_canary_plan_entries(*_plan_args(**overrides))
 
@@ -1275,3 +1299,51 @@ def test_info_replays_in_xpu_graph():
         graph.replay()
         torch.xpu.synchronize()
         assert out.tolist() == ref_info(fields, locs, tokens, lens, t, p, k, m)
+
+
+def test_plan_entries_replays_in_xpu_graph():
+    from sgl_kernel import kv_canary_plan_entries
+
+    bs, pool_rows, max_len, capacity = 4, 6, 64, 256
+    rp = torch.zeros(bs, dtype=torch.int64, device=DEV)
+    prefix = torch.zeros(bs, dtype=torch.int64, device=DEV)
+    req_to_token = torch.zeros(pool_rows, max_len, dtype=torch.int32, device=DEV)
+    offsets = torch.zeros(bs + 1, dtype=torch.int64, device=DEV)
+    enable = torch.ones(1, dtype=torch.int32, device=DEV)
+    outs = [torch.zeros(capacity, dtype=torch.int64, device=DEV) for _ in range(4)]
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        kv_canary_plan_entries(
+            rp, prefix, req_to_token, None, offsets, enable, None, None, *outs, 0, 0
+        )
+    for seed in range(1, 6):
+        r = random.Random(seed)
+        rp_list = [r.randrange(pool_rows) for _ in range(bs)]
+        prefix_list = [r.randint(0, max_len - 1) for _ in range(bs)]
+        table = torch.randint(1, 4096, (pool_rows, max_len), dtype=torch.int32)
+        o = [0]
+        for i in range(bs):
+            o.append(o[-1] + (prefix_list[i] if rp_list[i] != 0 else 0))
+        rp.copy_(torch.tensor(rp_list))
+        prefix.copy_(torch.tensor(prefix_list))
+        req_to_token.copy_(table)
+        offsets.copy_(torch.tensor(o))
+        for t in outs:
+            t.fill_(GARBAGE)
+        graph.replay()
+        torch.xpu.synchronize()
+        want = ref_plan_entries(
+            rp_list,
+            prefix_list,
+            table.tolist(),
+            None,
+            None,
+            None,
+            o,
+            True,
+            0,
+            0,
+            capacity,
+        )
+        assert [t.tolist() for t in outs] == want

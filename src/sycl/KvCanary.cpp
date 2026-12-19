@@ -257,9 +257,9 @@ struct PlanEntriesKernel {
       const int64_t window_start =
           (swa_window_size > 0) ? (prefix_len - swa_window_size > 0 ? prefix_len - swa_window_size : 0) : 0;
       const int64_t out_position = window_start + entry_idx;
-      if (rp < 0 || rp >= req_to_token_rows || out_position >= req_to_token_stride0) {
+      if (rp < 0 || rp >= req_to_token_rows || out_position < 0 || out_position >= req_to_token_stride0) {
         SYCL_KERNEL_ASSERT(
-            rp >= 0 && rp < req_to_token_rows && out_position < req_to_token_stride0 &&
+            rp >= 0 && rp < req_to_token_rows && out_position >= 0 && out_position < req_to_token_stride0 &&
             "kv-canary plan_entries: request row or position is outside req_to_token");
         continue;
       }
@@ -434,15 +434,22 @@ struct WriteKernel {
     }
 
     const int64_t entry_start = write_offsets[r];
-    const int64_t entry_count = write_offsets[r + 1] - entry_start;
-    if (entry_count <= 0) {
+    const int64_t entry_end = write_offsets[r + 1];
+    if (entry_end <= entry_start) {
       return;
     }
-    if (entry_start < 0 || entry_start + entry_count > num_tokens) {
+    if (entry_start < 0 || entry_end > num_tokens) {
       if (lid == 0) {
         SYCL_KERNEL_ASSERT(
-            entry_start >= 0 && entry_start + entry_count <= num_tokens &&
-            "kv-canary write: write_offsets run past input_ids");
+            entry_start >= 0 && entry_end <= num_tokens && "kv-canary write: write_offsets run past input_ids");
+      }
+      return;
+    }
+    const int64_t entry_count = entry_end - entry_start;
+    const int64_t seed_slot_idx = write_seed_slot_indices[r];
+    if (seed_slot_idx >= num_slots) {
+      if (lid == 0) {
+        SYCL_KERNEL_ASSERT(seed_slot_idx < num_slots && "kv-canary write: seed slot is outside canary_buf");
       }
       return;
     }
@@ -468,11 +475,6 @@ struct WriteKernel {
       return;
     }
 
-    const int64_t seed_slot_idx = write_seed_slot_indices[r];
-    if (seed_slot_idx >= num_slots) {
-      SYCL_KERNEL_ASSERT(seed_slot_idx < num_slots && "kv-canary write: seed slot is outside canary_buf");
-      return;
-    }
     uint64_t running_prev_hash = compute_slot_hash(canary_buf, slot_stride_bytes, seed_slot_idx);
 
     // Assumes EAGLE topk=1 (a linear chain); a draft tree would give siblings the same position.
@@ -834,9 +836,6 @@ SGL_KERNEL_EXPORT void kv_canary_plan_entries(
   // find_req_id adds two int32 indices, so keep their sum in range.
   TORCH_CHECK(
       bs_padded <= std::numeric_limits<int32_t>::max() / 2, "kv_canary: bs_padded is too large, got ", bs_padded);
-  if (bs_padded <= 0) {
-    return;
-  }
 
   PlanEntriesKernel kernel{};
   kernel.req_pool_indices = req_pool_indices.data_ptr<int64_t>();
@@ -898,6 +897,9 @@ SGL_KERNEL_EXPORT void kv_canary_plan_entries(
   if (has_expected_token_pool) {
     check_same_device(
         device, {&req_to_verify_expected_tokens.value(), &req_to_verify_expected_tokens_valid_lens.value()});
+  }
+  if (bs_padded == 0) {
+    return;
   }
   c10::DeviceGuard guard(device);
   auto& queue = get_current_queue();

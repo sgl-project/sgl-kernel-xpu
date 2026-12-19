@@ -384,7 +384,9 @@ if __name__ == "__main__":
         for i, ctx in enumerate(args.ctx):
             # Decode write does not depend on ctx, so time it once per bs.
             run_case(bs, ctx, real_kv, args.kv_row_bytes, i == 0)
-    for draft_tokens, bs in itertools.product(INFO_DRAFT_TOKENS, args.bs + [256]):
+    for draft_tokens, bs in itertools.product(
+        INFO_DRAFT_TOKENS, dict.fromkeys(args.bs + [256])
+    ):
         run_info(bs, draft_tokens)
 
     df = pd.DataFrame(all_results)

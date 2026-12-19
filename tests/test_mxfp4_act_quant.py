@@ -18,6 +18,13 @@ from sgl_kernel.mxfp4_act_quant import (
 )
 
 if torch.xpu.is_available():
+    from sgl_kernel.utils import is_xe3_arch
+
+    if not is_xe3_arch():
+        pytest.skip(
+            "the grouped MXFP4 producers are supported on Xe3 only",
+            allow_module_level=True,
+        )
     DEVICE = "xpu"
 elif os.environ.get("TRITON_INTERPRET") == "1":
     DEVICE = "cpu"

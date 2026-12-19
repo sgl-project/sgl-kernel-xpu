@@ -51,8 +51,10 @@ except ImportError:
 from sgl_kernel import ccl
 from sgl_kernel.allreduce import *
 from sgl_kernel.attention import (
+    FlashMlaFeatures,
     flash_mla_decode,
     flash_mla_decode_get_workspace_size,
+    flash_mla_features,
     flash_mla_get_workspace_size,
     flash_mla_prefill,
     flash_mla_prefill_get_workspace_size,
@@ -74,7 +76,6 @@ from sgl_kernel.elementwise import (
     apply_rope_with_cos_sin_cache_inplace,
     can_use_fused_inplace_qknorm_rope,
     fused_add_rmsnorm,
-    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
     fused_inplace_qknorm_rope,
     fused_k_norm_rope_flashmla,
     fused_q_norm_rope,
@@ -209,7 +210,6 @@ from sgl_kernel.mamba import (
     causal_conv1d_fn_xpu,
     causal_conv1d_update_verify_xpu,
     causal_conv1d_update_xpu,
-    prepack_causal_conv1d_weight,
     qwen4_short_conv_state,
     qwen4_verify_conv,
 )
@@ -229,6 +229,7 @@ fused_hc_head = torch.ops.sgl_kernel.fused_hc_head.default
 mhc_fused_post_pre = torch.ops.sgl_kernel.mhc_fused_post_pre.default
 from sgl_kernel.minimax import minimax_decode_topk, minimax_decode_topk_page_table
 from sgl_kernel.moe import (
+    FusedExpertsFeatures,
     MoeWeightLayout,
     MoeWeightPlan,
     MoeWeightQuantization,
@@ -239,6 +240,7 @@ from sgl_kernel.moe import (
     cutlass_fused_experts_mxfp4,
     fp8_blockwise_scaled_grouped_mm,
     fused_experts,
+    fused_experts_features,
     get_moe_weight_plan,
     hash_topk,
     moe_align_block_size,
@@ -248,8 +250,6 @@ from sgl_kernel.moe import (
     mxfp4_blockwise_scaled_grouped_mm,
     paged_experts_decide,
     paged_experts_gather,
-    prepack_moe_weight_scales_xe3,
-    prepack_moe_weights_xe3,
     prepare_moe_input,
     prepare_moe_weights,
     scatter_tokens_to_experts,

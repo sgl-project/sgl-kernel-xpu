@@ -224,6 +224,7 @@ def _fp8_paged_mqa_logits_torch(
     max_seq_len: int,
 ) -> torch.Tensor:
     # Torch reference implementation for builds without the native kernel.
+    # TODO: will be optimized with kernel libs.
     if q_fp8.ndim == 3:
         q_fp8 = q_fp8.unsqueeze(1)
     elif q_fp8.ndim != 4:
@@ -354,6 +355,7 @@ def fp4_paged_mqa_logits(
     del zero_invalid_logits  # both implementations below always zero them
     if not _native_op_available("fp4_paged_mqa_logits"):
         # Torch reference implementation for builds without the native kernel.
+        # TODO: will be optimized with kernel libs.
         seq_lens = _normalize_seq_lens(seq_lens)
         k = _fp4_paged_k(kv_cache, block_tables, seq_lens, max_seq_len)
         return _paged_mqa_logits_torch(_fp4_query(q_fp4), k, None, weights, seq_lens)
@@ -397,7 +399,8 @@ def fp4_paged_sparse_mqa_logits(
     ``sparse_block_ids[:, j] * sparse_block_size + o``. Columns of invalid
     entries and of tokens >= seq_len in a row's last block are unspecified.
     """
-    # TODO: torch reference implementation, to be replaced by a native kernel.
+    # Torch reference implementation.
+    # TODO: will be optimized with kernel libs.
     rows, num_blocks = sparse_block_ids.shape
     seq_lens = _normalize_seq_lens(seq_lens)
     q = _fp4_query(q_fp4)

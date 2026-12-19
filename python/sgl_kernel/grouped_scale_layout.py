@@ -104,7 +104,8 @@ def pack_grouped_a_scales(
     does not depend on the device counts. Returns ``[1, len]`` for group scales
     and ``[len]`` for per-tensor scales; the rank tells the GEMM the kind.
     """
-    # TODO: torch reference implementation, to be replaced by a one-launch kernel.
+    # Torch reference implementation.
+    # TODO: will be optimized with kernel libs.
     per_tensor = a_scale.dim() == 1
     rows = a_scale.shape[0]
     scale_k = _TENSOR_SCALE_K if per_tensor else a_scale.shape[1]

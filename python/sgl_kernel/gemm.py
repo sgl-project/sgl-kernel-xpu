@@ -127,28 +127,31 @@ _MXFP8_GROUP = 32
 
 
 def mxfp8_linear_supported(n: Optional[int] = None, k: Optional[int] = None) -> bool:
-    """Whether ``mxfp8_linear`` can run here and, given a weight shape, take that
-    layer.
+    """Whether ``mxfp8_linear`` has a native kernel here and, given a weight
+    shape, should take that layer.
+
+    Callers check this before prepacking a weight for ``mxfp8_linear``. This
+    build has only the torch reference of ``mxfp8_linear``, so it returns
+    False and callers keep their existing MXFP8 GEMM.
 
     Args:
         n, k: optional [N, K] weight shape (per rank). Without them, only the
             backend is checked.
     """
-    if n is None or k is None:
-        return True
-    return k % _MXFP8_GROUP == 0
+    # TODO: will be optimized with kernel libs.
+    del n, k
+    return False
 
 
 def prepack_mxfp8_linear_weight(weight: torch.Tensor) -> torch.Tensor:
     """Pack an [N, K] float8_e4m3fn weight for ``mxfp8_linear``, once at load
     time, as one expert: [1, N, K]."""
-    from sgl_kernel.moe import prepack_moe_weights_xe3
-
     assert weight.dim() == 2 and weight.dtype == torch.float8_e4m3fn, (
         weight.shape,
         weight.dtype,
     )
-    return prepack_moe_weights_xe3(weight.unsqueeze(0))
+    # The torch reference reads the natural layout, so nothing is repacked.
+    return weight.unsqueeze(0)
 
 
 def _dequant_mxfp8(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -177,7 +180,8 @@ def mxfp8_linear(
     Returns:
         [..., N] bfloat16 ([M, N] for a tuple input).
     """
-    # TODO: torch reference implementation, to be replaced by a native kernel.
+    # Torch reference implementation.
+    # TODO: will be optimized with kernel libs.
     from sgl_kernel.mxfp8_act_quant import mxfp8_quantize
 
     n, k_w = weight_packed.shape[1], weight_packed.shape[2]

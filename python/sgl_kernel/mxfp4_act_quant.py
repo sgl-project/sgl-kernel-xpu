@@ -21,6 +21,8 @@ reads the source once and writes the packed E2M1 rows and the surface:
 Quantization follows ``sgl_per_token_group_quant_fp4``: shared exponent
 ``floor(log2(max(absmax, 1e-10))) - 2`` read from the fp32 exponent field,
 round-to-nearest-even E2M1 codes, the first value of a pair in the low nibble.
+
+The grouped producers are validated on Xe3 only; on other XPUs they raise.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import triton
 import triton.language as tl
 
 from .grouped_scale_layout import a_scale_layout, scale_a_max_elems
+from .utils import is_xe3_arch
 
 # Off by default; a framework turns them on per model (sglang does for DeepSeek-V4.1
 # on XPU), so other models keep the unfused path.
@@ -396,6 +399,11 @@ def _launch(
     surface: Optional[torch.Tensor] = None,
     max_row_programs: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if x.device.type == "xpu" and not is_xe3_arch():
+        raise RuntimeError(
+            "the grouped MXFP4 producers are supported on Xe3 only "
+            "(their Triton kernel does not compile for Xe2)"
+        )
     assert x.dim() == 2 and x.stride(1) == 1, x.stride()
     prequant = x_scales is not None
     if prequant:

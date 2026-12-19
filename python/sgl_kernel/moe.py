@@ -815,9 +815,6 @@ def _canonicalize_xe2_mxfp8_zero_scales(
 
 _MOE_FP8_BLOCK = 128
 _MOE_MXFP8_MXFP4_GROUP = 32  # MXFP8 and MXFP4 use 1x32 groups on A and B.
-_GROUPED_GEMM_SCALE_ALIGN = 64  # B-scale N padding of the grouped GEMM
-_GROUPED_GEMM_TENSOR_SCALE_K = 2  # per-tensor FP8 scale copies per row
-_GROUPED_GEMM_TENSOR_PADDED_N = 64  # per-tensor FP8 scale stripe width
 _GROUPED_GEMM_DIM_ALIGN = 32  # moe_gemm requires N % 32 == 0 and K % 32 == 0.
 _GROUPED_GEMM_MXFP4_K_ALIGN = (
     64  # Prepacked MXFP4 weights use whole 64-element K atoms.
@@ -827,45 +824,6 @@ _E8M0_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 
 def _round_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
-
-
-def prepack_moe_weights_xe3(w: torch.Tensor) -> torch.Tensor:
-    """Pack fused_experts' or cutlass_fused_experts_*'s w1 or w2 for the
-    grouped GEMM, once at weight-load time.
-
-    Takes [E, N, K] bf16 or float8_e4m3fn, or [E, N, K/2] MXFP4 (int8 or uint8)
-    weights and returns a tensor of the same shape and dtype.
-    """
-    # The MoE kernels read the natural layout, so nothing is repacked yet.
-    assert w.dim() == 3, w.shape
-    return w
-
-
-def prepack_moe_weight_scales_xe3(scale_grid: torch.Tensor) -> torch.Tensor:
-    """Pack w1_scale or w2_scale for the grouped GEMM.
-
-    Call once at weight-load time, next to prepack_moe_weights_xe3. Takes the
-    scale grid the MoE entry points document ([E, ceil(N/128), K/128] float32
-    for FP8 block, [E, N, K/32] E8M0 for MXFP8 and MXFP4, [E] E8M0 for
-    per-tensor FP8) and returns the grouped GEMM's flat B scale surface, in the same dtype.
-    """
-    if scale_grid.dim() == 1:
-        # Per-tensor: one scale per expert, duplicated over the 2 x 64 stripe
-        # the tensor-scaled kernel reads.
-        return (
-            scale_grid.view(-1, 1)
-            .expand(-1, _GROUPED_GEMM_TENSOR_SCALE_K * _GROUPED_GEMM_TENSOR_PADDED_N)
-            .contiguous()
-            .reshape(-1)
-        )
-    E, scale_n, scale_k = scale_grid.shape
-    packed = torch.zeros(
-        (E, scale_k, _round_up(scale_n, _GROUPED_GEMM_SCALE_ALIGN)),
-        dtype=scale_grid.dtype,
-        device=scale_grid.device,
-    )
-    packed[:, :, :scale_n] = scale_grid.transpose(1, 2)
-    return packed.reshape(-1)
 
 
 class MoeWeightQuantization(str, Enum):
@@ -1007,10 +965,10 @@ def _prepare_moe_weights_with_plan(
         raise ValueError(f"Unsupported MoE weight layout: {plan.weight_layout}")
     if not aligned:
         raise ValueError("The supplied tensors do not satisfy the planned MoE layout")
-
-    prepared_weights = tuple(prepack_moe_weights_xe3(w) for w in weights)
-    prepared_scales = tuple(prepack_moe_weight_scales_xe3(s) for s in scales)
-    return prepared_weights, prepared_scales
+    # get_moe_weight_plan never plans PREPACKED here: the MoE kernels of this
+    # build read the standard layout only.
+    # TODO: will be optimized with kernel libs.
+    raise NotImplementedError("the prepacked MoE weight layout is not supported")
 
 
 def prepare_moe_weights(
@@ -1249,6 +1207,22 @@ def _validate_fp8_weight_scale(
     return "block"
 
 
+class FusedExpertsFeatures(NamedTuple):
+    """Optional ``fused_experts`` capabilities of this build.
+
+    - ``mxfp4_act_input``: ``fused_experts`` with MXFP4 weights takes
+      pre-quantized MXFP4 activations through ``a_mxfp4``.
+    """
+
+    mxfp4_act_input: bool
+
+
+def fused_experts_features() -> FusedExpertsFeatures:
+    """The optional ``fused_experts`` capabilities of this build (see :class:`FusedExpertsFeatures`)."""
+    # TODO: will be optimized with kernel libs.
+    return FusedExpertsFeatures(mxfp4_act_input=False)
+
+
 def fused_experts(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1276,6 +1250,7 @@ def fused_experts(
     gemm1_alpha: Optional[float] = None,
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
+    a_mxfp4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -1359,11 +1334,20 @@ def fused_experts(
         function.
     - swiglu_limit (Optional[float]): Optional positive clamp threshold for
         clamped SwiGLU (`silu(min(gate, L)) * clamp(up, -L, L)`).
+    - a_mxfp4 (Optional[Tuple[torch.Tensor, torch.Tensor]]): ``hidden_states``
+        already quantized to MXFP4 by ``mxfp4_act_quant.quantize_mxfp4_rows``
+        (packed E2M1 rows and their E8M0 scales). Only accepted when
+        ``fused_experts_features().mxfp4_act_input`` is True. Defaults to None.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
     """
 
+    if a_mxfp4 is not None:
+        raise NotImplementedError(
+            "fused_experts(a_mxfp4=...) is not supported: "
+            "fused_experts_features().mxfp4_act_input is False"
+        )
     xe2_arch, xe3_arch = _query_tensor_xpu_arch(w1, allow_non_xpu_fallback=True)
     assert (
         xe2_arch or xe3_arch

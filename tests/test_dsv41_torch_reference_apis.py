@@ -1,13 +1,20 @@
 """DeepSeek-V4.1 APIs that run torch implementations until native kernels land,
-checked here against independent references."""
+checked here against independent references, and the optional capabilities this
+build reports as unsupported."""
 
 import pytest
 import torch
 from sgl_kernel import (
     MoeWeightLayout,
+    MoeWeightPlan,
+    MoeWeightQuantization,
+    flash_mla_features,
+    flash_mla_with_kvcache,
     fp4_paged_mqa_logits,
     fp4_paged_sparse_mqa_logits,
-    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+    fused_experts,
+    fused_experts_features,
+    fused_k_norm_rope_flashmla,
     get_moe_weight_plan,
     mhc_fused_post_pre,
     mhc_fused_post_pre_delayed,
@@ -15,7 +22,6 @@ from sgl_kernel import (
     mhc_pre_delayed,
     mxfp8_linear,
     mxfp8_linear_supported,
-    prepack_causal_conv1d_weight,
     prepack_mxfp8_linear_weight,
     prepare_moe_weights,
 )
@@ -37,9 +43,6 @@ FP32_FROM_BF16_TOL = dict(atol=5e-3, rtol=5e-3)
 BF16_TOL = dict(atol=2e-2, rtol=2e-2)
 # One bf16 rounding of both sides.
 BF16_ONE_ROUNDING_TOL = dict(atol=1e-2, rtol=1e-2)
-# e4m3 keeps 3 mantissa bits: half-ulp relative error 2**-4; atol covers values
-# flushed near the block scale floor.
-E4M3_TOL = dict(atol=1e-1, rtol=7e-2)
 # fp32 logits of 64-wide FP4 dots, summed over heads in another order.
 FP32_LOGITS_TOL = dict(atol=1e-3, rtol=1e-3)
 
@@ -96,38 +99,6 @@ def test_mhc_fused_post_pre_delayed():
     )
     torch.testing.assert_close(comb, ref_comb, **FP32_FROM_BF16_TOL)
     torch.testing.assert_close(layer_input, _collapse(res, pre_mix))
-
-
-def test_qnorm_rope_kv_insert_mxfp8_records():
-    tokens, heads, padded, block = 9, 4, 8, 16
-    torch.manual_seed(0)
-    q = torch.randn(tokens, heads, 512, device=DEVICE).bfloat16()
-    kv = torch.randn(tokens, 512, device=DEVICE).bfloat16()
-    cos_sin = torch.randn(64, 64, device=DEVICE)
-    pos = torch.randint(0, 64, (tokens,), device=DEVICE)
-    slots = torch.randperm(4 * block, device=DEVICE)[:tokens]
-    slots[3] = -1
-    cache = torch.zeros(4, block * 528 + 64, dtype=torch.uint8, device=DEVICE)
-    q_out = fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-        q, kv, cache, slots, pos, cos_sin, padded, 1e-6, block,
-        False, True, False, False,
-    )  # fmt: skip
-    assert q_out.shape == (tokens, padded, 512)
-    torch.testing.assert_close(q_out[:, :heads], q, atol=0, rtol=0)
-    assert int(q_out[:, heads:].count_nonzero()) == 0
-    # Dequantized records match the RoPE'd KV rows to e4m3 precision.
-    c, s = cos_sin[pos, :32], cos_sin[pos, 32:]
-    k = kv.float()
-    k0, k1 = k[:, 448::2], k[:, 449::2]
-    k[:, 448:] = torch.stack((k0 * c - k1 * s, k0 * s + k1 * c), -1).flatten(1)
-    for t in range(tokens):
-        slot = int(slots[t])
-        if slot < 0:
-            continue
-        rec = cache[slot // block, (slot % block) * 528 :][:528]
-        data = rec[:512].view(torch.float8_e4m3fn).float().view(16, 32)
-        scale = torch.exp2(rec[512:].float() - 127)
-        torch.testing.assert_close((data * scale[:, None]).flatten(), k[t], **E4M3_TOL)
 
 
 def _fp4_cache(pages, page_size, seed):
@@ -231,7 +202,6 @@ def test_fp4_paged_sparse_mqa_logits_matches_dense():
 @pytest.mark.parametrize("m", [1, 37])
 def test_mxfp8_linear(m):
     n, k = 128, 256
-    assert mxfp8_linear_supported() and mxfp8_linear_supported(n, k)
     torch.manual_seed(m)
     x = torch.randn(m, k, device=DEVICE).bfloat16()
     w = (torch.randn(n, k, device=DEVICE) * 0.1).to(torch.float8_e4m3fn)
@@ -278,7 +248,66 @@ def test_moe_weight_plan_standard_roundtrip():
         get_moe_weight_plan("int4", (w1, w2), (s1, s2))
 
 
-def test_prepack_causal_conv1d_weight():
-    w = torch.randn(96, 4, device=DEVICE)
-    packed = prepack_causal_conv1d_weight(w)
-    assert packed.is_contiguous() and torch.equal(packed, w.t())
+def test_moe_weight_plan_prepacked_is_rejected():
+    w1 = torch.zeros(2, 64, 128, device=DEVICE).to(torch.float8_e4m3fn)
+    w2 = torch.zeros(2, 128, 64, device=DEVICE).to(torch.float8_e4m3fn)
+    s1 = torch.zeros(2, 64, 4, dtype=torch.uint8, device=DEVICE)
+    s2 = torch.zeros(2, 128, 2, dtype=torch.uint8, device=DEVICE)
+    plan = MoeWeightPlan(
+        MoeWeightQuantization.MXFP8,
+        MoeWeightLayout.PREPACKED,
+        MoeWeightLayout.PREPACKED,
+    )
+    with pytest.raises(NotImplementedError):
+        prepare_moe_weights(plan, (w1, w2), (s1, s2))
+
+
+# Optional capabilities: this build reports them unsupported and rejects the
+# arguments that need them, so callers keep their default paths.
+
+
+def test_optional_features_are_off():
+    assert flash_mla_features() == (False, False)
+    assert not any(flash_mla_features())
+    assert fused_experts_features() == (False,)
+    assert not mxfp8_linear_supported()
+    assert not mxfp8_linear_supported(128, 256)
+
+
+def test_flash_mla_with_kvcache_rejects_is_prefill():
+    q = torch.zeros(1, 1, 64, 576, dtype=torch.bfloat16, device=DEVICE)
+    k_cache = torch.zeros(1, 64, 1, 656, dtype=torch.uint8, device=DEVICE)
+    indices = torch.zeros(1, 1, 64, dtype=torch.int32, device=DEVICE)
+    with pytest.raises(NotImplementedError, match="fp8_paged_prefill"):
+        flash_mla_with_kvcache(
+            q, k_cache, indices=indices, is_fp8_kvcache=True, is_prefill=True
+        )
+
+
+def test_fused_experts_rejects_a_mxfp4():
+    x = torch.zeros(4, 64, dtype=torch.bfloat16, device=DEVICE)
+    w1 = torch.zeros(2, 64, 32, dtype=torch.uint8, device=DEVICE)
+    w2 = torch.zeros(2, 64, 16, dtype=torch.uint8, device=DEVICE)
+    topk_weights = torch.ones(4, 1, device=DEVICE)
+    topk_ids = torch.zeros(4, 1, dtype=torch.int32, device=DEVICE)
+    a_q = torch.zeros(4, 32, dtype=torch.uint8, device=DEVICE)
+    a_s = torch.zeros(4, 2, dtype=torch.uint8, device=DEVICE)
+    with pytest.raises(NotImplementedError, match="mxfp4_act_input"):
+        fused_experts(
+            x, w1, w2, topk_weights, topk_ids, use_mxfp4_w4a16=True, a_mxfp4=(a_q, a_s)
+        )
+
+
+def test_fused_k_norm_rope_flashmla_rejects_v41_new():
+    page_size, tokens = 64, 2
+    kv = torch.zeros(tokens, 512, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.ones(512, dtype=torch.bfloat16, device=DEVICE)
+    freqs = torch.zeros(64, 64, dtype=torch.float32, device=DEVICE)
+    positions = torch.zeros(tokens, dtype=torch.int64, device=DEVICE)
+    out_loc = torch.arange(tokens, dtype=torch.int32, device=DEVICE)
+    page_bytes = (page_size * 528 + 511) // 512 * 512
+    cache = torch.zeros(1, page_bytes, dtype=torch.uint8, device=DEVICE)
+    with pytest.raises(RuntimeError, match="layout must be"):
+        fused_k_norm_rope_flashmla(
+            kv, weight, freqs, positions, out_loc, cache, 1e-6, page_size, "v41_new"
+        )

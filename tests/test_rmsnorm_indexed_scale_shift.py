@@ -4,6 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from sgl_kernel import rmsnorm_indexed_scale_shift
+from utils import EAGER_NORM_ORDER_REPRODUCED, assert_matches_eager_norm
 
 pytestmark = pytest.mark.arch("xe20")
 
@@ -98,8 +99,13 @@ def test_rmsnorm_indexed_scale_shift_matches_eager(rows, hidden, index_dtype, se
     assert actual.shape == x.shape and actual.dtype == x.dtype
     assert actual.data_ptr() != x.data_ptr()
     assert torch.equal(x, x_before)
-    assert_matches_eager(actual, expected)
-    assert_within_one_bf16_ulp(actual, expected)
+    if EAGER_NORM_ORDER_REPRODUCED:
+        assert_matches_eager(actual, expected)
+        assert_within_one_bf16_ulp(actual, expected)
+    else:
+        # F.rms_norm sums in another order from torch 2.16 (see utils.EAGER_NORM_ORDER_REPRODUCED); near-zero
+        # outputs of norm * (1 + scale) + shift amplify that in ULPs, so bound the error, not the ULP distance.
+        assert_matches_eager_norm(actual, expected, equal_nan=True)
 
 
 @pytest.mark.parametrize("hidden", [1, 3, 127, 129, 5375, 5377])

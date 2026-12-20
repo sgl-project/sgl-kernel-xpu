@@ -68,9 +68,10 @@ def run_case(rows, hidden, warmup, rep):
 
     candidate = fused()
     reference = eager()
-    torch.testing.assert_close(
-        candidate, reference, atol=1e-2, rtol=1e-2, equal_nan=True
-    )
+    # F.rms_norm sums in another order from torch 2.16 (intel/torch-xpu-ops #5721, vec_size 4->8): up to 4 BF16
+    # steps (2^-5) apart from the kernel, the reorder bound documented in tests/test_rmsnorm_scale_gate.py.
+    tol = 1e-2 if torch.__version__ < "2.16" else 4 * 2.0**-7
+    torch.testing.assert_close(candidate, reference, atol=tol, rtol=tol, equal_nan=True)
     fused_ms = measure_ms(fused, warmup, rep)
     rmsnorm_plus_eager_ms = measure_ms(rmsnorm_plus_eager, warmup, rep)
     eager_ms = measure_ms(eager, warmup, rep)

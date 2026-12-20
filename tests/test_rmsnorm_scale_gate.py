@@ -17,6 +17,7 @@ from sgl_kernel import (
     rmsnorm_tanh_gate_residual,
     rmsnorm_tanh_gate_residual_rmsnorm_scale,
 )
+from utils import assert_matches_eager_norm
 
 pytestmark = pytest.mark.arch("xe20")
 
@@ -592,20 +593,20 @@ def test_fp32_norm_bit_exact_vs_autocast_eager(batch, seq_len, hidden):
     torch.manual_seed(hidden * 11 + seq_len)
     for maker in (make, make_with_outliers):
         x, gate, residual, weight, next_weight, scale = maker(batch, seq_len, hidden)
-        assert_exact(
+        assert_matches_eager_norm(
             rmsnorm_scale(x, weight, scale, EPS, fp32_norm=True),
             autocast_scale(x, weight, scale),
         )
         y_ref = autocast_gate_residual(x, gate, residual, weight)
-        assert_exact(
+        assert_matches_eager_norm(
             rmsnorm_tanh_gate_residual(x, gate, residual, weight, EPS, fp32_norm=True),
             y_ref,
         )
         y, z = rmsnorm_tanh_gate_residual_rmsnorm_scale(
             x, gate, residual, weight, next_weight, scale, EPS, fp32_norm=True
         )
-        assert_exact(y, y_ref)
-        assert_exact(z, autocast_scale(y_ref, next_weight, scale))
+        assert_matches_eager_norm(y, y_ref)
+        assert_matches_eager_norm(z, autocast_scale(y_ref, next_weight, scale))
 
 
 @pytest.mark.parametrize(

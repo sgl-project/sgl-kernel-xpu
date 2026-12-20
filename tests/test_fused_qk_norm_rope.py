@@ -1724,8 +1724,9 @@ def test_fused_inplace_qknorm_rope_round_norm_before_rope_matches_eager(
         rope_dim=rope_dim,
         round_norm_before_rope=True,
     )
-    assert torch.equal(q, ref_q)
-    assert torch.equal(k, ref_k)
+    # torch 2.16 nn.RMSNorm sums in another order (see utils.EAGER_NORM_ORDER_REPRODUCED)
+    utils.assert_matches_eager_norm(q, ref_q)
+    utils.assert_matches_eager_norm(k, ref_k)
     v_cols = slice((num_qo_heads + num_kv_heads) * head_dim, None)
     assert torch.equal(out[:, v_cols], qkv[:, v_cols])
     assert torch.equal(out_padded[:, heads * head_dim :], padded[:, heads * head_dim :])

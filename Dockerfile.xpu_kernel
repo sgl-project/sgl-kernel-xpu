@@ -22,9 +22,10 @@ ARG SG_LANG_KERNEL_BRANCH=main
 ARG USE_SYCL_JIT=OFF
 
 # Versioned Intel GPU stack instead of the rolling kobuk PPA, which once faulted
-# libze_intel_gpu.so on the B580 runner. OMIX 0.5.0 matches DLE 2026.2.0 and torch 2.16
+# libze_intel_gpu.so on the B580 runner. OMIX 0.6.0 (IGC 2.44.5) matches DLE 2026.2.0 and torch 2.16;
+# 0.5.0 (IGC 2.41.16) miscompiles the MLA dsv4 sparse decode and MXFP4 quant kernels (bad from IGC 2.41.5, fixed in 2.43.9)
 # (oneAPI 2026.2); its IGC comes with intel-gpu-compute. Keep in step with pr-test-xpu.yml.
-ARG INTEL_OMIX_VERSION=0.5.0
+ARG INTEL_OMIX_VERSION=0.6.0
 RUN rm -f /etc/apt/sources.list.d/kobuk-team-ubuntu-intel-graphics-*.sources && \
     apt-get update && apt-get install -y curl gpg && \
     curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key | \

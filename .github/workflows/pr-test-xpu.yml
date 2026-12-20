@@ -267,7 +267,7 @@ jobs:
     env:
       # Keep in step with Dockerfile.xpu_kernel.
       DLE_IMAGE: intel/deep-learning-essentials:2026.2.0-devel-ubuntu24.04
-      INTEL_OMIX_VERSION: 0.5.0
+      INTEL_OMIX_VERSION: 0.6.0
       TORCH_VERSION: 2.16.0
       UV_VERSION: 0.12.18
       CONTAINER: ci_sglkernel_xpu_cri

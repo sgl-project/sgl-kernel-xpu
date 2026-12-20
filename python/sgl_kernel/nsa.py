@@ -356,6 +356,11 @@ def fp4_paged_mqa_logits(
     if not _native_op_available("fp4_paged_mqa_logits"):
         # Torch reference implementation for builds without the native kernel.
         # TODO: will be optimized with kernel libs.
+        # The native kernel's precondition: a shorter table would reuse its last page.
+        if not (
+            max_seq_len > 0 and block_tables.shape[1] * kv_cache.shape[1] >= max_seq_len
+        ):
+            raise ValueError("block table does not cover max_seq_len")
         seq_lens = _normalize_seq_lens(seq_lens)
         k = _fp4_paged_k(kv_cache, block_tables, seq_lens, max_seq_len)
         return _paged_mqa_logits_torch(_fp4_query(q_fp4), k, None, weights, seq_lens)

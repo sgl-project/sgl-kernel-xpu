@@ -166,6 +166,25 @@ def test_paged_mqa_logits_torch_ignores_unused_pages_and_empty_batch(monkeypatch
     assert empty.shape == (0, max_len)
 
 
+def test_fp4_paged_mqa_logits_torch_rejects_short_block_table(monkeypatch):
+    """As the native kernel does, the torch implementation rejects a block table
+    that covers fewer than max_seq_len positions instead of reusing its last page."""
+    from sgl_kernel import nsa
+
+    monkeypatch.setattr(nsa, "_native_op_available", lambda name: False)
+    heads, page_size = 32, 64
+    kv_cache = _fp4_cache(1, page_size, 3)
+    q = torch.zeros((1, heads, 64), dtype=torch.uint8, device=DEVICE)
+    q_scale = torch.full((1, heads), 127 * 0x01010101, dtype=torch.int32, device=DEVICE)
+    weights = torch.ones(1, heads, device=DEVICE)
+    seq_lens = torch.tensor([2 * page_size], dtype=torch.int32, device=DEVICE)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=DEVICE)
+    with pytest.raises(ValueError, match="does not cover max_seq_len"):
+        fp4_paged_mqa_logits(
+            (q, q_scale), kv_cache, weights, seq_lens, table, None, 2 * page_size
+        )
+
+
 def test_fp4_paged_sparse_mqa_logits_matches_dense():
     rows, heads, page_size, pages, block_size, n = 3, 32, 64, 8, 64, 4
     kv_cache = _fp4_cache(pages, page_size, 0)

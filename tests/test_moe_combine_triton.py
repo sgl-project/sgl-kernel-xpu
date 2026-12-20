@@ -11,6 +11,7 @@ from sgl_kernel.moe_combine_triton import (
     Fp8BlockTarget,
     combine_to_fp8_blocks,
     moe_combine,
+    take_fp8_combine_target,
 )
 
 if torch.xpu.is_available():
@@ -93,8 +94,8 @@ def test_against_apply_shuffle_mul_sum(scale, drop):
 
 @pytest.mark.parametrize("own", [(0, 3), (2, 5), (5, 7)])
 def test_fp8_blocks_match_combine_then_quantize(own):
-    """Under combine_to_fp8_blocks, rows outside [own_start, own_end) are the
-    e4m3 blocks quantize_blocks makes of the bf16 combine; own rows stay bf16."""
+    """With an fp8_target, rows outside [own_start, own_end) are the e4m3 blocks
+    quantize_blocks makes of the bf16 combine; own rows stay bf16."""
     from sgl_kernel.fp8_reduce_scatter import quantize_blocks
 
     g = torch.Generator().manual_seed(1)
@@ -113,10 +114,7 @@ def test_fp8_blocks_match_combine_then_quantize(own):
         own_end=own[1],
     )
     out = torch.full((m, hidden), float("nan"), dtype=torch.bfloat16, device=DEVICE)
-    with combine_to_fp8_blocks(target) as written:
-        moe_combine(src, out, routes, weights, 2.5)
-        moe_combine(src, ref.clone(), routes, weights, 2.5)  # only the first writes
-    assert written == [True]
+    moe_combine(src, out, routes, weights, 2.5, fp8_target=target)
     lo, hi = own
     other = torch.ones(m, dtype=torch.bool)
     other[lo:hi] = False
@@ -125,6 +123,53 @@ def test_fp8_blocks_match_combine_then_quantize(own):
         target.q[other].view(torch.uint8).cpu(), q_ref[other].view(torch.uint8).cpu()
     )
     assert torch.equal(target.s[other].cpu(), s_ref[other].cpu())
+
+
+def test_combine_holds_no_state_across_calls():
+    """moe_combine reads no target it was not given: inside an open
+    combine_to_fp8_blocks block it still writes every row of out."""
+    g = torch.Generator().manual_seed(3)
+    m, topk, rows, hidden = 4, 2, 8, 256
+    src = torch.randn(rows, hidden, generator=g).bfloat16().to(DEVICE)
+    routes = _routes(m, topk, rows, False, g).to(DEVICE)
+    weights = torch.rand(m, topk, generator=g).to(DEVICE)
+    ref = torch.empty((m, hidden), dtype=torch.bfloat16, device=DEVICE)
+    moe_combine(src, ref, routes, weights)
+    target = Fp8BlockTarget(
+        q=torch.zeros((m, hidden), dtype=torch.float8_e4m3fn, device=DEVICE),
+        s=torch.zeros((m, hidden // 128), dtype=torch.float32, device=DEVICE),
+        own_start=0,
+        own_end=1,
+    )
+    with combine_to_fp8_blocks(target):
+        for _ in range(2):
+            out = torch.empty_like(ref)
+            moe_combine(src, out, routes, weights)
+            assert torch.equal(out.cpu(), ref.cpu())
+
+
+def test_fp8_target_scope():
+    """take_fp8_combine_target hands the innermost open block's target to one
+    combine, marks it written, and holds nothing once the blocks exit."""
+
+    def target():
+        q = torch.zeros((1, 128), dtype=torch.float8_e4m3fn, device=DEVICE)
+        s = torch.zeros((1, 1), dtype=torch.float32, device=DEVICE)
+        return Fp8BlockTarget(q=q, s=s, own_start=0, own_end=0)
+
+    outer, inner = target(), target()
+    assert take_fp8_combine_target() is None
+    with combine_to_fp8_blocks(outer) as outer_written:
+        with combine_to_fp8_blocks(inner) as inner_written:
+            assert take_fp8_combine_target() is inner
+            assert take_fp8_combine_target() is None
+        assert inner_written == [True]
+        assert take_fp8_combine_target() is outer
+    assert outer_written == [True]
+    with combine_to_fp8_blocks(target()) as untaken:
+        pass
+    assert untaken == [False]
+    assert take_fp8_combine_target() is None
 
 
 def test_fp8_target_buffers_are_validated():
@@ -144,6 +189,5 @@ def test_fp8_target_buffers_are_validated():
     for match, s in bad_scales.items():
         target = Fp8BlockTarget(q=q, s=s, own_start=0, own_end=1)
         out = torch.empty((m, hidden), dtype=torch.bfloat16, device=DEVICE)
-        with combine_to_fp8_blocks(target):
-            with pytest.raises(ValueError, match=match):
-                moe_combine(src, out, routes, weights)
+        with pytest.raises(ValueError, match=match):
+            moe_combine(src, out, routes, weights, fp8_target=target)

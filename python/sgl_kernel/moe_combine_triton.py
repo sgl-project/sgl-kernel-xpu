@@ -64,12 +64,14 @@ def _fp8_stacks() -> Tuple[List[Fp8BlockTarget], List[bool]]:
 
 @contextmanager
 def combine_to_fp8_blocks(target: Fp8BlockTarget) -> Iterator[List[bool]]:
-    """The next ``moe_combine`` in the block, on this thread, writes ``target``;
-    the yielded flag list holds True once it did (a rank with no routed rows
-    never combines). Only a ``fused_experts`` that combines with this kernel
+    """Ask the next ``fused_experts`` combine in the block, on this thread, to
+    write ``target``; the yielded flag list holds True once one did (a rank with
+    no routed rows never combines). The caller owns ``target``: it is dropped when
+    the block exits. Only a ``fused_experts`` that combines with this kernel
     (``use_triton_combine()`` in a build with
-    ``fused_experts_features().mxfp4_act_input``) writes it, so callers check that
-    first: otherwise the flag stays False for every rank."""
+    ``fused_experts_features().mxfp4_act_input``) takes it, through
+    ``take_fp8_combine_target``, so callers check that first: otherwise the flag
+    stays False for every rank."""
     targets, written_stack = _fp8_stacks()
     written: List[bool] = []
     targets.append(target)
@@ -79,6 +81,17 @@ def combine_to_fp8_blocks(target: Fp8BlockTarget) -> Iterator[List[bool]]:
     finally:
         targets.pop()
         written.append(written_stack.pop())
+
+
+def take_fp8_combine_target() -> Optional[Fp8BlockTarget]:
+    """The target of the innermost open ``combine_to_fp8_blocks`` block on this
+    thread that no combine has taken yet, marked taken; None otherwise. A
+    ``fused_experts`` passes it to ``moe_combine(fp8_target=...)``."""
+    targets, written_stack = _fp8_stacks()
+    if not targets or written_stack[-1]:
+        return None
+    written_stack[-1] = True
+    return targets[-1]
 
 
 @triton.jit
@@ -139,12 +152,16 @@ def moe_combine(
     routes: torch.Tensor,
     weights: torch.Tensor,
     routed_scaling_factor: Optional[float] = None,
+    *,
+    fp8_target: Optional[Fp8BlockTarget] = None,
 ) -> torch.Tensor:
     """``out [m, hidden] = sum_k weights[t, k] * scale * src[routes[t * topk + k]]``.
 
     src: ``[rows, hidden]`` expert-grouped GEMM output, row-major.
     routes: int32 ``[m * topk]`` source row of each (token, k), -1 to skip.
     weights: ``[m, topk]`` floating router weights.
+    fp8_target: when given, rows outside ``[own_start, own_end)`` go to its e4m3
+    blocks instead of ``out`` (see :class:`Fp8BlockTarget`).
     """
     m, hidden = out.shape
     if m == 0:
@@ -164,9 +181,8 @@ def moe_combine(
         raise ValueError("expected weights.numel() == m * topk")
     scale = 1.0 if routed_scaling_factor is None else float(routed_scaling_factor)
     fp8 = {}
-    targets, written_stack = _fp8_stacks()
-    if targets and not written_stack[-1]:
-        t = targets[-1]
+    if fp8_target is not None:
+        t = fp8_target
         if not (
             hidden % 128 == 0
             and t.q.shape == out.shape
@@ -189,7 +205,6 @@ def moe_combine(
         if not (out.dtype == torch.bfloat16):
             raise ValueError("FP8 combine output needs a bf16 out")
         fp8 = dict(Q=t.q, S=t.s, own_start=t.own_start, own_end=t.own_end, FP8_OUT=True)
-        written_stack[-1] = True
     _combine_kernel[(m, triton.cdiv(hidden, _BLOCK))](
         src,
         out,

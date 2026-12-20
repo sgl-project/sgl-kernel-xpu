@@ -1,5 +1,6 @@
 import importlib.util
 import multiprocessing as mp
+import os
 import socket
 import sys
 
@@ -17,6 +18,13 @@ def _rs_supported() -> bool:
 
 
 _RS_SUPPORTED = _HAS_DEEPSYMM and _rs_supported()
+
+# oneCCL opens the cards through /dev/dri/by-path, which `docker run --device
+# /dev/dri` does not create; without it XCCL cannot start a process group.
+_needs_xccl = pytest.mark.skipif(
+    not os.path.isdir("/dev/dri/by-path"),
+    reason="XCCL needs /dev/dri/by-path (mount -v /dev/dri/by-path:/dev/dri/by-path)",
+)
 
 
 def _open_port() -> int:
@@ -70,6 +78,7 @@ def _rs_worker(world_size: int, rank: int, port: int, enabled: bool) -> None:
         dist.destroy_process_group()
 
 
+@_needs_xccl
 @pytest.mark.parametrize(
     "world_size",
     _world_sizes() or [pytest.param(2, marks=pytest.mark.skip(reason="needs 2 XPUs"))],
@@ -169,6 +178,7 @@ def _rs_fp8_worker(world_size: int, rank: int, port: int) -> None:
         dist.destroy_process_group()
 
 
+@_needs_xccl
 @pytest.mark.skipif(
     not _RS_SUPPORTED,
     reason="DeepSymm symmetric memory needs deep_symm and a SYS_PTRACE container",

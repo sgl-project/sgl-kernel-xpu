@@ -194,6 +194,7 @@ def _mxfp4_surface_kernel(
     x_row_stride,
     limit,
     xs_ptr,
+    surface_len,
     HIDDEN: tl.constexpr,
     SWIGLU: tl.constexpr,
     PREQUANT: tl.constexpr,
@@ -214,7 +215,9 @@ def _mxfp4_surface_kernel(
     # before it. Rows past the routed ones (expert == num_experts) are skipped.
     experts = tl.arange(0, E_BLOCK)
     counts = tl.load(counts_ptr + experts, mask=experts < num_experts, other=0)
-    counts = counts.to(tl.int64)
+    # Malformed counts (negative, or summing past num_rows) must not write out of
+    # bounds: rows past num_rows are skipped and scale stores bounded by surface_len.
+    counts = tl.maximum(counts.to(tl.int64), 0)
     ends = tl.cumsum(counts, 0)
     # Expert blocks of the A-scale surface (grouped_scale_layout): padded rows
     # each, NUM_GROUPS * padded entries rounded up to ALIGN_ELEMS.
@@ -224,7 +227,8 @@ def _mxfp4_surface_kernel(
     # Only blocks holding routed rows run: an upper-bound launch that keeps all
     # rows (see use_moe_no_host_sync) may use fewer programs, each striding
     # over the live blocks.
-    live_blocks = (tl.sum(counts, 0) + BLOCK_M - 1) // BLOCK_M
+    live_rows = tl.minimum(tl.sum(counts, 0), num_rows)
+    live_blocks = (live_rows + BLOCK_M - 1) // BLOCK_M
     for blk in range(tl.program_id(0), live_blocks, tl.num_programs(0)):
         _mxfp4_surface_block(
             x_ptr,
@@ -236,6 +240,7 @@ def _mxfp4_surface_kernel(
             x_row_stride,
             limit,
             xs_ptr,
+            surface_len,
             blk * BLOCK_M + tl.arange(0, BLOCK_M),
             group,
             experts,
@@ -266,6 +271,7 @@ def _mxfp4_surface_block(
     x_row_stride,
     limit,
     xs_ptr,
+    surface_len,
     row,
     group,
     experts,
@@ -341,7 +347,7 @@ def _mxfp4_surface_block(
     tl.store(
         s_ptr + s_offs,
         (exp + 127).to(tl.uint8),
-        mask=row_ok[:, None] & group_ok[None, :],
+        mask=row_ok[:, None] & group_ok[None, :] & (s_offs < surface_len),
     )
 
 
@@ -481,6 +487,7 @@ def _launch(
             x.stride(0),
             limit,
             x_scales if prequant else x,
+            surface.numel(),
             HIDDEN=hidden,
             SWIGLU=row_map is None,
             PREQUANT=prequant,
@@ -513,8 +520,10 @@ def gather_mxfp4_quant_grouped(
 
     ``row_map`` (int32 ``[rows]``) is ``prepare_moe_input``'s input permutation:
     the token of each expert-grouped row, valid for the first ``sum(m_counts)``
-    rows. ``m_counts`` (int32 ``[E]``, device) are the rows per expert. Rows past
-    ``sum(m_counts)`` are neither read nor written. Returns the packed E2M1 rows
+    rows. ``m_counts`` (int32 ``[E]``, device) are the rows per expert,
+    nonnegative and summing to at most ``rows``; other counts give unspecified
+    values but no out-of-bounds writes. Rows past ``sum(m_counts)`` are neither
+    read nor written. Returns the packed E2M1 rows
     (uint8 ``[rows, hidden // 2]``) and the scale surface (float8_e8m0fnu
     ``[1, grouped_scale_surface_elems(rows, E, hidden // 32)]``, padding entries
     zero), the GEMM's A operand and A scales. ``surface``, when

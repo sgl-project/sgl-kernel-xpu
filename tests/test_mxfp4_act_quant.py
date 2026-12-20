@@ -487,6 +487,29 @@ def test_rejects_strided_surface():
         )
 
 
+@pytest.mark.parametrize("producer", ["swiglu", "gather"])
+@pytest.mark.parametrize("counts", [[1000, 1], [-5, 1], [1, 1 << 30]])
+def test_malformed_counts_stay_in_bounds(producer, counts):
+    """Counts that are negative or sum past the rows launched must not write past
+    the scale surface or the packed rows."""
+    rows, hidden, guard = 1, 64, 256
+    m_counts = torch.tensor(counts, dtype=torch.int32, device=DEVICE)
+    elems = grouped_scale_surface_elems(rows, len(counts), hidden // 32)
+    storage = torch.zeros(elems + guard, dtype=torch.uint8, device=DEVICE)
+    storage[elems:] = 0x5A
+    if producer == "swiglu":
+        gate_up = _saturated(rows, hidden, 1.0).to(DEVICE)
+        q, _ = swiglu_mxfp4_quant_grouped(
+            gate_up, m_counts, None, surface=storage[:elems]
+        )
+    else:
+        x = torch.randn(rows, hidden, device=DEVICE).bfloat16()
+        row_map = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
+        q, _ = gather_mxfp4_quant_grouped(x, row_map, m_counts, surface=storage[:elems])
+    assert q.shape == (rows, hidden // 2)
+    assert torch.all(storage[elems:].cpu() == 0x5A)
+
+
 def test_set_flags():
     """Off by default (other models keep the unfused path); set_* turns them on."""
     from sgl_kernel import moe_combine_triton

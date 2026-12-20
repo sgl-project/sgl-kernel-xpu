@@ -2,11 +2,11 @@
 
 ``reduce_scatter`` goes to DeepSymm's ``push_reduce_scatter`` (copy-engine
 pushes into a symmetric workspace, synchronized on the device) only after a
-framework turns it on with ``set_deepsymm_reduce_scatter``; off by default, and
+framework turns it on with ``set_push_reduce_scatter``; off by default, and
 everything else uses PyTorch XCCL (``torch.distributed.reduce_scatter_tensor``).
 oneCCL's large-message reduce-scatter waits on the host for all earlier queued
 work, which drains the queue; this one does not. It needs the symmetric-memory
-IPC, i.e. a container with SYS_PTRACE (``deepsymm_reduce_scatter_supported``).
+IPC, i.e. a container with SYS_PTRACE (``push_reduce_scatter_supported``).
 With ``fp8=True`` it pushes e4m3 blocks (one fp32 scale per 128 columns of a
 row) instead of bf16 / fp16, half the bytes (``sgl_kernel.fp8_reduce_scatter``);
 lossy.
@@ -41,7 +41,7 @@ def _has_cap_sys_ptrace() -> bool:
     return False
 
 
-def deepsymm_reduce_scatter_supported() -> bool:
+def push_reduce_scatter_supported() -> bool:
     """Whether DeepSymm's reduce-scatter can run here: ``deep_symm`` with
     ``push_reduce_scatter`` is installed and the process has CAP_SYS_PTRACE,
     which the symmetric-memory IPC (``pidfd_getfd``) needs in a container. Both
@@ -53,7 +53,7 @@ def deepsymm_reduce_scatter_supported() -> bool:
     return _has_cap_sys_ptrace()
 
 
-def set_deepsymm_reduce_scatter(enabled: bool, fp8: Optional[bool] = None) -> None:
+def set_push_reduce_scatter(enabled: bool, fp8: Optional[bool] = None) -> None:
     """Send ``reduce_scatter`` to DeepSymm (and, with ``fp8``, push e4m3 blocks);
     off by default. Every rank of a group must make the same choice."""
     global _use_rs, _use_rs_fp8, _push_reduce_scatter
@@ -72,7 +72,7 @@ def _uses_fp8_reduce_scatter(input: torch.Tensor) -> bool:
     )
 
 
-def uses_deepsymm_reduce_scatter(
+def uses_push_reduce_scatter(
     output: torch.Tensor, input: torch.Tensor, group: Optional[ProcessGroup] = None
 ) -> bool:
     """Whether ``reduce_scatter(output, input, group)`` runs on DeepSymm."""
@@ -123,7 +123,7 @@ def reduce_scatter(
 ) -> torch.Tensor:
     """Sum ``input`` across ``group`` and write this rank's block of rows (dim 0)
     into ``output``, as ``torch.distributed.reduce_scatter_tensor``."""
-    if uses_deepsymm_reduce_scatter(output, input, group):
+    if uses_push_reduce_scatter(output, input, group):
         if _uses_fp8_reduce_scatter(input):
             from sgl_kernel.fp8_reduce_scatter import fp8_push_reduce_scatter
 

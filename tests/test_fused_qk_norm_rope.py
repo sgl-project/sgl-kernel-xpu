@@ -1210,6 +1210,17 @@ def test_fused_q_norm_rope_no_norm_rejects_partial_overlap():
             rows[0], rows[1], freqs_real, positions2, 1e-6, apply_norm=False
         )
 
+    # Separately wrapped tensors have their own storage but share the bytes.
+    q_ext, shifted_ext = (torch.from_dlpack(t) for t in (q, shifted))
+    assert (
+        q_ext.untyped_storage().data_ptr() != shifted_ext.untyped_storage().data_ptr()
+    )
+    with pytest.raises(RuntimeError, match="overlap"):
+        sgl_kernel.fused_q_norm_rope(
+            q_ext, shifted_ext, freqs_real, positions, 1e-6, apply_norm=False
+        )
+    assert torch.equal(buf, before)
+
 
 @pytest.mark.parametrize("apply_norm", [True, False])
 def test_fused_q_norm_rope_rejects_overlapping_output_rows(apply_norm):

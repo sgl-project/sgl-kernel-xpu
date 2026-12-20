@@ -1883,8 +1883,9 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
         "an in-place q_output must be q_input itself");
     // Any other aliasing lets a lane overwrite elements another lane has yet to read.
     // Comparing the spanned byte ranges is exact for dense views and conservative for
-    // padded ones.
-    if (q_input.data_ptr() != q_output.data_ptr() && q_input.storage().is_alias_of(q_output.storage())) {
+    // padded ones. Storage identity is not checked: separately wrapped tensors (e.g.
+    // DLPack imports) have their own storage but may still share bytes.
+    if (q_input.data_ptr() != q_output.data_ptr()) {
       const auto [in_first, in_last] = byteSpan(q_input);
       const auto [out_first, out_last] = byteSpan(q_output);
       TORCH_CHECK(in_last < out_first || out_last < in_first, "q_output must be q_input itself or not overlap it");

@@ -14,7 +14,7 @@ _HAS_DEEPSYMM = importlib.util.find_spec("deep_symm") is not None
 def _rs_supported() -> bool:
     from sgl_kernel import ccl
 
-    return ccl.deepsymm_reduce_scatter_supported()
+    return ccl.push_reduce_scatter_supported()
 
 
 _RS_SUPPORTED = _HAS_DEEPSYMM and _rs_supported()
@@ -57,7 +57,7 @@ def _rs_worker(world_size: int, rank: int, port: int, enabled: bool) -> None:
         world_size=world_size,
     )
     try:
-        ccl.set_deepsymm_reduce_scatter(enabled)
+        ccl.set_push_reduce_scatter(enabled)
         for rows, cols, dtype in [
             (world_size * 8, 256, torch.bfloat16),
             (world_size * 3, 96, torch.float32),
@@ -67,12 +67,12 @@ def _rs_worker(world_size: int, rank: int, port: int, enabled: bool) -> None:
                 _rank_input(r, rows * cols, dtype, device) for r in range(world_size)
             ).view(world_size, rows // world_size, cols)[rank]
             out = torch.empty(rows // world_size, cols, dtype=dtype, device=device)
-            assert ccl.uses_deepsymm_reduce_scatter(out, x) == enabled
+            assert ccl.uses_push_reduce_scatter(out, x) == enabled
             assert ccl.reduce_scatter(out, x) is out
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
         # Rows that do not split evenly stay on XCCL's path checks.
         odd = torch.empty(world_size * 2 + 1, 8, dtype=torch.bfloat16, device=device)
-        assert not ccl.uses_deepsymm_reduce_scatter(odd[:1], odd)
+        assert not ccl.uses_push_reduce_scatter(odd[:1], odd)
     finally:
         dist.barrier()
         dist.destroy_process_group()
@@ -99,7 +99,7 @@ def _rs_worker(world_size: int, rank: int, port: int, enabled: bool) -> None:
 )
 def test_reduce_scatter(world_size, enabled):
     """reduce_scatter equals the summed rows of this rank's block, on XCCL and on
-    DeepSymm's push reduce-scatter (set_deepsymm_reduce_scatter)."""
+    DeepSymm's push reduce-scatter (set_push_reduce_scatter)."""
     ctx = mp.get_context("spawn")
     port = _open_port()
     procs = [
@@ -130,7 +130,7 @@ def _rs_fp8_worker(world_size: int, rank: int, port: int) -> None:
         world_size=world_size,
     )
     try:
-        ccl.set_deepsymm_reduce_scatter(True, fp8=True)
+        ccl.set_push_reduce_scatter(True, fp8=True)
         rows, cols = 8, 256
         # New data every call: the peer slots and scales of the reused workspace
         # must be the current call's.
@@ -163,7 +163,7 @@ def _rs_fp8_worker(world_size: int, rank: int, port: int) -> None:
                 assert (err <= ref.abs() / 16 + scale / 2**9).all(), err.max()
 
             out = torch.empty_like(own)
-            assert ccl.uses_deepsymm_reduce_scatter(out, xs[rank])
+            assert ccl.uses_push_reduce_scatter(out, xs[rank])
             assert ccl.reduce_scatter(out, xs[rank]) is out
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
             # Rows already in e4m3 blocks (as the MoE combine writes them).
@@ -173,7 +173,7 @@ def _rs_fp8_worker(world_size: int, rank: int, port: int) -> None:
             )
             torch.testing.assert_close(pre, expected, rtol=0, atol=0)
     finally:
-        ccl.set_deepsymm_reduce_scatter(False, fp8=False)
+        ccl.set_push_reduce_scatter(False, fp8=False)
         dist.barrier()
         dist.destroy_process_group()
 
@@ -209,11 +209,11 @@ def test_reduce_scatter_supported(monkeypatch):
     # Off until a framework turns it on.
     assert not ccl._use_rs and not ccl._use_rs_fp8
     monkeypatch.setattr(ccl, "_has_cap_sys_ptrace", lambda: False)
-    assert not ccl.deepsymm_reduce_scatter_supported()
+    assert not ccl.push_reduce_scatter_supported()
     monkeypatch.setattr(ccl, "_has_cap_sys_ptrace", lambda: True)
     monkeypatch.setitem(sys.modules, "deep_symm", None)
     monkeypatch.setitem(sys.modules, "deep_symm.collectives", None)
-    assert not ccl.deepsymm_reduce_scatter_supported()
+    assert not ccl.push_reduce_scatter_supported()
 
 
 if __name__ == "__main__":

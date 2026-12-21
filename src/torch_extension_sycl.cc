@@ -245,6 +245,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "int page_size, Tensor? out_raw_indices) -> ()");
   m.impl("topk_transform", torch::kXPU, &topk_transform);
 
+  m.def("topk_among_blocks(Tensor scores, Tensor lengths, Tensor? blocks, int topk, int block_size=1) -> Tensor");
+  m.impl("topk_among_blocks", torch::kXPU, &topk_among_blocks);
+
   m.def(
       "topk_transform_paged(Tensor scores, Tensor seq_lens, Tensor? page_tables, "
       "Tensor! out_page_indices, int page_size, Tensor metadata) -> ()");
@@ -274,6 +277,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor indices) -> ()");
   m.impl("store_cache", torch::kXPU, &at::native::xpu::store_cache);
 
+  m.def(
+      "fused_store_cache_flashmla(Tensor input, Tensor(a!) cache, Tensor indices, int page_size, "
+      "str layout) -> ()");
+  m.impl("fused_store_cache_flashmla", torch::kXPU, &at::native::xpu::fused_store_cache_flashmla);
   // KV-cache canary ops; same argument order as SGLang's CUDA JIT wrappers.
   m.def(
       "kv_canary_plan_entries(Tensor req_pool_indices, Tensor prefix_lens, Tensor req_to_token, "
@@ -726,11 +733,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("fused_inplace_qknorm_rope", torch::kXPU, &at::native::xpu::fused_inplace_qknorm_rope);
   m.def(
       "fused_q_norm_rope(Tensor q_input, Tensor! q_output, Tensor freqs_cis, Tensor positions, "
-      "float eps) -> ()");
+      "float eps, bool apply_norm=True) -> ()");
   m.impl("fused_q_norm_rope", torch::kXPU, &at::native::xpu::fused_q_norm_rope);
   m.def(
       "fused_k_norm_rope_flashmla(Tensor kv, Tensor kv_weight, Tensor freqs_cis, Tensor positions, "
-      "Tensor out_loc, Tensor! kvcache, float eps, int page_size) -> ()");
+      "Tensor out_loc, Tensor! kvcache, float eps, int page_size, str layout=\"v4\") -> ()");
   m.impl("fused_k_norm_rope_flashmla", torch::kXPU, &at::native::xpu::fused_k_norm_rope_flashmla);
   /*
    * Fused QK RoPE (no RMS_Norm)

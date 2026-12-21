@@ -101,6 +101,26 @@ def topk_transform(
     )
 
 
+def topk_among_blocks(
+    scores: torch.Tensor,
+    lengths: torch.Tensor,
+    blocks: Optional[torch.Tensor],
+    topk: int,
+    block_size: int = 1,
+) -> torch.Tensor:
+    """Top-``topk`` int32 positions of each row of ``scores`` among the columns of
+    its ``blocks`` (``-1`` padded) below ``lengths``, unordered, ``-1`` past the
+    finite candidates; any ``topk``. ``blocks=None`` takes the row's first
+    ``lengths`` columns, i.e. ``fast_topk`` for any ``topk``."""
+    return torch.ops.sgl_kernel.topk_among_blocks(
+        scores,
+        lengths,
+        blocks,
+        topk,
+        block_size,
+    )
+
+
 def topk_transform_paged(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,

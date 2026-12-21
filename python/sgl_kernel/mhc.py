@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
@@ -250,3 +250,176 @@ def mhc_pre(
     )
 
     return post_mix, comb_mix, layer_input
+
+
+def mhc_post(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+) -> torch.Tensor:
+    """DeepSeek V4 mHC post: ``comb_res_mix^T @ residual + post_layer_mix * x``."""
+    return hc_post(x, residual, post_layer_mix, comb_res_mix)
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek V4.1 delayed mHC. The layer input collapses the residual streams with
+# the pre-mix carried from the previous sublayer instead of this block's own.
+# ---------------------------------------------------------------------------
+
+_HC_MULT = 4
+
+
+def _mhc_mixes_torch(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(post_mix [T, hc, 1], comb_mix [T, hc, hc], pre_mix [T, hc])`` in fp32."""
+    hc = _HC_MULT
+    num_tokens, _, hidden_size = residual.shape
+    x = residual.reshape(num_tokens, hc * hidden_size).float()
+    mixes = torch.matmul(x, fn.float().t())
+    sqrsum = x.square().sum(dim=-1, keepdim=True)
+    mixes = mixes * torch.rsqrt(sqrsum / (hc * hidden_size) + rms_eps)
+
+    pre_mix = torch.sigmoid(mixes[:, :hc] * hc_scale[0] + hc_base[:hc]) + hc_pre_eps
+    post_mix = (
+        torch.sigmoid(mixes[:, hc : 2 * hc] * hc_scale[1] + hc_base[hc : 2 * hc])
+        * hc_post_mult_value
+    )
+    comb_logits = mixes[:, 2 * hc :].view(num_tokens, hc, hc) * hc_scale[2] + hc_base[
+        2 * hc :
+    ].view(1, hc, hc)
+    comb_mix = torch.softmax(comb_logits, dim=-1) + hc_sinkhorn_eps
+    comb_mix = comb_mix / (comb_mix.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
+    for _ in range(int(sinkhorn_repeat) - 1):
+        comb_mix = comb_mix / (comb_mix.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps)
+        comb_mix = comb_mix / (comb_mix.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
+    return post_mix.view(num_tokens, hc, 1), comb_mix, pre_mix
+
+
+def _mhc_delayed_collapse_torch(
+    residual: torch.Tensor,
+    pre_mix: Optional[torch.Tensor],
+    norm_weight: Optional[torch.Tensor],
+    norm_eps: float,
+) -> torch.Tensor:
+    """Layer input from the carried ``pre_mix``, or residual stream 0 without one
+    (model entry); optionally RMS-normed in fp32. Returns bf16 ``[T, hidden]``."""
+    x = residual.float()
+    if pre_mix is None:
+        layer_input = x[:, 0]
+    else:
+        layer_input = torch.sum(pre_mix.float().unsqueeze(-1) * x, dim=1)
+    if norm_weight is not None:
+        inv_rms = torch.rsqrt(
+            layer_input.square().mean(dim=-1, keepdim=True) + norm_eps
+        )
+        layer_input = layer_input * inv_rms * norm_weight.float()
+    return layer_input.to(torch.bfloat16)
+
+
+def _check_delayed_args(residual: torch.Tensor, pre_mix: Optional[torch.Tensor]):
+    if residual.dim() != 3 or residual.shape[1] != _HC_MULT:
+        raise ValueError(
+            f"residual must be [T, {_HC_MULT}, D], got {tuple(residual.shape)}"
+        )
+    if pre_mix is not None and tuple(pre_mix.shape) != tuple(residual.shape[:2]):
+        raise ValueError(
+            f"pre_mix must be {tuple(residual.shape[:2])}, got {tuple(pre_mix.shape)}"
+        )
+
+
+def mhc_pre_delayed(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_mix: Optional[torch.Tensor] = None,
+    norm_weight: Optional[torch.Tensor] = None,
+    norm_eps: float = 1e-06,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run the mHC pre block for DeepSeek V4.1 delayed mHC.
+
+    Returns ``(post_mix [T, hc, 1], comb_mix [T, hc, hc], layer_input [T, D],
+    next_pre_mix [T, hc])``. ``layer_input`` collapses the streams with the fp32
+    ``pre_mix`` ``[T, hc]`` carried from the previous sublayer, or selects
+    residual stream 0 when ``pre_mix`` is None (model entry). ``next_pre_mix`` is
+    this block's own pre-mix.
+    """
+    # Torch reference implementation.
+    # TODO: will be optimized with kernel libs.
+    _check_delayed_args(residual, pre_mix)
+    post_mix, comb_mix, next_pre_mix = _mhc_mixes_torch(
+        residual,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+    )
+    layer_input = _mhc_delayed_collapse_torch(residual, pre_mix, norm_weight, norm_eps)
+    return post_mix, comb_mix, layer_input, next_pre_mix
+
+
+def mhc_fused_post_pre_delayed(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_mix: Optional[torch.Tensor] = None,
+    norm_weight: Optional[torch.Tensor] = None,
+    norm_eps: float = 1e-06,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run mHC post followed by the next delayed mHC pre.
+
+    Returns ``(residual, post_mix, comb_mix, layer_input, next_pre_mix)``;
+    ``pre_mix`` follows :func:`mhc_pre_delayed`. The mixes are computed from the
+    fp32 post residual and ``layer_input`` from the returned bf16 one.
+    """
+    # Torch reference implementation.
+    # TODO: will be optimized with kernel libs.
+    _check_delayed_args(residual, pre_mix)
+    post_residual = (
+        torch.einsum("...ij,...ih->...jh", comb_res_mix.float(), residual.float())
+        + post_layer_mix.float().view(*residual.shape[:2], 1) * x.unsqueeze(-2).float()
+    )
+    residual_cur = post_residual.to(torch.bfloat16)
+    post_mix, comb_mix, next_pre_mix = _mhc_mixes_torch(
+        post_residual,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+    )
+    layer_input = _mhc_delayed_collapse_torch(
+        residual_cur, pre_mix, norm_weight, norm_eps
+    )
+    return residual_cur, post_mix, comb_mix, layer_input, next_pre_mix

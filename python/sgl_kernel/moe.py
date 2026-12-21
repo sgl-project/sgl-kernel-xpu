@@ -1,4 +1,5 @@
-from typing import Any, Dict, Optional, Tuple
+from enum import Enum
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -812,9 +813,147 @@ def _canonicalize_xe2_mxfp8_zero_scales(
             scale.data = target_scale
 
 
+_MOE_FP8_BLOCK = 128
+_MOE_MXFP8_MXFP4_GROUP = 32  # MXFP8 and MXFP4 use 1x32 groups on A and B.
+_E8M0_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
+
+
+def _round_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+class MoeWeightQuantization(str, Enum):
+    FP8_BLOCK = "fp8_block"
+    MXFP8 = "mxfp8"
+    MXFP4 = "mxfp4"
+
+
+class MoeWeightPlan(NamedTuple):
+    """What :func:`get_moe_weight_plan` decided for one MoE layer's weights.
+
+    Callers pass it to :func:`prepare_moe_weights` without reading its fields;
+    a build whose MoE kernels read another weight layout records it here.
+    """
+
+    quantization: MoeWeightQuantization
+
+
+def _moe_weight_scale_spec(
+    quantization: MoeWeightQuantization, weight: torch.Tensor
+) -> Tuple[Tuple[int, int, int], Tuple[torch.dtype, ...]]:
+    if weight.ndim != 3:
+        raise ValueError(f"MoE weights must be rank 3, got shape {tuple(weight.shape)}")
+
+    experts, n, k = weight.shape
+    if quantization == MoeWeightQuantization.FP8_BLOCK:
+        if weight.dtype != torch.float8_e4m3fn:
+            raise ValueError("FP8 block MoE weights must use float8_e4m3fn")
+        scale_shape = (
+            experts,
+            _round_up(n, _MOE_FP8_BLOCK) // _MOE_FP8_BLOCK,
+            k // _MOE_FP8_BLOCK,
+        )
+        scale_dtypes = (torch.float32,)
+    elif quantization == MoeWeightQuantization.MXFP8:
+        if weight.dtype != torch.float8_e4m3fn:
+            raise ValueError("MXFP8 MoE weights must use float8_e4m3fn")
+        scale_shape = (experts, n, k // _MOE_MXFP8_MXFP4_GROUP)
+        scale_dtypes = _E8M0_DTYPES
+    elif quantization == MoeWeightQuantization.MXFP4:
+        if weight.dtype not in (torch.int8, torch.uint8):
+            raise ValueError("MXFP4 MoE weights must use int8 or uint8")
+        k *= 2
+        scale_shape = (experts, n, k // _MOE_MXFP8_MXFP4_GROUP)
+        scale_dtypes = _E8M0_DTYPES
+    else:
+        raise NotImplementedError("Unsupported MOE quantization", quantization)
+
+    group_size = (
+        _MOE_FP8_BLOCK
+        if quantization == MoeWeightQuantization.FP8_BLOCK
+        else _MOE_MXFP8_MXFP4_GROUP
+    )
+    if k % group_size:
+        raise ValueError(
+            f"{quantization.value} MoE K dimension {k} must be divisible by {group_size}"
+        )
+    return scale_shape, scale_dtypes
+
+
+def _validate_moe_weight_inputs(
+    quantization: MoeWeightQuantization,
+    weights: Tuple[torch.Tensor, torch.Tensor],
+    scales: Tuple[torch.Tensor, torch.Tensor],
+) -> None:
+    if len(weights) != 2 or len(scales) != 2:
+        raise ValueError("MoE weight preparation requires two weights and two scales")
+
+    device = weights[0].device
+    for weight, scale in zip(weights, scales):
+        if weight.device != device or scale.device != device:
+            raise ValueError("MoE weights and scales must be on the same device")
+        scale_shape, scale_dtypes = _moe_weight_scale_spec(quantization, weight)
+        if scale.dtype not in scale_dtypes:
+            expected = ", ".join(str(dtype) for dtype in scale_dtypes)
+            raise ValueError(
+                f"{quantization.value} MoE scales must use {expected}, got {scale.dtype}"
+            )
+        if tuple(scale.shape) != scale_shape:
+            raise ValueError(
+                f"{quantization.value} MoE scales must have shape {scale_shape}, "
+                f"got {tuple(scale.shape)}"
+            )
+    if weights[0].shape[0] != weights[1].shape[0]:
+        raise ValueError("MoE weight pairs must have the same number of experts")
+
+
+def get_moe_weight_plan(
+    quantization: str,
+    weights: Tuple[torch.Tensor, torch.Tensor],
+    scales: Tuple[torch.Tensor, torch.Tensor],
+    has_bias: bool = False,
+) -> MoeWeightPlan:
+    """Plan layouts for two expert weights and their scales.
+
+    ``quantization`` is ``fp8_block``, ``mxfp8``, or ``mxfp4``. FP8 weights use
+    ``[E, N, K]`` E4M3 tensors; MXFP4 weights use packed int8/uint8 tensors.
+    Scales use the corresponding FP32 block grid or E8M0 group grid.
+    """
+    try:
+        quantization = MoeWeightQuantization(quantization)
+    except ValueError as exc:
+        supported = ", ".join(item.value for item in MoeWeightQuantization)
+        raise ValueError(
+            f"Unsupported MoE quantization {quantization!r}; expected one of {supported}"
+        ) from exc
+
+    _validate_moe_weight_inputs(quantization, weights, scales)
+    # The native MoE kernels read the weights as given.
+    # TODO: will be optimized with kernel libs.
+    del has_bias
+    return MoeWeightPlan(quantization)
+
+
+def _prepare_moe_weights_with_plan(
+    plan: MoeWeightPlan,
+    weights: Tuple[torch.Tensor, torch.Tensor],
+    scales: Tuple[torch.Tensor, torch.Tensor],
+) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+    _validate_moe_weight_inputs(plan.quantization, weights, scales)
+    prepare_moe_weights(
+        weights[0],
+        weights[1],
+        w1_scale=scales[0],
+        w2_scale=scales[1],
+        use_mxfp4_w4a16=plan.quantization == MoeWeightQuantization.MXFP4,
+    )
+    return weights, scales
+
+
 def prepare_moe_weights(
     w1: torch.Tensor,
     w2: torch.Tensor,
+    scales: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     *,
     b1: Optional[torch.Tensor] = None,
     b2: Optional[torch.Tensor] = None,
@@ -835,7 +974,9 @@ def prepare_moe_weights(
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
     **kwargs: Any,
-) -> None:
+) -> Optional[
+    Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
+]:
     """Prepare MoE weights, scales, and biases in place for the active XPU architecture.
 
     Mirrors the semantic parameter vocabulary of `fused_experts` so upstream
@@ -855,7 +996,16 @@ def prepare_moe_weights(
       architecture-specific layout optimizations).
     - Idempotent across repeated calls and safely no-ops on unsupported dtypes
       or non-XPU tensors.
+
+    Plan form: ``prepare_moe_weights(plan, (w1, w2), (w1_scale, w2_scale))``
+    with a :class:`MoeWeightPlan` from :func:`get_moe_weight_plan` validates them,
+    prepares them in place as above and returns the same
+    ``((w1, w2), (w1_scale, w2_scale))`` tensors.
     """
+    if isinstance(w1, MoeWeightPlan):
+        return _prepare_moe_weights_with_plan(w1, w2, scales)
+    if scales is not None:
+        raise TypeError("scales is only accepted together with a MoeWeightPlan")
     del (
         use_fp8_w8a8,
         w1_zp,
@@ -1091,6 +1241,22 @@ def _validate_fp8_weight_scale(
     return "block"
 
 
+class FusedExpertsFeatures(NamedTuple):
+    """Optional ``fused_experts`` capabilities of this build.
+
+    - ``mxfp4_act_input``: ``fused_experts`` with MXFP4 weights takes
+      pre-quantized MXFP4 activations through ``a_mxfp4``.
+    """
+
+    mxfp4_act_input: bool
+
+
+def fused_experts_features() -> FusedExpertsFeatures:
+    """The optional ``fused_experts`` capabilities of this build (see :class:`FusedExpertsFeatures`)."""
+    # TODO: will be optimized with kernel libs.
+    return FusedExpertsFeatures(mxfp4_act_input=False)
+
+
 def fused_experts(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1119,6 +1285,7 @@ def fused_experts(
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
     w2_block_shape: Optional[list[int]] = None,
+    a_mxfp4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -1211,11 +1378,20 @@ def fused_experts(
     - w2_block_shape (Optional[List[int]]): Optional weight block size metadata for
         `w2_scale` when GEMM1 and GEMM2 use different 2D block shapes (e.g., TP-split
         `[64, 128]` vs `[128, 64]`). Defaults to `block_shape` when None.
+    - a_mxfp4 (Optional[Tuple[torch.Tensor, torch.Tensor]]): ``hidden_states``
+        already quantized to MXFP4 by ``mxfp4_act_quant.quantize_mxfp4_rows``
+        (packed E2M1 rows and their E8M0 scales). Only accepted when
+        ``fused_experts_features().mxfp4_act_input`` is True. Defaults to None.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
     """
 
+    if a_mxfp4 is not None:
+        raise NotImplementedError(
+            "fused_experts(a_mxfp4=...) is not supported: "
+            "fused_experts_features().mxfp4_act_input is False"
+        )
     xe2_arch, xe3_arch = _query_tensor_xpu_arch(w1, allow_non_xpu_fallback=True)
     assert (
         xe2_arch or xe3_arch

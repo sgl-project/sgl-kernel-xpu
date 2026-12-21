@@ -2226,6 +2226,60 @@ def test_moe_grouped_mm_nt_xe20_w4a16_mxfp4_ragged_production_tiles(
 @pytest.mark.skipif(
     not utils.is_xe2_device(), reason="Layout-B and XPU Graph tests require Xe2"
 )
+def test_moe_weight_plan_prepares_mxfp8_for_xpu_graph():
+    from sgl_kernel import get_moe_weight_plan
+
+    torch.manual_seed(304)
+    e_dim, num_tokens, hidden, inter = 4, 8, 128, 128
+
+    def mxfp8_weights():
+        w1 = torch.randn((e_dim, 2 * inter, hidden), device="xpu").to(
+            torch.float8_e4m3fn
+        )
+        w2 = torch.randn((e_dim, hidden, inter), device="xpu").to(torch.float8_e4m3fn)
+        s1 = torch.randint(
+            120, 128, (e_dim, 2 * inter, hidden // 32), dtype=torch.uint8, device="xpu"
+        )
+        s2 = torch.randint(
+            120, 128, (e_dim, hidden, inter // 32), dtype=torch.uint8, device="xpu"
+        )
+        return (w1, w2), (s1, s2)
+
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="xpu") * 0.2
+    scores = torch.softmax(torch.randn((num_tokens, e_dim), device="xpu"), dim=-1)
+    topk_w, topk_i = torch.topk(scores, 2, dim=-1)
+
+    def run(weights, scales):
+        return fused_experts(
+            x,
+            *weights,
+            topk_w,
+            topk_i,
+            use_fp8_w8a8=True,
+            w1_scale=scales[0],
+            w2_scale=scales[1],
+        )
+
+    # Warm up the kernels on unrelated weights so only the plan form prepares these.
+    run(*mxfp8_weights())
+    weights, scales = mxfp8_weights()
+    plan = get_moe_weight_plan("mxfp8", weights, scales)
+    weights, scales = prepare_moe_weights(plan, weights, scales)
+    assert weights[0].stride(1) == 1 and weights[1].stride(1) == 1
+
+    out = torch.empty_like(x)
+    graph = torch.xpu.XPUGraph()
+    torch.xpu.synchronize()
+    with torch.xpu.graph(graph):
+        out.copy_(run(weights, scales))
+    graph.replay()
+    torch.xpu.synchronize()
+    torch.testing.assert_close(out, run(weights, scales), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not utils.is_xe2_device(), reason="Layout-B and XPU Graph tests require Xe2"
+)
 def test_layout_b_square_matrix_non_mutation_and_xpu_graph():
     """Verify square (N == K) Layout-B disambiguation, in-place upgrade without memory leak,
     GPT-OSS block-split BF16 fusion, and XPU Graph capture/replay."""

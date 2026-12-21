@@ -233,6 +233,12 @@ suites = {
             ],
             estimated_time=20,
         ),
+        # --- kv-canary ---
+        BenchFile(
+            "bench_kv_canary.py",
+            args=["--bs", "1", "64", "--ctx", "512"],
+            estimated_time=15,
+        ),
     ],
 }
 

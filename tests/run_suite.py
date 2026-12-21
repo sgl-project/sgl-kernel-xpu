@@ -60,6 +60,7 @@ suites = {
         TestFile("test_moe_combine_triton.py"),
         TestFile("test_fp8_reduce_scatter.py"),
         TestFile("test_ccl.py"),
+        TestFile("test_kv_canary.py"),
         TestFile("test_hc_pre_gemm_sqr_sum.py"),
         TestFile("test_mhc_pre.py"),
         TestFile("test_mhc_fused_post_pre.py"),

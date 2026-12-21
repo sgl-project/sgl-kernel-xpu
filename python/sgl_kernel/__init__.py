@@ -180,6 +180,12 @@ from sgl_kernel.inkling_sconv import (
     track_conv_indices,
     update_sconv_cache,
 )
+from sgl_kernel.kv_canary import (
+    kv_canary_info,
+    kv_canary_plan_entries,
+    kv_canary_verify,
+    kv_canary_write,
+)
 from sgl_kernel.kvcacheio import (
     transfer_kv_all_layer,
     transfer_kv_all_layer_direct_lf_pf,

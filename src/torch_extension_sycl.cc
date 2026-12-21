@@ -281,6 +281,36 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "fused_store_cache_flashmla(Tensor input, Tensor(a!) cache, Tensor indices, int page_size, "
       "str layout) -> ()");
   m.impl("fused_store_cache_flashmla", torch::kXPU, &at::native::xpu::fused_store_cache_flashmla);
+  // KV-cache canary ops; same argument order as SGLang's CUDA JIT wrappers.
+  m.def(
+      "kv_canary_plan_entries(Tensor req_pool_indices, Tensor prefix_lens, Tensor req_to_token, "
+      "Tensor? full_to_swa_index_mapping, Tensor verify_offsets_scratch, Tensor verify_enable, "
+      "Tensor? req_to_verify_expected_tokens, Tensor? req_to_verify_expected_tokens_valid_lens, "
+      "Tensor(a!) out_verify_slot_indices, Tensor(b!) out_verify_expected_tokens, "
+      "Tensor(c!) out_verify_expected_positions, Tensor(d!) out_verify_prev_slot_indices, "
+      "int kv_token_id_vs_position_offset, int swa_window_size) -> ()");
+  m.impl("kv_canary_plan_entries", torch::kXPU, &at::native::xpu::kv_canary_plan_entries);
+  m.def(
+      "kv_canary_verify(Tensor canary_buf, Tensor verify_slot_indices, Tensor verify_expected_tokens, "
+      "Tensor verify_expected_positions, Tensor verify_prev_slot_indices, Tensor verify_num_valid, "
+      "Tensor verify_enable, int kernel_kind, Tensor(a!) violation_ring, Tensor(b!) violation_write_index, "
+      "Tensor(c!) slot_run_counter, Tensor(d!) kernel_run_counter, Tensor real_kv_buf_0, Tensor real_kv_buf_1, "
+      "Tensor real_kv_buf_2, Tensor real_kv_buf_3, Tensor real_kv_source_params, int num_sources, "
+      "int real_kv_hash_mode, bool check_verify_expected_token) -> ()");
+  m.impl("kv_canary_verify", torch::kXPU, &at::native::xpu::kv_canary_verify);
+  m.def(
+      "kv_canary_write(Tensor(a!) canary_buf, Tensor write_offsets, Tensor write_seed_slot_indices, "
+      "Tensor write_num_valid_reqs, Tensor input_ids, Tensor positions, Tensor out_cache_loc, int kernel_kind, "
+      "bool enable_write_input_assert, Tensor? expected_input_tokens, Tensor? expected_input_positions, "
+      "Tensor(b!) violation_ring, Tensor(c!) violation_write_index, Tensor(d!) slot_run_counter, "
+      "Tensor(e!) kernel_run_counter, Tensor enable_chain_position_assert, Tensor real_kv_buf_0, "
+      "Tensor real_kv_buf_1, Tensor real_kv_buf_2, Tensor real_kv_buf_3, Tensor real_kv_source_params, "
+      "int num_sources, int real_kv_hash_mode) -> ()");
+  m.impl("kv_canary_write", torch::kXPU, &at::native::xpu::kv_canary_write);
+  m.def(
+      "kv_canary_info(Tensor canary_buf, Tensor out_cache_loc, Tensor next_token_ids, Tensor accept_lens, "
+      "int has_accept_lens, Tensor temperatures, Tensor top_ps, Tensor top_ks, Tensor min_ps, Tensor(a!) out) -> ()");
+  m.impl("kv_canary_info", torch::kXPU, &at::native::xpu::kv_canary_info);
 
   // KV cache transfer ops
   m.def(

@@ -22,6 +22,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <optional>
+#include <string_view>
 #include <sycl/sycl.hpp>
 #include <tuple>
 #include <vector>
@@ -139,7 +140,12 @@ std::tuple<Tensor, Tensor> rmsnorm_tanh_gate_residual_rmsnorm_scale(
     const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, double, bool);
 void qwen4_gate_value(torch::Tensor& output, torch::Tensor& gate, torch::Tensor& value);
 void qwen4_gate_reduce(torch::Tensor& output, torch::Tensor& key, torch::Tensor& query, torch::Tensor& value);
-void fused_sigmoid_mul(torch::Tensor& output, torch::Tensor& input, torch::Tensor& gate);
+void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
+void silu_and_mul_clamp(torch::Tensor& out, torch::Tensor& input, double swiglu_limit);
+void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
+void gelu_and_mul(torch::Tensor& out, torch::Tensor& input);
+void fused_sigmoid_mul(torch::Tensor& output, torch::Tensor& input, torch::Tensor& gate, bool round_sigmoid = false);
+at::Tensor swiglu_gpt_oss_sigmoid_alpha(at::Tensor input, double alpha, double limit);
 void qwen4_hc_silu(torch::Tensor& output, const torch::Tensor& input, int64_t hc_count);
 void qwen4_hc_gate_mix(torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& gate, int64_t hc_count);
 void qwen4_hc_combine(
@@ -181,7 +187,12 @@ std::tuple<torch::Tensor, torch::Tensor> fused_scale_residual_norm_scale_shift(
     double eps);
 at::Tensor hadamard_transform(const at::Tensor& input, double scale);
 void fused_q_norm_rope(
-    torch::Tensor& q_input, torch::Tensor& q_output, torch::Tensor& freqs_cis, torch::Tensor& positions, double eps);
+    torch::Tensor& q_input,
+    torch::Tensor& q_output,
+    torch::Tensor& freqs_cis,
+    torch::Tensor& positions,
+    double eps,
+    bool apply_norm);
 void fused_k_norm_rope_flashmla(
     torch::Tensor& kv,
     torch::Tensor& kv_weight,
@@ -190,7 +201,8 @@ void fused_k_norm_rope_flashmla(
     torch::Tensor& out_loc,
     torch::Tensor& kvcache,
     double eps,
-    int64_t page_size);
+    int64_t page_size,
+    std::string_view layout);
 void fused_inplace_qknorm_rope(
     torch::Tensor& q,
     torch::Tensor& k,
@@ -307,6 +319,80 @@ void sgl_per_token_group_quant_fp4(
     double eps,
     std::optional<at::Tensor> input_secondary = std::nullopt);
 void store_cache(at::Tensor& k, at::Tensor& v, at::Tensor& k_cache, at::Tensor& v_cache, at::Tensor& indices);
+// DeepSeek-V4 FlashMLA paged K cache store; layout is "v4" (584 B/token) or "v41" (528 B/token).
+void fused_store_cache_flashmla(
+    const at::Tensor& input, at::Tensor& cache, const at::Tensor& indices, int64_t page_size, std::string_view layout);
+void kv_canary_plan_entries(
+    const at::Tensor& req_pool_indices,
+    const at::Tensor& prefix_lens,
+    const at::Tensor& req_to_token,
+    const std::optional<at::Tensor>& full_to_swa_index_mapping,
+    const at::Tensor& verify_offsets_scratch,
+    const at::Tensor& verify_enable,
+    const std::optional<at::Tensor>& req_to_verify_expected_tokens,
+    const std::optional<at::Tensor>& req_to_verify_expected_tokens_valid_lens,
+    at::Tensor& out_verify_slot_indices,
+    at::Tensor& out_verify_expected_tokens,
+    at::Tensor& out_verify_expected_positions,
+    at::Tensor& out_verify_prev_slot_indices,
+    int64_t kv_token_id_vs_position_offset,
+    int64_t swa_window_size);
+void kv_canary_verify(
+    const at::Tensor& canary_buf,
+    const at::Tensor& verify_slot_indices,
+    const at::Tensor& verify_expected_tokens,
+    const at::Tensor& verify_expected_positions,
+    const at::Tensor& verify_prev_slot_indices,
+    const at::Tensor& verify_num_valid,
+    const at::Tensor& verify_enable,
+    int64_t kernel_kind,
+    at::Tensor& violation_ring,
+    at::Tensor& violation_write_index,
+    at::Tensor& slot_run_counter,
+    at::Tensor& kernel_run_counter,
+    const at::Tensor& real_kv_buf_0,
+    const at::Tensor& real_kv_buf_1,
+    const at::Tensor& real_kv_buf_2,
+    const at::Tensor& real_kv_buf_3,
+    const at::Tensor& real_kv_source_params,
+    int64_t num_sources,
+    int64_t real_kv_hash_mode,
+    bool check_verify_expected_token);
+void kv_canary_write(
+    at::Tensor& canary_buf,
+    const at::Tensor& write_offsets,
+    const at::Tensor& write_seed_slot_indices,
+    const at::Tensor& write_num_valid_reqs,
+    const at::Tensor& input_ids,
+    const at::Tensor& positions,
+    const at::Tensor& out_cache_loc,
+    int64_t kernel_kind,
+    bool enable_write_input_assert,
+    const std::optional<at::Tensor>& expected_input_tokens,
+    const std::optional<at::Tensor>& expected_input_positions,
+    at::Tensor& violation_ring,
+    at::Tensor& violation_write_index,
+    at::Tensor& slot_run_counter,
+    at::Tensor& kernel_run_counter,
+    const at::Tensor& enable_chain_position_assert,
+    const at::Tensor& real_kv_buf_0,
+    const at::Tensor& real_kv_buf_1,
+    const at::Tensor& real_kv_buf_2,
+    const at::Tensor& real_kv_buf_3,
+    const at::Tensor& real_kv_source_params,
+    int64_t num_sources,
+    int64_t real_kv_hash_mode);
+void kv_canary_info(
+    const at::Tensor& canary_buf,
+    const at::Tensor& out_cache_loc,
+    const at::Tensor& next_token_ids,
+    const at::Tensor& accept_lens,
+    int64_t has_accept_lens,
+    const at::Tensor& temperatures,
+    const at::Tensor& top_ps,
+    const at::Tensor& top_ks,
+    const at::Tensor& min_ps,
+    at::Tensor& out);
 void biased_topk(
     const at::Tensor& input,
     const std::optional<at::Tensor>& bias,
@@ -469,10 +555,6 @@ void transfer_kv_mamba_lf_pf(
     int64_t item_size,
     int64_t dst_layout_dim,
     int64_t num_layers);
-void silu_and_mul(torch::Tensor& out, torch::Tensor& input);
-void silu_and_mul_clamp(torch::Tensor& out, torch::Tensor& input, double swiglu_limit);
-void gelu_tanh_and_mul(torch::Tensor& out, torch::Tensor& input);
-void gelu_and_mul(torch::Tensor& out, torch::Tensor& input);
 void apply_rope_pos_ids_cos_sin_cache(
     at::Tensor q,
     at::Tensor k,
@@ -802,8 +884,6 @@ void topk_sigmoid(
     const std::optional<torch::Tensor>& correction_bias,
     double routed_scaling_factor = 1.0,
     int64_t num_fused_shared_experts = 0);
-torch::Tensor swiglu_gpt_oss_sigmoid_alpha(torch::Tensor x, double alpha, double limit);
-
 std::vector<at::Tensor> moe_fused_gate(
     at::Tensor& input,
     const std::optional<at::Tensor>& bias,
@@ -888,9 +968,10 @@ void moe_grouped_mm_nt_xe20_w4a16(
     const int64_t group_size);
 
 // W8A16 grouped GEMM. Activations are BF16, weights are 8-bit (FP8 E4M3),
-// and weight_scales is 1D [E] / 2D [E, 1] / [E, 2] for float32 per-expert scalar scales,
-// 3D [E, ceil(N/128), K/128] for 128x128 float32 block scales, or
-// 3D [E, N, K/32] uint8/float8_e8m0fnu for MXFP8 (1x32 UE8M0) block scales.
+// and weight_scales supports scalar ([E] / [E, 1] / [E, 2], epilogue-scaled over
+// unscaled FP32 accumulation for float32/bfloat16), per-channel ([E, N] / [E, N, 1]),
+// power-of-two 2D block ([E, ceil(N/block_n), K/block_k]), K-group ([E, N, K/G]),
+// and MXFP8 1x32 UE8M0 scales.
 void moe_grouped_mm_nt_xe20_w8a16(
     torch::Tensor& output,
     const torch::Tensor& activations,
@@ -1294,6 +1375,13 @@ void topk_transform(
     at::Tensor& out_page_indices,
     int64_t page_size,
     std::optional<at::Tensor> out_raw_indices_opt);
+
+at::Tensor topk_among_blocks(
+    const at::Tensor& scores,
+    const at::Tensor& lengths,
+    const std::optional<at::Tensor>& blocks,
+    int64_t topk,
+    int64_t block_size);
 
 void topk_transform_paged(
     const at::Tensor& scores,

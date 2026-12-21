@@ -1099,9 +1099,12 @@ void gated_delta_rule_verify(
         retrieve_parent_token->dtype() == torch::kInt32 || retrieve_parent_token->dtype() == torch::kInt64,
         "retrieve_parent_token must be int32 or int64");
     TORCH_CHECK(
-        retrieve_parent_token->size(0) == num_spec_decodes && retrieve_parent_token->size(1) == num_spec_tokens,
+        retrieve_parent_token->is_xpu() && retrieve_parent_token->device() == q.device(),
+        "retrieve_parent_token must be an XPU tensor on the same device as q");
+    TORCH_CHECK(
+        retrieve_parent_token->dim() == 2 && retrieve_parent_token->size(0) == num_spec_decodes &&
+            retrieve_parent_token->size(1) == num_spec_tokens,
         "retrieve_parent_token must be [num_spec_decodes, num_spec_tokens]");
-    TORCH_CHECK(retrieve_parent_token->is_xpu(), "retrieve_parent_token must be an XPU tensor");
     TORCH_CHECK(retrieve_parent_token->is_contiguous(), "retrieve_parent_token must be contiguous");
   }
 

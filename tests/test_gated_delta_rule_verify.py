@@ -503,7 +503,7 @@ def test_gated_delta_rule_verify_commit_matches_decode(accepted_len, dtype):
         _assert_close(got, expected, dtype, "snap", "commit")
 
 
-def _run_verify(i, num_spec_tokens, token_indx=None):
+def _run_verify(i, num_spec_tokens, token_indx=None, parents=None):
     torch.ops.sgl_kernel.gated_delta_rule_verify(
         i["core_attn_out"],
         i["q"],
@@ -519,7 +519,7 @@ def _run_verify(i, num_spec_tokens, token_indx=None):
         i["intermediate_state_indices"],
         num_spec_tokens,
         token_indx,
-        None,
+        parents,
     )
     torch.xpu.synchronize()
 
@@ -649,6 +649,19 @@ def test_gated_delta_rule_verify_bad_token_indx_and_output_rejected():
     i["core_attn_out"] = i["core_attn_out"][:3].contiguous()
     with pytest.raises(RuntimeError, match="core_attn_out must hold every token"):
         _run_verify(i, 2)
+
+
+@pytest.mark.parametrize("case", ["extra_dim", "short_rows"])
+def test_gated_delta_rule_verify_bad_retrieve_parent_token_rejected(case):
+    """The parent-index tensor is read as a flat 2D ``[decodes, steps]`` table
+    by the kernel, so a tensor that only matches on its first two dims must be
+    rejected at the entry instead of being flattened into out-of-range reads.
+    """
+    i = _make_inputs(2, 2, torch.bfloat16, torch.device("xpu"))
+    parents = torch.tensor([[-1, 0], [-1, 0]], dtype=torch.int32, device="xpu")
+    bad = parents.unsqueeze(-1) if case == "extra_dim" else parents[:1]
+    with pytest.raises(RuntimeError, match="retrieve_parent_token must be"):
+        _run_verify(i, 2, parents=bad)
 
 
 # ---------------------------------------------------------------------------

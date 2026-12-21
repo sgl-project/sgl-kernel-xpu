@@ -39,10 +39,11 @@ def test_quantize_matches_reference(rows, hidden):
     assert (a != b).float().mean() < 1e-2
 
 
+@pytest.mark.parametrize("rows", [1, 9])
 @pytest.mark.parametrize("world,rank", [(2, 0), (4, 1), (4, 3)])
-def test_dequant_sum_skips_own_slot(world, rank):
+def test_dequant_sum_skips_own_slot(world, rank, rows):
     torch.manual_seed(world * 10 + rank)
-    rows, hidden = 9, 256
+    hidden = 256
     blocks = [torch.randn(rows, hidden).bfloat16() for _ in range(world)]
     q, s = zip(*(_reference_quant(b) for b in blocks))
     q, s = torch.stack(q), torch.stack(s)

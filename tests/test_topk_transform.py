@@ -1194,7 +1194,7 @@ def test_topk_among_blocks_whole_rows(
         found = scores.float().gather(1, positions.clamp_min(0))
         return found.masked_fill(positions < 0, float("inf")).sort(dim=-1).values
 
-    torch.testing.assert_close(values(actual), values(expected))
+    torch.testing.assert_close(values(actual), values(expected), rtol=0.0, atol=0.0)
 
 
 # (bs, length) rows all satisfy length <= topk for every topk in {512, 1024, 2048},

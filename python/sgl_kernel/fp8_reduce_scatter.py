@@ -89,10 +89,10 @@ def _dequant_sum_kernel(
     acc = tl.load(own_ptr + offs, mask=ok, other=0.0).to(tl.float32)
     for src in tl.static_range(WORLD):
         if src != rank:
-            slot = src * rows
-            q = tl.load(q_ptr + slot.to(tl.int64) * HIDDEN + offs, mask=ok, other=0.0)
+            slot = tl.cast(rows, tl.int64) * src
+            q = tl.load(q_ptr + slot * HIDDEN + offs, mask=ok, other=0.0)
             s = tl.load(
-                s_ptr + (slot + row).to(tl.int64) * GROUPS + g,
+                s_ptr + (slot + row) * GROUPS + g,
                 mask=row < rows,
                 other=0.0,
             )

@@ -196,19 +196,9 @@ void dispatch_dtype(
     int64_t page_bytes,
     int64_t page_size,
     int32_t page_bits) {
-  switch (input.scalar_type()) {
-    case at::kBFloat16:
-      dispatch_index<sycl::ext::oneapi::bfloat16, kLayout>(input, cache, indices, page_bytes, page_size, page_bits);
-      break;
-    case at::kHalf:
-      dispatch_index<sycl::half, kLayout>(input, cache, indices, page_bytes, page_size, page_bits);
-      break;
-    case at::kFloat:
-      dispatch_index<float, kLayout>(input, cache, indices, page_bytes, page_size, page_bits);
-      break;
-    default:
-      TORCH_CHECK(false, "fused_store_cache_flashmla: input must be bf16, fp16 or fp32, got ", input.scalar_type());
-  }
+  SYCL_DISPATCH_FLOATING_TYPES_V2(input.scalar_type(), "fused_store_cache_flashmla", [&] {
+    dispatch_index<scalar_t, kLayout>(input, cache, indices, page_bytes, page_size, page_bits);
+  });
 }
 
 }  // namespace
@@ -230,7 +220,7 @@ SGL_KERNEL_EXPORT void fused_store_cache_flashmla(
 
   CHECK_DEVICE(input);
   CHECK_DEVICE(cache);
-  CHECK_DEVICE(indices);
+  CHECK_INPUT(indices);
   TORCH_CHECK(
       cache.device() == input.device() && indices.device() == input.device(),
       "input, cache and indices must be on the same device");
@@ -241,7 +231,6 @@ SGL_KERNEL_EXPORT void fused_store_cache_flashmla(
   TORCH_CHECK(indices.dim() == 1 && indices.size(0) == input.size(0), "indices must be [num_tokens]");
   TORCH_CHECK(
       indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong, "indices must be int32 or int64");
-  TORCH_CHECK(indices.is_contiguous(), "indices must be contiguous");
   TORCH_CHECK(page_size > 0 && (page_size & (page_size - 1)) == 0, "page_size must be a power of 2, got ", page_size);
 
   const int64_t page_bytes = flashmla::page_bytes(store_layout == StoreLayout::V41, page_size);

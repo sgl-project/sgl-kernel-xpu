@@ -940,6 +940,13 @@ def _prepare_moe_weights_with_plan(
     scales: Tuple[torch.Tensor, torch.Tensor],
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
     _validate_moe_weight_inputs(plan.quantization, weights, scales)
+    prepare_moe_weights(
+        weights[0],
+        weights[1],
+        w1_scale=scales[0],
+        w2_scale=scales[1],
+        use_mxfp4_w4a16=plan.quantization == MoeWeightQuantization.MXFP4,
+    )
     return weights, scales
 
 
@@ -991,9 +998,9 @@ def prepare_moe_weights(
       or non-XPU tensors.
 
     Plan form: ``prepare_moe_weights(plan, (w1, w2), (w1_scale, w2_scale))``
-    with a :class:`MoeWeightPlan` from :func:`get_moe_weight_plan` validates them
-    and returns ``((w1, w2), (w1_scale, w2_scale))`` in the plan's layout; this
-    build's MoE kernels read them as given, so the same tensors come back.
+    with a :class:`MoeWeightPlan` from :func:`get_moe_weight_plan` validates them,
+    prepares them in place as above and returns the same
+    ``((w1, w2), (w1_scale, w2_scale))`` tensors.
     """
     if isinstance(w1, MoeWeightPlan):
         return _prepare_moe_weights_with_plan(w1, w2, scales)

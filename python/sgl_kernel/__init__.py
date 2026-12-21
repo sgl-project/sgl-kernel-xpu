@@ -136,6 +136,7 @@ from sgl_kernel.gemm import (
     fp8_linear,
     fp8_linear_supported,
     fp8_scaled_mm,
+    fp8_w8a16_mm,
     int8_scaled_mm,
     mxfp8_linear,
     mxfp8_linear_supported,

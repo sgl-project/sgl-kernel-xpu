@@ -234,6 +234,8 @@ def _fp8_paged_mqa_logits_torch(
     seq_lens = _normalize_seq_lens(seq_lens)
     head_dim = q_fp8.shape[-1]
     page_size = kv_cache.shape[1]
+    if not (max_seq_len > 0 and block_tables.shape[1] * page_size >= max_seq_len):
+        raise ValueError("block table does not cover max_seq_len")
     # Each token record is D e4m3 bytes followed by one fp32 scale.
     records = kv_cache.view(torch.uint8).reshape(kv_cache.shape[0], page_size, -1)
     pages, offsets = _paged_token_slots(block_tables, seq_lens, page_size, max_seq_len)

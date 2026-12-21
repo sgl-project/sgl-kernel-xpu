@@ -399,7 +399,7 @@ def test_gated_delta_rule_verify_tree(dtype, index_dtype):
             for row in i["intermediate_state_indices"]
         ]
     )
-    _assert_close(got_snapshots, ref_snapshots, dtype, "snap", "tree")
+    _assert_close(got_snapshots, ref_snapshots, dtype, "snap_tree", "tree")
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
@@ -528,14 +528,32 @@ def _run_verify(i, num_spec_tokens, token_indx=None):
 # BMG (Xe2) instead of being copied between dtypes. "out" is the attention
 # output; "snap" is the per-step state snapshot, which runs the recurrence
 # forward over `num_spec_tokens` steps and therefore accumulates more error
-# than the output does. Each bound is ~2-4x the largest error observed across
-# the shapes in this file; set GDN_VERIFY_REPORT_MAXERR=1 to print the observed
-# max abs error for every assertion in the run (that is how this table was
-# produced).
+# than the output does; "snap_tree" is the EAGLE-tree variant, where every step
+# additionally re-seeds from a state already rounded to the buffer's dtype, so
+# it accumulates more still.
+#
+# Each `atol` is 1.7-3.2x the largest error observed across this file's shapes
+# (re-measure with GDN_VERIFY_REPORT_MAXERR=1):
+#   bf16 out 1.14e-3, bf16 snap 8.45e-3, bf16 snap_tree 4.12e-2
+#   fp16 out 1.27e-4, fp16 snap 1.83e-3, fp16 snap_tree 5.40e-3
+# `rtol` is left per dtype so the bound stays proportional to the output
+# magnitude at each shape.
 _TOL = {
-    torch.bfloat16: {"out": (1e-2, 1e-3), "snap": (1e-2, 3e-2)},
-    torch.float16: {"out": (5e-3, 5e-4), "snap": (5e-3, 5e-3)},
-    torch.float32: {"out": (1e-5, 1e-6), "snap": (1e-5, 5e-6)},
+    torch.bfloat16: {
+        "out": (1e-2, 2e-3),
+        "snap": (1e-2, 2e-2),
+        "snap_tree": (1e-2, 8e-2),
+    },
+    torch.float16: {
+        "out": (5e-3, 4e-4),
+        "snap": (5e-3, 4e-3),
+        "snap_tree": (5e-3, 1e-2),
+    },
+    torch.float32: {
+        "out": (1e-5, 1e-6),
+        "snap": (1e-5, 5e-6),
+        "snap_tree": (1e-5, 5e-6),
+    },
 }
 _REPORT_MAXERR = bool(os.environ.get("GDN_VERIFY_REPORT_MAXERR"))
 
@@ -712,7 +730,6 @@ def test_gated_delta_rule_verify_strided_transposed_and_broadcast(case):
     device = torch.device("xpu")
     num_spec_decodes, num_spec_tokens = 3, 2
     i = _make_inputs(num_spec_decodes, num_spec_tokens, torch.bfloat16, device)
-    expected = {key: value.clone() for key, value in i.items()}
     total = num_spec_decodes * num_spec_tokens
 
     if case == "transposed_q":
@@ -726,6 +743,13 @@ def test_gated_delta_rule_verify_strided_transposed_and_broadcast(case):
         row = i["b"][:1]
         i["b"] = row.expand(total, NUM_V_HEADS)
         assert i["b"].stride(0) == 0
+
+    # The reference must see the same *values*, which for a broadcast view are
+    # the repeated rows -- so compare against a materialised copy of the very
+    # same view rather than the pre-view inputs.
+    expected = {key: value.clone() for key, value in i.items()}
+    for key in ("q", "k", "v", "b", "a"):
+        expected[key] = expected[key].contiguous()
 
     _run_verify(expected, num_spec_tokens)
     _run_verify(i, num_spec_tokens)

@@ -82,6 +82,26 @@ def test_swiglu_mxfp8_matches_unfused(rows, hidden, limit):
         assert bool(((deq - act.float()).abs() <= bound).all())
 
 
+@pytest.mark.parametrize("limit", [0.0, -1.0, float("nan")])
+def test_swiglu_mxfp8_rejects_nonpositive_limits(limit):
+    gate_up = torch.randn(4, 128, device="xpu").bfloat16()
+    with pytest.raises(ValueError, match="swiglu_limit"):
+        silu_and_mul_clamp_mxfp8(gate_up, limit)
+
+
+def test_swiglu_mxfp8_captures_with_xpu_default_device():
+    torch.manual_seed(0)
+    gate_up = (torch.randn(16, 2 * 576, device="xpu") * 3).bfloat16()
+    q_ref, s_ref = silu_and_mul_clamp_mxfp8(gate_up, 10.0)
+    graph = torch.xpu.XPUGraph()
+    torch.xpu.synchronize()
+    with torch.device("xpu"), torch.xpu.graph(graph):
+        q, s = silu_and_mul_clamp_mxfp8(gate_up, 10.0)
+    graph.replay()
+    torch.xpu.synchronize()
+    assert _same(q, q_ref) and _same(s, s_ref)
+
+
 @pytest.mark.parametrize("rows", [1, 16, 37])
 @pytest.mark.parametrize("hidden", [1280, 1536])
 def test_rmsnorm_mxfp8_matches_unfused(rows, hidden):

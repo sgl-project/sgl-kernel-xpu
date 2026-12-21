@@ -175,6 +175,22 @@ def test_matches_reference(counts, hidden, dtype, limit):
     assert torch.equal(q, q_ref)
 
 
+@pytest.mark.skipif(DEVICE != "xpu", reason="captures an XPU graph")
+def test_swiglu_captures_with_xpu_default_device():
+    torch.manual_seed(0)
+    gate_up = _saturated(70, 576, 80.0).to(DEVICE)
+    m_counts = torch.tensor([64, 6], dtype=torch.int32, device=DEVICE)
+    q_ref, s_ref = swiglu_mxfp4_quant_grouped(gate_up, m_counts, 100.0)
+    graph = torch.xpu.XPUGraph()
+    torch.xpu.synchronize()
+    with torch.device("xpu"), torch.xpu.graph(graph):
+        q, s = swiglu_mxfp4_quant_grouped(gate_up, m_counts, 100.0)
+    graph.replay()
+    torch.xpu.synchronize()
+    assert torch.equal(q, q_ref)
+    assert torch.equal(s.view(torch.uint8), s_ref.view(torch.uint8))
+
+
 def test_rows_past_the_routed_ones_are_not_written():
     """Expert parallelism leaves rows past sum(m_counts) unused: they are not
     quantized and their scales land nowhere."""

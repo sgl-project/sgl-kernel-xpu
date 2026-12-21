@@ -470,7 +470,9 @@ def _launch(
         limit = 0.0
         if swiglu_limit is not None:
             # silu_and_mul_clamp clamps at the limit rounded to bf16.
-            limit = float(torch.tensor(swiglu_limit, dtype=torch.bfloat16).float())
+            limit = float(
+                torch.tensor(swiglu_limit, dtype=torch.bfloat16, device="cpu").float()
+            )
         row_programs = triton.cdiv(rows, block_m)
         if max_row_programs is not None:
             row_programs = min(row_programs, max_row_programs)

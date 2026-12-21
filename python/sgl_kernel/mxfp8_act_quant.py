@@ -82,6 +82,10 @@ def silu_and_mul_clamp_mxfp8(
         raise ValueError(
             f"expected gate_up.dtype == torch.bfloat16, got {gate_up.dtype}"
         )
+    if not (swiglu_limit is None or swiglu_limit > 0):
+        raise ValueError(
+            f"expected swiglu_limit is None or swiglu_limit > 0, got {swiglu_limit}"
+        )
     rows, width = gate_up.shape
     hidden = width // 2
     if not (width % 2 == 0 and hidden % _GROUP == 0):
@@ -95,7 +99,9 @@ def silu_and_mul_clamp_mxfp8(
         limit = 0.0
         if swiglu_limit is not None:
             # silu_and_mul_clamp clamps at the limit rounded to bf16.
-            limit = float(torch.tensor(swiglu_limit, dtype=torch.bfloat16).float())
+            limit = float(
+                torch.tensor(swiglu_limit, dtype=torch.bfloat16, device="cpu").float()
+            )
         grid = (triton.cdiv(rows, block_m), triton.cdiv(hidden // _GROUP, groups))
         _swiglu_mxfp8_kernel[grid](
             gate_up,

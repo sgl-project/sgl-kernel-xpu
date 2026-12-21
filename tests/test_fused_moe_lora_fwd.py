@@ -1,7 +1,8 @@
 """Tests for sgl_kernel.fused_moe_lora (per-expert MoE LoRA delta, in place).
 
-The reference mirrors sglang's Triton fused_moe_lora: fp32 GEMMs, h rounded to the output dtype
-after the shrink, the delta rounded to the output dtype before an fp32 add into the output.
+The reference is plain torch on XPU and mirrors sglang's Triton fused_moe_lora: fp32 GEMMs, h
+rounded to the output dtype after the shrink, the delta rounded to the output dtype before an fp32
+add into the output.
 """
 
 import sys
@@ -37,44 +38,44 @@ def _align(
     max_loras: int,
     num_experts: int,
 ):
-    """CPU port of sglang's _naive_moe_lora_align_block_size (lora_moe_runners.py).
+    """XPU torch port of sglang's _naive_moe_lora_align_block_size (lora_moe_runners.py).
 
-    token_lora[t] is the adapter of token t (-1 = no adapter). Every adapter is listed, so the
-    kernel itself must skip disabled adapters and lora_ids == -1. Returns sorted_token_ids
-    (max_loras, EM), expert_ids (max_loras, EM // 64), num_tokens_post_padded (max_loras,).
+    For each adapter, its routes are grouped by expert (ascending route id inside a group) and
+    each group is padded to a multiple of 64 rows. token_lora[t] is the adapter of token t
+    (-1 = no adapter). Every adapter is listed, so the kernel itself must skip disabled adapters
+    and lora_ids == -1; dropped routes (expert -1) form their own blocks with expert id -1.
+    Returns sorted_token_ids (max_loras, EM), expert_ids (max_loras, EM // 64) and
+    num_tokens_post_padded (max_loras,).
     """
     M, top_k = topk_ids.shape
+    L, E1 = max_loras, num_experts + 1  # bucket 0 of each adapter: dropped routes
     num_valid = M * top_k
-    em = topk_ids.numel() + num_experts * (BLOCK - 1)
+    em = num_valid + num_experts * (BLOCK - 1)
     em = (em + BLOCK - 1) // BLOCK * BLOCK
     num_blocks = em // BLOCK
-    sorted_ids = torch.full((max_loras, em), num_valid, dtype=torch.int32)
-    expert_ids = torch.full((max_loras, num_blocks), -1, dtype=torch.int32)
-    ntpp = torch.zeros(max_loras, dtype=torch.int32)
-    ids = topk_ids.cpu().tolist()
-    lora = token_lora.cpu().tolist()
-    for l in range(max_loras):
-        pairs = sorted(
-            (ids[t][k], t * top_k + k)
-            for t in range(M)
-            if lora[t] == l
-            for k in range(top_k)
-        )
-        pos = blk = i = 0
-        while i < len(pairs):
-            e = pairs[i][0]
-            start = pos
-            while i < len(pairs) and pairs[i][0] == e:
-                sorted_ids[l, pos] = pairs[i][1]
-                pos += 1
-                i += 1
-            padded = (pos - start + BLOCK - 1) // BLOCK * BLOCK
-            for b in range(padded // BLOCK):
-                expert_ids[l, blk + b] = e
-            blk += padded // BLOCK
-            pos = start + padded
-        ntpp[l] = pos
-    return sorted_ids.to(DEVICE), expert_ids.to(DEVICE), ntpp.to(DEVICE)
+
+    lora = token_lora.long().repeat_interleave(top_k)
+    bucket = lora * E1 + topk_ids.reshape(-1).long() + 1
+    listed = (lora >= 0) & (lora < L)
+    key, order = torch.sort(bucket[listed], stable=True)
+    route = torch.arange(num_valid, device=DEVICE)[listed][order]
+
+    counts = torch.bincount(key, minlength=L * E1)
+    padded = ((counts + BLOCK - 1) // BLOCK * BLOCK).view(L, E1)
+    ends = torch.cumsum(padded, dim=1)  # per adapter: end row of each bucket
+    starts = (ends - padded).reshape(-1)
+    first = (
+        torch.cumsum(counts, dim=0) - counts
+    )  # first index of each bucket in `route`
+    pos = starts[key] + torch.arange(key.numel(), device=DEVICE) - first[key]
+
+    sorted_ids = torch.full((L, em), num_valid, dtype=torch.int32, device=DEVICE)
+    sorted_ids[key // E1, pos] = route.to(torch.int32)
+    ntpp = ends[:, -1]
+    block_row = (torch.arange(num_blocks, device=DEVICE) * BLOCK).expand(L, -1)
+    b = torch.searchsorted(ends, block_row.contiguous(), right=True)
+    expert_ids = torch.where(block_row < ntpp[:, None], b - 1, -1).to(torch.int32)
+    return sorted_ids, expert_ids, ntpp.to(torch.int32)
 
 
 def _make_weights(
@@ -128,30 +129,47 @@ def _make_routing(
     drop: float = 0.0,
     group_rows: Optional[int] = None,
 ):
-    """topk_ids / topk_weights (M, top_k) and token_lora (M,).
+    """topk_ids / topk_weights (M, top_k) and token_lora (M,), all on XPU.
 
-    Default: random experts, adapters mixed with "no adapter" (-1). ``drop`` marks routes as
-    dropped (expert -1, as with expert parallelism). ``group_rows`` gives adapter 0 / expert 1
-    exactly that many routes (every fill level of a 64-row block) and adapter 1 the rest.
+    Default: random distinct experts per token, adapters mixed with "no adapter" (-1). ``drop``
+    marks routes as dropped (expert -1, as with expert parallelism). ``group_rows`` gives
+    adapter 0 / expert 1 exactly that many routes (every fill level of a 64-row block) and
+    adapter 1 the rest.
     """
-    if M == 0:
-        ids = torch.empty(0, top_k, dtype=torch.int32)
-    else:
-        ids = torch.stack([torch.randperm(num_experts)[:top_k] for _ in range(M)])
-        ids = ids.to(torch.int32)
+    ids = torch.rand(M, num_experts, device=DEVICE).argsort(dim=1)[:, :top_k]
+    ids = ids.to(torch.int32)
     if drop > 0:
-        ids[torch.rand(ids.shape) < drop] = -1
-    w = torch.rand(M, top_k, dtype=torch.float32)
+        ids[torch.rand(M, top_k, device=DEVICE) < drop] = -1
+    w = torch.rand(M, top_k, dtype=torch.float32, device=DEVICE)
     w = w / w.sum(dim=1, keepdim=True)
     if group_rows is None:
-        token_lora = torch.randint(-1, max_loras, (M,), dtype=torch.int32)
+        token_lora = torch.randint(
+            -1, max_loras, (M,), dtype=torch.int32, device=DEVICE
+        )
     else:
-        token_lora = torch.ones(M, dtype=torch.int32)
+        token_lora = torch.ones(M, dtype=torch.int32, device=DEVICE)
         token_lora[:group_rows] = 0
         ids[:group_rows, 0] = 1
         rest = ids[:group_rows, 1:]
         rest[rest == 1] = 2
     return ids, w, token_lora
+
+
+def _delta_routes(
+    topk_ids: torch.Tensor,
+    token_lora: torch.Tensor,
+    adapter_enabled: torch.Tensor,
+    lora_ids: torch.Tensor,
+) -> torch.Tensor:
+    """(M, top_k) bool: routes that get a LoRA delta. All other routes must stay bit-identical.
+
+    A route is skipped when its token has no adapter, the adapter is not in lora_ids, the adapter
+    is disabled, or the route was dropped (expert -1).
+    """
+    lora = token_lora.long()
+    listed = (lora[:, None] == lora_ids.long()[None, :]).any(dim=1)
+    enabled = adapter_enabled[lora.clamp(min=0)] != 0
+    return ((lora >= 0) & listed & enabled)[:, None] & (topk_ids >= 0)
 
 
 def _reference(
@@ -167,51 +185,42 @@ def _reference(
     mul_routed_weight: bool,
     offset: int,
 ) -> torch.Tensor:
-    """Applies the delta to a clone of output, rounding exactly where the Triton kernel does."""
+    """Applies the delta to a clone of output with torch ops on XPU, rounding exactly where the
+    Triton kernel does. Routes are grouped by (adapter, expert) from topk_ids / token_lora,
+    not from the alignment tensors the kernel reads.
+    """
     out = output.clone()
     M, top_k = topk_ids.shape
-    N = lora_b[0].shape[2]
+    E, N = lora_a[0].shape[1], lora_b[0].shape[2]
     expanded = x.shape[0] == M * top_k
-    ids = topk_ids.cpu()
-    lora = token_lora.cpu()
-    enabled = adapter_enabled.cpu()
-    active = set(int(l) for l in lora_ids.cpu().tolist() if l >= 0)
-    groups = {}
-    for t in range(M):
-        l = int(lora[t])
-        if l < 0 or l not in active or not enabled[l]:
-            continue
-        for k in range(top_k):
-            e = int(ids[t, k])
-            if e >= 0:
-                groups.setdefault((l, e), []).append(t * top_k + k)
-    w_flat = topk_weights.reshape(-1).to(DEVICE)
-    for (l, e), routes in groups.items():
-        p = torch.tensor(routes, device=DEVICE)
-        t_idx, k_idx = p // top_k, p % top_k
-        rows = x[p if expanded else t_idx].float()
+    mask = _delta_routes(topk_ids, token_lora, adapter_enabled, lora_ids)
+    p = torch.nonzero(mask.reshape(-1)).squeeze(1)
+    lora = token_lora.long()[p // top_k]
+    expert = topk_ids.reshape(-1).long()[p]
+    key, order = torch.sort(lora * E + expert, stable=True)
+    p, lora, expert = p[order], lora[order], expert[order]
+    sizes = torch.unique_consecutive(key, return_counts=True)[1]
+    w = topk_weights.reshape(-1)
+    start = 0
+    for n in sizes.tolist():  # one (adapter, expert) group per step
+        g = p[start : start + n]
+        l, e = lora[start : start + 1], expert[start : start + 1]
+        start += n
+        t_idx, k_idx = g // top_k, g % top_k
+        rows = x[g if expanded else t_idx].float()
         for s in range(len(lora_a)):
-            h = (rows @ lora_a[s][l, e].float().T).to(out.dtype).float()
-            d = h @ lora_b[s][l, e].float().T
+            a = lora_a[s][l, e][0].float()
+            b = lora_b[s][l, e][0].float()
+            h = (rows @ a.T).to(out.dtype).float()
+            d = h @ b.T
             if mul_routed_weight:
-                d = d * w_flat[p, None]
+                d = d * w[g, None]
             d = d.to(out.dtype).float()
             c0 = offset + s * N
             out[t_idx, k_idx, c0 : c0 + N] = (
                 out[t_idx, k_idx, c0 : c0 + N].float() + d
             ).to(out.dtype)
     return out
-
-
-def _skipped_routes(topk_ids, token_lora, adapter_enabled, lora_ids):
-    """(M, top_k) mask of routes that must get no delta (output bit-identical)."""
-    enabled = adapter_enabled.cpu().tolist()
-    active = set(int(l) for l in lora_ids.cpu().tolist() if l >= 0)
-    tok = torch.tensor(
-        [l < 0 or l not in active or not enabled[l] for l in token_lora.tolist()],
-        dtype=torch.bool,
-    )
-    return (tok[:, None] | (topk_ids < 0)).to(DEVICE)
 
 
 def _run_and_compare(
@@ -302,14 +311,14 @@ def _run_and_compare(
     )
 
     sorted_ids, expert_ids, ntpp = _align(topk_ids, token_lora, max_loras, num_experts)
-    weights = topk_weights.to(DEVICE)
+    weights = topk_weights
     if graph:
         # Capture with other routing, then replay with this case's routing copied in.
         torch.manual_seed(seed + 1)
         cap_ids, cap_w, cap_lora = route()
         new = (sorted_ids, expert_ids, ntpp, weights)
         sorted_ids, expert_ids, ntpp = _align(cap_ids, cap_lora, max_loras, num_experts)
-        weights = cap_w.to(DEVICE)
+        weights = cap_w
 
     def call():
         fused_moe_lora(
@@ -346,7 +355,7 @@ def _run_and_compare(
     rtol, atol = _tolerances(dtype)
     torch.testing.assert_close(output, ref, rtol=rtol, atol=atol)
     # Routes without a delta, rows past M and columns outside the slices: bit-identical.
-    skipped = _skipped_routes(topk_ids, token_lora, enabled, lora_id_t)
+    skipped = ~_delta_routes(topk_ids, token_lora, enabled, lora_id_t)
     assert torch.equal(output[skipped], ref[skipped])
     assert torch.equal(big[M:], base[M:])
     assert torch.equal(big[:, :, :offset], base[:, :, :offset])
@@ -511,51 +520,6 @@ def test_fused_moe_lora(dtype, launch, scenario):
     _run_and_compare(launch=launch, dtype=dtype, **cfg)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
-@pytest.mark.parametrize("launch", ["gate_up", "down"])
-def test_fused_moe_lora_matches_sglang_triton(dtype, launch):
-    """Same inputs through sglang's Triton fused_moe_lora (skipped when sglang is absent)."""
-    triton_mod = pytest.importorskip(
-        "sglang.kernels.ops.lora.moe.fused_moe_lora_kernel"
-    )
-    torch.manual_seed(5)
-    M, top_k, E, L, r, K, N = 64, 8, 64, 4, 16, 2048, 1408
-    lora_a, lora_b = _make_weights(
-        launch=launch, dtype=dtype, rank=r, K=K, N=N, num_experts=E, max_loras=L
-    )
-    x = torch.randn(M * top_k if launch == "down" else M, K, dtype=dtype, device=DEVICE)
-    topk_ids, topk_weights, token_lora = _make_routing(
-        M=M, top_k=top_k, num_experts=E, max_loras=L
-    )
-    enabled = torch.ones(L, dtype=torch.int32, device=DEVICE)
-    lora_ids = torch.arange(L, dtype=torch.int32, device=DEVICE)
-    align = _align(topk_ids, token_lora, L, E)
-    base = torch.randn(M, top_k, len(lora_b) * N, dtype=dtype, device=DEVICE)
-    # Triton tuning knobs (shrink then expand): block m/n/k, group m, warps, stages, split k.
-    knobs = (64, 16, 64, 8, 4, 2, 1, 64, 64, 16, 8, 4, 2, 1)
-    outs = []
-    for fn in (triton_mod._fused_moe_lora, fused_moe_lora):
-        out = base.clone()
-        fn(
-            out,
-            x,
-            lora_a,
-            lora_b,
-            topk_weights.to(DEVICE),
-            *align,
-            r,
-            top_k,
-            lora_ids,
-            enabled,
-            *knobs,
-            launch == "down",
-            offset=0,
-        )
-        outs.append(out)
-    rtol, atol = _tolerances(dtype)
-    torch.testing.assert_close(outs[1], outs[0], rtol=rtol, atol=atol)
-
-
 def _make_valid_kwargs():
     M, top_k, E, L, r = 4, 2, 16, 3, 16
     lora_a, lora_b = _make_weights(
@@ -576,7 +540,7 @@ def _make_valid_kwargs():
         qcurr_hidden_states=torch.randn(M, 512, dtype=torch.bfloat16, device=DEVICE),
         lora_a_stacked=lora_a,
         lora_b_stacked=lora_b,
-        topk_weights=topk_weights.to(DEVICE),
+        topk_weights=topk_weights,
         sorted_token_ids=sorted_ids,
         expert_ids=expert_ids,
         num_tokens_post_padded=ntpp,

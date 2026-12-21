@@ -23,7 +23,7 @@
  *      2. Interleaved 16B aligned_vec loads (input + correction_bias) keep VPT = 4/8/16 in GRFs.
  *      3. Constant-index unrolled clear avoids GRF->scratch spill.
  *      4. Compile-time constant XOR masks (16/8/4/2/1) lower to single-instruction hardware swizzles
- *         while sharing 1 kernel per LDG_PER_THREAD (66 -> 22 AOT kernels).
+ *         while sharing 1 kernel per (LDG_PER_THREAD, FIXED_TPR) (66 -> 28 AOT kernels).
  *      5. Uses hardware native exp2 (sycl::native::exp2(x * kLog2E)).
  *
  *   - General fallback (`FusedTopkGateFallback`, non-power-of-2 / tiny / unaligned):
@@ -190,15 +190,16 @@ struct FusedTopkGateFallback {
 };
 
 // Fast power-of-2 warp gating kernel (adapted from SGLang CUDA moe_topk_{softmax,sigmoid}_kernels.cu).
-// Parameterized by LDG_PER_THREAD so all power-of-2 num_experts with the same VPT share one
-// compiled kernel instance via runtime power-of-2 threads_per_row (shift/mask, no division).
-template <GateKind Kind, typename scalar_t, int LDG_PER_THREAD>
+// Parameterized by LDG_PER_THREAD and FIXED_TPR (32 for full-subgroup rows E >= 32 * ELTS_PER_LDG,
+// 0 for runtime power-of-2 threads_per_row < 32), eliminating runtime branches on hot E=256/512 paths.
+template <GateKind Kind, typename scalar_t, int LDG_PER_THREAD, int FIXED_TPR = 0>
 struct TopkGatingWarpKernel {
   static constexpr int ELTS_PER_LDG = kBytesPerLdg / sizeof(scalar_t);
   static constexpr int VPT = LDG_PER_THREAD * ELTS_PER_LDG;
 
   static_assert((ELTS_PER_LDG & (ELTS_PER_LDG - 1)) == 0, "ELTS_PER_LDG must be power of 2");
   static_assert((VPT & (VPT - 1)) == 0, "VPT must be power of 2");
+  static_assert(FIXED_TPR == 0 || FIXED_TPR == kSubGroupSize, "FIXED_TPR must be 0 or kSubGroupSize");
 
   TopkGateParams<scalar_t> p;
 
@@ -208,13 +209,17 @@ struct TopkGatingWarpKernel {
     const int local_id_y = static_cast<int>(item.get_local_id(0));
     const int64_t group_id_x = static_cast<int64_t>(item.get_group(1));
 
-    const int rows_per_warp = kSubGroupSize >> p.tpr_shift;
+    const int threads_per_row = (FIXED_TPR != 0) ? FIXED_TPR : p.threads_per_row;
+    const int tpr_shift = (FIXED_TPR != 0) ? 5 : p.tpr_shift;
+    const int rows_per_warp = (FIXED_TPR != 0) ? 1 : (kSubGroupSize >> tpr_shift);
     const int rows_per_cta = kWarpsPerCta * rows_per_warp;
-    const int64_t thread_row = group_id_x * rows_per_cta + local_id_y * rows_per_warp + (local_id_x >> p.tpr_shift);
+    const int64_t thread_row =
+        group_id_x * rows_per_cta + local_id_y * rows_per_warp + ((FIXED_TPR != 0) ? 0 : (local_id_x >> tpr_shift));
     if (thread_row >= p.num_tokens) return;
 
-    const scalar_t* thread_row_ptr = p.gating_output + thread_row * p.num_experts;
-    const int thread_group_idx = local_id_x & (p.threads_per_row - 1);
+    const int num_experts = (FIXED_TPR != 0) ? (VPT * FIXED_TPR) : p.num_experts;
+    const scalar_t* thread_row_ptr = p.gating_output + thread_row * num_experts;
+    const int thread_group_idx = (FIXED_TPR != 0) ? local_id_x : (local_id_x & (threads_per_row - 1));
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const scalar_t* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
 
@@ -225,10 +230,10 @@ struct TopkGatingWarpKernel {
 
 #pragma unroll
     for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
-      row_chunk_vec_ptr[ii] = vec_thread_read_ptr[ii * p.threads_per_row];
+      row_chunk_vec_ptr[ii] = vec_thread_read_ptr[ii * threads_per_row];
     }
 
-    const int cols_per_group_ldg = ELTS_PER_LDG * p.threads_per_row;
+    const int cols_per_group_ldg = ELTS_PER_LDG * threads_per_row;
     float row_chunk[VPT];
 
     if constexpr (Kind == GateKind::Sigmoid) {
@@ -265,7 +270,7 @@ struct TopkGatingWarpKernel {
         thread_max = sycl::max(thread_max, row_chunk[ii]);
       }
 
-      sgl_sycl::subgroup_reduce_xor<sgl_sycl::MaxOp>(sg, thread_max, p.threads_per_row);
+      sgl_sycl::subgroup_reduce_xor<sgl_sycl::MaxOp>(sg, thread_max, threads_per_row);
 
       float row_sum = 0.0f;
 #pragma unroll
@@ -274,7 +279,7 @@ struct TopkGatingWarpKernel {
         row_sum += row_chunk[ii];
       }
 
-      sgl_sycl::subgroup_reduce_xor<sgl_sycl::SumOp>(sg, row_sum, p.threads_per_row);
+      sgl_sycl::subgroup_reduce_xor<sgl_sycl::SumOp>(sg, row_sum, threads_per_row);
 
       const float reciprocal_row_sum = 1.0f / row_sum;
 #pragma unroll
@@ -302,7 +307,7 @@ struct TopkGatingWarpKernel {
       }
 
       sgl_sycl::ArgMaxState best{max_val, expert};
-      sgl_sycl::subgroup_reduce_xor<sgl_sycl::ArgMaxOp>(sg, best, p.threads_per_row);
+      sgl_sycl::subgroup_reduce_xor<sgl_sycl::ArgMaxOp>(sg, best, threads_per_row);
       max_val = best.val;
       expert = best.idx;
 
@@ -320,8 +325,8 @@ struct TopkGatingWarpKernel {
 
       if (k_idx + 1 < p.routed_topk) {
         const int vec_idx = expert / ELTS_PER_LDG;
-        const int ldg_group_for_expert = vec_idx >> p.tpr_shift;
-        const int thread_to_clear_in_group = vec_idx & (p.threads_per_row - 1);
+        const int ldg_group_for_expert = vec_idx >> tpr_shift;
+        const int thread_to_clear_in_group = vec_idx & (threads_per_row - 1);
         if (thread_group_idx == thread_to_clear_in_group) {
           // Use compile-time constant index loop so IGC keeps row_chunk[] in GRFs without scratch spill.
           const int target_idx = ldg_group_for_expert * ELTS_PER_LDG + (expert & (ELTS_PER_LDG - 1));
@@ -338,7 +343,7 @@ struct TopkGatingWarpKernel {
         if (p.num_fused_shared_experts > 0) {
           const int64_t last_idx = out_row_base + p.routed_topk;
           p.topk_weights[last_idx] = p.renormalize ? 1.0f : row_sum_for_renormalize / p.routed_scaling_factor;
-          p.topk_ids[last_idx] = p.num_experts;
+          p.topk_ids[last_idx] = num_experts;
         }
         if (p.renormalize) {
           const float scale = p.routed_scaling_factor / (row_sum_for_renormalize + 1e-20f);
@@ -377,7 +382,14 @@ void dispatch_topk_gate(TopkGateParams<scalar_t> params, sycl::queue& queue) {
     const sycl::range<2> grid(1, static_cast<size_t>(num_blocks));
     const sycl::range<2> block(kWarpsPerCta, kSubGroupSize);
     DISPATCH_ALIGNED_VEC_SIZE(kMaxLdg, ldg_per_thread, [&] {
-      sycl_kernel_submit(grid * block, block, queue, TopkGatingWarpKernel<Kind, scalar_t, VEC_SIZE>{params});
+      if constexpr (VEC_SIZE > 1) {
+        sycl_kernel_submit(
+            grid * block, block, queue, TopkGatingWarpKernel<Kind, scalar_t, VEC_SIZE, kSubGroupSize>{params});
+      } else if (threads_per_row == kSubGroupSize) {
+        sycl_kernel_submit(grid * block, block, queue, TopkGatingWarpKernel<Kind, scalar_t, 1, kSubGroupSize>{params});
+      } else {
+        sycl_kernel_submit(grid * block, block, queue, TopkGatingWarpKernel<Kind, scalar_t, 1, 0>{params});
+      }
     });
     return;
   }

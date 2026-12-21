@@ -646,7 +646,9 @@ def _block_config(max_lora_rank: int) -> Dict[str, int]:
     )
 
 
-def _align(topk_ids: torch.Tensor, token_lora: torch.Tensor, max_loras: int, num_experts: int):
+def _align(
+    topk_ids: torch.Tensor, token_lora: torch.Tensor, max_loras: int, num_experts: int
+):
     """Vectorized CPU equivalent of sglang's _naive_moe_lora_align_block_size."""
     M, top_k = topk_ids.shape
     num_valid = M * top_k
@@ -675,27 +677,37 @@ def _align(topk_ids: torch.Tensor, token_lora: torch.Tensor, max_loras: int, num
     return sorted_ids, expert_ids, ntpp
 
 
-def make_inputs(model: str, launch: str, M: int, rank: int, dtype, num_loras: int = 4, seed: int = 0):
+def make_inputs(
+    model: str, launch: str, M: int, rank: int, dtype, num_loras: int = 4, seed: int = 0
+):
     hidden, inter, E, top_k = MODELS[model]
     g = torch.Generator().manual_seed(seed)
     dev = "xpu"
     K, N = (hidden, inter) if launch == "gate_up" else (inter, hidden)
     S = 2 if launch == "gate_up" else 1
-    topk_ids = torch.stack([torch.randperm(E, generator=g)[:top_k] for _ in range(M)]).int()
+    topk_ids = torch.stack(
+        [torch.randperm(E, generator=g)[:top_k] for _ in range(M)]
+    ).int()
     topk_w = torch.rand(M, top_k, generator=g)
     topk_w = (topk_w / topk_w.sum(1, keepdim=True)).to(dev)
     token_lora = torch.randint(0, num_loras, (M,), generator=g).int()
     sorted_ids, expert_ids, ntpp = _align(topk_ids, token_lora, num_loras, E)
     # Pool-like weights: the slices of gate_up are views into one fused buffer.
-    a = torch.randn(num_loras, E, S * rank, K, dtype=dtype, device=dev) * (0.5 / math.sqrt(K))
-    b = torch.randn(num_loras, E, S * N, rank, dtype=dtype, device=dev) * (0.5 / math.sqrt(rank))
+    a = torch.randn(num_loras, E, S * rank, K, dtype=dtype, device=dev) * (
+        0.5 / math.sqrt(K)
+    )
+    b = torch.randn(num_loras, E, S * N, rank, dtype=dtype, device=dev) * (
+        0.5 / math.sqrt(rank)
+    )
     lora_a = [a[:, :, s * rank : (s + 1) * rank] for s in range(S)]
     lora_b = [b[:, :, s * N : (s + 1) * N] for s in range(S)]
     x_rows = M if launch == "gate_up" else M * top_k
     x = torch.randn(x_rows, K, dtype=dtype, device=dev)
     out = torch.randn(M, top_k, S * N, dtype=dtype, device=dev)
     # Active (adapter, expert) groups and routes, for the bytes / FLOP estimate.
-    groups = torch.unique(token_lora.long().repeat_interleave(top_k) * E + topk_ids.reshape(-1).long()).numel()
+    groups = torch.unique(
+        token_lora.long().repeat_interleave(top_k) * E + topk_ids.reshape(-1).long()
+    ).numel()
     return dict(
         output=out,
         qcurr_hidden_states=x,
@@ -742,11 +754,26 @@ def run(suite: str, dtype, check: bool):
                         b["output"] = inp["output"].clone()
                         _call(fused_moe_lora, a)
                         _call(_fused_moe_lora, b)
-                        diff = (a["output"].float() - b["output"].float()).abs().max().item()
+                        diff = (
+                            (a["output"].float() - b["output"].float())
+                            .abs()
+                            .max()
+                            .item()
+                        )
                     else:
                         diff = float("nan")
-                    t_sycl = triton.testing.do_bench(lambda: _call(fused_moe_lora, inp), warmup=25, rep=200, return_mode="median")
-                    t_tri = triton.testing.do_bench(lambda: _call(_fused_moe_lora, inp), warmup=25, rep=200, return_mode="median")
+                    t_sycl = triton.testing.do_bench(
+                        lambda: _call(fused_moe_lora, inp),
+                        warmup=25,
+                        rep=200,
+                        return_mode="median",
+                    )
+                    t_tri = triton.testing.do_bench(
+                        lambda: _call(_fused_moe_lora, inp),
+                        warmup=25,
+                        rep=200,
+                        return_mode="median",
+                    )
                     flops, nbytes = _cost(inp, inp["output"].element_size())
                     rows.append(
                         dict(
@@ -773,8 +800,10 @@ def run(suite: str, dtype, check: bool):
     print("\n" + df.round(3).to_string(index=False))
     sp = df["speedup"]
     geo = math.exp(sp.apply(math.log).mean())
-    print(f"\nspeedup (triton_us / sycl_us): geomean={geo:.2f}x min={sp.min():.2f}x max={sp.max():.2f}x "
-          f"(SYCL faster in {int((sp > 1).sum())}/{len(sp)})")
+    print(
+        f"\nspeedup (triton_us / sycl_us): geomean={geo:.2f}x min={sp.min():.2f}x max={sp.max():.2f}x "
+        f"(SYCL faster in {int((sp > 1).sum())}/{len(sp)})"
+    )
     for launch in ("gate_up", "down"):
         s = df[df.launch == launch]["speedup"]
         print(f"  {launch}: geomean={math.exp(s.apply(math.log).mean()):.2f}x")
@@ -785,9 +814,17 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--suite", default="default", choices=sorted(SUITES))
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp16"])
-    p.add_argument("--no-check", action="store_true", help="skip the SYCL vs Triton max-diff column")
-    p.add_argument("--csv", default=None, help="write the results table to this CSV file")
+    p.add_argument(
+        "--no-check",
+        action="store_true",
+        help="skip the SYCL vs Triton max-diff column",
+    )
+    p.add_argument(
+        "--csv", default=None, help="write the results table to this CSV file"
+    )
     a = p.parse_args()
-    df = run(a.suite, torch.bfloat16 if a.dtype == "bf16" else torch.float16, not a.no_check)
+    df = run(
+        a.suite, torch.bfloat16 if a.dtype == "bf16" else torch.float16, not a.no_check
+    )
     if a.csv:
         df.to_csv(a.csv, index=False)

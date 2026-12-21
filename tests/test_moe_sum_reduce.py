@@ -4,11 +4,13 @@ from sgl_kernel import moe_sum, moe_sum_reduce
 
 
 def _rtol_atol(dtype):
+    # FP32 accumulation over topk <= 8, then single cast to output dtype:
+    # rtol covers output dtype rounding (2 * ULP); atol covers near-zero cancellation.
     if dtype == torch.float32:
-        return 1e-5, 1e-5
+        return 1e-5, 1e-6
     if dtype == torch.float16:
-        return 1e-3, 1e-3
-    return 1.6e-2, 1e-2
+        return 1e-3, 5e-4
+    return 1.6e-2, 1e-3
 
 
 @pytest.mark.parametrize("num_tokens", [1, 5, 16, 128])
@@ -112,3 +114,15 @@ def test_moe_sum_rejects_invalid_inputs():
             torch.randn((2, 3, 16), device=device, dtype=torch.float64),
             torch.empty((2, 16), device=device, dtype=torch.float64),
         )
+    with pytest.raises(RuntimeError):
+        moe_sum(
+            inp.transpose(1, 2),
+            torch.empty((2, 3), device=device, dtype=torch.bfloat16),
+        )
+    with pytest.raises(RuntimeError):
+        moe_sum(
+            torch.randn((2, 16), device=device, dtype=torch.bfloat16),
+            torch.empty((2, 16), device=device, dtype=torch.bfloat16),
+        )
+    with pytest.raises(RuntimeError):
+        moe_sum(inp, torch.empty((2, 16), device="cpu", dtype=torch.bfloat16))

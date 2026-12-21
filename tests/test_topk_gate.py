@@ -10,6 +10,11 @@ import utils
 device = utils.get_device()
 
 
+def _rtol_atol(dtype):
+    # Outputs are always float32, computed from input.float() via native::exp2 (~2-3 ULP) + renorm division.
+    return 1e-3, 1e-4
+
+
 def assert_equal(
     score: torch.Tensor,
     ref_indices: torch.Tensor,
@@ -192,6 +197,7 @@ def test_topk_sigmoid(
         num_fused_shared_experts,
     )
 
+    rtol, atol = _rtol_atol(dtype)
     assert_equal(
         selection_scores,
         ref_topk_indices,
@@ -199,6 +205,8 @@ def test_topk_sigmoid(
         n_token,
         ref_weights=ref_token_weights,
         weights=topk_weights,
+        rtol=rtol,
+        atol=atol,
     )
 
 
@@ -274,6 +282,7 @@ def test_topk_softmax(dtype, n_token, n_topk, n_expert, renormalize):
         renormalize,
     )
 
+    rtol, atol = _rtol_atol(dtype)
     assert_equal(
         F.softmax(gating_output.float(), dim=-1),
         ref_topk_indices,
@@ -281,7 +290,163 @@ def test_topk_softmax(dtype, n_token, n_topk, n_expert, renormalize):
         n_token,
         ref_weights=ref_token_weights,
         weights=topk_weights,
+        rtol=rtol,
+        atol=atol,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("n_expert", [128, 256])
+def test_topk_gate_unaligned_fallback(dtype, n_expert):
+    """Force unaligned pointers via 1-element slices to cover !aligned fallback in dispatch_topk_gate."""
+    torch.manual_seed(2048)
+    n_topk = 4
+    base_g = torch.randn((1, n_expert + 1), device=device, dtype=dtype)
+    gating_output = base_g[:, 1:]
+    base_b = torch.randn((n_expert + 1,), device=device, dtype=torch.float32)
+    correction_bias = base_b[1:]
+
+    w_sig = torch.empty((1, n_topk), dtype=torch.float32, device=device)
+    id_sig = torch.empty((1, n_topk), dtype=torch.int32, device=device)
+    sgl_kernel.topk_sigmoid(w_sig, id_sig, gating_output, True, correction_bias, 1.5, 1)
+
+    ref_w_sig, ref_id_sig = fused_topk_sigmoid_torch_native(
+        torch.empty((1, 1), device=device),
+        gating_output.float(),
+        n_topk,
+        True,
+        correction_bias,
+        1.5,
+        1,
+    )
+    rtol, atol = _rtol_atol(dtype)
+    assert_equal(
+        F.sigmoid(gating_output.float()) + correction_bias.unsqueeze(0),
+        ref_id_sig,
+        id_sig,
+        1,
+        ref_weights=ref_w_sig,
+        weights=w_sig,
+        rtol=rtol,
+        atol=atol,
+    )
+
+    w_sm = torch.empty((1, n_topk), dtype=torch.float32, device=device)
+    id_sm = torch.empty((1, n_topk), dtype=torch.int32, device=device)
+    sgl_kernel.topk_softmax(w_sm, id_sm, gating_output, True)
+    ref_w_sm, ref_id_sm = fused_topk_softmax_torch_native(
+        torch.empty((1, 1), device=device), gating_output.float(), n_topk, True
+    )
+    assert_equal(
+        F.softmax(gating_output.float(), dim=-1),
+        ref_id_sm,
+        id_sm,
+        1,
+        ref_weights=ref_w_sm,
+        weights=w_sm,
+        rtol=rtol,
+        atol=atol,
+    )
+
+
+def test_topk_gate_rejects_invalid_inputs():
+    g = torch.randn((4, 32), device=device, dtype=torch.bfloat16)
+    w = torch.empty((4, 4), device=device, dtype=torch.float32)
+    idx = torch.empty((4, 4), device=device, dtype=torch.int32)
+    bias = torch.randn((32,), device=device, dtype=torch.float32)
+
+    # n_experts > 512 and n_experts == 0
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_sigmoid(
+            w,
+            idx,
+            torch.randn((4, 513), device=device, dtype=torch.bfloat16),
+            False,
+            None,
+            1.0,
+            0,
+        )
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_softmax(
+            w, idx, torch.randn((4, 513), device=device, dtype=torch.bfloat16), False
+        )
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_softmax(
+            w, idx, torch.randn((4, 0), device=device, dtype=torch.bfloat16), False
+        )
+    # num_fused_shared_experts out of [0, 1] or topk <= num_fused_shared_experts
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_sigmoid(w, idx, g, False, bias, 1.0, 2)
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_sigmoid(
+            torch.empty((4, 1), device=device, dtype=torch.float32),
+            torch.empty((4, 1), device=device, dtype=torch.int32),
+            g,
+            False,
+            bias,
+            1.0,
+            1,
+        )
+    # routed_topk > n_experts
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_softmax(
+            torch.empty((4, 33), device=device, dtype=torch.float32),
+            torch.empty((4, 33), device=device, dtype=torch.int32),
+            g,
+            False,
+        )
+    # routed_scaling_factor == 0 with fused shared expert and !renormalize
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_sigmoid(w, idx, g, False, bias, 0.0, 1)
+    # correction_bias wrong shape / dtype / device
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_sigmoid(
+            w,
+            idx,
+            g,
+            False,
+            torch.randn((16,), device=device, dtype=torch.float32),
+            1.0,
+            0,
+        )
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_sigmoid(
+            w,
+            idx,
+            g,
+            False,
+            torch.randn((32,), device=device, dtype=torch.bfloat16),
+            1.0,
+            0,
+        )
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_sigmoid(
+            w,
+            idx,
+            g,
+            False,
+            torch.randn((32,), device="cpu", dtype=torch.float32),
+            1.0,
+            0,
+        )
+    # output dtype / shape / device mismatch & unsupported float64
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_softmax(
+            torch.empty((4, 4), device=device, dtype=torch.bfloat16), idx, g, False
+        )
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_softmax(
+            w, torch.empty((4, 4), device=device, dtype=torch.int64), g, False
+        )
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_softmax(
+            w,
+            idx,
+            torch.randn((4, 32), device=device, dtype=torch.float64),
+            False,
+        )
+    with pytest.raises(RuntimeError):
+        sgl_kernel.topk_softmax(w, idx, g.t(), False)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

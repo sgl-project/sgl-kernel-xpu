@@ -224,6 +224,14 @@ def test_empty_and_errors():
     with pytest.raises(RuntimeError, match="power of 2"):
         fused_store_cache_flashmla(x, cache, idx, 48, "v41")
 
+    # A non-contiguous view whose logical rows overlap.
+    page_bytes = _page_bytes("v41", page_size)
+    storage = torch.zeros(3 * page_bytes, dtype=torch.uint8, device=DEVICE)
+    overlapping = storage.as_strided((2, 2 * page_bytes), (page_bytes, 1))
+    with pytest.raises(RuntimeError, match="cache must be contiguous"):
+        fused_store_cache_flashmla(x, overlapping, idx, page_size, "v41")
+    assert int(storage.sum()) == 0
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

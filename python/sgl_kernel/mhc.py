@@ -312,19 +312,18 @@ def _mhc_delayed_collapse_torch(
     norm_eps: float,
 ) -> torch.Tensor:
     """Layer input from the carried ``pre_mix``, or residual stream 0 without one
-    (model entry); optionally RMS-normed. Returns bf16 ``[T, hidden]``."""
+    (model entry); optionally RMS-normed in fp32. Returns bf16 ``[T, hidden]``."""
     x = residual.float()
     if pre_mix is None:
-        layer_input = x[:, 0].to(torch.bfloat16)
+        layer_input = x[:, 0]
     else:
-        layer_input = torch.sum(pre_mix.float().unsqueeze(-1) * x, dim=1).to(
-            torch.bfloat16
-        )
+        layer_input = torch.sum(pre_mix.float().unsqueeze(-1) * x, dim=1)
     if norm_weight is not None:
-        xf = layer_input.float()
-        inv_rms = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + norm_eps)
-        layer_input = (xf * inv_rms * norm_weight.float()).to(torch.bfloat16)
-    return layer_input
+        inv_rms = torch.rsqrt(
+            layer_input.square().mean(dim=-1, keepdim=True) + norm_eps
+        )
+        layer_input = layer_input * inv_rms * norm_weight.float()
+    return layer_input.to(torch.bfloat16)
 
 
 def _check_delayed_args(residual: torch.Tensor, pre_mix: Optional[torch.Tensor]):

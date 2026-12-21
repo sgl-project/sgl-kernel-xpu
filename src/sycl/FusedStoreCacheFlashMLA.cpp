@@ -219,7 +219,7 @@ SGL_KERNEL_EXPORT void fused_store_cache_flashmla(
   }
 
   CHECK_DEVICE(input);
-  CHECK_DEVICE(cache);
+  CHECK_INPUT(cache);
   CHECK_INPUT(indices);
   TORCH_CHECK(
       cache.device() == input.device() && indices.device() == input.device(),

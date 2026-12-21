@@ -98,6 +98,37 @@ def test_mhc_fused_post_pre_delayed():
     torch.testing.assert_close(layer_input, _collapse(res, pre_mix))
 
 
+def _normed_collapse_reference(residual, pre_mix, weight, eps):
+    x = residual.double()
+    mixed = x[:, 0] if pre_mix is None else (pre_mix.double().unsqueeze(-1) * x).sum(1)
+    inv_rms = torch.rsqrt(mixed.square().mean(-1, keepdim=True) + eps)
+    return mixed * inv_rms * weight.double()
+
+
+@pytest.mark.parametrize("carried", [False, True])
+@pytest.mark.parametrize("fused_post", [False, True])
+def test_mhc_delayed_rms_norm(fused_post, carried):
+    """The normed layer input is rounded to bf16 once, after an fp32 collapse."""
+    num_tokens, hidden, eps = 33, 1024, 0.25
+    residual, fn, hc_scale, hc_base = _mhc_inputs(num_tokens, hidden, seed=2)
+    pre_mix = torch.rand(num_tokens, HC, device=DEVICE) if carried else None
+    weight = (torch.randn(hidden, device=DEVICE) * 0.5 + 1).bfloat16()
+    common = (fn, hc_scale, hc_base, 1e-6, 1e-3, 1e-3, 2.0, 20, pre_mix, weight, eps)
+    if fused_post:
+        x = torch.randn(num_tokens, hidden, device=DEVICE).bfloat16()
+        post_layer_mix = torch.rand(num_tokens, HC, 1, device=DEVICE)
+        comb_res_mix = torch.rand(num_tokens, HC, HC, device=DEVICE)
+        residual, _, _, layer_input, _ = mhc_fused_post_pre_delayed(
+            x, residual, post_layer_mix, comb_res_mix, *common
+        )
+    else:
+        _, _, layer_input, _ = mhc_pre_delayed(residual, *common)
+    ref = _normed_collapse_reference(residual, pre_mix, weight, eps)
+    assert layer_input.dtype == torch.bfloat16
+    # Half a bf16 ulp, plus fp32 accumulation noise.
+    torch.testing.assert_close(layer_input.double(), ref, rtol=2**-8 + 1e-5, atol=1e-5)
+
+
 def _fp4_cache(pages, page_size, seed):
     g = torch.Generator().manual_seed(seed)
     payload = torch.randint(0, 256, (pages, page_size * 64), generator=g)

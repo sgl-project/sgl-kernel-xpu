@@ -986,11 +986,36 @@ def test_v2_unmasked_3d_flattens_leading_dims(fuse_silu_and_mul):
     )
     torch.testing.assert_close(s_3d, s_2d, rtol=0, atol=0)
 
+    # Also verify against independent PyTorch reference.
+    ref_q, ref_s = per_token_group_quant_fp8_ref(
+        x_2d.cpu(), group_size=group_size, eps=1e-10, fuse_silu_mul=fuse_silu_and_mul
+    )
+    torch.testing.assert_close(s_3d.cpu(), ref_s, rtol=1e-3, atol=1e-5)
+    dq_3d = q_3d.cpu().view(32, hidden).float() * s_3d.cpu()
+    dq_ref = ref_q.float() * ref_s
+    torch.testing.assert_close(dq_3d, dq_ref, rtol=1e-1, atol=1e-1)
+
 
 def test_v2_shape_validation():
-    """Reject mismatched input/output_q shapes and undersized output_s before launch."""
+    """Reject mismatched input/output_q shapes, undersized output_s, and unaligned views."""
     device = torch.device("xpu")
     fp8_max_ = torch.finfo(fp8_dtype).max
+
+    # Misaligned 2-byte-offset input view
+    buf = torch.randn(130, device=device, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+            buf[1:129].view(1, 128),
+            torch.empty(1, 128, device=device, dtype=fp8_dtype),
+            torch.empty(1, 1, device=device, dtype=torch.float32),
+            128,
+            1e-10,
+            -fp8_max_,
+            fp8_max_,
+            False,
+            False,
+            None,
+        )
 
     # Narrow input vs wider output_q (would OOB-read input)
     with pytest.raises(RuntimeError):

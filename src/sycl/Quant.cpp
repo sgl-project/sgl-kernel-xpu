@@ -66,7 +66,7 @@
  *
  *   - `per_tensor_quant_fp8`: parallel on [num_elements], async 2-stage (AbsMax -> Quant) on current queue.
  *
- *  [NB]: Xe3P (CRI SKU4/SKU1, SYCL_INTEL_TARGET == 35):
+ *  [NB]: Xe35 (SYCL_INTEL_TARGET == 35):
  *   - Group-quant FP8 ops (v1/v2) use SG=16 + cute::Xe_Quantize_Optimized (hardware fcvt)
  *     when one quant group fills the entire 16-lane sub-group (threads_per_group == 16).
  *   - Per-token and per-tensor FP8 ops use direct FP32->E4M3 RTNE (SG=32) to avoid the
@@ -108,8 +108,8 @@ constexpr float kPerTensorEps = 1e-8f;
 constexpr float kUE8M0MinScale = 1e-10f;
 constexpr float kV2LocalAbsmaxEps = 1e-10f;
 
-// Xe35 (CRI SKU4/SKU1) uses SIMD-16 for FP8 kernels to enable hardware fused-VISA
-// `cute::Xe_Quantize_Optimized` (offloads conversion from XVE, critical on SKU1).
+// Xe35 (SYCL_INTEL_TARGET == 35) uses SIMD-16 for FP8 group-quant kernels to enable
+// hardware fused-VISA `cute::Xe_Quantize_Optimized` (offloads conversion from XVE).
 // Xe2 (BMG) has no hardware FP8 fcvt and prefers SIMD-32 for software bit-ops.
 constexpr int kDefaultSubGroupSize = 32;
 constexpr uint32_t kV2DefaultVecBytes = 32;
@@ -150,7 +150,11 @@ struct QuantizeVal;
 template <>
 struct QuantizeVal<cutlass::float_e4m3_t> {
   static inline uint8_t apply(float val, float inv_scale, float min_8bit, float max_8bit) {
-    return cvt_float_to_fp8_e4m3(sycl::fmax(sycl::fmin(val * inv_scale, max_8bit), min_8bit));
+    // cvt_float_to_fp8_e4m3 requires finite inputs within [-448, 448]; clamp
+    // bounds to E4M3FN finite range independently of caller-supplied min/max.
+    const float lo = sycl::fmax(min_8bit, -kFP8E4M3Max);
+    const float hi = sycl::fmin(max_8bit, kFP8E4M3Max);
+    return cvt_float_to_fp8_e4m3(sycl::fmax(sycl::fmin(val * inv_scale, hi), lo));
   }
 };
 
@@ -252,7 +256,7 @@ struct PerTokenGroupQuant8bitKernel {
 
     const int64_t row_idx = static_cast<int64_t>(item.get_group(0));
     const int64_t col_idx_unpacked = static_cast<int64_t>(item.get_group(1)) * groups_per_block + local_group_id;
-    if (col_idx_unpacked >= num_groups_per_row) return;
+    const bool active = col_idx_unpacked < num_groups_per_row;
 
     const int64_t global_group_id = row_idx * num_groups_per_row + col_idx_unpacked;
     const int64_t block_group_offset = global_group_id * group_size;
@@ -262,20 +266,23 @@ struct PerTokenGroupQuant8bitKernel {
     float input_vals[MAX_VECS][VEC_SIZE];
     float local_absmax = eps;
 
+    if (active) {
 #pragma unroll
-    for (int v = 0; v < MAX_VECS; ++v) {
-      const int i = lane_id + v * threads_per_group;
-      const auto in_vec = load_aligned<scalar_t, VEC_SIZE>(group_input + static_cast<int64_t>(i) * VEC_SIZE);
+      for (int v = 0; v < MAX_VECS; ++v) {
+        const int i = lane_id + v * threads_per_group;
+        const auto in_vec = load_aligned<scalar_t, VEC_SIZE>(group_input + static_cast<int64_t>(i) * VEC_SIZE);
 #pragma unroll
-      for (int j = 0; j < VEC_SIZE; ++j) {
-        const float val = static_cast<float>(in_vec[j]);
-        input_vals[v][j] = val;
-        local_absmax = sycl::fmax(local_absmax, sycl::fabs(val));
+        for (int j = 0; j < VEC_SIZE; ++j) {
+          const float val = static_cast<float>(in_vec[j]);
+          input_vals[v][j] = val;
+          local_absmax = sycl::fmax(local_absmax, sycl::fabs(val));
+        }
       }
     }
 
     auto sg = item.get_sub_group();
     local_absmax = quant_subwarp_reduce_max(sg, local_absmax, threads_per_group);
+    if (!active) return;
 
     float y_s = local_absmax / max_8bit;
     float inv_y_s;
@@ -369,7 +376,8 @@ struct PerTokenGroupQuant8bitV2Kernel {
       int64_t hidden_dim_group_idx,
       int lane_id,
       int64_t input_group_start_offset,
-      sycl::sub_group sg) const {
+      sycl::sub_group sg,
+      bool active) const {
     const int64_t offset_num_groups =
         (expert_idx * num_tokens_per_expert + token_idx) * hidden_dim_num_groups + hidden_dim_group_idx;
 
@@ -380,28 +388,31 @@ struct PerTokenGroupQuant8bitV2Kernel {
     const int64_t secondary_offset = hidden_dim_num_groups * group_size;
     const scalar_t* secondary_ptr = FUSE_SILU_AND_MUL ? (primary_ptr + secondary_offset) : nullptr;
 
+    if (active) {
 #pragma unroll
-    for (int c = 0; c < NUM_CHUNKS; ++c) {
-      const auto p_vec = load_aligned<scalar_t, CHUNK_ELEMS>(primary_ptr + c * CHUNK_ELEMS);
-      if constexpr (FUSE_SILU_AND_MUL) {
-        const auto s_vec = load_aligned<scalar_t, CHUNK_ELEMS>(secondary_ptr + c * CHUNK_ELEMS);
+      for (int c = 0; c < NUM_CHUNKS; ++c) {
+        const auto p_vec = load_aligned<scalar_t, CHUNK_ELEMS>(primary_ptr + c * CHUNK_ELEMS);
+        if constexpr (FUSE_SILU_AND_MUL) {
+          const auto s_vec = load_aligned<scalar_t, CHUNK_ELEMS>(secondary_ptr + c * CHUNK_ELEMS);
 #pragma unroll
-        for (int j = 0; j < CHUNK_ELEMS; ++j) {
-          const float v = SiluMul<dst_t>::apply(p_vec[j], s_vec[j]);
-          vals[c * CHUNK_ELEMS + j] = v;
-          local_absmax = sycl::fmax(local_absmax, sycl::fabs(v));
-        }
-      } else {
+          for (int j = 0; j < CHUNK_ELEMS; ++j) {
+            const float v = SiluMul<dst_t>::apply(p_vec[j], s_vec[j]);
+            vals[c * CHUNK_ELEMS + j] = v;
+            local_absmax = sycl::fmax(local_absmax, sycl::fabs(v));
+          }
+        } else {
 #pragma unroll
-        for (int j = 0; j < CHUNK_ELEMS; ++j) {
-          const float v = static_cast<float>(p_vec[j]);
-          vals[c * CHUNK_ELEMS + j] = v;
-          local_absmax = sycl::fmax(local_absmax, sycl::fabs(v));
+          for (int j = 0; j < CHUNK_ELEMS; ++j) {
+            const float v = static_cast<float>(p_vec[j]);
+            vals[c * CHUNK_ELEMS + j] = v;
+            local_absmax = sycl::fmax(local_absmax, sycl::fabs(v));
+          }
         }
       }
     }
 
     local_absmax = quant_subwarp_reduce_max(sg, local_absmax, threads_per_subwarp);
+    if (!active) return;
 
     float y_s = local_absmax / max_8bit;
     float inv_y_s;
@@ -471,14 +482,14 @@ struct PerTokenGroupQuant8bitV2Kernel {
       for (int64_t token_idx = token_idx_start; token_idx < curr_expert_token_num;
            token_idx += kMaskedTokenBlocksPerExpert) {
         const int64_t input_offset = compute_input_group_start_offset(expert_idx, token_idx, hidden_dim_group_idx);
-        process_group(expert_idx, token_idx, hidden_dim_group_idx, lane_id, input_offset, sg);
+        process_group(expert_idx, token_idx, hidden_dim_group_idx, lane_id, input_offset, sg, /*active=*/true);
       }
     } else {
       const int64_t token_idx = static_cast<int64_t>(item.get_group(0));
       const int64_t hidden_dim_group_idx = static_cast<int64_t>(item.get_group(1)) * subwarps_per_block + subwarp_id;
-      if (hidden_dim_group_idx >= hidden_dim_num_groups) return;
-      const int64_t input_offset = compute_input_group_start_offset(0, token_idx, hidden_dim_group_idx);
-      process_group(0, token_idx, hidden_dim_group_idx, lane_id, input_offset, sg);
+      const bool active = hidden_dim_group_idx < hidden_dim_num_groups;
+      const int64_t input_offset = active ? compute_input_group_start_offset(0, token_idx, hidden_dim_group_idx) : 0;
+      process_group(0, token_idx, hidden_dim_group_idx, lane_id, input_offset, sg, active);
     }
   }
 };
@@ -513,30 +524,32 @@ struct PerTokenGroupQuantFP4Kernel {
     const int64_t gid = static_cast<int64_t>(item.get_global_id(0));
     const int64_t global_group_id = gid / THREADS_PER_GROUP;
     const int lane_id = static_cast<int>(gid % THREADS_PER_GROUP);
-    if (global_group_id >= num_groups) return;
+    const bool active = global_group_id < num_groups;
 
     const int64_t lane_elem_offset = global_group_id * GROUP_SIZE + static_cast<int64_t>(lane_id) * ELEMS_PER_LANE;
     float input_vals[ELEMS_PER_LANE];
     float local_absmax = eps;
 
+    if (active) {
 #pragma unroll
-    for (int v = 0; v < NUM_VECS_PER_LANE; ++v) {
-      const int64_t offset = lane_elem_offset + v * VEC_SIZE;
-      const auto in_vec = load_aligned<scalar_t, VEC_SIZE>(input + offset);
-      if constexpr (FUSE_SILU_AND_MUL) {
-        const auto sec_vec = load_aligned<scalar_t, VEC_SIZE>(input_secondary + offset);
+      for (int v = 0; v < NUM_VECS_PER_LANE; ++v) {
+        const int64_t offset = lane_elem_offset + v * VEC_SIZE;
+        const auto in_vec = load_aligned<scalar_t, VEC_SIZE>(input + offset);
+        if constexpr (FUSE_SILU_AND_MUL) {
+          const auto sec_vec = load_aligned<scalar_t, VEC_SIZE>(input_secondary + offset);
 #pragma unroll
-        for (int j = 0; j < VEC_SIZE; ++j) {
-          const float fused_val = SiluMul<fp4_e2m1_tag>::apply(in_vec[j], sec_vec[j]);
-          input_vals[v * VEC_SIZE + j] = fused_val;
-          local_absmax = sycl::fmax(local_absmax, sycl::fabs(fused_val));
-        }
-      } else {
+          for (int j = 0; j < VEC_SIZE; ++j) {
+            const float fused_val = SiluMul<fp4_e2m1_tag>::apply(in_vec[j], sec_vec[j]);
+            input_vals[v * VEC_SIZE + j] = fused_val;
+            local_absmax = sycl::fmax(local_absmax, sycl::fabs(fused_val));
+          }
+        } else {
 #pragma unroll
-        for (int j = 0; j < VEC_SIZE; ++j) {
-          const float val = static_cast<float>(in_vec[j]);
-          input_vals[v * VEC_SIZE + j] = val;
-          local_absmax = sycl::fmax(local_absmax, sycl::fabs(val));
+          for (int j = 0; j < VEC_SIZE; ++j) {
+            const float val = static_cast<float>(in_vec[j]);
+            input_vals[v * VEC_SIZE + j] = val;
+            local_absmax = sycl::fmax(local_absmax, sycl::fabs(val));
+          }
         }
       }
     }
@@ -545,6 +558,7 @@ struct PerTokenGroupQuantFP4Kernel {
       auto sg = item.get_sub_group();
       local_absmax = quant_subwarp_reduce_max(sg, local_absmax, THREADS_PER_GROUP);
     }
+    if (!active) return;
 
     // Shared exponent per OCP MX spec: floor(log2(absmax)) - E2M1_EMAX (2).
     // For positive normal FP32 (local_absmax >= eps > 0), floor(log2(x)) == exp_bits - 127,
@@ -957,10 +971,12 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit(
       launch.template operator()<sycl_scalar_t, int8_t, kDefaultSubGroupSize>();
     } else {
       // On Xe35, cute::Xe_Quantize_Optimized broadcasts lane-0's scale across all
-      // 16 lanes of the sub-group, so only use SG=16 when one quant group fills
-      // the full 16-lane sub-group (threads_per_group == 16).
+      // 16 lanes of the sub-group and always saturates at +-448, so only use SG=16
+      // when one quant group fills all 16 lanes and caller bounds do not clip tighter.
       constexpr int kVecSize = kArchMaxVecBytes / sizeof(sycl_scalar_t);
-      const bool one_group_per_sg16 = (group_size / kVecSize) >= 16;
+      const bool standard_fp8_bounds =
+          static_cast<float>(min_8bit) <= -kFP8E4M3Max && static_cast<float>(max_8bit) >= kFP8E4M3Max;
+      const bool one_group_per_sg16 = (group_size / kVecSize) >= 16 && standard_fp8_bounds;
       if (one_group_per_sg16) {
         launch.template operator()<sycl_scalar_t, cutlass::float_e4m3_t, kFP8SubGroupSize>();
       } else {
@@ -1202,6 +1218,8 @@ SGL_KERNEL_EXPORT void sgl_per_token_group_quant_fp4(
   const int64_t num_groups = input.numel() / group_size;
   if (num_groups == 0) return;
 
+  TORCH_CHECK(output_s.numel() >= num_groups, "output_s is too small for ", num_groups, " groups");
+
   const c10::DeviceGuard device_guard(input.device());
 
   const bool is_column_major = (output_s.dim() >= 2) && (output_s.stride(-2) < output_s.stride(-1));
@@ -1292,7 +1310,7 @@ SGL_KERNEL_EXPORT void sgl_per_token_quant_fp8(at::Tensor input, at::Tensor outp
   const int64_t xe_cores = device_max_compute_units(dev_id);
   // Use 1 WG (256 threads) per token for small batches OR wide rows (hidden_dim >= 2048):
   // for wide rows, 1 sub-group per token puts ~8x more tokens concurrently in flight,
-  // whose aggregate read+write working set can thrash L2 (18 MB on Xe2, 32 MB on Xe3P)
+  // whose aggregate read+write working set can thrash L2 cache
   // and force DRAM reloads on pass 2.
   const bool use_warp_kernel =
       (num_tokens >= xe_cores * 2 * at::native::xpu::kPerTokenTokensPerWG) && hidden_dim < 2048;

@@ -111,8 +111,7 @@ struct MainKernel {
   static_assert(sizeof(scale_packed_t) % sizeof(scale_element_t) == 0);
 
   inline float silu(float val) const {
-    float half = 0.5f * val;
-    return half * (1.0f + ::sycl::tanh(half));
+    return val / (1.0f + ::sycl::exp(-val));
   }
 
   void compute(

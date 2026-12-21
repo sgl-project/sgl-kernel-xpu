@@ -36,6 +36,9 @@ void Xe20MoEGEMMW8A16Launcher(
     int64_t scale_n_stride_param,
     int64_t scale_k_stride_param,
     int scale_mode,
+    int group_size,
+    int n_block_shift,
+    bool scale_is_bf16,
     bool static_scheduler) {
   using ElementA = cutlass::bfloat16_t;
   using ElementBPacked = cutlass::float_e4m3_t;
@@ -85,6 +88,9 @@ void Xe20MoEGEMMW8A16Launcher(
       scale_n_stride_param,
       scale_k_stride_param,
       scale_mode,
+      group_size,
+      n_block_shift,
+      scale_is_bf16,
       static_scheduler};
   q.submit([&](sycl::handler& h) {
     sycl::local_accessor<int32_t, 1> local_mem(sycl::range<1>(1), h);
@@ -102,7 +108,7 @@ template __attribute__((visibility("default"))) void Xe20MoEGEMMW8A16Launcher<
   @TILE@, @SGLAYOUT@>(
     sycl::queue, const void*, const void*, const void*, const void*, void*,
     const int, const int, const int*, const int, int*, int, int64_t,
-    int64_t, int64_t, int64_t, int, bool);
+    int64_t, int64_t, int64_t, int, int, int, bool, bool);
 
 #ifdef SGL_W8A16_JIT_ENTRY
 extern "C" __attribute__((visibility("default"))) void sgl_moe_w8a16_entry(
@@ -123,6 +129,9 @@ extern "C" __attribute__((visibility("default"))) void sgl_moe_w8a16_entry(
     int64_t scale_n_stride,
     int64_t scale_k_stride,
     int scale_mode,
+    int group_size,
+    int n_block_shift,
+    bool scale_is_bf16,
     bool static_scheduler) {
   Xe20MoEGEMMW8A16Launcher<@TILE@, @SGLAYOUT@>(
       *static_cast<sycl::queue*>(queue_ptr),
@@ -142,6 +151,9 @@ extern "C" __attribute__((visibility("default"))) void sgl_moe_w8a16_entry(
       scale_n_stride,
       scale_k_stride,
       scale_mode,
+      group_size,
+      n_block_shift,
+      scale_is_bf16,
       static_scheduler);
 }
 #endif

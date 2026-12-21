@@ -1,4 +1,5 @@
-from typing import Any, Dict, Optional, Tuple
+from enum import Enum
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -812,9 +813,147 @@ def _canonicalize_xe2_mxfp8_zero_scales(
             scale.data = target_scale
 
 
+_MOE_FP8_BLOCK = 128
+_MOE_MXFP8_MXFP4_GROUP = 32  # MXFP8 and MXFP4 use 1x32 groups on A and B.
+_E8M0_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
+
+
+def _round_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+class MoeWeightQuantization(str, Enum):
+    FP8_BLOCK = "fp8_block"
+    MXFP8 = "mxfp8"
+    MXFP4 = "mxfp4"
+
+
+class MoeWeightPlan(NamedTuple):
+    """What :func:`get_moe_weight_plan` decided for one MoE layer's weights.
+
+    Callers pass it to :func:`prepare_moe_weights` without reading its fields;
+    a build whose MoE kernels read another weight layout records it here.
+    """
+
+    quantization: MoeWeightQuantization
+
+
+def _moe_weight_scale_spec(
+    quantization: MoeWeightQuantization, weight: torch.Tensor
+) -> Tuple[Tuple[int, int, int], Tuple[torch.dtype, ...]]:
+    if weight.ndim != 3:
+        raise ValueError(f"MoE weights must be rank 3, got shape {tuple(weight.shape)}")
+
+    experts, n, k = weight.shape
+    if quantization == MoeWeightQuantization.FP8_BLOCK:
+        if weight.dtype != torch.float8_e4m3fn:
+            raise ValueError("FP8 block MoE weights must use float8_e4m3fn")
+        scale_shape = (
+            experts,
+            _round_up(n, _MOE_FP8_BLOCK) // _MOE_FP8_BLOCK,
+            k // _MOE_FP8_BLOCK,
+        )
+        scale_dtypes = (torch.float32,)
+    elif quantization == MoeWeightQuantization.MXFP8:
+        if weight.dtype != torch.float8_e4m3fn:
+            raise ValueError("MXFP8 MoE weights must use float8_e4m3fn")
+        scale_shape = (experts, n, k // _MOE_MXFP8_MXFP4_GROUP)
+        scale_dtypes = _E8M0_DTYPES
+    elif quantization == MoeWeightQuantization.MXFP4:
+        if weight.dtype not in (torch.int8, torch.uint8):
+            raise ValueError("MXFP4 MoE weights must use int8 or uint8")
+        k *= 2
+        scale_shape = (experts, n, k // _MOE_MXFP8_MXFP4_GROUP)
+        scale_dtypes = _E8M0_DTYPES
+    else:
+        raise NotImplementedError("Unsupported MOE quantization", quantization)
+
+    group_size = (
+        _MOE_FP8_BLOCK
+        if quantization == MoeWeightQuantization.FP8_BLOCK
+        else _MOE_MXFP8_MXFP4_GROUP
+    )
+    if k % group_size:
+        raise ValueError(
+            f"{quantization.value} MoE K dimension {k} must be divisible by {group_size}"
+        )
+    return scale_shape, scale_dtypes
+
+
+def _validate_moe_weight_inputs(
+    quantization: MoeWeightQuantization,
+    weights: Tuple[torch.Tensor, torch.Tensor],
+    scales: Tuple[torch.Tensor, torch.Tensor],
+) -> None:
+    if len(weights) != 2 or len(scales) != 2:
+        raise ValueError("MoE weight preparation requires two weights and two scales")
+
+    device = weights[0].device
+    for weight, scale in zip(weights, scales):
+        if weight.device != device or scale.device != device:
+            raise ValueError("MoE weights and scales must be on the same device")
+        scale_shape, scale_dtypes = _moe_weight_scale_spec(quantization, weight)
+        if scale.dtype not in scale_dtypes:
+            expected = ", ".join(str(dtype) for dtype in scale_dtypes)
+            raise ValueError(
+                f"{quantization.value} MoE scales must use {expected}, got {scale.dtype}"
+            )
+        if tuple(scale.shape) != scale_shape:
+            raise ValueError(
+                f"{quantization.value} MoE scales must have shape {scale_shape}, "
+                f"got {tuple(scale.shape)}"
+            )
+    if weights[0].shape[0] != weights[1].shape[0]:
+        raise ValueError("MoE weight pairs must have the same number of experts")
+
+
+def get_moe_weight_plan(
+    quantization: str,
+    weights: Tuple[torch.Tensor, torch.Tensor],
+    scales: Tuple[torch.Tensor, torch.Tensor],
+    has_bias: bool = False,
+) -> MoeWeightPlan:
+    """Plan layouts for two expert weights and their scales.
+
+    ``quantization`` is ``fp8_block``, ``mxfp8``, or ``mxfp4``. FP8 weights use
+    ``[E, N, K]`` E4M3 tensors; MXFP4 weights use packed int8/uint8 tensors.
+    Scales use the corresponding FP32 block grid or E8M0 group grid.
+    """
+    try:
+        quantization = MoeWeightQuantization(quantization)
+    except ValueError as exc:
+        supported = ", ".join(item.value for item in MoeWeightQuantization)
+        raise ValueError(
+            f"Unsupported MoE quantization {quantization!r}; expected one of {supported}"
+        ) from exc
+
+    _validate_moe_weight_inputs(quantization, weights, scales)
+    # The native MoE kernels read the weights as given.
+    # TODO: will be optimized with kernel libs.
+    del has_bias
+    return MoeWeightPlan(quantization)
+
+
+def _prepare_moe_weights_with_plan(
+    plan: MoeWeightPlan,
+    weights: Tuple[torch.Tensor, torch.Tensor],
+    scales: Tuple[torch.Tensor, torch.Tensor],
+) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+    _validate_moe_weight_inputs(plan.quantization, weights, scales)
+    prepare_moe_weights(
+        weights[0],
+        weights[1],
+        w1_scale=scales[0],
+        w2_scale=scales[1],
+        use_mxfp4_w4a16=plan.quantization == MoeWeightQuantization.MXFP4,
+    )
+    return weights, scales
+
+
 def prepare_moe_weights(
     w1: torch.Tensor,
     w2: torch.Tensor,
+    scales: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     *,
     b1: Optional[torch.Tensor] = None,
     b2: Optional[torch.Tensor] = None,
@@ -835,7 +974,9 @@ def prepare_moe_weights(
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
     **kwargs: Any,
-) -> None:
+) -> Optional[
+    Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
+]:
     """Prepare MoE weights, scales, and biases in place for the active XPU architecture.
 
     Mirrors the semantic parameter vocabulary of `fused_experts` so upstream
@@ -855,7 +996,16 @@ def prepare_moe_weights(
       architecture-specific layout optimizations).
     - Idempotent across repeated calls and safely no-ops on unsupported dtypes
       or non-XPU tensors.
+
+    Plan form: ``prepare_moe_weights(plan, (w1, w2), (w1_scale, w2_scale))``
+    with a :class:`MoeWeightPlan` from :func:`get_moe_weight_plan` validates them,
+    prepares them in place as above and returns the same
+    ``((w1, w2), (w1_scale, w2_scale))`` tensors.
     """
+    if isinstance(w1, MoeWeightPlan):
+        return _prepare_moe_weights_with_plan(w1, w2, scales)
+    if scales is not None:
+        raise TypeError("scales is only accepted together with a MoeWeightPlan")
     del (
         use_fp8_w8a8,
         w1_zp,
@@ -909,6 +1059,7 @@ def _resolve_moe_activation_type(
       2: swiglu_gpt_oss
       3: relu2
       4: swiglu_deepseek_v4
+      5: gelu_erf
     """
     if activation == "silu":
         if gemm1_alpha is not None:
@@ -917,11 +1068,13 @@ def _resolve_moe_activation_type(
             ), "gemm1_limit must be provided when gemm1_alpha is set for swiglu for GPT-OSS"
             return 2, "swiglu_gpt_oss", gemm1_limit
         if swiglu_limit is not None:
-            assert swiglu_limit == 10, "swiglu_limit only supports 10 currently"
-            return 4, "swiglu_deepseek_v4", 10.0
+            assert swiglu_limit > 0, "swiglu_limit must be > 0"
+            return 4, "swiglu_deepseek_v4", float(swiglu_limit)
         return 0, "silu", None
     if activation in ("gelu", "gelu_tanh"):
         return 1, "gelu_tanh", None
+    if activation == "gelu_erf":
+        return 5, "gelu_erf", None
     if activation == "relu2":
         return 3, "relu2", None
     raise ValueError(f"Unsupported activation {activation}")
@@ -948,6 +1101,8 @@ def _apply_unfused_moe_activation(
         )
     elif activation_type == 1:
         torch.ops.sgl_kernel.gelu_tanh_and_mul(intermediate_cache2, intermediate_cache1)
+    elif activation_type == 5:
+        torch.ops.sgl_kernel.gelu_and_mul(intermediate_cache2, intermediate_cache1)
     elif activation_type == 3:
         torch.clamp_min(intermediate_cache1, 0, out=intermediate_cache2)
         torch.square(intermediate_cache2, out=intermediate_cache2)
@@ -956,45 +1111,69 @@ def _apply_unfused_moe_activation(
     return intermediate_cache2
 
 
+def _normalize_block_shape(
+    block_shape: Optional[list[int]], param_name: str = "block_shape"
+) -> Optional[tuple[int, int]]:
+    if block_shape is None:
+        return None
+    norm = list(block_shape)
+    if len(norm) == 1:
+        norm = [1, norm[0]]
+    assert (
+        len(norm) == 2
+    ), f"{param_name} must have 1 or 2 dimensions, got {block_shape}"
+    bn, bk = int(norm[0]), int(norm[1])
+    assert (
+        bn >= 1 and (bn & (bn - 1)) == 0
+    ), f"{param_name} block_n must be a power of two >= 1, got {block_shape}"
+    assert (
+        bk >= 32 and (bk & (bk - 1)) == 0
+    ), f"{param_name} block_k must be a power of two >= 32, got {block_shape}"
+    return bn, bk
+
+
 def _validate_fp8_weight_scale(
     scale: torch.Tensor,
     weights: torch.Tensor,
     name: str,
     allow_scalar: bool,
-    block_shape: Optional[list[int]] = None,
+    block_shape: Optional[tuple[int, int]] = None,
+    raw_block_shape: Optional[list[int]] = None,
 ) -> str:
     """Validate an FP8 expert scale tensor against logical `[E, N, K]` weights."""
+    n_dim, k_dim = weights.shape[1], weights.shape[2]
     is_mxfp8 = scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
     if is_mxfp8:
         if block_shape is not None:
-            assert list(block_shape) in (
-                [1, 32],
-                [32],
-            ), f"MXFP8 scales require block_shape=[1, 32] or [32], got {block_shape}"
+            assert block_shape == (
+                1,
+                32,
+            ), f"MXFP8 scales require block_shape=[1, 32] or [32], got {raw_block_shape}"
         assert scale.ndim == 3, f"{name} MXFP8 scales must be 3D [E, N, K/32]"
         assert scale.shape[0] == weights.shape[0], (
             f"{name} expert dimension {scale.shape[0]} must match weights "
             f"expert dimension {weights.shape[0]}"
         )
-        assert scale.shape[1] == weights.shape[1], (
+        assert scale.shape[1] == n_dim, (
             f"{name} MXFP8 scale N dimension {scale.shape[1]} must match weights "
-            f"N dimension {weights.shape[1]}"
+            f"N dimension {n_dim}"
         )
         assert (
-            weights.shape[2] % 32 == 0
-        ), f"{name} MXFP8 scale requires K divisible by 32, got K={weights.shape[2]}"
-        assert scale.shape[2] == weights.shape[2] // 32, (
+            k_dim % 32 == 0
+        ), f"{name} MXFP8 scale requires K divisible by 32, got K={k_dim}"
+        assert scale.shape[2] == k_dim // 32, (
             f"{name} MXFP8 scale K dimension {scale.shape[2]} must equal K/32 "
-            f"({weights.shape[2] // 32})"
+            f"({k_dim // 32})"
         )
         return "mxfp8"
 
+    allowed_dtypes = (torch.float32, torch.bfloat16)
     assert (
-        scale.dtype == torch.float32
-    ), f"{name} must be float32 for scalar or 128x128 block scales"
+        scale.dtype in allowed_dtypes
+    ), f"{name} must have dtype in {allowed_dtypes}, got {scale.dtype}"
     assert scale.ndim in (
         (1, 2, 3) if allow_scalar else (3,)
-    ), f"{name} must be 3D block scales, 2D scalar scales, or 1D per-expert scales"
+    ), f"{name} must be 1D, 2D, or 3D, got shape {tuple(scale.shape)}"
     assert scale.shape[0] == weights.shape[0], (
         f"{name} expert dimension {scale.shape[0]} must match weights "
         f"expert dimension {weights.shape[0]}"
@@ -1003,38 +1182,79 @@ def _validate_fp8_weight_scale(
         assert allow_scalar, f"{name} scalar scales are not supported for this FP8 path"
         assert (
             block_shape is None
-        ), f"block_shape is only valid for 3D block scales, got {block_shape}"
+        ), f"block_shape is only valid for 3D block scales, got {raw_block_shape}"
         return "scalar"
     if scale.ndim == 2:
-        assert allow_scalar, f"{name} scalar scales are not supported for this FP8 path"
+        assert allow_scalar, f"{name} 2D scales are not supported for this FP8 path"
         assert (
             block_shape is None
-        ), f"block_shape is only valid for 3D block scales, got {block_shape}"
+        ), f"block_shape is only valid for 3D block scales, got {raw_block_shape}"
         expected_columns = 2 if name == "w1_scale" else 1
+        if scale.shape[1] == n_dim:
+            return "channel"
         assert scale.shape[1] in (1, expected_columns), (
             f"{name} scalar scale shape must be [E, 1] or "
             f"[E, {expected_columns}], got {tuple(scale.shape)}"
         )
         return "scalar"
 
+    s_n, s_k = scale.shape[1], scale.shape[2]
     if block_shape is not None:
-        assert list(block_shape) == [
-            128,
-            128,
-        ], f"Standard FP8 block scales require block_shape=[128, 128], got {block_shape}"
-    expected_shape = (
-        weights.shape[0],
-        (weights.shape[1] + 127) // 128,
-        (weights.shape[2] + 127) // 128,
-    )
-    assert tuple(scale.shape) == expected_shape, (
-        f"{name} block scales must have shape [E, ceil(N/128), ceil(K/128)] "
-        f"={expected_shape}, got {tuple(scale.shape)}"
-    )
+        bn, bk = block_shape
+        assert (
+            k_dim % bk == 0
+        ), f"{name} block scales require K divisible by {bk}, got K={k_dim}"
+        expected_shape = (
+            weights.shape[0],
+            (n_dim + bn - 1) // bn,
+            k_dim // bk,
+        )
+        assert tuple(scale.shape) == expected_shape, (
+            f"{name} block scales for block_shape={[bn, bk]} must have shape "
+            f"{expected_shape}, got {tuple(scale.shape)}"
+        )
+        return "block"
+
+    if s_n == n_dim and s_k == 1:
+        assert (
+            allow_scalar
+        ), f"{name} per-channel scales are not supported for this FP8 path"
+        return "channel"
+
     assert (
-        weights.shape[2] % 128 == 0
-    ), f"{name} block scales require K divisible by 128, got K={weights.shape[2]}"
+        1 <= s_n <= n_dim
+    ), f"{name} 3D scale N dimension {s_n} must be in [1, {n_dim}]"
+    assert (
+        s_k >= 1 and k_dim % s_k == 0
+    ), f"{name} K={k_dim} must be divisible by scale groups {s_k}"
+    if s_k > 1:
+        group_size = k_dim // s_k
+        assert (
+            group_size >= 32 and (group_size & (group_size - 1)) == 0
+        ), f"{name} group_size must be a power of two >= 32, got {group_size}"
+    if 2 <= s_n < n_dim:
+        matched = any(((n_dim + (1 << sh) - 1) >> sh) == s_n for sh in range(1, 21))
+        assert matched, (
+            f"{name} 3D block scales shape {tuple(scale.shape)} is incompatible "
+            f"with N={n_dim} (expected ceil(N / block_n) for a power-of-two block_n)"
+        )
     return "block"
+
+
+class FusedExpertsFeatures(NamedTuple):
+    """Optional ``fused_experts`` capabilities of this build.
+
+    - ``mxfp4_act_input``: ``fused_experts`` with MXFP4 weights takes
+      pre-quantized MXFP4 activations through ``a_mxfp4``.
+    """
+
+    mxfp4_act_input: bool
+
+
+def fused_experts_features() -> FusedExpertsFeatures:
+    """The optional ``fused_experts`` capabilities of this build (see :class:`FusedExpertsFeatures`)."""
+    # TODO: will be optimized with kernel libs.
+    return FusedExpertsFeatures(mxfp4_act_input=False)
 
 
 def fused_experts(
@@ -1064,6 +1284,8 @@ def fused_experts(
     gemm1_alpha: Optional[float] = None,
     gemm1_limit: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
+    w2_block_shape: Optional[list[int]] = None,
+    a_mxfp4: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -1078,8 +1300,10 @@ def fused_experts(
     - b1 (Optional[torch.Tensor]): Optional bias for w1.
     - b2 (Optional[torch.Tensor]): Optional bias for w2.
     - inplace (bool): If True, perform operations in-place to save memory. Defaults to False.
-    - activation (str): The activation function to use ('silu', 'gelu', 'gelu_tanh',
-        or 'relu2'). Defaults to 'silu'.
+    - activation (str): Activation function ('silu', 'gelu', 'gelu_tanh', 'gelu_erf',
+        or 'relu2'). Note: for backward compatibility, 'gelu' and 'gelu_tanh'
+        both compute the tanh approximation; pass 'gelu_erf' for exact erf GELU.
+        Defaults to 'silu'.
     - use_fp8_w8a8 (bool): If True, use FP8 E4M3 expert weights from a W8A8
         checkpoint. Xe2 currently has no native FP8-A MoE kernel, so this
         path falls back to BF16 activations and the W8A16 operator. Defaults
@@ -1137,8 +1361,12 @@ def fused_experts(
     - a2_scale (Optional[torch.Tensor]): Reserved for a future prequantized
         FP8 activation input. It is currently rejected because the Xe2
         fallback consumes BF16 activations.
-    - block_shape: (Optional[List[int]]): Weight block size metadata. Standard FP8
-        block scales use [128, 128]; MXFP8 uses [1, 32] or [32]. The value is validated when supplied.
+    - block_shape (Optional[List[int]]): Weight block size metadata `[block_n, block_k]`
+        for `w1_scale` (and `w2_scale` when `w2_block_shape` is None). Supports any
+        power-of-two `block_n >= 1` and `block_k >= 32` for FP8 2D/K-group block
+        scales, or `[1, 32]` / `[32]` for MXFP8. Leave None for scalar (`[E]` /
+        `[E, 1]` / `[E, 2]`), per-channel (`[E, N]` / `[E, N, 1]`), or inferred
+        3D block/K-group layouts.
     - no_combine (bool): If True, skip the combine step. Defaults to False.
     - routed_scaling_factor (Optional[float]): Optional scaling factor for routed tokens, used by Llama4 only.
     - gemm1_alpha (Optional[float]): Optional gemm1_alpha for the activation
@@ -1147,11 +1375,23 @@ def fused_experts(
         function.
     - swiglu_limit (Optional[float]): Optional positive clamp threshold for
         clamped SwiGLU (`silu(min(gate, L)) * clamp(up, -L, L)`).
+    - w2_block_shape (Optional[List[int]]): Optional weight block size metadata for
+        `w2_scale` when GEMM1 and GEMM2 use different 2D block shapes (e.g., TP-split
+        `[64, 128]` vs `[128, 64]`). Defaults to `block_shape` when None.
+    - a_mxfp4 (Optional[Tuple[torch.Tensor, torch.Tensor]]): ``hidden_states``
+        already quantized to MXFP4 by ``mxfp4_act_quant.quantize_mxfp4_rows``
+        (packed E2M1 rows and their E8M0 scales). Only accepted when
+        ``fused_experts_features().mxfp4_act_input`` is True. Defaults to None.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
     """
 
+    if a_mxfp4 is not None:
+        raise NotImplementedError(
+            "fused_experts(a_mxfp4=...) is not supported: "
+            "fused_experts_features().mxfp4_act_input is False"
+        )
     xe2_arch, xe3_arch = _query_tensor_xpu_arch(w1, allow_non_xpu_fallback=True)
     assert (
         xe2_arch or xe3_arch
@@ -1168,14 +1408,19 @@ def fused_experts(
     assert a2_scale is None, (
         "prequantized FP8 activation input is not supported: " "a2_scale must be None"
     )
-    if block_shape is not None:
-        assert use_fp8_weight, "block_shape is only supported for FP8 MoE paths"
-        assert list(block_shape) in (
-            [128, 128],
-            [1, 32],
-            [32],
-        ), "FP8 MoE currently supports block_shape=[128, 128], [1, 32], or [32] (MXFP8)"
-    _SUPPORTED_ACTIVATIONS = ("silu", "gelu", "gelu_tanh", "relu2")
+    norm_w1_block_shape = None
+    norm_w2_block_shape = None
+    if block_shape is not None or w2_block_shape is not None:
+        assert (
+            use_fp8_weight
+        ), "block_shape/w2_block_shape are only supported for FP8 MoE paths"
+        norm_w1_block_shape = _normalize_block_shape(block_shape, "block_shape")
+        norm_w2_block_shape = (
+            _normalize_block_shape(w2_block_shape, "w2_block_shape")
+            if w2_block_shape is not None
+            else norm_w1_block_shape
+        )
+    _SUPPORTED_ACTIVATIONS = ("silu", "gelu", "gelu_tanh", "gelu_erf", "relu2")
     assert (
         activation in _SUPPORTED_ACTIVATIONS
     ), f"Only {_SUPPORTED_ACTIVATIONS} are supported, got {activation!r}"
@@ -1190,8 +1435,11 @@ def fused_experts(
         )
     elif swiglu_limit is not None:
         assert (
-            swiglu_limit == 10 and gemm1_limit is None and gemm1_alpha is None
-        ), "clamped SwiGLU currently requires swiglu_limit=10 without gemm1_alpha/gemm1_limit"
+            swiglu_limit > 0
+            and (xe2_arch or swiglu_limit == 10)
+            and gemm1_limit is None
+            and gemm1_alpha is None
+        ), "clamped SwiGLU requires swiglu_limit > 0 on Xe2 or swiglu_limit=10 on Xe3, without gemm1_alpha/gemm1_limit"
     else:
         assert (
             gemm1_limit is None
@@ -1283,30 +1531,34 @@ def fused_experts(
             w1,
             "w1_scale",
             allow_scalar=True,
-            block_shape=block_shape,
+            block_shape=norm_w1_block_shape,
+            raw_block_shape=block_shape,
         )
         w2_kind = _validate_fp8_weight_scale(
             w2_scale,
             w2,
             "w2_scale",
             allow_scalar=True,
-            block_shape=block_shape,
+            block_shape=norm_w2_block_shape,
+            raw_block_shape=(
+                w2_block_shape if w2_block_shape is not None else block_shape
+            ),
         )
         assert w1_kind == w2_kind, (
-            "w1_scale and w2_scale must use the same scalar, MXFP8, or 128x128 block layout, "
+            "w1_scale and w2_scale must use the same scalar, channel, MXFP8, or block layout, "
             f"got {w1_kind} vs {w2_kind}"
         )
         assert (
-            w1.shape[1] > 0
+            w1.shape[1] >= 64
             and w1.shape[2] > 0
-            and w2.shape[1] > 0
+            and w2.shape[1] >= 64
             and w2.shape[2] > 0
-            and w1.shape[1] % 64 == 0
+            and w1.shape[1] % 16 == 0
             and w1.shape[2] % 32 == 0
-            and w2.shape[1] % 64 == 0
+            and w2.shape[1] % 16 == 0
             and w2.shape[2] % 32 == 0
         ), (
-            "FP8 W8A16 MoE requires positive N divisible by 64 and K divisible by 32, "
+            "FP8 W8A16 MoE requires N >= 64 divisible by 16 and K divisible by 32, "
             f"got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
         )
         assert hidden_states.dtype == torch.bfloat16, "hidden_states must be bfloat16"
@@ -1608,7 +1860,7 @@ def fused_experts(
     # use the fused kernel so interleaved bias and block-split weights stay aligned.
     use_unfused_act = (
         use_4bit_w4a16
-        or activation_type == 4
+        or activation_type in (4, 5)
         or (not (is_bf16_gpt_oss and xe2_arch) and avg_m <= 128 and big_weight)
     )
     # Plain bf16 grouped GEMM: dispatch to the Xe3 (CRI) op when running on
@@ -1657,7 +1909,7 @@ def fused_experts(
                 w1_group_size,
             )
         else:
-            unfused_gemm_act_type = 0 if activation_type == 4 else activation_type
+            unfused_gemm_act_type = 0 if activation_type in (4, 5) else activation_type
             moe_grouped_mm_nt(
                 intermediate_cache1,
                 input_A_shuffle,
@@ -1736,7 +1988,7 @@ def fused_experts(
                 b2,
                 expert_offsets,
                 E,
-                0 if activation_type == 4 else activation_type,
+                0 if activation_type in (4, 5) else activation_type,
                 fuse_act=False,
                 gemm1_alpha=float(gemm1_alpha) if gemm1_alpha is not None else 1.702,
                 gemm1_limit=float(gemm1_limit) if gemm1_limit is not None else 7.0,

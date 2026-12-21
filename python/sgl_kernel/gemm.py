@@ -123,6 +123,96 @@ def fp8_linear(
     return out
 
 
+_MXFP8_GROUP = 32
+
+
+def mxfp8_linear_supported(n: Optional[int] = None, k: Optional[int] = None) -> bool:
+    """Whether ``mxfp8_linear`` has a native kernel here and, given a weight
+    shape, should take that layer.
+
+    Callers check this before prepacking a weight for ``mxfp8_linear``. This
+    build has only the torch reference of ``mxfp8_linear``, so it returns
+    False and callers keep their existing MXFP8 GEMM.
+
+    Args:
+        n, k: optional [N, K] weight shape (per rank). Without them, only the
+            backend is checked.
+    """
+    # TODO: will be optimized with kernel libs.
+    del n, k
+    return False
+
+
+def prepack_mxfp8_linear_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Pack an [N, K] float8_e4m3fn weight for ``mxfp8_linear``, once at load
+    time, as one expert: [1, N, K]."""
+    if not (weight.dim() == 2 and weight.dtype == torch.float8_e4m3fn):
+        raise ValueError(
+            f"expected weight.dim() == 2 and weight.dtype == torch.float8_e4m3fn, got {( weight.shape, weight.dtype, )}"
+        )
+    # The torch reference reads the natural layout, so nothing is repacked.
+    return weight.unsqueeze(0)
+
+
+def _dequant_mxfp8(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """e4m3 ``[R, K]`` with E8M0 ``[R, K / 32]`` group scales as fp32."""
+    exp = scale.view(torch.uint8).float() - 127.0
+    return (
+        q.float().unflatten(-1, (-1, _MXFP8_GROUP)) * torch.exp2(exp)[..., None]
+    ).flatten(-2)
+
+
+def mxfp8_linear(
+    input,
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    """MXFP8 (W8A8, 1x32 E8M0 groups) dense linear:
+    ``out = dequant(input) @ dequant(weight).T`` in bfloat16.
+
+    Args:
+        input: [..., K] bfloat16 / float16 activations, quantized here, or an
+            already quantized ``(e4m3 [M, K], e8m0 [M, K / 32])`` tuple with
+            row-major scales.
+        weight_packed: ``prepack_mxfp8_linear_weight`` of the [N, K] weight.
+        weight_scale: contiguous [K / 32, N] float8_e8m0fnu weight scales.
+
+    Returns:
+        [..., N] bfloat16 ([M, N] for a tuple input).
+    """
+    # Torch reference implementation.
+    # TODO: will be optimized with kernel libs.
+    from sgl_kernel.mxfp8_act_quant import mxfp8_quantize
+
+    n, k_w = weight_packed.shape[1], weight_packed.shape[2]
+    # [N, K / 32] has as many entries as [K / 32, N], so check the orientation.
+    if not (weight_scale.shape == (k_w // _MXFP8_GROUP, n)):
+        raise ValueError(
+            f"expected weight_scale.shape == (k_w // _MXFP8_GROUP, n), got {weight_scale.shape}"
+        )
+    if not (weight_scale.dtype == torch.float8_e8m0fnu):
+        raise ValueError(
+            f"expected weight_scale.dtype == torch.float8_e8m0fnu, got {weight_scale.dtype}"
+        )
+    if isinstance(input, tuple):
+        q_input, x_scale = input
+        m, k = q_input.shape
+        if not (x_scale.shape == (m, k // _MXFP8_GROUP)):
+            raise ValueError(
+                f"expected x_scale.shape == (m, k // _MXFP8_GROUP), got {x_scale.shape}"
+            )
+        lead = q_input.shape[:-1]
+    else:
+        lead = input.shape[:-1]
+        x = input.reshape(-1, input.shape[-1])
+        if x.dtype not in (torch.bfloat16, torch.float16):
+            raise TypeError(f"mxfp8_linear input must be bf16 or fp16, got {x.dtype}")
+        q_input, x_scale = mxfp8_quantize(x.contiguous())
+    a = _dequant_mxfp8(q_input, x_scale)
+    w = _dequant_mxfp8(weight_packed[0], weight_scale.t())
+    return (a @ w.t()).to(torch.bfloat16).view(*lead, n)
+
+
 def _bmm_fp8_internal(
     workspace_buffer: torch.Tensor,
     A: torch.Tensor,

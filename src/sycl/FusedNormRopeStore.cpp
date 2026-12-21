@@ -1,11 +1,15 @@
 #include <ATen/ATen.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 #include <sycl/sycl.hpp>
 
 #include "Compress.h"
+#include "FlashMLAKVCache.h"
 #include "Fp4Utils.h"
 #include "QuantUtils.h"
 #include "SGLKernelPerf.h"
@@ -587,6 +591,122 @@ void launch_flashmla_store(
   });
 }
 
+// ============================================================================
+// V41 (528 B/token) variant of `fused_k_norm_rope_flashmla`. Mirrors the
+// non-V4 branch of sglang's `fused_k_norm_rope_flashmla` CUDA kernel
+// (deepseek_v4/main_norm_rope.cuh): rmsnorm with kv_weight in fp32, round to the
+// input dtype, rotate the 64-dim tail (GPT-J pairs) and round again, then
+// quantize all 512 dims with one ue8m0 scale per 32 values.
+// One 16-lane sub-group per token, lane `l` owning elements [32 l, 32 l + 32).
+// ============================================================================
+
+constexpr uint32_t kV41TokensPerWorkGroup = 16;
+
+template <typename scalar_t>
+inline float roundToScalar(float x) {
+  return static_cast<float>(static_cast<scalar_t>(x));
+}
+
+template <typename scalar_t, typename IdType>
+struct FusedKNormRopeFlashMLAV41Kernel {
+  const scalar_t* kv_ptr;
+  const scalar_t* kv_weight_ptr;
+  const float* freqs_cis_ptr;
+  const IdType* positions;
+  const int32_t* out_loc;
+  uint8_t* kvcache_ptr;
+  int64_t kv_stride_batch;
+  int64_t num_pages;
+  int64_t page_bytes;
+  int64_t page_size;
+  int32_t page_bits;
+  int64_t num_tokens;
+  float eps;
+
+  [[sycl::reqd_sub_group_size(flashmla::kSubGroupSize)]] void operator()(sycl::nd_item<1> item) const {
+    using namespace flashmla;
+    const auto sg = item.get_sub_group();
+    const uint32_t lane = sg.get_local_linear_id();
+    const int64_t token = static_cast<int64_t>(item.get_group(0)) * kV41TokensPerWorkGroup + sg.get_group_linear_id();
+    if (token >= num_tokens) return;  // uniform across the sub-group
+    const int64_t loc = out_loc[token];
+    const int64_t page = loc >> page_bits;
+    // Skipped slots, and slots past the cache: uniform across the sub-group.
+    if (loc < 0 || page >= num_pages) return;
+
+    const scalar_t* row = kv_ptr + token * kv_stride_batch + lane * kElemsPerLane;
+    const scalar_t* weight = kv_weight_ptr + lane * kElemsPerLane;
+    float v[kElemsPerLane];
+    float sum_of_squares = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < kElemsPerLane; ++i) {
+      v[i] = static_cast<float>(row[i]);
+      sum_of_squares += v[i] * v[i];
+    }
+    sum_of_squares = sycl::reduce_over_group(sg, sum_of_squares, sycl::plus<float>());
+    const float norm_factor = sycl::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + eps);
+#pragma unroll
+    for (uint32_t i = 0; i < kElemsPerLane; ++i) {
+      v[i] = roundToScalar<scalar_t>(v[i] * norm_factor * static_cast<float>(weight[i]));
+    }
+
+    if (lane >= kRopeLaneBegin) {
+      const int64_t position = static_cast<int64_t>(positions[token]);
+      const float* freq = freqs_cis_ptr + position * kRopeDim + (lane - kRopeLaneBegin) * kElemsPerLane;
+#pragma unroll
+      for (uint32_t j = 0; j < kElemsPerLane; j += 2) {
+        const float x_real = v[j];
+        const float x_imag = v[j + 1];
+        const float freq_real = freq[j];
+        const float freq_imag = freq[j + 1];
+        v[j] = roundToScalar<scalar_t>(x_real * freq_real - x_imag * freq_imag);
+        v[j + 1] = roundToScalar<scalar_t>(x_real * freq_imag + x_imag * freq_real);
+      }
+    }
+
+    store_lane_v41(kvcache_ptr + page * page_bytes, page_size, loc & (page_size - 1), lane, v);
+  }
+};
+
+template <typename scalar_t, typename IdType>
+void launchFusedKNormRopeFlashMLAV41(
+    const scalar_t* kv_ptr,
+    const scalar_t* kv_weight_ptr,
+    const float* freqs_cis_ptr,
+    const IdType* positions,
+    const int32_t* out_loc,
+    uint8_t* kvcache_ptr,
+    int64_t kv_stride_batch,
+    int64_t num_pages,
+    int64_t page_bytes,
+    int64_t page_size,
+    int32_t page_bits,
+    int64_t num_tokens,
+    float eps,
+    sycl::queue& queue) {
+  const int64_t num_wgs = (num_tokens + kV41TokensPerWorkGroup - 1) / kV41TokensPerWorkGroup;
+  const int64_t wg_size = kV41TokensPerWorkGroup * flashmla::kSubGroupSize;
+  FusedKNormRopeFlashMLAV41Kernel<scalar_t, IdType> kernel{
+      kv_ptr,
+      kv_weight_ptr,
+      freqs_cis_ptr,
+      positions,
+      out_loc,
+      kvcache_ptr,
+      kv_stride_batch,
+      num_pages,
+      page_bytes,
+      page_size,
+      page_bits,
+      num_tokens,
+      eps};
+  sycl_kernel_submit(
+      sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)),
+      sycl::range<1>(static_cast<size_t>(wg_size)),
+      queue,
+      kernel);
+}
+
 }  // namespace
 
 SGL_KERNEL_EXPORT void fused_norm_rope_store(
@@ -748,7 +868,14 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
     torch::Tensor& out_loc,
     torch::Tensor& kvcache,
     double eps,
-    int64_t page_size) {
+    int64_t page_size,
+    std::string_view layout) {
+  const bool is_v41 = layout == "v41";
+  TORCH_CHECK(
+      is_v41 || layout == "v4",
+      "fused_k_norm_rope_flashmla: layout must be 'v4' or 'v41', got '",
+      std::string(layout),
+      "' (the fp4 and interleaved V4.1 layouts are not supported on XPU)");
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, kv);
   CHECK_DTYPES(kv, at::ScalarType::Half, at::ScalarType::BFloat16, at::ScalarType::Float);
   const int64_t head_dim = kv.size(1);
@@ -770,6 +897,11 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
   CHECK_DTYPES(positions, at::ScalarType::Int, at::ScalarType::Long);
   CHECK_INPUT(1, at::ScalarType::Int, out_loc);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, at::ScalarType::Byte, kvcache);
+  for (const at::Tensor* t : {&kv_weight, &freqs_cis, &positions, &out_loc, &kvcache}) {
+    TORCH_CHECK(t->device() == kv.device(), "all fused_k_norm_rope_flashmla tensors must be on the same device");
+  }
+  // The kernels are submitted to the current device's queue.
+  const c10::DeviceGuard device_guard(kv.device());
 
   const int64_t num_tokens = kv.size(0);
   TORCH_CHECK(positions.size(0) == num_tokens, "positions size must match kv token count");
@@ -778,6 +910,52 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
 
   const int64_t page_bits = log2_i64(page_size);
   const int64_t page_bytes = kvcache.stride(0);
+
+  if (is_v41) {
+    CHECK_CONTIGUOUS(kvcache);
+    TORCH_CHECK(
+        page_bytes == flashmla::page_bytes(true, page_size),
+        "kvcache stride(0) must be ",
+        flashmla::page_bytes(true, page_size),
+        " bytes for the v41 layout and page_size ",
+        page_size,
+        ", got ",
+        page_bytes);
+    TORCH_CHECK(
+        kvcache.size(1) >= page_bytes,
+        "kvcache rows must hold a ",
+        page_bytes,
+        "-byte page, got ",
+        kvcache.size(1),
+        " bytes");
+    // The data rows are written in 32-byte packs.
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(kvcache.data_ptr()) % 32 == 0, "kvcache must be 32-byte aligned");
+    if (num_tokens == 0) {
+      return;
+    }
+    auto queue = get_current_queue();
+    SYCL_DISPATCH_FLOATING_TYPES_V2(kv.scalar_type(), "fused_k_norm_rope_flashmla", [&]() {
+      AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "fused_k_norm_rope_flashmla", [&]() {
+        launchFusedKNormRopeFlashMLAV41<scalar_t, index_t>(
+            static_cast<const scalar_t*>(kv.data_ptr()),
+            static_cast<const scalar_t*>(kv_weight.data_ptr()),
+            freqs_cis.data_ptr<float>(),
+            positions.data_ptr<index_t>(),
+            out_loc.data_ptr<int32_t>(),
+            kvcache.data_ptr<uint8_t>(),
+            kv.stride(0),
+            kvcache.size(0),
+            page_bytes,
+            page_size,
+            static_cast<int32_t>(page_bits),
+            num_tokens,
+            static_cast<float>(eps),
+            queue);
+      });
+    });
+    return;
+  }
+
   const int64_t nope_dim = head_dim - rope_dim;
   const int64_t value_bytes = nope_dim + rope_dim * 2;
   const int64_t scale_slot_bytes = div_up<int64_t>(div_up<int64_t>(nope_dim, kElementsPerScaleChunk), 8) * 8;

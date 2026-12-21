@@ -1,14 +1,19 @@
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <sycl/sycl.hpp>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
+#include "Device.h"
 #include "Norm.h"
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
@@ -1430,10 +1435,163 @@ void launchFusedQNormRopeImpl(
     return (__VA_ARGS__)();                                        \
   }()
 
+// ============================================================================
+// `fused_q_norm_rope` with apply_norm=false: copy the NoPE dims and rotate the last
+// rope_dim (GPT-J pairs, fp32 math, one rounding) into q_output. One 16-lane
+// sub-group per (token, head) row moving kVec-element chunks, so each load / store
+// is one contiguous sub-group access; kVec divides both regions, so a chunk is
+// either all NoPE or whole (real, imag) pairs. q_output may alias q_input, in which
+// case only the RoPE dims are written.
+// ============================================================================
+
+constexpr uint32_t kQRopeRowsPerWorkGroup = 16;
+
+template <typename scalar_t, typename IdType, int kVec>
+struct FusedQRopeKernel {
+  using VecT = aligned_vec<scalar_t, kVec>;
+  static_assert(kVec % 2 == 0, "a chunk must hold whole (real, imag) pairs");
+
+  const scalar_t* q_ptr;
+  scalar_t* out_ptr;
+  const float* freqs_cis_ptr;
+  const IdType* positions;
+  int64_t q_token_stride;
+  int64_t q_head_stride;
+  int64_t out_token_stride;
+  int64_t out_head_stride;
+  int64_t num_heads;
+  int64_t num_rows;
+  int64_t head_dim;
+  int64_t rope_dim;
+  bool in_place;
+
+  [[sycl::reqd_sub_group_size(NUM_REDUCE_STAGES)]] void operator()(sycl::nd_item<1> item) const {
+    const auto sg = item.get_sub_group();
+    const int64_t lane = sg.get_local_linear_id();
+    const int64_t row = static_cast<int64_t>(item.get_group(0)) * kQRopeRowsPerWorkGroup + sg.get_group_linear_id();
+    if (row >= num_rows) return;  // uniform across the sub-group
+    const int64_t token = row / num_heads;
+    const int64_t head = row - token * num_heads;
+    const scalar_t* src = q_ptr + token * q_token_stride + head * q_head_stride;
+    scalar_t* dst = out_ptr + token * out_token_stride + head * out_head_stride;
+    const int64_t nope_dim = head_dim - rope_dim;
+    const float* freq = freqs_cis_ptr + static_cast<int64_t>(positions[token]) * rope_dim;
+
+    // In place, the NoPE dims are already in place: start at the first RoPE chunk.
+    const int64_t first = in_place ? nope_dim / kVec : 0;
+    for (int64_t chunk = first + lane; chunk < head_dim / kVec; chunk += NUM_REDUCE_STAGES) {
+      VecT v = *reinterpret_cast<const VecT*>(src + chunk * kVec);
+      const int64_t offset = chunk * kVec - nope_dim;
+      if (offset >= 0) {
+#pragma unroll
+        for (int p = 0; p < kVec; p += 2) {
+          const float x_real = static_cast<float>(v[p]);
+          const float x_imag = static_cast<float>(v[p + 1]);
+          const float cos_v = freq[offset + p];
+          const float sin_v = freq[offset + p + 1];
+          v[p] = static_cast<scalar_t>(x_real * cos_v - x_imag * sin_v);
+          v[p + 1] = static_cast<scalar_t>(x_real * sin_v + x_imag * cos_v);
+        }
+      }
+      *reinterpret_cast<VecT*>(dst + chunk * kVec) = v;
+    }
+  }
+};
+
+template <typename scalar_t, typename IdType>
+void launchFusedQRope(
+    const scalar_t* q_ptr,
+    scalar_t* out_ptr,
+    const float* freqs_cis_ptr,
+    const IdType* positions,
+    int64_t q_token_stride,
+    int64_t q_head_stride,
+    int64_t out_token_stride,
+    int64_t out_head_stride,
+    int64_t num_tokens,
+    int64_t num_heads,
+    int64_t head_dim,
+    int64_t rope_dim,
+    int vec_size,
+    sycl::queue& queue) {
+  const bool in_place = q_ptr == out_ptr;
+  TORCH_CHECK(
+      vec_size >= 2, "fused_q_norm_rope(apply_norm=False): q rows must be aligned to two elements (one RoPE pair)");
+
+  const int64_t num_rows = num_tokens * num_heads;
+  const int64_t num_wgs = (num_rows + kQRopeRowsPerWorkGroup - 1) / kQRopeRowsPerWorkGroup;
+  const int64_t wg_size = kQRopeRowsPerWorkGroup * NUM_REDUCE_STAGES;
+  auto launch = [&](auto vec_tag) {
+    constexpr int kVec = decltype(vec_tag)::value;
+    FusedQRopeKernel<scalar_t, IdType, kVec> kernel{
+        q_ptr,
+        out_ptr,
+        freqs_cis_ptr,
+        positions,
+        q_token_stride,
+        q_head_stride,
+        out_token_stride,
+        out_head_stride,
+        num_heads,
+        num_rows,
+        head_dim,
+        rope_dim,
+        in_place};
+    sycl_kernel_submit(
+        sycl::range<1>(static_cast<size_t>(num_wgs * wg_size)),
+        sycl::range<1>(static_cast<size_t>(wg_size)),
+        queue,
+        kernel);
+  };
+  switch (vec_size) {
+    case 8:
+      launch(std::integral_constant<int, 8>{});
+      break;
+    case 4:
+      launch(std::integral_constant<int, 4>{});
+      break;
+    default:
+      launch(std::integral_constant<int, 2>{});
+      break;
+  }
+}
+
+// [first, last] byte addresses a strided tensor spans (numel > 0, non-negative strides).
+std::pair<uintptr_t, uintptr_t> byteSpan(const at::Tensor& t) {
+  int64_t last_offset = 0;
+  for (int64_t d = 0; d < t.dim(); ++d) {
+    last_offset += (t.size(d) - 1) * t.stride(d);
+  }
+  const auto first = reinterpret_cast<uintptr_t>(t.data_ptr());
+  return {first, first + static_cast<uintptr_t>((last_offset + 1) * t.element_size()) - 1};
+}
+
+// Whether no two indices of `t` share an element: every dimension's stride (size-1
+// dims aside, in increasing stride order) must step past the extent of the smaller
+// ones. Holds for dense and padded rows; conservatively rejects interleaved layouts.
+bool hasNoInternalOverlap(const at::Tensor& t) {
+  std::vector<std::pair<int64_t, int64_t>> dims;  // (stride, size)
+  for (int64_t d = 0; d < t.dim(); ++d) {
+    if (t.size(d) > 1) dims.emplace_back(t.stride(d), t.size(d));
+  }
+  std::sort(dims.begin(), dims.end());
+  int64_t extent = 0;  // largest offset reachable through the smaller dims
+  for (const auto& [stride, size] : dims) {
+    if (stride <= extent) return false;
+    extent += (size - 1) * stride;
+  }
+  return true;
+}
+
 }  // namespace
 
 SGL_KERNEL_EXPORT void fused_q_norm_rope(
-    torch::Tensor& q_input, torch::Tensor& q_output, torch::Tensor& freqs_cis, torch::Tensor& positions, double eps) {
+    torch::Tensor& q_input,
+    torch::Tensor& q_output,
+    torch::Tensor& freqs_cis,
+    torch::Tensor& positions,
+    double eps,
+    bool apply_norm) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, q_input);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, q_output);
   CHECK_SAME_SHAPE(q_input, q_output);
@@ -1441,6 +1599,12 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
   CHECK_INPUT(2, at::ScalarType::Float, freqs_cis);
   CHECK_INPUT(1, positions);
   CHECK_DTYPES(positions, at::ScalarType::Int, at::ScalarType::Long);
+  TORCH_CHECK(
+      q_output.device() == q_input.device() && freqs_cis.device() == q_input.device() &&
+          positions.device() == q_input.device(),
+      "q_input, q_output, freqs_cis and positions must be on the same device");
+  // The kernels are submitted to the current device's queue.
+  const c10::DeviceGuard device_guard(q_input.device());
 
   const int64_t num_tokens = q_input.size(0);
   const int64_t num_heads = q_input.size(1);
@@ -1451,18 +1615,59 @@ SGL_KERNEL_EXPORT void fused_q_norm_rope(
   TORCH_CHECK(rope_dim % 2 == 0, "rope_dim must be even (interleaved re/im)");
   TORCH_CHECK(rope_dim > 0 && rope_dim <= head_dim, "rope_dim must be in (0, head_dim]");
 
-  if (num_tokens == 0 || num_heads == 0) {
+  if (q_input.numel() == 0) {
     return;
   }
-  TORCH_CHECK(
-      num_tokens * num_heads <= static_cast<int64_t>(UINT32_MAX),
-      "fused_q_norm_rope: (num_tokens * num_heads) exceeds uint32 range");
+  // Overlapping output rows (expanded, or strided closer than a row) would have
+  // several subgroups write, and in place also read, the same elements.
+  TORCH_CHECK(hasNoInternalOverlap(q_output), "q_output must not have overlapping rows or heads");
 
   const int64_t q_token_stride = q_input.stride(0);
   const int64_t q_head_stride = q_input.stride(1);
   const int64_t out_token_stride = q_output.stride(0);
   const int64_t out_head_stride = q_output.stride(1);
   auto queue = get_current_queue();
+
+  if (!apply_norm) {
+    TORCH_CHECK(
+        q_input.data_ptr() != q_output.data_ptr() ||
+            (q_token_stride == out_token_stride && q_head_stride == out_head_stride),
+        "an in-place q_output must be q_input itself");
+    // Any other aliasing lets a lane overwrite elements another lane has yet to read.
+    // Comparing the spanned byte ranges is exact for dense views and conservative for
+    // padded ones. Storage identity is not checked: separately wrapped tensors (e.g.
+    // DLPack imports) have their own storage but may still share bytes.
+    if (q_input.data_ptr() != q_output.data_ptr()) {
+      const auto [in_first, in_last] = byteSpan(q_input);
+      const auto [out_first, out_last] = byteSpan(q_output);
+      TORCH_CHECK(in_last < out_first || out_last < in_first, "q_output must be q_input itself or not overlap it");
+    }
+    SYCL_DISPATCH_FLOATING_TYPES_V2(q_input.scalar_type(), "fused_q_norm_rope", [&] {
+      AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "fused_q_norm_rope", [&] {
+        const int max_vec = static_cast<int>(std::gcd<int64_t>(max_vec_size<scalar_t>(), std::gcd(head_dim, rope_dim)));
+        launchFusedQRope<scalar_t, index_t>(
+            static_cast<const scalar_t*>(q_input.data_ptr()),
+            static_cast<scalar_t*>(q_output.data_ptr()),
+            static_cast<const float*>(freqs_cis.data_ptr()),
+            positions.data_ptr<index_t>(),
+            q_token_stride,
+            q_head_stride,
+            out_token_stride,
+            out_head_stride,
+            num_tokens,
+            num_heads,
+            head_dim,
+            rope_dim,
+            get_vec_size(max_vec, {q_input, q_output}),
+            queue);
+      });
+    });
+    return;
+  }
+
+  TORCH_CHECK(
+      num_tokens * num_heads <= static_cast<int64_t>(UINT32_MAX),
+      "fused_q_norm_rope: (num_tokens * num_heads) exceeds uint32 range");
 
   SGL_PERF_SCOPE(
       "fused_q_norm_rope",

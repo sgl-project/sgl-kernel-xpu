@@ -136,27 +136,47 @@ W8_BENCH_SHAPES = [
     (256, 8, 256, 2048, "mxfp8"),
     (256, 1, 2048, 128, "mxfp8"),
     (256, 256, 2048, 128, "mxfp8"),
+    # General 2D / PerChannelN / GroupNK / BF16 scale layouts
+    (32, 64, 1536, 2048, "channel"),
+    (32, 64, 1536, 2048, "channel_bf16"),
+    (32, 64, 1536, 2048, "block_32_128"),
+    (32, 64, 1536, 2048, "group_1_64"),
 ]
+
+_W8_SCALE_LAYOUTS = (
+    "block",
+    "mxfp8",
+    "channel",
+    "channel_bf16",
+    "block_32_128",
+    "group_1_64",
+)
 
 
 def _quantize_w8_weights(weights, scale_layout):
-    if scale_layout == "block":
+    if scale_layout in ("block", "block_32_128", "group_1_64"):
         experts, rows, columns = weights.shape
-        blocked = weights.float().reshape(
-            experts,
-            rows // FP8_BLOCK_SIZE,
-            FP8_BLOCK_SIZE,
-            columns // FP8_BLOCK_SIZE,
-            FP8_BLOCK_SIZE,
+        bn, bk = (
+            (FP8_BLOCK_SIZE, FP8_BLOCK_SIZE)
+            if scale_layout == "block"
+            else ((32, 128) if scale_layout == "block_32_128" else (1, 64))
         )
+        blocked = weights.float().reshape(experts, rows // bn, bn, columns // bk, bk)
         scales = blocked.abs().amax((2, 4), keepdim=True).clamp_min(1e-12) / FP8_MAX
         quantized = (blocked / scales).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
         return (
             quantized.reshape_as(weights).contiguous(),
-            scales.reshape(
-                experts, rows // FP8_BLOCK_SIZE, columns // FP8_BLOCK_SIZE
-            ).contiguous(),
+            scales.reshape(experts, rows // bn, columns // bk).contiguous(),
         )
+    elif scale_layout in ("channel", "channel_bf16"):
+        scales = (
+            weights.float().abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / FP8_MAX
+        )
+        quantized = (
+            (weights.float() / scales).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+        )
+        out_dt = torch.bfloat16 if scale_layout == "channel_bf16" else torch.float32
+        return quantized.contiguous(), scales.squeeze(-1).to(out_dt).contiguous()
     elif scale_layout == "mxfp8":
         experts, rows, columns = weights.shape
         num_blocks = columns // 32
@@ -193,15 +213,22 @@ def _build_w8_weights(num_experts, gemm_n, gemm_k, scale_layout):
     weights = torch.empty(
         (num_experts, gemm_n, gemm_k), device="xpu", dtype=torch.float8_e4m3fn
     )
-    if scale_layout == "block":
+    if scale_layout in ("block", "block_32_128", "group_1_64"):
+        bn, bk = (
+            (FP8_BLOCK_SIZE, FP8_BLOCK_SIZE)
+            if scale_layout == "block"
+            else ((32, 128) if scale_layout == "block_32_128" else (1, 64))
+        )
         scales = torch.empty(
-            (
-                num_experts,
-                (gemm_n + FP8_BLOCK_SIZE - 1) // FP8_BLOCK_SIZE,
-                (gemm_k + FP8_BLOCK_SIZE - 1) // FP8_BLOCK_SIZE,
-            ),
+            (num_experts, (gemm_n + bn - 1) // bn, (gemm_k + bk - 1) // bk),
             device="xpu",
             dtype=torch.float32,
+        )
+    elif scale_layout in ("channel", "channel_bf16"):
+        scales = torch.empty(
+            (num_experts, gemm_n),
+            device="xpu",
+            dtype=torch.bfloat16 if scale_layout == "channel_bf16" else torch.float32,
         )
     elif scale_layout == "mxfp8":
         scales = torch.empty(
@@ -1019,8 +1046,10 @@ def _parse_shape(text):
 
 def _parse_w8_shape(text):
     *dims, scale_layout = text.split(",")
-    if len(dims) != 4 or scale_layout not in ("block", "mxfp8"):
-        raise argparse.ArgumentTypeError("expected E,AVG_M,N,K,{block,mxfp8}")
+    if len(dims) != 4 or scale_layout not in _W8_SCALE_LAYOUTS:
+        raise argparse.ArgumentTypeError(
+            f"expected E,AVG_M,N,K,{{{','.join(_W8_SCALE_LAYOUTS)}}}"
+        )
     return (*(int(v) for v in dims), scale_layout)
 
 

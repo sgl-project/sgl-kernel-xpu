@@ -8,6 +8,7 @@ from sgl_kernel import (
     fast_topk_transform_fused,
     fast_topk_transform_ragged_fused,
     fast_topk_v2,
+    topk_among_blocks,
     topk_transform,
     topk_transform_paged,
     topk_transform_ragged,
@@ -916,6 +917,286 @@ def test_topk_transform(
         )
 
 
+def _topk_among_blocks_candidates(
+    scores: torch.Tensor,
+    lengths: torch.Tensor,
+    blocks: torch.Tensor,
+    block_size: int,
+) -> list:
+    """Per row, the int64 positions a selection may pick: in a valid block,
+    below the row length and not -inf."""
+    batch_size, width = scores.shape
+    lengths_cpu = lengths.cpu().tolist()
+    blocks_cpu = blocks.cpu().tolist()
+    candidates = []
+    for row in range(batch_size):
+        positions = [
+            block * block_size + offset
+            for block in blocks_cpu[row]
+            if 0 <= block <= (width - 1) // block_size
+            for offset in range(block_size)
+            if block * block_size + offset < min(width, lengths_cpu[row])
+        ]
+        positions = torch.tensor(positions, dtype=torch.int64, device=scores.device)
+        if positions.numel():
+            positions = positions[scores[row, positions].float() != float("-inf")]
+        candidates.append(positions)
+    return candidates
+
+
+def _assert_valid_topk_selection(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    scores: torch.Tensor,
+    candidates: list,
+) -> None:
+    """Scores can tie at the cutoff, so compare what was selected, not which
+    tied position: per row the same count of distinct candidate positions with
+    the same multiset of scores as the reference; every other entry is -1."""
+    for row, candidate_positions in enumerate(candidates):
+        picked = actual[row].long()
+        assert bool((picked >= -1).all()), picked
+        picked = picked[picked >= 0]
+        count = picked.numel()
+        ref = expected[row][expected[row] >= 0]
+        assert count == ref.numel(), (row, count, ref.numel())
+        assert picked.unique().numel() == count
+        assert bool(torch.isin(picked, candidate_positions).all())
+        torch.testing.assert_close(
+            torch.sort(scores[row, picked].float()).values,
+            torch.sort(scores[row, ref].float()).values,
+            rtol=0.0,
+            atol=0.0,
+        )
+
+
+def _topk_among_blocks_reference(
+    scores: torch.Tensor,
+    lengths: torch.Tensor,
+    blocks: torch.Tensor,
+    topk: int,
+    block_size: int,
+) -> torch.Tensor:
+    batch_size = scores.shape[0]
+    result = torch.full((batch_size, topk), -1, dtype=torch.int64, device=scores.device)
+    for row, candidate_positions in enumerate(
+        _topk_among_blocks_candidates(scores, lengths, blocks, block_size)
+    ):
+        candidate_scores = scores[row, candidate_positions].float()
+        selected_count = min(topk, candidate_positions.numel())
+        if selected_count:
+            selected = torch.topk(
+                candidate_scores, selected_count, sorted=False
+            ).indices
+            result[row, :selected_count] = candidate_positions[selected]
+    return result
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("block_size", "block_count", "topk", "batch_size"),
+    [
+        (4, 3, 5, 4),
+        (4, 3, 16, 4),
+        (8, 32, 512, 132),
+        (8, 64, 512, 132),
+        (8, 128, 512, 132),
+        (8, 128, 1024, 132),
+    ],
+)
+@torch.inference_mode()
+def test_topk_among_blocks(
+    dtype: torch.dtype, block_size: int, block_count: int, topk: int, batch_size: int
+) -> None:
+    torch.manual_seed(42)
+    width = 17 if block_size == 4 else block_count * block_size
+    scores_storage = torch.randn(batch_size, width * 2, dtype=dtype, device="xpu")
+    scores = scores_storage[:, ::2]
+    if block_size == 4:
+        scores[0, 13] = float("-inf")
+        scores[2, :4] = float("-inf")
+        lengths = torch.tensor([17, 10, 4, 0], dtype=torch.int64, device="xpu")
+        blocks = torch.tensor(
+            [[3, 0, 2], [1, 3, -1], [0, 2, -1], [-1, -2, 99]],
+            dtype=torch.int64,
+            device="xpu",
+        )
+    else:
+        scores[::7, 0] = float("-inf")
+        lengths = torch.full((batch_size,), width, dtype=torch.int64, device="xpu")
+        lengths[::4] = width // 2
+        lengths[3::4] = width // 4
+        blocks = (
+            torch.arange(block_count, dtype=torch.int64, device="xpu")
+            .expand(batch_size, -1)
+            .contiguous()
+        )
+        blocks[1::4, -1] = -1
+        blocks[2::4, block_count // 2 :] = -1
+
+    lengths = lengths.to(torch.int32).contiguous()
+    blocks = blocks.to(torch.int32).contiguous()
+    assert lengths.is_contiguous() and blocks.is_contiguous()
+
+    actual = topk_among_blocks(scores, lengths, blocks, topk, block_size)
+    assert actual.dtype == torch.int32
+    expected = _topk_among_blocks_reference(scores, lengths, blocks, topk, block_size)
+    _assert_valid_topk_selection(
+        actual,
+        expected,
+        scores,
+        _topk_among_blocks_candidates(scores, lengths, blocks, block_size),
+    )
+
+    tied_storage = torch.zeros((1, width * 2), dtype=dtype, device="xpu")
+    tied_scores = tied_storage[:, ::2]
+    tied_scores[0, 0] = float("nan")
+    tied_lengths = torch.tensor([width], dtype=torch.int64, device="xpu")
+    tied_blocks = torch.arange(block_count, dtype=torch.int64, device="xpu").unsqueeze(
+        0
+    )
+    tied_actual = topk_among_blocks(
+        tied_scores, tied_lengths, tied_blocks, topk, block_size
+    )[0].long()
+    tied_actual = tied_actual[tied_actual >= 0]
+    expected_count = min(topk, min(width, block_count * block_size))
+    assert tied_actual.numel() == expected_count
+    assert tied_actual.unique().numel() == expected_count
+    assert (tied_actual == 0).any()
+    selected_scores = tied_scores[0, tied_actual]
+    selected_nan = torch.isnan(selected_scores)
+    assert selected_nan.sum().item() == 1
+    assert (selected_scores[~selected_nan] == 0).all()
+
+    if dtype == torch.float32 and block_size == 4 and topk == 5:
+        with pytest.raises(
+            RuntimeError, match="scores must be float32, float16, or bfloat16"
+        ):
+            topk_among_blocks(scores.to(torch.int32), lengths, blocks, topk, block_size)
+        lengths_storage = torch.empty((batch_size, 2), dtype=torch.int32, device="xpu")
+        lengths_storage[:, 0] = lengths
+        with pytest.raises(RuntimeError, match="lengths must be contiguous"):
+            topk_among_blocks(scores, lengths_storage[:, 0], blocks, topk, block_size)
+        blocks_storage = torch.empty(
+            (batch_size, block_count * 2), dtype=torch.int32, device="xpu"
+        )
+        blocks_storage[:, ::2] = blocks
+        with pytest.raises(RuntimeError, match="blocks must be contiguous"):
+            topk_among_blocks(scores, lengths, blocks_storage[:, ::2], topk, block_size)
+        int_max = torch.iinfo(torch.int32).max
+        with pytest.raises(RuntimeError, match="invalid topk"):
+            topk_among_blocks(scores, lengths, blocks, int_max, block_size)
+        with pytest.raises(RuntimeError, match="too many candidate positions"):
+            topk_among_blocks(scores[:1], lengths[:1], blocks[:1, :1], 1, int_max)
+        for bad in (torch.float32, torch.bool, torch.int8):
+            with pytest.raises(RuntimeError, match="lengths must be int32 or int64"):
+                topk_among_blocks(scores, lengths.to(bad), blocks, topk, block_size)
+            with pytest.raises(RuntimeError, match="blocks must be int32 or int64"):
+                topk_among_blocks(scores, lengths, blocks.to(bad), topk, block_size)
+        # int64 values outside int32 must clamp, not wrap.
+        wide_lengths = lengths.long()
+        wide_lengths[0] = -(2**32) + 17
+        wide_blocks = blocks.long()
+        wide_blocks[1, 0] = 2**32 + 1
+        wide_actual = topk_among_blocks(
+            scores, wide_lengths, wide_blocks, topk, block_size
+        ).long()
+        clamped_lengths = wide_lengths.clamp(0, int_max)
+        wide_expected = _topk_among_blocks_reference(
+            scores, clamped_lengths, wide_blocks, topk, block_size
+        )
+        assert (wide_actual[0] == -1).all()
+        _assert_valid_topk_selection(
+            wide_actual,
+            wide_expected,
+            scores,
+            _topk_among_blocks_candidates(
+                scores, clamped_lengths, wide_blocks, block_size
+            ),
+        )
+
+
+@pytest.mark.parametrize("use_blocks", [True, False])
+@torch.inference_mode()
+def test_topk_among_blocks_graph(use_blocks: bool) -> None:
+    torch.manual_seed(0)
+    batch_size, block_count, block_size, topk = 32, 64, 8, 128
+    width = block_count * block_size
+    scores = torch.randn(batch_size, width, device="xpu")
+    lengths = torch.randint(0, width + 1, (batch_size,), device="xpu").to(torch.int32)
+    blocks = (
+        torch.randperm(block_count, device="xpu")
+        .to(torch.int32)
+        .expand(batch_size, -1)
+        .contiguous()
+    )
+    blocks[1::3, block_count // 2 :] = -1
+    if not use_blocks:
+        blocks = torch.arange(width, dtype=torch.int32, device="xpu").expand(
+            batch_size, -1
+        )
+        block_size = 1
+    blocks_arg = blocks.contiguous() if use_blocks else None
+
+    for _ in range(3):
+        topk_among_blocks(scores, lengths, blocks_arg, topk, block_size)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        output = topk_among_blocks(scores, lengths, blocks_arg, topk, block_size)
+    scores.neg_()
+    lengths.copy_(torch.randint(0, width + 1, (batch_size,), device="xpu"))
+    graph.replay()
+
+    expected = _topk_among_blocks_reference(
+        scores, lengths, blocks.contiguous(), topk, block_size
+    )
+    _assert_valid_topk_selection(
+        output,
+        expected,
+        scores,
+        _topk_among_blocks_candidates(scores, lengths, blocks.contiguous(), block_size),
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize(
+    ("batch_size", "width", "topk"),
+    [(4, 17, 5), (32, 8256, 300), (120, 8256, 2048), (16, 66048, 1000)],
+)
+@torch.inference_mode()
+def test_topk_among_blocks_whole_rows(
+    dtype: torch.dtype, strided: bool, batch_size: int, width: int, topk: int
+) -> None:
+    torch.manual_seed(0)
+    storage = torch.randn(batch_size, width * 2, dtype=dtype, device="xpu")
+    scores = storage[:, ::2] if strided else storage[:, :width]
+    scores[1::3, :7] = float("-inf")
+    lengths = torch.randint(0, width + 1, (batch_size,), device="xpu")
+    lengths[0] = width
+    lengths[-1] = min(topk, width) - 1
+    lengths = lengths.to(torch.int32)
+    blocks = torch.arange(width, dtype=torch.int32, device="xpu").expand(batch_size, -1)
+
+    actual = topk_among_blocks(scores, lengths, None, topk).long()
+    expected = _topk_among_blocks_reference(
+        scores, lengths, blocks.contiguous(), topk, 1
+    )
+    # bf16 rows hold ties at the threshold: compare the picked scores, not positions.
+    picked = actual >= 0
+    assert torch.equal(picked.sum(1), (expected >= 0).sum(1))
+    assert (actual < lengths[:, None]).all()
+    for row in range(batch_size):
+        assert actual[row][picked[row]].unique().numel() == picked[row].sum()
+
+    def values(positions):
+        found = scores.float().gather(1, positions.clamp_min(0))
+        return found.masked_fill(positions < 0, float("inf")).sort(dim=-1).values
+
+    torch.testing.assert_close(values(actual), values(expected), rtol=0.0, atol=0.0)
+
+
 # (bs, length) rows all satisfy length <= topk for every topk in {512, 1024, 2048},
 # so every row exercises the naive page-map path.
 _TRIVIAL_CONFIGS = [
@@ -1242,6 +1523,148 @@ def test_topk_transform_ragged_length_ragged(
         row_starts=row_starts,
         max_permit_error=5,
     )
+
+
+def _distinct_scores(rows, width, generator):
+    # Distinct values, so both selections are the same set with no tie to break.
+    return torch.stack(
+        [torch.randperm(width, generator=generator).float() for _ in range(rows)]
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,width", [(600, 2048), (4096, 8192), (64, 16384), (8, 32768)]
+)
+@pytest.mark.parametrize("ragged", [False, True])
+def test_dsa_topk_transform_matches_radix(rows, width, ragged):
+    """topk_transform / topk_transform_ragged, which take fast_topk's DSA kernels
+    for topk 512, pick the same set as the radix kernels (topk_transform_paged)
+    and the torch references, and pad short rows with -1 the same way."""
+    g = torch.Generator().manual_seed(0)
+    topk, page_size = 512, 64
+    scores = _distinct_scores(rows, width, g).xpu()
+    lengths = torch.randint(0, width + 1, (rows,), generator=g, dtype=torch.int32)
+    lengths[:3] = torch.tensor([0, topk, topk + 1], dtype=torch.int32)
+    lengths = lengths.xpu()
+
+    def same_set(got, want):
+        assert torch.equal(torch.sort(got, -1).values, torch.sort(want, -1).values)
+
+    if ragged:
+        out = torch.full((rows, topk), -2, dtype=torch.int32, device="xpu")
+        offsets = torch.arange(rows, dtype=torch.int32, device="xpu") * 7
+        topk_transform_ragged(scores, lengths, out, offsets)
+        same_set(out, _ref_topk_transform_ragged(scores, lengths, offsets, topk))
+        return
+    pages = width // page_size
+    table = torch.stack(
+        [torch.randperm(4 * pages, generator=g)[:pages] for _ in range(rows)]
+    ).to("xpu", torch.int32)
+    out_pages = torch.full((rows, topk), -2, dtype=torch.int32, device="xpu")
+    out_raw = torch.full_like(out_pages, -2)
+    topk_transform(scores, lengths, table, out_pages, page_size, out_raw)
+    radix_pages = torch.full_like(out_pages, -2)
+    metadata = torch.empty((0,), dtype=torch.int32, device="cpu")
+    topk_transform_paged(scores, lengths, table, radix_pages, page_size, metadata)
+    same_set(out_pages, radix_pages)
+    same_set(out_raw, _ref_topk_transform(scores, lengths, table, page_size, topk)[1])
+
+
+@pytest.mark.parametrize("ragged", [False, True])
+@torch.inference_mode()
+def test_dsa_topk_transform_graph(ragged):
+    rows, width, topk, page_size = 64, 4096, 512, 64
+    g = torch.Generator().manual_seed(0)
+    scores = _distinct_scores(rows, width, g).xpu()
+    lengths = torch.randint(0, width + 1, (rows,), generator=g, dtype=torch.int32)
+    lengths = lengths.xpu()
+    pages = width // page_size
+    table = torch.arange(pages, dtype=torch.int32, device="xpu").repeat(rows, 1)
+    offsets = torch.arange(rows, dtype=torch.int32, device="xpu") * 7
+    out = torch.empty((rows, topk), dtype=torch.int32, device="xpu")
+    raw = torch.empty_like(out)
+
+    def step(out, raw):
+        if ragged:
+            topk_transform_ragged(scores, lengths, out, offsets)
+        else:
+            topk_transform(scores, lengths, table, out, page_size, raw)
+
+    for _ in range(3):
+        step(out, raw)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        step(out, raw)
+    scores.neg_()
+    lengths.copy_(torch.randint(0, width + 1, (rows,), generator=g, dtype=torch.int32))
+    graph.replay()
+
+    want = torch.empty_like(out)
+    want_raw = torch.empty_like(out)
+    step(want, want_raw)
+    assert torch.equal(out.sort(-1).values, want.sort(-1).values)
+    if not ragged:
+        assert torch.equal(raw.sort(-1).values, want_raw.sort(-1).values)
+
+
+@pytest.mark.parametrize("ragged", [False, True])
+def test_dsa_topk_transform_unaligned_outputs(ragged):
+    """Outputs not 16-byte aligned take the scalar epilogue; same results."""
+    rows, width, topk, page_size = 8, 4096, 512, 64
+    g = torch.Generator().manual_seed(0)
+    scores = _distinct_scores(rows, width, g).xpu()
+    lengths = torch.full((rows,), width, dtype=torch.int32, device="xpu")
+    table = torch.arange(width // page_size, dtype=torch.int32, device="xpu")
+    table = table.repeat(rows, 1)
+    offsets = torch.arange(rows, dtype=torch.int32, device="xpu") * 7
+
+    results = []
+    for shift in (0, 1):
+        buf = torch.full((2, rows * topk + 1), -2, dtype=torch.int32, device="xpu")
+        out, raw = (b[shift : shift + rows * topk].view(rows, topk) for b in buf)
+        if ragged:
+            topk_transform_ragged(scores, lengths, out, offsets)
+        else:
+            topk_transform(scores, lengths, table, out, page_size, raw)
+        results.append((out.sort(-1).values, raw.sort(-1).values))
+    assert torch.equal(results[0][0], results[1][0])
+    assert torch.equal(results[0][1], results[1][1])
+
+
+def test_topk_transform_fast_path_rejects_bad_args():
+    """The fast path keeps the native ops' argument checks."""
+    rows, width, topk = 4, 2048, 512
+    scores = torch.randn(rows, width, device="xpu")
+    lengths = torch.full((rows,), width, dtype=torch.int32, device="xpu")
+    out = torch.empty((rows, topk), dtype=torch.int32, device="xpu")
+    table = torch.zeros((rows, width // 64), dtype=torch.int32, device="xpu")
+    flat_table = torch.arange(32, dtype=torch.int32, device="xpu")
+    with pytest.raises(RuntimeError, match="page_tables must be a 2D tensor"):
+        topk_transform(scores, lengths, flat_table, out, 64)
+    with pytest.raises(RuntimeError, match="page_tables"):
+        topk_transform(scores, lengths, None, out, 64)
+    with pytest.raises(RuntimeError, match="page_tables must have shape"):
+        topk_transform(scores, lengths, table[:1], out, 64)
+    with pytest.raises(RuntimeError, match="page_tables"):
+        topk_transform(scores, lengths, table.long(), out, 64)
+    with pytest.raises(RuntimeError, match="out_page_indices"):
+        topk_transform(scores, lengths, table, out.long(), 64)
+    with pytest.raises(RuntimeError, match="out_raw_indices"):
+        topk_transform(scores, lengths, table, out, 64, out[:1].clone())
+    with pytest.raises(RuntimeError, match="page_size must be a power of 2"):
+        topk_transform(scores, lengths, table, out, 48)
+
+    offsets = torch.zeros(rows, dtype=torch.int32, device="xpu")
+    with pytest.raises(RuntimeError, match="out_offsets must have shape"):
+        topk_transform_ragged(scores, lengths, out, offsets[:1])
+    strided_offsets = torch.zeros(2 * rows, dtype=torch.int32, device="xpu")[::2]
+    with pytest.raises(RuntimeError, match="out_offsets must be contiguous"):
+        topk_transform_ragged(scores, lengths, out, strided_offsets)
+    with pytest.raises(RuntimeError, match="out_indices"):
+        topk_transform_ragged(scores, lengths, out.long(), offsets)
+    with pytest.raises(RuntimeError, match="seq_lens must have shape"):
+        topk_transform_ragged(scores, lengths[:1], out, offsets)
 
 
 if __name__ == "__main__":

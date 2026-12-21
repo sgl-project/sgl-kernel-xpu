@@ -207,7 +207,7 @@ suites = {
         BenchFile("bench_gate_up_lora_b_fwd.py"),
         BenchFile("bench_chunked_sgmv_lora_shrink_fwd.py"),
         BenchFile("bench_chunked_sgmv_lora_expand_fwd.py"),
-        BenchFile("bench_fused_moe_lora_fwd.py", estimated_time=120),
+        BenchFile("bench_fused_moe_lora_fwd.py", estimated_time=320),
         # disabled temporialy due to env issue
         # --- JIT kernels (need icpx from the oneAPI toolchain) ---
         # BenchFile("bench_jit_rmsnorm.py"),

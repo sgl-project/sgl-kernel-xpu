@@ -11,6 +11,10 @@ sglang python/sglang/kernels/ops/lora/moe/fused_moe_lora_kernel.py (_get_ptr, _f
 _fused_moe_lora_shrink, _assert_direct_add_output, _fused_moe_lora_expand, _fused_moe_lora); the only
 change is USE_GDC / launch_pdl = False (sglang.kernels.arch.current_arch().supports_pdl is False on XPU).
 
+TFLOP/s and GB/s are computed for both providers from the same useful FLOPs and bytes (see
+_cost): LoRA GEMM work, weights of the active (adapter, expert) pairs, x, and the output slices
+read and written once.
+
     python3 benchmark/bench_fused_moe_lora_fwd.py                 # default suite, bf16
     python3 benchmark/bench_fused_moe_lora_fwd.py --dtype fp16 --suite quick
 """
@@ -619,7 +623,7 @@ SUITES = {
     "quick": dict(models=["qwen3-30b-a3b"], tokens=[1, 32, 512], ranks=[16, 64]),
     "default": dict(
         models=["qwen3-30b-a3b", "qwen1.5-moe", "mixtral-8x7b", "gpt-oss-20b"],
-        tokens=[1, 8, 32, 128, 512, 2048],
+        tokens=[1, 8, 32, 128, 512, 2048, 10240],
         ranks=[16, 64],
     ),
 }
@@ -732,6 +736,12 @@ def _call(fn, inp):
 
 
 def _cost(inp, elem: int):
+    """Useful FLOPs and bytes of one call, the same for both providers.
+
+    FLOPs: shrink (2 * routes * R * K) plus expand (2 * routes * N * R) per slice.
+    Bytes: each active (adapter, expert) weight pair read once, x read once, and the output
+    slices read and written once (in-place add). Index tensors and router weights are ignored.
+    """
     m = inp["_meta"]
     R = inp["max_lora_rank"]
     flops = 2 * m["routes"] * m["S"] * R * (m["K"] + m["N"])
@@ -760,6 +770,7 @@ def run(suite: str, dtype, check: bool):
                             .max()
                             .item()
                         )
+                        del a, b
                     else:
                         diff = float("nan")
                     t_sycl = triton.testing.do_bench(
@@ -784,20 +795,33 @@ def run(suite: str, dtype, check: bool):
                             sycl_us=t_sycl * 1e3,
                             triton_us=t_tri * 1e3,
                             speedup=t_tri / t_sycl,
-                            sycl_gbs=nbytes / (t_sycl * 1e-3) / 1e9,
                             sycl_tflops=flops / (t_sycl * 1e-3) / 1e12,
+                            triton_tflops=flops / (t_tri * 1e-3) / 1e12,
+                            sycl_gbs=nbytes / (t_sycl * 1e-3) / 1e9,
+                            triton_gbs=nbytes / (t_tri * 1e-3) / 1e9,
+                            total_mb=nbytes / 1e6,
                             max_diff=diff,
                         )
                     )
                     r = rows[-1]
                     print(
-                        f"{model:14s} {launch:7s} M={M:<5d} r={rank:<3d} sycl={r['sycl_us']:9.1f}us "
-                        f"triton={r['triton_us']:9.1f}us x{r['speedup']:5.2f} "
-                        f"{r['sycl_gbs']:7.1f}GB/s maxdiff={diff:.2e}",
+                        f"{model:14s} {launch:7s} M={M:<5d} r={rank:<3d} "
+                        f"sycl={r['sycl_us']:9.1f}us ({r['sycl_tflops']:6.2f}TF/s "
+                        f"{r['sycl_gbs']:7.1f}GB/s) triton={r['triton_us']:9.1f}us "
+                        f"({r['triton_tflops']:6.2f}TF/s {r['triton_gbs']:7.1f}GB/s) "
+                        f"x{r['speedup']:5.2f} maxdiff={diff:.2e}",
                         flush=True,
                     )
+                    del inp
     df = pd.DataFrame(rows)
     print("\n" + df.round(3).to_string(index=False))
+    print("\nSummary by provider (mean / min / max over all cases):")
+    for name in ("sycl", "triton"):
+        tf, bw = df[f"{name}_tflops"], df[f"{name}_gbs"]
+        print(
+            f"  {name:6s} TFLOP/s {tf.mean():7.2f} / {tf.min():7.2f} / {tf.max():7.2f}   "
+            f"GB/s {bw.mean():8.1f} / {bw.min():8.1f} / {bw.max():8.1f}"
+        )
     sp = df["speedup"]
     geo = math.exp(sp.apply(math.log).mean())
     print(

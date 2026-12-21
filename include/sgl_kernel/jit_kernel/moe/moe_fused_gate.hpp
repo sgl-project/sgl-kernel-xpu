@@ -24,7 +24,7 @@
  *   - one logical sub-group (size = num_expert_group) processes one row
  *   - ROWS_PER_WG rows per work-group, sub-group size pinned to MAX_VPT (32)
  *   - argmax reductions via ::sycl::permute_group_by_xor within the sub-group
- *   - sigmoid accumulated in fp32
+ *   - sigmoid, bias addition, and reductions accumulated in fp32
  */
 
 #pragma once
@@ -40,11 +40,6 @@ namespace sycl_kernel {
 static constexpr int kMoeGateRowsPerWg = 8;  // rows per work-group
 static constexpr int kMoeGateMaxVpt = 32;    // pinned sub-group size / max values-per-thread
 
-template <typename T>
-constexpr T moe_gate_type_max() {
-  return std::numeric_limits<T>::max();
-}
-
 // ---------------------------------------------------------------------------
 // Kernel functor. Runtime-parameterized port of moe_fused_gate_impl using the
 // KernelParamsDynamic path from the AOT source (VPT / num_experts /
@@ -53,14 +48,14 @@ constexpr T moe_gate_type_max() {
 template <typename T>
 class MoeFusedGateKernel {
  public:
-  static constexpr T TYPE_MAX_V = moe_gate_type_max<T>();
+  static constexpr float kTypeMaxF = std::numeric_limits<float>::max();
 
   MoeFusedGateKernel(
       const T* input,
       const T* bias,
       float* output,
       int32_t* indices,
-      int32_t num_rows,
+      int64_t num_rows,
       int32_t vpt,
       int32_t num_experts,
       int32_t num_expert_groups,
@@ -84,7 +79,8 @@ class MoeFusedGateKernel {
         apply_routed_scaling_factor_on_output_(apply_routed_scaling_factor_on_output) {}
 
   [[sycl::reqd_sub_group_size(kMoeGateMaxVpt)]] void operator()(::sycl::nd_item<3> item) const {
-    if (item.get_global_linear_id() / kMoeGateMaxVpt >= static_cast<size_t>(num_rows_)) return;
+    const int64_t thread_row = static_cast<int64_t>(item.get_global_linear_id()) / kMoeGateMaxVpt;
+    if (thread_row >= num_rows_) return;
 
     const int vpt = vpt_;
     const int num_experts = num_experts_;
@@ -94,34 +90,25 @@ class MoeFusedGateKernel {
 
     auto sg = item.get_sub_group();
 
-    const int block_id = item.get_global_id(0);
-    const int row_local_id = item.get_local_id(1);
-    const int thread_id = item.get_local_id(2);
+    const int64_t block_id = static_cast<int64_t>(item.get_global_id(0));
+    const int64_t row_local_id = static_cast<int64_t>(item.get_local_id(1));
+    const int thread_id = static_cast<int>(item.get_local_id(2));
 
     // Row / chunk offsets into the [num_rows, num_experts] input.
-    const int64_t token_row_offset = block_id * kMoeGateRowsPerWg * num_experts + row_local_id * num_experts;
-    const int64_t token_row_chunk_offset = token_row_offset + thread_id * vpt;
+    const int64_t token_row_offset = (block_id * kMoeGateRowsPerWg + row_local_id) * num_experts;
+    const int64_t token_row_chunk_offset = token_row_offset + static_cast<int64_t>(thread_id) * vpt;
 
     const T* thread_row_ptr = input_ + token_row_chunk_offset;
     const T* bias_ptr = bias_ + thread_id * vpt;
 
-    T row_chunk[kMoeGateMaxVpt];
-    T bias_chunk[kMoeGateMaxVpt];
+    float row_chunk[kMoeGateMaxVpt];
+    float bias_chunk[kMoeGateMaxVpt];
     if (sg.get_local_id()[0] < static_cast<size_t>(num_expert_groups)) {
+      ////////////////////// Sigmoid + Add Bias (FP32) //////////////////////
       for (int i = 0; i < vpt; ++i) {
-        row_chunk[i] = thread_row_ptr[i];
-        bias_chunk[i] = bias_ptr[i];
-      }
-
-      ////////////////////// Sigmoid //////////////////////
-      for (int i = 0; i < vpt; ++i) {
-        float x = static_cast<float>(-row_chunk[i]);
-        row_chunk[i] = static_cast<T>(1.0f / (1.0f + ::sycl::exp(x)));
-      }
-
-      ////////////////////// Add Bias //////////////////////
-      for (int i = 0; i < vpt; ++i) {
-        bias_chunk[i] = row_chunk[i] + bias_chunk[i];
+        const float x = -static_cast<float>(thread_row_ptr[i]);
+        row_chunk[i] = 1.0f / (1.0f + ::sycl::exp(x));
+        bias_chunk[i] = row_chunk[i] + static_cast<float>(bias_ptr[i]);
       }
     }
 
@@ -129,8 +116,8 @@ class MoeFusedGateKernel {
     for (int k_idx = 0; k_idx < num_expert_groups - topk_group_; ++k_idx) {
       int expert = thread_id * vpt;
       // local top-2
-      T max_val = -TYPE_MAX_V;
-      T max_val_second = -TYPE_MAX_V;
+      float max_val = -kTypeMaxF;
+      float max_val_second = -kTypeMaxF;
       if (sg.get_local_id()[0] < static_cast<size_t>(num_expert_groups)) {
         for (int i = 0; i < vpt; ++i) {
           float val = bias_chunk[i];
@@ -144,7 +131,7 @@ class MoeFusedGateKernel {
       }
 
       // Group weight = sum of top-2 sigmoid weights in the group.
-      T max_sum = max_val + max_val_second;
+      float max_sum = max_val + max_val_second;
 
       const uint32_t lane = sg.get_local_id()[0];  // 0..31
       const uint32_t logical_lane = lane & (num_expert_groups - 1);
@@ -155,7 +142,7 @@ class MoeFusedGateKernel {
         const uint32_t target_lane = group_base + target_logical;
         const uint32_t xor_mask = lane ^ target_lane;
 
-        T other_max_sum = ::sycl::permute_group_by_xor(sg, max_sum, xor_mask);
+        float other_max_sum = ::sycl::permute_group_by_xor(sg, max_sum, xor_mask);
         int other_expert = ::sycl::permute_group_by_xor(sg, expert, xor_mask);
 
         // higher indices win
@@ -171,7 +158,7 @@ class MoeFusedGateKernel {
         const int thread_group_idx = item.get_global_linear_id() % num_expert_groups;
         if (thread_group_idx == thread_to_clear_in_group) {
           for (int i = 0; i < vpt; ++i) {
-            bias_chunk[i] = TYPE_MAX_V;
+            bias_chunk[i] = kTypeMaxF;
           }
         }
       }
@@ -181,21 +168,21 @@ class MoeFusedGateKernel {
     float output_sum = 0.0f;
     const int first_elt_read_by_thread = thread_id * vpt;
     for (int k_idx = 0; k_idx < topk_excluding_share_expert_fusion; ++k_idx) {
-      T max_val = -TYPE_MAX_V;
+      float max_val = -kTypeMaxF;
       int expert = 0;
       if (sg.get_local_id()[0] < static_cast<size_t>(num_expert_groups)) {
         max_val = bias_chunk[0];
         expert = first_elt_read_by_thread;
-        if (max_val != TYPE_MAX_V) {
+        if (max_val != kTypeMaxF) {
           for (int i = 1; i < vpt; ++i) {
-            T val = bias_chunk[i];
+            float val = bias_chunk[i];
             if (val > max_val) {
               max_val = val;
               expert = first_elt_read_by_thread + i;
             }
           }
         } else {
-          max_val = -TYPE_MAX_V;
+          max_val = -kTypeMaxF;
         }
       }
 
@@ -209,7 +196,7 @@ class MoeFusedGateKernel {
         const uint32_t target_lane = group_base + target_logical;
         const uint32_t xor_mask = lane ^ target_lane;
 
-        T other_max = ::sycl::permute_group_by_xor(sg, max_val, xor_mask);
+        float other_max = ::sycl::permute_group_by_xor(sg, max_val, xor_mask);
         int other_expert = ::sycl::permute_group_by_xor(sg, expert, xor_mask);
 
         // lower indices win on ties
@@ -222,13 +209,12 @@ class MoeFusedGateKernel {
       // Store the selected top-k index/weight and clear it for the next round.
       if (sg.get_local_id()[0] < static_cast<size_t>(num_expert_groups)) {
         const int thread_to_clear_in_group = expert / vpt;
-        const int thread_row = item.get_global_linear_id() / kMoeGateMaxVpt;
-        const int idx = topk_ * thread_row + k_idx;
+        const int64_t idx = static_cast<int64_t>(topk_) * thread_row + k_idx;
         const int thread_group_idx = item.get_global_linear_id() % num_expert_groups;
         if (thread_group_idx == thread_to_clear_in_group) {
           const int expert_to_clear_in_thread = expert % vpt;
-          bias_chunk[expert_to_clear_in_thread] = -TYPE_MAX_V;
-          output_[idx] = static_cast<float>(row_chunk[expert_to_clear_in_thread]);
+          bias_chunk[expert_to_clear_in_thread] = -kTypeMaxF;
+          output_[idx] = row_chunk[expert_to_clear_in_thread];
           indices_[idx] = static_cast<int32_t>(expert);
         }
 
@@ -241,8 +227,7 @@ class MoeFusedGateKernel {
     if (sg.get_local_id()[0] < static_cast<size_t>(num_expert_groups)) {
       const int thread_group_idx = item.get_global_linear_id() % num_expert_groups;
       if (thread_group_idx == 0 && num_fused_shared_experts_ > 0) {
-        const int thread_row = item.get_global_linear_id() / kMoeGateMaxVpt;
-        int32_t last_idx = topk_ * thread_row + topk_excluding_share_expert_fusion;
+        int64_t last_idx = static_cast<int64_t>(topk_) * thread_row + topk_excluding_share_expert_fusion;
         int32_t expert_offset = 0;
         indices_[last_idx] = static_cast<int32_t>(num_experts + expert_offset);
         output_[last_idx] = output_sum / routed_scaling_factor_;
@@ -259,9 +244,8 @@ class MoeFusedGateKernel {
 
       ////////////////////// Rescale Output //////////////////////
       if (thread_group_idx == 0) {
-        const int thread_row = item.get_global_linear_id() / kMoeGateMaxVpt;
         for (int i = 0; i < topk_; ++i) {
-          const int64_t idx = topk_ * thread_row + i;
+          const int64_t idx = static_cast<int64_t>(topk_) * thread_row + i;
           output_[idx] = output_[idx] / output_sum;
           if (apply_routed_scaling_factor_on_output_) {
             output_[idx] *= routed_scaling_factor_;
@@ -276,7 +260,7 @@ class MoeFusedGateKernel {
   const T* bias_;
   float* output_;
   int32_t* indices_;
-  int32_t num_rows_;
+  int64_t num_rows_;
   int32_t vpt_;
   int32_t num_experts_;
   int32_t num_expert_groups_;
@@ -324,7 +308,7 @@ void moe_fused_gate_launcher(
       bias_ptr,
       output_ptr,
       indices_ptr,
-      static_cast<int32_t>(num_rows),
+      num_rows,
       vpt,
       static_cast<int32_t>(num_experts),
       static_cast<int32_t>(num_expert_group),

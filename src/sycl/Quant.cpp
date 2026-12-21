@@ -150,11 +150,7 @@ struct QuantizeVal;
 template <>
 struct QuantizeVal<cutlass::float_e4m3_t> {
   static inline uint8_t apply(float val, float inv_scale, float min_8bit, float max_8bit) {
-    // cvt_float_to_fp8_e4m3 requires finite inputs within [-448, 448]; clamp
-    // bounds to E4M3FN finite range independently of caller-supplied min/max.
-    const float lo = sycl::fmax(min_8bit, -kFP8E4M3Max);
-    const float hi = sycl::fmin(max_8bit, kFP8E4M3Max);
-    return cvt_float_to_fp8_e4m3(sycl::fmax(sycl::fmin(val * inv_scale, hi), lo));
+    return castToFp8E4M3RN(sycl::fmax(sycl::fmin(val * inv_scale, max_8bit), min_8bit));
   }
 };
 

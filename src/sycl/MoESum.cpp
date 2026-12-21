@@ -15,12 +15,13 @@
 #include "sgl_kernel_export.h"
 
 /*
- *  [NB]: MoE Sum(Reduce) Parallel Scheme (0 SLM, 0 WG barrier):
- *   - `moe_sum` / `moe_sum_reduce`: unified 2D grid parallel on
- *     [num_tokens, ceil(num_vecs / wg_size) * wg_size] with local = [1, wg_size] (wg_size <= 256).
- *
- *   - Long rows (hidden_dim = 4096/8192) split across multiple WGs
- *     to saturate Xe-cores on small-batch decode while maximizing DRAM bandwidth on large batches.
+ *  [NB]: MoE Sum(Reduce) Parallel Scheme (0 SLM, 0 WG barrier, 16B aligned_vec):
+ *   - Input: [T, K, H] (num_tokens, topk, hidden_size) -> Output: [T, H]
+ *   - Parallel on (T, H), serial FP32 reduction on K:
+ *     [T, K, H] -> view [T, K, H/(WG*VEC), WG, VEC] -> transpose [T, H/(WG*VEC), WG, K, VEC]
+ *     grid = (T, H/(WG*VEC)), local = (1, WG <= 256); each lane loops over K in FP32 regs.
+ *   - Long rows (H = 4096/8192) split across multiple WGs to saturate Xe-cores on small-batch
+ *     decode while maximizing DRAM bandwidth on large batches.
  */
 
 namespace {
@@ -109,7 +110,7 @@ void dispatch_moe_sum(
 void moe_sum_common(at::Tensor& input, at::Tensor& output, double routed_scaling_factor, bool is_reduce) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, input);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, output);
-  TORCH_CHECK(input.device() == output.device(), "input and output must be on the same device");
+  CHECK_SAME_DEVICE(input, output);
   TORCH_CHECK(input.scalar_type() == output.scalar_type(), "input and output must have the same dtype");
   TORCH_CHECK(input.size(0) == output.size(0), "token dim mismatch");
   TORCH_CHECK(input.size(2) == output.size(1), "hidden_dim mismatch");

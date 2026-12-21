@@ -245,5 +245,33 @@ def test_moe_fused_gate_combined(
     )
 
 
+def test_moe_fused_gate_rejects_invalid_inputs():
+    x = torch.randn((4, 256), dtype=torch.bfloat16, device="xpu")
+    bias = torch.randn((256,), dtype=torch.bfloat16, device="xpu")
+    with pytest.raises(RuntimeError):
+        moe_fused_gate(x, bias, num_expert_group=0, topk_group=4, topk=8)
+    with pytest.raises(RuntimeError):
+        moe_fused_gate(x, bias, num_expert_group=8, topk_group=0, topk=8)
+    with pytest.raises(RuntimeError):
+        moe_fused_gate(x, bias, num_expert_group=8, topk_group=9, topk=8)
+    with pytest.raises(RuntimeError):
+        moe_fused_gate(
+            x,
+            bias,
+            num_expert_group=8,
+            topk_group=4,
+            topk=1,
+            num_fused_shared_experts=1,
+        )
+    with pytest.raises(RuntimeError):
+        moe_fused_gate(
+            torch.randn((4, 256), dtype=torch.float64, device="xpu"),
+            None,
+            num_expert_group=8,
+            topk_group=4,
+            topk=8,
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

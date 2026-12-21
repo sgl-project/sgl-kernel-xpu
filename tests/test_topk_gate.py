@@ -15,10 +15,16 @@ def assert_equal(
     ref_indices: torch.Tensor,
     indices: torch.Tensor,
     bs: int,
+    ref_weights: Optional[torch.Tensor] = None,
+    weights: Optional[torch.Tensor] = None,
+    rtol: float = 1e-3,
+    atol: float = 1e-4,
     max_permit_error: int = 0,
 ):
     indices_ref_cpu = ref_indices.cpu().tolist()
     indices_our_cpu = indices.cpu().tolist()
+    weights_ref_cpu = ref_weights.cpu().tolist() if ref_weights is not None else None
+    weights_our_cpu = weights.cpu().tolist() if weights is not None else None
 
     wrong_values = 0
     for token_idx in range(bs):
@@ -36,6 +42,22 @@ def assert_equal(
                     f"{more_values=}, {less_values=}"
                 )
         assert wrong_values <= max_permit_error, f"{wrong_values=}, {max_permit_error=}"
+
+        if weights_ref_cpu is not None and weights_our_cpu is not None:
+            ref_by_idx = dict(
+                zip(indices_ref_cpu[token_idx], weights_ref_cpu[token_idx])
+            )
+            our_by_idx = dict(
+                zip(indices_our_cpu[token_idx], weights_our_cpu[token_idx])
+            )
+            for idx in indices_ref_set & indices_our_set:
+                expected = ref_by_idx[idx]
+                actual = our_by_idx[idx]
+                tol = atol + rtol * abs(expected)
+                assert abs(actual - expected) <= tol, (
+                    f"Weight mismatch at token {token_idx}, expert {idx}: "
+                    f"expected {expected}, got {actual}, tol {tol}"
+                )
 
 
 def fused_topk_sigmoid_torch_native(
@@ -170,7 +192,14 @@ def test_topk_sigmoid(
         num_fused_shared_experts,
     )
 
-    assert_equal(selection_scores, ref_topk_indices, topk_indices, n_token)
+    assert_equal(
+        selection_scores,
+        ref_topk_indices,
+        topk_indices,
+        n_token,
+        ref_weights=ref_token_weights,
+        weights=topk_weights,
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -250,6 +279,8 @@ def test_topk_softmax(dtype, n_token, n_topk, n_expert, renormalize):
         ref_topk_indices,
         topk_indices,
         n_token,
+        ref_weights=ref_token_weights,
+        weights=topk_weights,
     )
 
 

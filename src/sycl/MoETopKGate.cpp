@@ -327,7 +327,7 @@ struct TopkGatingWarpKernel {
           const int target_idx = ldg_group_for_expert * ELTS_PER_LDG + (expert & (ELTS_PER_LDG - 1));
 #pragma unroll
           for (int ii = 0; ii < VPT; ++ii) {
-            if (ii == target_idx) row_chunk[ii] = -10000.0f;
+            if (ii == target_idx) row_chunk[ii] = kNegInfinity;
           }
         }
       }
@@ -409,6 +409,7 @@ SGL_KERNEL_EXPORT void topk_sigmoid(
   CHECK_INPUT(2, gating_output);
   CHECK_INPUT(2, at::kFloat, topk_weights);
   CHECK_INPUT(2, at::kInt, topk_indices);
+  CHECK_SAME_DEVICE(gating_output, topk_weights, topk_indices);
 
   const int64_t n_tokens = gating_output.size(0);
   const int64_t n_experts = gating_output.size(1);
@@ -441,6 +442,7 @@ SGL_KERNEL_EXPORT void topk_sigmoid(
   if (correction_bias.has_value()) {
     const auto& bias = correction_bias.value();
     CHECK_INPUT(1, at::kFloat, bias);
+    CHECK_SAME_DEVICE(gating_output, bias);
     CHECK_SHAPE(bias, n_experts);
     bias_ptr = bias.data_ptr<float>();
   }
@@ -491,6 +493,7 @@ topk_softmax(at::Tensor& topk_weights, at::Tensor& topk_indices, at::Tensor& gat
   CHECK_INPUT(2, gating_output);
   CHECK_INPUT(2, at::kFloat, topk_weights);
   CHECK_INPUT(2, at::kInt, topk_indices);
+  CHECK_SAME_DEVICE(gating_output, topk_weights, topk_indices);
 
   const int64_t n_tokens = gating_output.size(0);
   const int64_t n_experts = gating_output.size(1);

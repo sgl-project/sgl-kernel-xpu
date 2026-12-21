@@ -577,7 +577,7 @@ void moe_fused_gate_kernel_dynamic(
     torch::Tensor& output,
     torch::Tensor& indices,
     int64_t num_rows,
-    [[maybe_unused]] int64_t num_expert_group,
+    int64_t num_expert_group,
     int64_t topk_group,
     int64_t topk,
     int64_t num_fused_shared_experts,
@@ -588,19 +588,19 @@ void moe_fused_gate_kernel_dynamic(
   auto input_ptr = reinterpret_cast<T*>(input.data_ptr());
   auto output_ptr = reinterpret_cast<float*>(output.data_ptr());
   auto indices_ptr = reinterpret_cast<int32_t*>(indices.data_ptr());
-  int32_t num_experts = input.size(1);
+  int32_t num_experts = static_cast<int32_t>(input.size(1));
 
   auto stream = at::xpu::getCurrentXPUStream();
   auto queue = stream.queue();
 
-  uint32_t num_blocks = (num_rows + kRowsPerWg - 1) / kRowsPerWg;
-  sycl::range<3> global_range{num_blocks, kRowsPerWg, kSubGroupSize};
+  const int64_t num_blocks = div_up<int64_t>(num_rows, kRowsPerWg);
+  sycl::range<3> global_range{static_cast<size_t>(num_blocks), kRowsPerWg, kSubGroupSize};
   sycl::range<3> local_range{1, kRowsPerWg, kSubGroupSize};
 
   KernelParamsDynamic params;
-  params.NUM_EXPERTS = num_experts;       // e.g, for deepseek v3, this is 256
-  params.VPT = num_experts / topk_group;  // e.g., for deepseek v3, this is 256 / 8 = 32
-  params.NUM_EXPERT_GROUPS = topk_group;  // fixed as num_expert_group, e.g., for deepseek v3, this is 8
+  params.NUM_EXPERTS = num_experts;
+  params.VPT = num_experts / static_cast<int>(num_expert_group);
+  params.NUM_EXPERT_GROUPS = static_cast<int>(num_expert_group);
 
   using Kernel = moe_fused_gate_impl<T, decltype(params)>;
 
@@ -642,6 +642,7 @@ SGL_KERNEL_EXPORT std::vector<at::Tensor> moe_fused_gate(
   if (bias.has_value()) {
     const auto& bias_tensor = bias.value();
     CHECK_INPUT(1, bias_tensor);
+    CHECK_SAME_DEVICE(input, bias_tensor);
     TORCH_CHECK(input.dtype() == bias_tensor.dtype(), "input and bias should have the same dtype");
     TORCH_CHECK(
         bias_tensor.size(0) == input.size(1),
@@ -659,21 +660,37 @@ SGL_KERNEL_EXPORT std::vector<at::Tensor> moe_fused_gate(
   const at::DeviceGuard device_guard(input.device());
 
   int64_t num_rows = input.size(0);
-  int32_t num_experts = static_cast<int32_t>(input.size(1));
-  auto options = torch::TensorOptions().dtype(torch::kFloat32).device(input.device());
-
-  auto output = torch::empty({num_rows, topk}, options);
-  auto indices = torch::empty({num_rows, topk}, options.dtype(torch::kInt32));
-
-  TORCH_CHECK((num_experts & (num_experts - 1)) == 0, "num_experts must be a power of 2, but got ", num_experts);
+  int64_t num_experts_i64 = input.size(1);
   TORCH_CHECK(
-      num_experts % num_expert_group == 0,
-      "num_experts must be divisible by num_expert_group, but got ",
-      num_experts,
+      num_experts_i64 > 0 && (num_experts_i64 & (num_experts_i64 - 1)) == 0,
+      "num_experts must be a positive power of 2, but got ",
+      num_experts_i64);
+  TORCH_CHECK(
+      num_expert_group > 0 && num_experts_i64 % num_expert_group == 0,
+      "num_expert_group must be positive and divide num_experts, but got ",
+      num_experts_i64,
       " / ",
       num_expert_group);
+  TORCH_CHECK(
+      topk_group > 0 && topk_group <= num_expert_group,
+      "topk_group must be in (0, num_expert_group], but got ",
+      topk_group,
+      " vs ",
+      num_expert_group);
+  TORCH_CHECK(num_fused_shared_experts >= 0, "num_fused_shared_experts must be >= 0, got ", num_fused_shared_experts);
+  const int64_t routed_topk = topk - num_fused_shared_experts;
+  TORCH_CHECK(
+      routed_topk > 0 && routed_topk <= num_experts_i64,
+      "topk - num_fused_shared_experts must be in (0, num_experts], got ",
+      routed_topk,
+      " vs ",
+      num_experts_i64);
+  TORCH_CHECK(
+      !(num_fused_shared_experts > 0 && routed_scaling_factor == 0.0),
+      "routed_scaling_factor must be non-zero when num_fused_shared_experts > 0");
 
-  int computed_vpt = num_experts / num_expert_group;
+  int32_t num_experts = static_cast<int32_t>(num_experts_i64);
+  int computed_vpt = num_experts / static_cast<int>(num_expert_group);
   TORCH_CHECK(
       computed_vpt <= kMaxExpertsPerGroup,
       "Per group experts: num_experts / num_expert_group = (",
@@ -681,6 +698,10 @@ SGL_KERNEL_EXPORT std::vector<at::Tensor> moe_fused_gate(
       ") exceeds the maximum supported (",
       kMaxExpertsPerGroup,
       ")");
+
+  auto options = torch::TensorOptions().dtype(torch::kFloat32).device(input.device());
+  auto output = torch::empty({num_rows, topk}, options);
+  auto indices = torch::empty({num_rows, topk}, options.dtype(torch::kInt32));
 
   if (num_rows == 0) {
     return {output, indices};

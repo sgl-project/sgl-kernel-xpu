@@ -68,6 +68,15 @@
   SGL_CHECK_INPUT_SELECT(__VA_ARGS__, SGL_CHECK_INPUT_3, SGL_CHECK_INPUT_2, SGL_CHECK_INPUT_1) \
   (CHECK_LAST_DIM_CONTIGUOUS, __VA_ARGS__)
 
+template <typename... Tensors>
+inline bool all_same_device(const at::Tensor& first, const Tensors&... rest) {
+  const auto dev = first.device();
+  return ((rest.device() == dev) && ...);
+}
+
+#define CHECK_SAME_DEVICE(first, ...) \
+  TORCH_CHECK(all_same_device((first), __VA_ARGS__), #first ", " #__VA_ARGS__ " must be on the same device")
+
 #define CHECK_SAME_SHAPE(a, b) \
   TORCH_CHECK(                 \
       (a).sizes() == (b).sizes(), #a " and " #b " must have the same shape, got ", (a).sizes(), " vs ", (b).sizes())

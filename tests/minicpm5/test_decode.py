@@ -300,15 +300,17 @@ def test_moe_router_alternate_seed(groups, rows, seed):
 @pytest.mark.parametrize("dense", [True, False])
 @pytest.mark.parametrize("page_size", [64, 128])
 @pytest.mark.parametrize("cross_page", [False, True], ids=["first-token", "cross-page"])
-def test_decode_kv_page_boundaries(dense, page_size, cross_page):
+@pytest.mark.parametrize(("rows", "groups"), [(1, None), (4, 20)])
+def test_decode_kv_page_boundaries(dense, page_size, cross_page, rows, groups):
     Inputs(
         1,
         0,
         dense=dense,
         channelwise=True,
+        rows=rows,
         start=page_size if cross_page else 0,
         page_size=page_size,
-    ).compare()
+    ).compare(groups)
 
 
 def test_decode_step_layer_range():
@@ -546,19 +548,25 @@ def test_verify_shared_history(start):
     data.compare(groups=32, capture=True)
 
 
-def test_verify_wide_kv_offsets():
+@pytest.mark.parametrize(("groups", "verify"), [(20, False), (32, True)])
+def test_wide_kv_offsets(groups, verify):
     device = torch.device("xpu", 0)
-    if mono.work_groups(device) < 32:
-        pytest.skip("32-group path requires at least 32 Xe cores")
+    if mono.work_groups(device) < groups:
+        pytest.skip(f"{groups}-group path requires at least {groups} Xe cores")
     if torch.xpu.mem_get_info(device)[0] < 12 * 2**30:
         pytest.skip("needs two 4 GiB KV tensors and workspace headroom")
 
-    data = Inputs(1, 0, dense=False, channelwise=True, rows=8, verify=True)
-    set_long_shared_history(data, 32763)
+    data = Inputs(
+        1, 0, dense=False, channelwise=True, rows=8 if verify else 4, verify=verify
+    )
+    if verify:
+        set_long_shared_history(data, 32763)
     table = mono.LayerTable([data.weights], [False], 1)
 
     def replay():
-        workspace = mono.Workspace(device=device, dtype=data.dtype, layers=1, tp=1)
+        workspace = mono.Workspace(
+            device=device, dtype=data.dtype, layers=1, tp=1, groups=groups
+        )
         graph = torch.xpu.XPUGraph()
         with torch.xpu.graph(graph):
             outputs = data.step(workspace, table)

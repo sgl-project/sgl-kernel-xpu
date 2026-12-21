@@ -203,7 +203,8 @@ scalar single-row expert path for functional testing.
 python -m pytest -q tests/minicpm5 -k 'not test_tp2'
 FI_TCP_IFACE=lo torchrun --standalone --nproc-per-node=2 -m pytest -q tests/minicpm5/test_decode.py -k test_tp2
 FI_TCP_IFACE=lo torchrun --standalone --nproc-per-node=2 -m pytest -q tests/minicpm5/test_draft.py
-python benchmark/bench_minicpm5_w8a16.py --tp 1
+python benchmark/bench_minicpm5_decode.py
+FI_TCP_IFACE=lo torchrun --standalone --nproc-per-node=2 benchmark/bench_minicpm5_decode.py --rows 8 --verify-context 32763
 ```
 
 The tests generate weights locally and compare the fused output and KV updates

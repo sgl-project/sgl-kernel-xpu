@@ -111,3 +111,26 @@ def test_dequant_sum_rejects_strided_and_unsupported_buffers():
     own_odd = torch.zeros(rows, 129, dtype=torch.bfloat16, device=DEVICE)
     with pytest.raises(ValueError, match="GROUP"):
         dequant_sum(own_odd, q_odd, s_odd, 0, torch.empty_like(own_odd))
+
+
+def test_push_reduce_scatter_validates_before_the_collective(monkeypatch):
+    """Bad buffers raise before the first barrier (and before deep_symm is
+    imported), so no rank is left waiting in the collective."""
+    import sgl_kernel.fp8_reduce_scatter as rs
+
+    world, rows, hidden = 2, 3, 256
+    monkeypatch.setattr(rs.dist, "get_world_size", lambda group=None: world)
+    x = torch.randn(world * rows, hidden).bfloat16().to(DEVICE)
+    q, s = quantize_blocks(x)
+    own = x.view(world, rows, hidden)[0]
+    out = torch.empty_like(own)
+    padded = torch.zeros(rows, 2 * hidden, dtype=torch.bfloat16, device=DEVICE)
+    bad_calls = {
+        "shape": (q, s[:, :1], own, out),
+        "contiguous": (q, s, padded[:, :hidden], out),
+        "bf16 / fp16": (q, s, own, out.float()),
+        "e4m3": (q.view(torch.uint8), s, own, out),
+    }
+    for match, (q_, s_, own_, out_) in bad_calls.items():
+        with pytest.raises(ValueError, match=match):
+            rs.fp8_push_reduce_scatter_quantized(q_, s_, own_, None, out_)

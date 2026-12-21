@@ -84,6 +84,8 @@ def uses_push_reduce_scatter(
         world_size > 1
         and input.is_xpu
         and input.dtype in _DEEPSYMM_DTYPES
+        and output.device == input.device
+        and output.dtype == input.dtype
         and input.is_contiguous()
         and output.is_contiguous()
         and input.dim() >= 1

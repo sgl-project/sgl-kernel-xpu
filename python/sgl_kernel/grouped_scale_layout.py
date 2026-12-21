@@ -107,6 +107,17 @@ def pack_grouped_a_scales(
     """
     # Torch reference implementation.
     # TODO: will be optimized with kernel libs.
+    if a_scale.dim() not in (1, 2):
+        raise ValueError(f"expected a_scale.dim() in (1, 2), got {a_scale.dim()}")
+    if not (
+        m_counts.dim() == 1
+        and m_counts.numel() > 0
+        and m_counts.dtype in (torch.int32, torch.int64)
+    ):
+        raise ValueError(
+            "expected a non-empty 1-D int32 / int64 m_counts, got "
+            f"{(m_counts.dtype, tuple(m_counts.shape))}"
+        )
     per_tensor = a_scale.dim() == 1
     rows = a_scale.shape[0]
     scale_k = _TENSOR_SCALE_K if per_tensor else a_scale.shape[1]

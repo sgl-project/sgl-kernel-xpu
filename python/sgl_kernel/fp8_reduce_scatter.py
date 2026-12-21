@@ -221,15 +221,40 @@ def fp8_push_reduce_scatter_quantized(
     blocks (e.g. written by the MoE combine): ``q`` [world * rows, H] e4m3 and
     ``s`` [world * rows, H // 128] fp32 hold every rank's block (this rank's
     block is not read); ``own`` [rows, H] is this rank's block in bf16 / fp16."""
-    from deep_symm.async_tp import get_symm_mem_workspace
-
     world = dist.get_world_size(group)
     rows, h = out.shape
-    if not (q.shape == (world * rows, h) and own.shape == out.shape and h % GROUP == 0):
-        raise ValueError(
-            "expected q.shape == (world * rows, h) and own.shape == out.shape and h % GROUP == 0"
-        )
     groups = h // GROUP
+    # Every check precedes the first barrier: a rank raising later would leave its
+    # peers waiting in the collective.
+    if not (
+        h % GROUP == 0
+        and q.shape == (world * rows, h)
+        and s.shape == (world * rows, groups)
+        and own.shape == out.shape
+    ):
+        raise ValueError(
+            "expected h % GROUP == 0, q.shape == (world * rows, h), "
+            "s.shape == (world * rows, h // GROUP) and own.shape == out.shape, "
+            f"got {(q.shape, s.shape, own.shape, out.shape)}"
+        )
+    if not all(t.is_contiguous() for t in (q, s, own, out)):
+        raise ValueError("expected q, s, own and out to be contiguous")
+    if not (
+        out.dtype in (torch.bfloat16, torch.float16)
+        and own.dtype in (torch.bfloat16, torch.float16)
+        and q.dtype == torch.float8_e4m3fn
+        and s.dtype == torch.float32
+    ):
+        raise ValueError(
+            "expected bf16 / fp16 own and out, e4m3 q and fp32 s, "
+            f"got {(own.dtype, out.dtype, q.dtype, s.dtype)}"
+        )
+    if not (add is None or (add.shape == out.shape and add.is_contiguous())):
+        raise ValueError(
+            "expected add is None or (add.shape == out.shape and add.is_contiguous())"
+        )
+    from deep_symm.async_tp import get_symm_mem_workspace
+
     value_bytes = world * rows * h
     ws = get_symm_mem_workspace(
         group.group_name, min_size=value_bytes + world * rows * groups * 4

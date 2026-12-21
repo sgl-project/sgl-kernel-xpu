@@ -33,8 +33,7 @@ def _producers_supported() -> bool:
     return is_xe3_arch()
 
 
-# A mark, not a module-level skip: run_suite treats "no tests collected" as a failure.
-pytestmark = pytest.mark.skipif(
+_xe3_only = pytest.mark.skipif(
     not _producers_supported(),
     reason="the grouped MXFP4 producers are supported on Xe3 only",
 )
@@ -162,6 +161,7 @@ def _run(gate_up, counts, limit):
 
 
 # limit 100 clamps up (|up| reaches ~300) but not the saturated gate.
+@_xe3_only
 @pytest.mark.parametrize("limit", [None, 100.0])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("hidden", [64, 96, 576])
@@ -175,6 +175,7 @@ def test_matches_reference(counts, hidden, dtype, limit):
     assert torch.equal(q, q_ref)
 
 
+@_xe3_only
 @pytest.mark.skipif(DEVICE != "xpu", reason="captures an XPU graph")
 def test_swiglu_captures_with_xpu_default_device():
     torch.manual_seed(0)
@@ -191,6 +192,7 @@ def test_swiglu_captures_with_xpu_default_device():
     assert torch.equal(s.view(torch.uint8), s_ref.view(torch.uint8))
 
 
+@_xe3_only
 def test_rows_past_the_routed_ones_are_not_written():
     """Expert parallelism leaves rows past sum(m_counts) unused: they are not
     quantized and their scales land nowhere."""
@@ -206,6 +208,7 @@ def test_rows_past_the_routed_ones_are_not_written():
     assert torch.count_nonzero(s[full.numel() :]) == 0
 
 
+@_xe3_only
 def test_scale_edges():
     """Group absmax just below / at a power of two, an all-zero group (eps
     floor), and E2M1 ties: the exponent comes from the fp32 bits, ties go even."""
@@ -235,6 +238,7 @@ def test_scale_edges():
     assert torch.equal(q, q_ref)
 
 
+@_xe3_only
 @pytest.mark.parametrize("limit", [None, 7.0])
 def test_unsaturated_sigmoid_is_close(limit):
     """Only exp2 is backend-defined: a product moves by at most one ulp, which
@@ -249,6 +253,7 @@ def test_unsaturated_sigmoid_is_close(limit):
     _assert_close_to_reference(q, _unsurface(s, counts, hidden // 32), q_ref, s_ref)
 
 
+@_xe3_only
 @pytest.mark.skipif(DEVICE != "xpu", reason="compares with the SYCL kernels")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("limit", [None, 10.0])
@@ -309,6 +314,7 @@ def _routing(tokens, topk, num_experts, local_experts, seed):
     return counts, row_token
 
 
+@_xe3_only
 @pytest.mark.parametrize("hidden", [64, 160, 5120])
 @pytest.mark.parametrize("ep", [False, True])
 def test_gather_matches_reference(hidden, ep):
@@ -331,6 +337,7 @@ def test_gather_matches_reference(hidden, ep):
     assert torch.count_nonzero(s[full.numel() :]) == 0
 
 
+@_xe3_only
 @pytest.mark.skipif(DEVICE != "xpu", reason="compares with the SYCL kernels")
 @pytest.mark.parametrize("ep", [False, True])
 def test_gather_against_unfused_path(ep):
@@ -382,6 +389,7 @@ def test_quantize_rows_matches_reference(hidden):
     assert torch.equal(s.cpu().reshape(-1), s_ref.reshape(-1))
 
 
+@_xe3_only
 @pytest.mark.parametrize("hidden", [64, 5120])
 @pytest.mark.parametrize("ep", [False, True])
 def test_prequant_gather_equals_fused_gather(hidden, ep):
@@ -414,6 +422,7 @@ def test_prequant_gather_equals_fused_gather(hidden, ep):
     assert torch.equal(s.view(torch.uint8), s_ref.view(torch.uint8))
 
 
+@_xe3_only
 @pytest.mark.parametrize("producer", ["gather", "prequant", "swiglu"])
 @pytest.mark.parametrize("ep", [False, True])
 def test_upper_bound_launch_equals_trimmed(producer, ep):
@@ -454,6 +463,7 @@ def test_upper_bound_launch_equals_trimmed(producer, ep):
     assert torch.count_nonzero(s[s_ref.numel() :]) == 0
 
 
+@_xe3_only
 @pytest.mark.parametrize("producer", ["gather", "prequant", "swiglu"])
 @pytest.mark.parametrize("programs", [1, 3])
 def test_capped_row_programs_equal_one_per_block(monkeypatch, producer, programs):
@@ -488,6 +498,7 @@ def test_capped_row_programs_equal_one_per_block(monkeypatch, producer, programs
     assert torch.equal(s.view(torch.uint8).cpu(), s_ref.view(torch.uint8).cpu())
 
 
+@_xe3_only
 def test_rejects_strided_surface():
     """A caller surface is indexed as a dense byte array."""
     counts, hidden = [1], 64
@@ -503,6 +514,7 @@ def test_rejects_strided_surface():
         )
 
 
+@_xe3_only
 @pytest.mark.parametrize("producer", ["swiglu", "gather"])
 @pytest.mark.parametrize("counts", [[1000, 1], [-5, 1], [1, 1 << 30]])
 def test_malformed_counts_stay_in_bounds(producer, counts):
@@ -551,8 +563,23 @@ def test_set_flags():
         moe_combine_triton.set_triton_combine(False)
 
 
+@_xe3_only
 def test_rejects_strided_counts():
     counts = torch.tensor([1, 99, 1, 99], dtype=torch.int32, device=DEVICE)[::2]
     gate_up = torch.randn(2, 128, device=DEVICE).bfloat16()
     with pytest.raises(ValueError, match="is_contiguous"):
         swiglu_mxfp4_quant_grouped(gate_up, counts, None)
+
+
+@pytest.mark.skipif(
+    DEVICE != "xpu" or _producers_supported(),
+    reason="checks that other XPUs reject the Xe3-only producers",
+)
+def test_grouped_producers_reject_non_xe3():
+    m_counts = torch.tensor([2], dtype=torch.int32, device=DEVICE)
+    x = torch.randn(2, 64, device=DEVICE).bfloat16()
+    row_map = torch.zeros(2, dtype=torch.int32, device=DEVICE)
+    with pytest.raises(RuntimeError, match="Xe3 only"):
+        swiglu_mxfp4_quant_grouped(_saturated(2, 64, 1.0).to(DEVICE), m_counts, None)
+    with pytest.raises(RuntimeError, match="Xe3 only"):
+        gather_mxfp4_quant_grouped(x, row_map, m_counts)

@@ -45,6 +45,20 @@ def _world_sizes():
     return [n for n in (2, 4) if n <= count]
 
 
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="needs an XPU")
+def test_push_reduce_scatter_rejects_mismatched_output(monkeypatch):
+    """An output on another device or in another dtype stays on XCCL."""
+    from sgl_kernel import ccl
+
+    monkeypatch.setattr(ccl, "_use_rs", True)
+    monkeypatch.setattr(ccl.dist, "get_world_size", lambda group=None: 2)
+    x = torch.zeros(4, 128, dtype=torch.bfloat16, device="xpu")
+    other_dtype = torch.empty(2, 128, dtype=torch.float16, device="xpu")
+    on_cpu = torch.empty(2, 128, dtype=torch.bfloat16)
+    assert not ccl.uses_push_reduce_scatter(other_dtype, x)
+    assert not ccl.uses_push_reduce_scatter(on_cpu, x)
+
+
 def _rs_worker(world_size: int, rank: int, port: int, enabled: bool) -> None:
     from sgl_kernel import ccl
 

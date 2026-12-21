@@ -1970,6 +1970,15 @@ def test_fused_k_norm_rope_flashmla_v41_errors():
         sgl_kernel.fused_k_norm_rope_flashmla(
             kv, weight, freqs, pos, loc, v4_cache, 1e-6, 64, "v41_fp4"
         )
+    # The right page stride, but logical pages that overlap in memory.
+    page_bytes = _v41_page_bytes(64)
+    storage = torch.zeros(3 * page_bytes, dtype=torch.uint8, device=device)
+    overlapping = storage.as_strided((2, 2 * page_bytes), (page_bytes, 1))
+    with pytest.raises(RuntimeError, match="kvcache must be contiguous"):
+        sgl_kernel.fused_k_norm_rope_flashmla(
+            kv, weight, freqs, pos, loc, overlapping, 1e-6, 64, "v41"
+        )
+    assert int(storage.sum()) == 0
 
 
 if __name__ == "__main__":

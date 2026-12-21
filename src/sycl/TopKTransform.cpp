@@ -1267,7 +1267,7 @@ SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
     TORCH_CHECK(scores.size(1) <= max_loop_extent, "too many candidate positions");
     if (scores.size(0) == 0 || topk == 0) return output;
     if (scores.size(1) == 0) return output.fill_(-1);
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, scores.scalar_type(), "topk_among_blocks", [&] {
+    AT_DISPATCH_FLOATING_TYPES_V2(scores.scalar_type(), "topk_among_blocks", [&] {
       TopKAmongRowKernel<scalar_t> kernel(
           scores.data_ptr<scalar_t>(),
           lengths_i32.data_ptr<int32_t>(),
@@ -1298,7 +1298,7 @@ SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
   if (scores.size(1) == 0 || blocks.size(1) == 0) return output.fill_(-1);
   const int block_shift =
       (block_size & (block_size - 1)) == 0 ? __builtin_ctzll(static_cast<uint64_t>(block_size)) : -1;
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, scores.scalar_type(), "topk_among_blocks", [&] {
+  AT_DISPATCH_FLOATING_TYPES_V2(scores.scalar_type(), "topk_among_blocks", [&] {
     TopKAmongBlocksKernel<scalar_t> kernel(
         scores.data_ptr<scalar_t>(),
         lengths_i32.data_ptr<int32_t>(),

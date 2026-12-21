@@ -2467,6 +2467,7 @@ SGL_KERNEL_EXPORT void fused_k_norm_rope_flashmla(
         head_dim,
         " and ",
         rope_dim);
+    CHECK_CONTIGUOUS(kvcache);
     const int64_t page_bytes = kvcache.stride(0);
     TORCH_CHECK(
         page_bytes == flashmla::page_bytes(true, page_size),

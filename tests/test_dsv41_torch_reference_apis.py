@@ -282,6 +282,20 @@ def test_pack_grouped_a_scales_single_expert():
     assert int(packed.view(torch.uint8)[0, n:].count_nonzero()) == 0
 
 
+def test_pack_grouped_a_scales_rejects_malformed_inputs():
+    counts = torch.tensor([2], dtype=torch.int32, device=DEVICE)
+    with pytest.raises(ValueError, match="a_scale.dim"):
+        pack_grouped_a_scales(torch.zeros(2, 2, 2, dtype=torch.uint8), counts)
+    scales = torch.zeros(4, 2, dtype=torch.uint8, device=DEVICE)
+    for bad in (
+        counts[:0],
+        counts.view(1, 1),
+        counts.float(),
+    ):
+        with pytest.raises(ValueError, match="m_counts"):
+            pack_grouped_a_scales(scales, bad)
+
+
 def test_moe_weight_plan_standard_roundtrip():
     w1 = torch.zeros(2, 64, 128, device=DEVICE).to(torch.float8_e4m3fn)
     w2 = torch.zeros(2, 128, 32, device=DEVICE).to(torch.float8_e4m3fn)

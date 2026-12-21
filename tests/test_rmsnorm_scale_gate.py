@@ -589,7 +589,10 @@ def test_the_largest_hidden_is_accepted():
 @pytest.mark.parametrize("hidden", [256, 384, 640, 1920, 3840, 4096, 6144, 8192])
 @pytest.mark.parametrize("batch,seq_len", EXACT_ROWS)
 def test_fp32_norm_bit_exact_vs_autocast_eager(batch, seq_len, hidden):
-    """fp32_norm=True is the chain as eager runs it under autocast: FP32 norm, one rounding, BF16 `* scale`."""
+    """fp32_norm=True is the chain as eager runs it under autocast: FP32 norm, one rounding, BF16 `* scale`.
+
+    Bit-exact on torch < 2.16; from 2.16 within utils.assert_matches_eager_norm's rounding bounds.
+    """
     torch.manual_seed(hidden * 11 + seq_len)
     for maker in (make, make_with_outliers):
         x, gate, residual, weight, next_weight, scale = maker(batch, seq_len, hidden)
@@ -601,12 +604,14 @@ def test_fp32_norm_bit_exact_vs_autocast_eager(batch, seq_len, hidden):
         assert_matches_eager_norm(
             rmsnorm_tanh_gate_residual(x, gate, residual, weight, EPS, fp32_norm=True),
             y_ref,
+            after_add=True,
         )
         y, z = rmsnorm_tanh_gate_residual_rmsnorm_scale(
             x, gate, residual, weight, next_weight, scale, EPS, fp32_norm=True
         )
-        assert_matches_eager_norm(y, y_ref)
-        assert_matches_eager_norm(z, autocast_scale(y_ref, next_weight, scale))
+        assert_matches_eager_norm(y, y_ref, after_add=True)
+        # z follows from the kernel's own y, so the second norm is checked on its input
+        assert_matches_eager_norm(z, autocast_scale(y, next_weight, scale))
 
 
 @pytest.mark.parametrize(

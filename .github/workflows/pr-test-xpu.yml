@@ -291,6 +291,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y curl ca-certificates gpg
+          # the DLE base image ships the kobuk PPA source; use only the omix channel
           rm -f /etc/apt/sources.list.d/kobuk-team-ubuntu-intel-graphics-*.sources
           curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key \
             | gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg
@@ -306,7 +307,7 @@ jobs:
           uv venv --python 3.12 /opt/venv
           . /opt/venv/bin/activate
           uv pip install cmake ninja
-          uv pip install "torch==${TORCH_VERSION}" torchvision triton-xpu --index-url https://download.pytorch.org/whl/xpu
+          uv pip install "torch==${TORCH_VERSION}" torchvision==0.29.2 triton-xpu --index-url https://download.pytorch.org/whl/xpu
           EOF
 
       - name: Build for CRI

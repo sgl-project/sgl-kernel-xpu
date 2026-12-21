@@ -68,10 +68,18 @@ def run_case(rows, hidden, warmup, rep):
 
     candidate = fused()
     reference = eager()
-    # F.rms_norm sums in another order from torch 2.16 (intel/torch-xpu-ops #5721, vec_size 4->8): up to 4 BF16
-    # steps (2^-5) apart from the kernel, the reorder bound documented in tests/test_rmsnorm_scale_gate.py.
-    tol = 1e-2 if torch.__version__ < "2.16" else 4 * 2.0**-7
-    torch.testing.assert_close(candidate, reference, atol=tol, rtol=tol, equal_nan=True)
+    if tuple(int(p) for p in torch.__version__.split(".")[:2]) < (2, 16):
+        torch.testing.assert_close(
+            candidate, reference, atol=1e-2, rtol=1e-2, equal_nan=True
+        )
+    else:
+        # F.rms_norm sums in another order from torch 2.16 (intel/torch-xpu-ops #5721, vec_size 4->8); after
+        # + shift that is within 2 BF16 steps of the row's largest value (tests/utils.py NORM_ADD_ROW_TOL).
+        err = (candidate.float() - reference.float()).nan_to_num(0).abs()
+        row_max = reference.float().nan_to_num(0).abs().amax(dim=-1, keepdim=True)
+        assert bool(
+            (err <= 2 * 2.0**-7 * row_max).all()
+        ), "fused output differs from eager"
     fused_ms = measure_ms(fused, warmup, rep)
     rmsnorm_plus_eager_ms = measure_ms(rmsnorm_plus_eager, warmup, rep)
     eager_ms = measure_ms(eager, warmup, rep)

@@ -21,13 +21,12 @@ ARG SG_LANG_KERNEL_BRANCH=main
 # ON builds the runtime-JIT wheel (FMHA/MLA/MoE/GDN compiled on first use).
 ARG USE_SYCL_JIT=OFF
 
-# Versioned Intel GPU stack instead of the rolling kobuk PPA, which once faulted
-# libze_intel_gpu.so on the B580 runner. OMIX 0.6.0 (IGC 2.44.5) matches DLE 2026.2.0 and torch 2.16;
-# 0.5.0 (IGC 2.41.16) miscompiles the MLA dsv4 sparse decode and MXFP4 quant kernels (bad from IGC 2.41.5, fixed in 2.43.9)
-# (oneAPI 2026.2); its IGC comes with intel-gpu-compute. Keep in step with pr-test-xpu.yml.
+# Intel GPU stack from the versioned intel-omix channel, not the kobuk PPA source the DLE base image ships.
+# OMIX 0.6.0 (IGC 2.44.5, via intel-gpu-compute) matches DLE 2026.2.0 and torch 2.16; IGC 2.41.x-2.42.x
+# (OMIX 0.5.0) miscompile the MLA dsv4 sparse decode and MXFP4 quant kernels. Keep in step with pr-test-xpu.yml.
 ARG INTEL_OMIX_VERSION=0.6.0
 RUN rm -f /etc/apt/sources.list.d/kobuk-team-ubuntu-intel-graphics-*.sources && \
-    apt-get update && apt-get install -y curl gpg && \
+    apt-get update && apt-get install -y curl ca-certificates gpg && \
     curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key | \
         gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg && \
     echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble/intel-omix/${INTEL_OMIX_VERSION} unified" \
@@ -54,7 +53,7 @@ ENV PATH="${VIRTUAL_ENV}/bin:$PATH"
 
 # Install Torch
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install torch==2.16.0 torchvision triton-xpu --index-url https://download.pytorch.org/whl/xpu
+    uv pip install torch==2.16.0 torchvision==0.29.2 triton-xpu --index-url https://download.pytorch.org/whl/xpu
 
 # Install SGlang from source
 RUN --mount=type=cache,target=/root/.cache/uv \

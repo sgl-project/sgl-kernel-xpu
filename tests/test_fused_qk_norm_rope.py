@@ -1102,34 +1102,41 @@ def test_fused_q_norm_rope_zero_batch():
         assert q_output.shape == q_input.shape
 
 
-def q_rope_reference(q_input, freqs_real, positions):
-    """apply_norm=False reference (sglang's `rope_tail`): copy the NoPE dims, rotate
-    the last rope_dim (interleaved re/im) in fp32 and round once."""
-    rope_dim = freqs_real.shape[-1]
-    head, tail = q_input[..., :-rope_dim], q_input[..., -rope_dim:]
-    tc = torch.view_as_complex(tail.float().unflatten(-1, (-1, 2)).contiguous())
-    f = torch.view_as_complex(
-        freqs_real[positions.long()].view(-1, 1, rope_dim // 2, 2)
-    )
-    rotated = torch.view_as_real(tc * f).flatten(-2).to(q_input.dtype)
-    return torch.cat([head, rotated], dim=-1)
-
-
 def _random_freqs_real(max_pos, rope_dim):
     angles = torch.rand(max_pos, rope_dim // 2, device=device) * 6.28
     return torch.view_as_real(torch.polar(torch.ones_like(angles), angles)).flatten(-2)
 
 
-def _assert_q_rope_close(out, ref, rope_dim):
-    # NoPE dims are a copy. fp32 RoPE dims differ from torch's complex multiply in
-    # the last ulp; 16-bit ones may differ by one rounding step where the compiler
-    # fuses the fp32 multiply-add.
-    assert torch.equal(out[..., :-rope_dim], ref[..., :-rope_dim])
-    if out.dtype == torch.float32:
-        torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
-        return
-    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
-    assert (out[..., -rope_dim:] != ref[..., -rope_dim:]).float().mean().item() < 1e-2
+def _assert_q_rope_close(out, q_input, freqs_real, positions):
+    """apply_norm=False (sglang's `rope_tail`): the NoPE dims are a copy; the last
+    rope_dim (interleaved re/im) are rotated in fp32, with or without fused
+    multiply-adds, and rounded once, so each lies within half an output ulp plus
+    the fp32 error of the exact rotation."""
+    rope_dim = freqs_real.shape[-1]
+    assert torch.equal(out[..., :-rope_dim], q_input[..., :-rope_dim])
+    x = q_input[..., -rope_dim:].cpu().double().unflatten(-1, (-1, 2))
+    f = freqs_real[positions.long()].cpu().double().view(-1, 1, rope_dim // 2, 2)
+    terms = torch.stack(
+        (
+            x[..., 0] * f[..., 0],
+            -x[..., 1] * f[..., 1],
+            x[..., 0] * f[..., 1],
+            x[..., 1] * f[..., 0],
+        ),
+        dim=-1,
+    ).unflatten(-1, (2, 2))
+    exact = terms.sum(-1).flatten(-2)
+    # Two rounded products and a rounded sum: at most 3 fp32 half-ulps of |a| + |b|.
+    fp32_error = 1.5 * torch.finfo(torch.float32).eps * terms.abs().sum(-1).flatten(-2)
+    info = torch.finfo(out.dtype)
+    reach = exact.abs() + fp32_error
+    _, exponent = torch.frexp(reach)
+    binade = torch.where(
+        reach > 0, torch.ldexp(torch.ones_like(reach), exponent - 1), 0
+    )
+    half_ulp = info.eps / 2 * binade.clamp_min(info.tiny)
+    excess = (out[..., -rope_dim:].cpu().double() - exact).abs() - half_ulp - fp32_error
+    assert (excess <= 0).all(), f"exceeds the rounding bound by up to {excess.max()}"
 
 
 @pytest.mark.parametrize("batch_size", [1, 7, 130, 1024])
@@ -1147,18 +1154,17 @@ def test_fused_q_norm_rope_no_norm(
     positions = torch.randint(
         0, 4096, (batch_size,), dtype=position_dtype, device=device
     )
-    ref = q_rope_reference(q, freqs_real, positions)
     q_before = q.clone()
 
     out = torch.empty_like(q)
     sgl_kernel.fused_q_norm_rope(q, out, freqs_real, positions, 1e-6, apply_norm=False)
     torch.xpu.synchronize()
     assert torch.equal(q, q_before)
-    _assert_q_rope_close(out, ref, rope_dim)
+    _assert_q_rope_close(out, q_before, freqs_real, positions)
 
     sgl_kernel.fused_q_norm_rope(q, q, freqs_real, positions, 1e-6, apply_norm=False)
     torch.xpu.synchronize()
-    _assert_q_rope_close(q, ref, rope_dim)
+    _assert_q_rope_close(q, q_before, freqs_real, positions)
 
 
 def test_fused_q_norm_rope_no_norm_strided_and_unaligned():
@@ -1172,7 +1178,7 @@ def test_fused_q_norm_rope_no_norm_strided_and_unaligned():
         q, padded[:, :16], freqs_real, positions, 1e-6, apply_norm=False
     )
     torch.xpu.synchronize()
-    _assert_q_rope_close(padded[:, :16], q_rope_reference(q, freqs_real, positions), 64)
+    _assert_q_rope_close(padded[:, :16], q, freqs_real, positions)
     assert not padded[:, 16:].any()
 
     flat = torch.randn(9 * 4 * 512 + 2, device=device, dtype=torch.bfloat16)
@@ -1180,7 +1186,7 @@ def test_fused_q_norm_rope_no_norm_strided_and_unaligned():
     out = torch.empty_like(q)
     sgl_kernel.fused_q_norm_rope(q, out, freqs_real, positions, 1e-6, apply_norm=False)
     torch.xpu.synchronize()
-    _assert_q_rope_close(out, q_rope_reference(q, freqs_real, positions), 64)
+    _assert_q_rope_close(out, q, freqs_real, positions)
 
 
 def test_fused_q_norm_rope_no_norm_rejects_partial_overlap():
@@ -1276,7 +1282,7 @@ def test_fused_q_k_norm_rope_non_current_device():
     out = torch.empty_like(q)
     sgl_kernel.fused_q_norm_rope(q, out, freqs_real, positions, 1e-6, apply_norm=False)
     torch.xpu.synchronize(dev)
-    _assert_q_rope_close(out, q_rope_reference(q, freqs_real, positions), 64)
+    _assert_q_rope_close(out, q, freqs_real, positions)
     with pytest.raises(RuntimeError, match="same device"):
         sgl_kernel.fused_q_norm_rope(
             q, out.to("xpu:0"), freqs_real, positions, 1e-6, apply_norm=False

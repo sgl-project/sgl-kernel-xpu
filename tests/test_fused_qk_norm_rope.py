@@ -1527,6 +1527,43 @@ def test_fused_k_norm_rope_flashmla_offset_cache():
     )
 
 
+def test_fused_k_norm_rope_flashmla_skips_oob_position_and_negative_loc():
+    """fused_k_norm_rope_flashmla skips rows with out-of-range positions or negative out_loc."""
+    torch.random.manual_seed(42)
+    page_size, max_pos = 16, 64
+    head_dim, rope_dim, eps = 512, 64, 1e-6
+    value_bytes, scale_stride = 576, 8
+    positions = torch.tensor(
+        [0, max_pos, -1, 5, 100, 10], dtype=torch.int32, device=device
+    )
+    out_loc = torch.tensor([0, 1, 2, 3, 4, -1], dtype=torch.int32, device=device)
+    batch_size = positions.numel()
+
+    kv = torch.randn(batch_size, head_dim, dtype=torch.bfloat16, device=device)
+    kv_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device)
+    freqs_real = torch.ones(max_pos, rope_dim, dtype=torch.float32, device=device)
+    kvcache = torch.zeros(
+        (1, page_size * (value_bytes + scale_stride)), dtype=torch.uint8, device=device
+    )
+
+    sgl_kernel.fused_k_norm_rope_flashmla(
+        kv, kv_weight, freqs_real, positions, out_loc, kvcache, eps, page_size
+    )
+    torch.xpu.synchronize()
+
+    scale_base = page_size * value_bytes
+    for slot in (0, 3):
+        assert kvcache[0, slot * value_bytes : (slot + 1) * value_bytes].any()
+        assert kvcache[
+            0, scale_base + slot * scale_stride : scale_base + (slot + 1) * scale_stride
+        ].any()
+    for slot in (1, 2, 4, 5):
+        assert not kvcache[0, slot * value_bytes : (slot + 1) * value_bytes].any()
+        assert not kvcache[
+            0, scale_base + slot * scale_stride : scale_base + (slot + 1) * scale_stride
+        ].any()
+
+
 def _eager_rope(x, cos_sin_cache, rope_dim, is_neox):
     """PyTorch eager RoPE in the activation dtype, every op rounding."""
     half = rope_dim // 2

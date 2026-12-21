@@ -685,8 +685,18 @@ def test_prefill_undersized_out_loc_does_not_crash(head_dim: int) -> None:
     torch.xpu.synchronize()
     in_bounds_slots = num_tokens // COMPRESS_RATIO
     slot_bytes = _IDX_VALUE_BYTES if head_dim == 128 else _MLA_SLOT_BYTES
-    assert cache[0, : in_bounds_slots * slot_bytes].any()
-    assert not cache[0, in_bounds_slots * slot_bytes : num_tokens * slot_bytes].any()
+    scale_stride = _IDX_SCALE_BYTES if head_dim == 128 else 8
+    scale_base = PAGE_SIZE * slot_bytes
+    for s in range(in_bounds_slots):
+        assert cache[0, s * slot_bytes : (s + 1) * slot_bytes].any()
+        assert cache[
+            0, scale_base + s * scale_stride : scale_base + (s + 1) * scale_stride
+        ].any()
+    for s in range(in_bounds_slots, num_tokens):
+        assert not cache[0, s * slot_bytes : (s + 1) * slot_bytes].any()
+        assert not cache[
+            0, scale_base + s * scale_stride : scale_base + (s + 1) * scale_stride
+        ].any()
 
 
 def test_decode_skips_out_of_range_position() -> None:
@@ -725,10 +735,13 @@ def test_decode_skips_out_of_range_position() -> None:
     )
     torch.xpu.synchronize()
     valid_slots = 3  # positions 0, 4, 8 < 10
-    assert cache[0, : valid_slots * _MLA_SLOT_BYTES].any()
-    assert not cache[
-        0, valid_slots * _MLA_SLOT_BYTES : num_tokens * _MLA_SLOT_BYTES
-    ].any()
+    scale_base = PAGE_SIZE * _MLA_SLOT_BYTES
+    for s in range(valid_slots):
+        assert cache[0, s * _MLA_SLOT_BYTES : (s + 1) * _MLA_SLOT_BYTES].any()
+        assert cache[0, scale_base + s * 8 : scale_base + (s + 1) * 8].any()
+    for s in range(valid_slots, num_tokens):
+        assert not cache[0, s * _MLA_SLOT_BYTES : (s + 1) * _MLA_SLOT_BYTES].any()
+        assert not cache[0, scale_base + s * 8 : scale_base + (s + 1) * 8].any()
 
 
 def test_decode_rejects_undersized_out_loc() -> None:

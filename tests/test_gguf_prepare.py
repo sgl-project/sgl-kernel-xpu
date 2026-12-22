@@ -33,6 +33,19 @@ def test_prepare_matches_block_layout(fmt, n, k):
         np.testing.assert_array_equal(got.view(np.uint8), want.view(np.uint8))
 
 
+# raw has no alignment requirement: the kernels read it byte by byte.
+@pytest.mark.parametrize("offset", [1, 2, 3, 5, 34])
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_prepare_reads_raw_at_any_byte_offset(fmt, offset):
+    raw = random_raw(fmt, 3, 768, seed=offset)
+    moved = at_byte_offset(torch.from_numpy(raw).to("xpu"), offset)
+    planes = op(fmt, "prepare")(moved).planes
+    for actual, want in zip(planes, reference_planes(fmt, raw)):
+        np.testing.assert_array_equal(
+            actual.cpu().numpy().view(np.uint8), want.view(np.uint8)
+        )
+
+
 @pytest.mark.parametrize("fmt", FORMATS)
 def test_prepare_keeps_the_gguf_size(fmt):
     raw = random_raw(fmt, 4, 1024, seed=7)

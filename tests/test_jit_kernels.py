@@ -117,7 +117,13 @@ def test_rmsnorm_jit_vs_aot():
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "num_tokens, num_qo_heads, num_kv_heads, head_dim",
-    [(2048, 8, 2, 128), (64, 16, 16, 512)],
+    # (64, 16, 16, 512) is symmetric (num_qo_heads == num_kv_heads), exercising
+    # the CTA path. (2048, 8, 2, 128) and (1, 32, 4, 128) are asymmetric GQA
+    # shapes on the warp path: (1, 32, 4, 128) matches sglang's Qwen3-MoE/Beam
+    # XPU decode callers (num_qo_heads=32, num_kv_heads=4, head_dim=128) with
+    # num_tokens=1, the small-total_work regime where the persistent launch's
+    # grid can collapse to very few work-groups.
+    [(2048, 8, 2, 128), (64, 16, 16, 512), (32, 8, 8, 1024), (1, 32, 4, 128)],
 )
 @pytest.mark.parametrize("packed_qkv", [False, True])
 def test_qknorm_jit_vs_reference(
@@ -144,7 +150,8 @@ def test_qknorm_jit_vs_reference(
     k = k.view(num_tokens, num_kv_heads, head_dim)
     if not packed_qkv:
         q, k = q.contiguous(), k.contiguous()
-    assert q.is_contiguous() is not packed_qkv
+    if num_tokens > 1:
+        assert q.is_contiguous() is not packed_qkv
 
     q_weight = torch.randn(head_dim, dtype=dtype, device=device)
     k_weight = torch.randn(head_dim, dtype=dtype, device=device)

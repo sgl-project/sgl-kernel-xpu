@@ -35,12 +35,18 @@ def pytorch_qknorm(
     k[:] = k_norm.to(orig_dtype)
 
 
-def calculate_effective_bandwidth(batch_size, num_heads, head_dim, time_ms):
+def calculate_effective_bandwidth(
+    batch_size, num_qo_heads, num_kv_heads, head_dim, time_ms
+):
     """Calculate memory bandwidth metrics."""
     # Bytes: q (read+write) + k (read+write) + q_weight (read) + k_weight (read)
     bytes_per_element = 2  # bfloat16
     total_bytes = (
-        batch_size * num_heads * head_dim * bytes_per_element * 4  # q, k read+write
+        batch_size
+        * (num_qo_heads + num_kv_heads)
+        * head_dim
+        * bytes_per_element
+        * 2  # q, k read+write
         + head_dim * bytes_per_element * 2  # weights
     )
 
@@ -49,7 +55,7 @@ def calculate_effective_bandwidth(batch_size, num_heads, head_dim, time_ms):
     # FLOPs: 2 * (variance + rsqrt + multiply) for q and k
     # variance: ~2*head_dim ops per token
     # rsqrt + multiply: 2 ops per element
-    total_elements = batch_size * num_heads * head_dim
+    total_elements = batch_size * (num_qo_heads + num_kv_heads) * head_dim
     total_flops = 2 * total_elements * 4  # 4 ops per element, for both q and k
     gflops = (total_flops / 1e9) / (time_ms / 1000.0)
 
@@ -62,15 +68,34 @@ def calculate_effective_bandwidth(batch_size, num_heads, head_dim, time_ms):
 
 
 # Test configurations
+# Symmetric sweep (num_qo_heads == num_kv_heads): covers no-GQA callers, e.g.
+# the vision-encoder QK norm in sglang/srt/layers/attention/vision.py, where
+# "batch_size" is really the (large) patch/token count.
 batch_size_range = [1, 8, 16, 32, 64, 128]
 num_heads_range = [8, 16, 32]
 head_dim_range = [64, 128, 256, 512, 1024]
-configs = list(itertools.product(batch_size_range, num_heads_range, head_dim_range))
+symmetric_configs = [
+    (batch_size, num_heads, num_heads, head_dim)
+    for batch_size, num_heads, head_dim in itertools.product(
+        batch_size_range, num_heads_range, head_dim_range
+    )
+]
+
+# Real GQA decode shapes (num_qo_heads != num_kv_heads), matching
+# sglang's Qwen3-MoE/Beam XPU callers (python/sglang/srt/models/qwen3_moe.py,
+# python/sglang/srt/models/beam.py): num_qo_heads=32, num_kv_heads=4,
+# head_dim=128, with "batch_size" standing in for num_tokens, which for
+# decode is small (often 1) -- this is the regime where total_work
+# (num_qo_heads + num_kv_heads) * num_tokens can be too small to fill all
+# Xe-cores with one sub-group per row.
+gqa_num_tokens_range = [1, 8, 32, 128]
+gqa_configs = [(num_tokens, 32, 4, 128) for num_tokens in gqa_num_tokens_range]
+configs = symmetric_configs + gqa_configs
 
 
 @triton.testing.perf_report(
     triton.testing.Benchmark(
-        x_names=["batch_size", "num_heads", "head_dim"],
+        x_names=["batch_size", "num_qo_heads", "num_kv_heads", "head_dim"],
         x_vals=configs,
         line_arg="provider",
         line_vals=["torch_ref", "jit"],
@@ -81,13 +106,13 @@ configs = list(itertools.product(batch_size_range, num_heads_range, head_dim_ran
         args={},
     )
 )
-def benchmark(batch_size, num_heads, head_dim, provider):
+def benchmark(batch_size, num_qo_heads, num_kv_heads, head_dim, provider):
     device = torch.device("xpu")
     dtype = torch.bfloat16
     eps = 1e-6
 
-    q = torch.randn(batch_size, num_heads, head_dim, device=device, dtype=dtype)
-    k = torch.randn(batch_size, num_heads, head_dim, device=device, dtype=dtype)
+    q = torch.randn(batch_size, num_qo_heads, head_dim, device=device, dtype=dtype)
+    k = torch.randn(batch_size, num_kv_heads, head_dim, device=device, dtype=dtype)
     q_weight = torch.randn(head_dim, device=device, dtype=dtype)
     k_weight = torch.randn(head_dim, device=device, dtype=dtype)
 
@@ -119,12 +144,15 @@ def benchmark(batch_size, num_heads, head_dim, provider):
     ms, min_ms, max_ms = triton.testing.do_bench(fn, quantiles=quantiles)
 
     # Calculate metrics
-    bw_metrics = calculate_effective_bandwidth(batch_size, num_heads, head_dim, ms)
+    bw_metrics = calculate_effective_bandwidth(
+        batch_size, num_qo_heads, num_kv_heads, head_dim, ms
+    )
 
     all_results.append(
         {
             "batch_size": batch_size,
-            "num_heads": num_heads,
+            "num_qo_heads": num_qo_heads,
+            "num_kv_heads": num_kv_heads,
             "head_dim": head_dim,
             "provider": provider,
             "time_us": 1000 * ms,
@@ -144,9 +172,6 @@ if __name__ == "__main__":
     parser.add_argument("--num-heads", nargs="+", type=int, default=num_heads_range)
     parser.add_argument("--head-dims", nargs="+", type=int, default=head_dim_range)
     args = parser.parse_args()
-    benchmark.benchmarks.x_vals = list(
-        itertools.product(args.batch_sizes, args.num_heads, args.head_dims)
-    )
 
     print("Running QKNorm benchmarks...")
     print("Reference: PyTorch eager implementation")

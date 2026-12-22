@@ -17,6 +17,9 @@ logical shape [N, K] of the weight. The prepared planes are read by
   multiple of the block, where slice s holds values s*K/S .. (s+1)*K/S - 1 of
   every row: plane.view(N, S, -1).transpose(0, 1).contiguous(), not
   plane.view(S, N, -1). Pass weight._replace(planes=...); N and K stay the same.
+- gguf_<type>_gemv: input [1, K] (FP16/BF16, 16-byte aligned) @ W.T -> [1, N]
+  of the input's dtype, decoding and accumulating in FP32; for decode (M = 1).
+  It reads split-K slices like dequantize.
 
 Every plane must be 64-byte aligned. The prepare functions allocate the planes
 with torch.empty, which gives such tensors; a view at an offset into one may not
@@ -114,10 +117,11 @@ def _prepare(fmt: str, raw_qweight: torch.Tensor) -> PreparedWeight:
     return PreparedWeight(fmt, planes, rows, k)
 
 
-def _dequantize(fmt: str, weight: PreparedWeight, dtype: torch.dtype) -> torch.Tensor:
+def _check_weight(fmt: str, op: str, weight: PreparedWeight) -> None:
+    """Check the PreparedWeight fields, which the ops do not see, against its planes."""
     if not isinstance(weight, PreparedWeight):
         raise TypeError(
-            f"gguf_{fmt}_dequantize takes the PreparedWeight returned by "
+            f"gguf_{fmt}_{op} takes the PreparedWeight returned by "
             f"gguf_{fmt}_prepare, got {type(weight).__name__}"
         )
     if weight.fmt != fmt:
@@ -138,8 +142,21 @@ def _dequantize(fmt: str, weight: PreparedWeight, dtype: torch.dtype) -> torch.T
             f"{first.shape[-1] * spec.planes[0].div * slices}] weight, "
             f"not [{weight.n}, {weight.k}]"
         )
-    output = torch.empty((weight.n, weight.k), dtype=dtype, device=first.device)
+
+
+def _dequantize(fmt: str, weight: PreparedWeight, dtype: torch.dtype) -> torch.Tensor:
+    _check_weight(fmt, "dequantize", weight)
+    output = torch.empty(
+        (weight.n, weight.k), dtype=dtype, device=weight.planes[0].device
+    )
     getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_dequantize")(output, *weight.planes)
+    return output
+
+
+def _gemv(fmt: str, input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor:
+    _check_weight(fmt, "gemv", weight)
+    output = torch.empty((1, weight.n), dtype=input.dtype, device=input.device)
+    getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_gemv")(output, input, *weight.planes)
     return output
 
 
@@ -156,6 +173,11 @@ def gguf_q8_0_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Te
     return _dequantize("q8_0", weight, dtype)
 
 
+def gguf_q8_0_gemv(input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor:
+    """input [1, K] @ W.T for a prepared Q8_0 weight W [N, K] -> [1, N] of input's dtype."""
+    return _gemv("q8_0", input, weight)
+
+
 # Q4_K
 
 
@@ -169,6 +191,11 @@ def gguf_q4_k_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Te
     return _dequantize("q4_k", weight, dtype)
 
 
+def gguf_q4_k_gemv(input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor:
+    """input [1, K] @ W.T for a prepared Q4_K weight W [N, K] -> [1, N] of input's dtype."""
+    return _gemv("q4_k", input, weight)
+
+
 # Q5_K
 
 
@@ -180,6 +207,11 @@ def gguf_q5_k_prepare(raw_qweight: torch.Tensor) -> PreparedWeight:
 def gguf_q5_k_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Tensor:
     """Expand a prepared Q5_K weight into a dense [N, K] weight."""
     return _dequantize("q5_k", weight, dtype)
+
+
+def gguf_q5_k_gemv(input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor:
+    """input [1, K] @ W.T for a prepared Q5_K weight W [N, K] -> [1, N] of input's dtype."""
+    return _gemv("q5_k", input, weight)
 
 
 # Q6_K
@@ -196,14 +228,23 @@ def gguf_q6_k_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Te
     return _dequantize("q6_k", weight, dtype)
 
 
+def gguf_q6_k_gemv(input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor:
+    """input [1, K] @ W.T for a prepared Q6_K weight W [N, K] -> [1, N] of input's dtype."""
+    return _gemv("q6_k", input, weight)
+
+
 __all__ = [
     "PreparedWeight",
     "gguf_q8_0_prepare",
     "gguf_q8_0_dequantize",
+    "gguf_q8_0_gemv",
     "gguf_q4_k_prepare",
     "gguf_q4_k_dequantize",
+    "gguf_q4_k_gemv",
     "gguf_q5_k_prepare",
     "gguf_q5_k_dequantize",
+    "gguf_q5_k_gemv",
     "gguf_q6_k_prepare",
     "gguf_q6_k_dequantize",
+    "gguf_q6_k_gemv",
 ]

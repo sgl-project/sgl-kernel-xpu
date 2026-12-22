@@ -49,6 +49,44 @@ def reference_weight(fmt: str, raw: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(dequantize(raw, GGML_TYPE[fmt]).astype(np.float32))
 
 
+def matmul_error_ratio(
+    actual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor
+) -> float:
+    """The largest |actual - y| / bound over the elements of actual [m, n], for
+    y = x [m, k] @ weight [n, k].T.
+
+    y is computed in fp64 from the inputs the kernel sees (weight is the gguf
+    package's dequantization), so the bound is the kernel's own error. A kernel that
+    decodes and accumulates in fp32 and rounds once to the output dtype has
+
+        |actual - y| <= u * |y| + 4 * 2^-24 * sqrt(k) * S,
+        S = sqrt(sum_k (x[k] * weight[n, k])^2)
+
+    - u * |y|: the rounding of the fp32 result to the output dtype, u = 2^-p for
+      p significant bits (bf16 8, fp16 11).
+    - 4 * 2^-24 * sqrt(k) * S: the fp32 roundings in the decode and the
+      accumulation, each at most 2^-24 of a partial sum. They are about
+      independent, so their sum grows like sqrt(k) times the size of one term;
+      the factor 4 covers the few roundings per value (product, sum, the group's
+      scale or minimum) and the spread of the largest of many outputs.
+    """
+    u = {torch.bfloat16: 2.0**-8, torch.float16: 2.0**-11}[actual.dtype]
+    x64, w64 = x.double(), weight.double()
+    y = x64 @ w64.T
+    s = ((x64**2) @ (w64**2).T).sqrt()
+    tol = u * y.abs() + 4 * 2.0**-24 * x.shape[1] ** 0.5 * s
+    err = (actual.double() - y).abs()
+    # An all-zero weight row has S = 0 and y = 0: the output must then be exactly 0.
+    if bool((err[tol == 0] > 0).any()):
+        return float("inf")
+    return (err / tol.clamp_min(torch.finfo(torch.float64).tiny)).max().item()
+
+
+def assert_matmul_close(actual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor):
+    ratio = matmul_error_ratio(actual, x, weight)
+    assert ratio <= 1, f"max error is {ratio:.2f}x the derived bound ({actual.dtype})"
+
+
 def _pack_nibbles(codes: np.ndarray) -> np.ndarray:
     return (codes[..., 0::2] | (codes[..., 1::2] << 4)).astype(np.uint8)
 

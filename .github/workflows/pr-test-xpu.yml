@@ -317,6 +317,9 @@ jobs:
           done
           apt-mark hold libigc2 libigdfcl2 intel-igc-core-2 intel-igc-opencl-2
           apt-get check
+          # the upstream debs install to /usr/local/lib; refresh the loader cache so ocloc finds libigc.so.2
+          ldconfig
+          ldconfig -p | grep -E 'libigc\.so\.2 ' | grep -q /usr/local/lib
           cd / && rm -rf /tmp/igc
           ocloc ids cri || echo "warning: ocloc does not list cri"
 

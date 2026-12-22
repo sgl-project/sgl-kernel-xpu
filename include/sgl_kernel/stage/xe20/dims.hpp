@@ -59,6 +59,8 @@ struct Dims : Base {
                        A_ROUTE = A_RED + 512, A_CS = A_ROUTE + 128, A_ST = A_CS + 256, A_QPK = A_ST + 2048,
                        A_AO = A_QPK + 4096, A_MR = A_AO + 8192, A_HB = A_MR + 16384, A_BYTES = A_AO + 65536;
   static_assert(A_HB + (TOPK + 1) * INTER * 2 <= A_BYTES, "tail SLM inside the attention partial area");
+  // the single-row S6 sums its 4 K quarters of 128 gate|up values in qk (G_QK / A_KV)
+  static_assert(G_RED - G_QK >= 4 * 128 * 4 && A_RED - A_KV >= 4 * 128 * 4, "S6 K-quarter partials fit in qk");
 
   // -------------------------------------------------------- SLM layout (batched)
   static constexpr int B_XA = 0,      // A tiles of the current activations: 128 chunks x 256 B
@@ -69,7 +71,7 @@ struct Dims : Base {
       B_XAN = B_RB + 2048,            // tail: router A tiles (nat, 4 chunks)
       B_XAP = B_XAN + 1024,           // tail: shared gate|up A tiles (perm, 4 chunks)
       B_LG = B_XAP + 1024,            // logits [8][256] f32
-      B_S6R = B_RED,                  // S6 SG partials [32][2 tiles][8][16] f32 / S7 [32][4][8][16]
+      B_S6R = B_RED,                  // S6 / S7 SG partials [32][4 tiles][8][16] f32
                                       // over RED .. LG (dead in S6 / S7)
       B_RT = B_RED + 65536,           // route_e [8][8] int, route_w [8][8] f32
       B_U = B_RT + 512,               // union: e [64] int, w [64][8] f32, count

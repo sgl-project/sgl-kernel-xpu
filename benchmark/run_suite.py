@@ -84,6 +84,7 @@ suites = {
         BenchFile("bench_moe_sum_reduce.py", tee_log="moe_sum_reduce.log"),
         BenchFile("bench_moe_fused_gate.py", tee_log="moe_fused_gate.py.log"),
         BenchFile("bench_moe_wna16_grouped_gemm.py"),
+        BenchFile("bench_gguf.py", estimated_time=30),
         BenchFile(
             "bench_fp8_linear.py",
             # One model's shapes keep the per-commit run short.

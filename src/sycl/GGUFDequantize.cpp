@@ -11,6 +11,7 @@
 
 #include "sgl_kernel_export.h"
 #include "sgl_kernel_ops.h"
+#include "sycl/kernels/gguf/gguf_checks.hpp"
 #include "sycl/kernels/gguf/gguf_formats.hpp"
 
 namespace {
@@ -25,16 +26,10 @@ using Out8 = sycl::vec<uint16_t, kFragment>;  // FP16/BF16 bit patterns
 
 enum class Format { kQ8_0, kQ4K, kQ5K, kQ6K };
 
-struct Planes {
-  const uint8_t* weights;
-  const uint8_t* p0;
-  const uint8_t* p1;
-  const uint8_t* p2;
-};
-
-inline float half_bits(uint16_t bits) {
-  return static_cast<float>(sycl::bit_cast<sycl::half>(bits));
-}
+using gguf::bytes;
+using gguf::check_aligned;
+using gguf::Planes;
+using gguf::PlaneSpec;
 
 // The 8 values at `local` (a multiple of 8) of `row` of a slice of slice_k values.
 template <Format F>
@@ -54,36 +49,25 @@ inline void fragment_values(const Planes& planes, int64_t row, int slice_k, int 
     const int group = local % 256 / 32;
     const int first = local % 32;  // the fragment's first value within its 32-value group
     if constexpr (F == Format::kQ6K) {
-      const uint32_t* high = reinterpret_cast<const uint32_t*>(planes.p1) + block * 16 + group;
-      const uint32_t high_word[2] = {high[0], high[8]};  // parity 0, 1
+      uint32_t high_word[2];
+      gguf::high_words<uint32_t>(planes.p1, block, group, high_word);
       const int8_t sc = reinterpret_cast<const int8_t*>(planes.p0)[block * 16 + local % 256 / 16];
       const float scale = static_cast<float>(reinterpret_cast<const sycl::half*>(planes.p2)[block]) * sc;
 #pragma unroll
       for (int j = 0; j < kFragment; ++j) {
-        const int v = first + j;
-        const int q = ((packed >> (4 * j)) & 15) | (((high_word[v & 1] >> (2 * (v >> 1))) & 3) << 4);
+        const int q = ((packed >> (4 * j)) & 15) | (gguf::high_bits<uint32_t>(high_word, first + j) << 4);
         value[j] = static_cast<float>(q - 32) * scale;
       }
     } else {
       // Q4_K / Q5_K: the group's scale and minimum from the 16-byte block header.
-      const sycl::vec<uint32_t, 4> header = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(planes.p0 + block * 16);
-      uint32_t scale_code, min_code;
-      gguf::kquant_scale_min(header[1], header[2], header[3], group, scale_code, min_code);
-      const float scale = half_bits(static_cast<uint16_t>(header[0] & 0xffff)) * static_cast<float>(scale_code);
-      const float minimum = half_bits(static_cast<uint16_t>(header[0] >> 16)) * static_cast<float>(min_code);
+      float scale, minimum;
+      gguf::kquant_group_scale_min(planes.p0, block, group, scale, minimum);
       uint32_t high_word[2] = {0, 0};
-      if constexpr (F == Format::kQ5K) {
-        const uint16_t* high = reinterpret_cast<const uint16_t*>(planes.p1) + block * 16 + group;
-        high_word[0] = high[0];
-        high_word[1] = high[8];
-      }
+      if constexpr (F == Format::kQ5K) gguf::high_words<uint16_t>(planes.p1, block, group, high_word);
 #pragma unroll
       for (int j = 0; j < kFragment; ++j) {
         int q = (packed >> (4 * j)) & 15;
-        if constexpr (F == Format::kQ5K) {
-          const int v = first + j;
-          q |= ((high_word[v & 1] >> (v >> 1)) & 1) << 4;
-        }
+        if constexpr (F == Format::kQ5K) q |= gguf::high_bits<uint16_t>(high_word, first + j) << 4;
         value[j] = static_cast<float>(q) * scale - minimum;
       }
     }
@@ -115,17 +99,6 @@ struct DequantizeKernel {
   }
 };
 
-struct PlaneSpec {
-  const torch::Tensor* tensor;
-  const char* name;
-  at::ScalarType dtype;
-  int div;  // values per element along K
-};
-
-void check_aligned(const torch::Tensor& t, int align, const char* hint, const char* op, const char* name) {
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % align == 0, op, ": ", name, " must be ", align, hint);
-}
-
 // output [N, K]; weights and planes [N, K/div] or split-K [S, N, K/S/div].
 // Returns S.
 int64_t
@@ -135,33 +108,13 @@ check_dequantize(const char* op, const torch::Tensor& output, int block, std::in
   TORCH_CHECK(
       output.scalar_type() == at::kHalf || output.scalar_type() == at::kBFloat16, op, ": output must be FP16 or BF16");
   check_aligned(output, 16, "-byte aligned", op, "output");  // 8-value vector stores
-  const torch::Tensor& weights = *planes.begin()->tensor;
-  TORCH_CHECK(weights.dim() == 2 || weights.dim() == 3, op, ": weights must be [N, ..] or split-K [S, N, ..]");
-  const int64_t slices = weights.dim() == 3 ? weights.size(0) : 1;
+  const int64_t slices = gguf::plane_slices(op, planes);
   const int64_t n = output.size(0), k = output.size(1);
   TORCH_CHECK(n > 0 && k > 0 && slices > 0, op, ": empty weights");
   // The kernel indexes rows and columns with 32-bit ints (offsets are 64-bit).
   TORCH_CHECK(n <= INT32_MAX && k <= INT32_MAX, op, ": N and K must each fit in 32 bits");
   TORCH_CHECK(k % (block * slices) == 0, op, ": each split-K slice must hold whole ", block, "-value blocks");
-  for (const auto& plane : planes) {
-    const torch::Tensor& t = *plane.tensor;
-    TORCH_CHECK(t.device() == output.device(), op, ": ", plane.name, " must be on the output device");
-    TORCH_CHECK(!t.is_alias_of(output), op, ": ", plane.name, " must not alias output");
-    TORCH_CHECK(
-        t.is_contiguous() && t.scalar_type() == plane.dtype, op, ": ", plane.name, " must be contiguous ", plane.dtype);
-    check_aligned(t, gguf::kPlaneAlignment, gguf::kPlaneAlignmentHint, op, plane.name);
-    TORCH_CHECK(
-        t.dim() == weights.dim() && t.size(0) == weights.size(0) && t.size(t.dim() - 2) == n &&
-            t.size(t.dim() - 1) == k / slices / plane.div,
-        op,
-        ": ",
-        plane.name,
-        " must be [N, K/",
-        plane.div,
-        "] (or split-K [S, N, K/S/",
-        plane.div,
-        "])");
-  }
+  gguf::check_planes(op, planes, output, "output", n, k, slices);
   return slices;
 }
 
@@ -183,10 +136,6 @@ void launch(torch::Tensor& output, int64_t slices, const Planes& planes) {
     run(sycl::half{});
   else
     run(sycl::ext::oneapi::bfloat16{});
-}
-
-const uint8_t* bytes(const torch::Tensor& t) {
-  return static_cast<const uint8_t*>(t.data_ptr());
 }
 }  // namespace
 

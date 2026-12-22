@@ -52,4 +52,47 @@ inline void kquant_scale_min(uint32_t w1, uint32_t w2, uint32_t w3, int group, u
   minimum = low_group ? (w2 >> shift) & 63 : ((lows >> 4) & 15) | ((w2 >> (shift + 2)) & 48);
 }
 
+// Plane base addresses of a prepared weight, in the order of the table above.
+struct Planes {
+  const uint8_t* weights;
+  const uint8_t* p0;
+  const uint8_t* p1;
+  const uint8_t* p2;
+};
+
+inline float half_bits(uint16_t bits) {
+  return static_cast<float>(sycl::bit_cast<sycl::half>(bits));
+}
+
+// The scale and minimum of 32-value group `group` of Q4_K/Q5_K block `block`
+// (block index within the meta plane), as d * scale code and dmin * minimum code.
+// The 16-byte header is one vector load, aligned by the plane alignment.
+static_assert(kPlaneAlignment % alignof(sycl::vec<uint32_t, 4>) == 0, "the header load needs 16-byte aligned planes");
+inline void kquant_group_scale_min(const uint8_t* meta, int64_t block, int group, float& scale, float& minimum) {
+  const sycl::vec<uint32_t, 4> header = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(meta + block * 16);
+  uint32_t scale_code, min_code;
+  kquant_scale_min(header[1], header[2], header[3], group, scale_code, min_code);
+  scale = half_bits(static_cast<uint16_t>(header[0] & 0xffff)) * static_cast<float>(scale_code);
+  minimum = half_bits(static_cast<uint16_t>(header[0] >> 16)) * static_cast<float>(min_code);
+}
+
+// The high-bit planes, read the way the layout above orders them. Word is
+// uint16_t (Q5_K, 1 bit per value) or uint32_t (Q6_K, 2 bits per value).
+//
+// high_words: the parity 0 and parity 1 words of 32-value group `group` of block
+// `block` (block index within the high-bit plane).
+template <typename Word>
+inline void high_words(const uint8_t* high, int64_t block, int group, uint32_t (&word)[2]) {
+  const Word* words = reinterpret_cast<const Word*>(high) + block * 16 + group;
+  word[0] = words[0];
+  word[1] = words[8];
+}
+
+// high_bits: the high bits of value `v` (0..31) of the group whose words are `word`.
+template <typename Word>
+inline uint32_t high_bits(const uint32_t (&word)[2], int v) {
+  constexpr int kBits = sizeof(Word) / 2;  // 1 or 2
+  return (word[v & 1] >> (kBits * (v >> 1))) & ((1u << kBits) - 1);
+}
+
 }  // namespace gguf

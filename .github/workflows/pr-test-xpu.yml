@@ -267,7 +267,9 @@ jobs:
     env:
       # Keep in step with Dockerfile.xpu_kernel.
       DLE_IMAGE: intel/deep-learning-essentials:2026.2.0-devel-ubuntu24.04
-      INTEL_OMIX_VERSION: 0.6.0
+      INTEL_OMIX_VERSION: 0.5.0
+      IGC_VERSION: 2.43.9
+      IGC_BUILD: 23453
       TORCH_VERSION: 2.16.0
       UV_VERSION: 0.12.18
       CONTAINER: ci_sglkernel_xpu_cri
@@ -280,7 +282,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Start container
-        run: docker run -dt --name "${CONTAINER}" -v "${GITHUB_WORKSPACE}:/src" -w /src -e INTEL_OMIX_VERSION -e TORCH_VERSION -e UV_VERSION "${DLE_IMAGE}"
+        run: docker run -dt --name "${CONTAINER}" -v "${GITHUB_WORKSPACE}:/src" -w /src -e INTEL_OMIX_VERSION -e IGC_VERSION -e IGC_BUILD -e TORCH_VERSION -e UV_VERSION "${DLE_IMAGE}"
 
       - name: Install toolchain
         # Same driver stack and torch as Dockerfile.xpu_kernel; ocloc is needed for the Xe3P AOT link.
@@ -300,6 +302,22 @@ jobs:
           apt-get update -o APT::Update::Error-Mode=any
           apt-get install -y intel-gpu-compute intel-metrics-discovery clinfo
           apt-get install -y intel-media-va-driver-non-free libmfx-gen1 libvpl2 libvpl-tools libva-glx2 va-driver-all vainfo
+          # IGC ${IGC_VERSION} in place of OMIX's libigc2/libigdfcl2, as in Dockerfile.xpu_kernel
+          mkdir /tmp/igc && cd /tmp/igc
+          for p in intel-igc-core-2 intel-igc-opencl-2 intel-igc-core-devel intel-igc-opencl-devel; do
+            curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/${p}_${IGC_VERSION}+${IGC_BUILD}_amd64.deb"
+          done
+          dpkg -r --force-depends libigc2 libigdfcl2
+          dpkg -i ./*.deb
+          for pair in libigc2:intel-igc-core-2 libigdfcl2:intel-igc-opencl-2; do
+            n=${pair%%:*}; d=${pair#*:}; mkdir -p "shim_$n/DEBIAN"
+            printf 'Package: %s\nVersion: %s-igcshim\nArchitecture: amd64\nMaintainer: none\nDepends: %s (= %s)\nDescription: empty, %s is provided by %s\n' \
+              "$n" "${IGC_VERSION}" "$d" "${IGC_VERSION}" "$n" "$d" > "shim_$n/DEBIAN/control"
+            dpkg-deb --build "shim_$n" "$n.deb" && dpkg -i "$n.deb"
+          done
+          apt-mark hold libigc2 libigdfcl2 intel-igc-core-2 intel-igc-opencl-2
+          apt-get check
+          cd / && rm -rf /tmp/igc
           ocloc ids cri || echo "warning: ocloc does not list cri"
 
           curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | UV_NO_MODIFY_PATH=1 sh

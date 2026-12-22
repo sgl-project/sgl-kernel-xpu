@@ -406,6 +406,34 @@ def test_prepare_layer_and_descriptor():
 
 
 @requires_mono
+def test_routed_experts_layout_b():
+    """qwen35_prepare_layer converts the routed experts in place to the Layout-B
+    of sgl_kernel.prepare_moe_weights (the storage the Xe2 MoE GEMMs read:
+    fused_experts would otherwise convert it at its first call, under a built
+    descriptor), the same values, idempotent; the descriptor refuses the
+    [N][K] layout."""
+    q35 = _q35()
+    gen = torch.Generator().manual_seed(21)
+    mb = mailbox(DEVICE)
+    t = gdn_tensors(gen, DEVICE, F16)
+    w13, w2 = t[6].clone(), t[8].clone()  # [N][K] (contiguous)
+    p = q35.qwen35_prepare_layer(False, t)
+    assert t[6].shape == w13.shape and t[6].stride() == (512 * 2048, 1, 512)
+    assert t[8].shape == w2.shape and t[8].stride() == (2048 * 256, 1, 2048)
+    for a, b in ((t[6], w13), (t[8], w2)):
+        assert torch.equal(a.view(torch.uint8).cpu(), b.view(torch.uint8).cpu())
+    ptrs = (t[6].data_ptr(), t[8].data_ptr())
+    q35.qwen35_prepare_layer(False, t)
+    assert (t[6].data_ptr(), t[8].data_ptr()) == ptrs  # already Layout-B: untouched
+    q35.qwen35_layer_desc(False, p, mb, mb)
+    for i, w in ((6, w13), (8, w2)):
+        bad = list(p)
+        bad[i] = w
+        with pytest.raises(RuntimeError, match="Layout-B"):
+            q35.qwen35_layer_desc(False, bad, mb, mb)
+
+
+@requires_mono
 def test_layer_table_checks():
     """qwen35_decode_step reads the CPU layer table: a layer without bound
     caches, a table on the device, a range past the table or the counters and

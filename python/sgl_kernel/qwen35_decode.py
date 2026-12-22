@@ -155,7 +155,16 @@ def qwen35_prepare_layer(attn: bool, tensors: Sequence[torch.Tensor]) -> list:
     """The tensor list of qwen35_layer_desc from a layer's SGLang tensors (the
     order is in qwen35_decode.cpp): the scales as fp32 row-major copies where
     needed, in_proj_ba in fp16 appended for a GatedDeltaNet layer. Keep the
-    list alive as long as the descriptor."""
+    list alive as long as the descriptor.
+
+    The routed experts (w13 = tensors[6], w2 = tensors[8]) are converted in
+    place to Layout-B by sgl_kernel.prepare_moe_weights, the layout the Xe2
+    MoE GEMMs read (fused_experts converts them the same way at its first
+    call, keeping the storage), so the kernels and the standard path share
+    one copy; a no-op if they already are."""
+    from sgl_kernel.moe import prepare_moe_weights
+
+    prepare_moe_weights(tensors[6], tensors[8], use_fp8_w8a8=True)
     return list(_ops.qwen35_prepare_layer(attn, list(tensors)))
 
 

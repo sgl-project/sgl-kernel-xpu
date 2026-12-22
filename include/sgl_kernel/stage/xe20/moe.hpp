@@ -211,34 +211,40 @@ inline void tail(
   }
   wg_bar(grp);
 
-  // ---------------- S6: routed gate|up, layout w13[E][N = 512][K = 2048]
-  // WG = (slot j = wg/4, quarter q4): gate rows q4*64..+64 (SGs 0..15) and the
-  // same up rows (+256, SGs 16..31), 4 rows per SG, each row 8 chunks of 16 B a
-  // lane (one N block per SG).
+  // ---------------- S6: routed gate|up, w13 [E][N = 512][K = 2048] in
+  // Layout-B (K rows of 512 B). WG = (slot j = wg/4, quarter q4): gate columns
+  // q4*64..+64 and the same up columns (+256). SG s: 16 of them (cg = s&7:
+  // gate for cg < 4, else up; lane = column) over K quarter s>>3 (512 K, 4 K
+  // blocks), 16 tiles of 32 K rows; the quarters are summed in SLM.
   // the down rows of this WG's 64 outputs (routed slot s/4, rows (s&3)*16 +
-  // lane, a whole 256-B row a lane) and the shared down rows: issued right
-  // after the gate|up rows, in flight during S6 and the hand-off
+  // lane, all 256 K a lane) and the shared down rows: issued right after the
+  // gate|up tiles, in flight during S6 and the hand-off
+  static_assert(Tr::HID == 2048 && Tr::INTER == 256, "S6 / S7 tiling: 2048 hidden, 256 intermediate a rank");
   sycl::uint4 wd[16], wsd[2];
   float dsc[2];
   {
     const int j = wg >> 2, q4 = wg & 3, e = L.route_e[j];
-    const int r0 = (s >> 4) * Tr::INTER + q4 * 64 + (s & 15) * 4;
+    const int cg = s & 7, kq = s >> 3;
+    const int c0 = (cg >> 2) * Tr::INTER + q4 * 64 + (cg & 3) * 16;  // the SG's first column
     // split: the S7 segments only need the down rows (not the gate|up ones)
-    sycl::uint4 gw[4][8];
-    float gsc[8];
+    sycl::uint4 gw[32];
+    float gsc[4];
     if (!SPLIT || X.seg == SEG_S56) {
+      const uint8_t* we = P.w13 + (size_t)e * 2 * Tr::INTER * Tr::HID;
 #pragma unroll
-      for (int b = 0; b < 4; ++b)
-        load_row<8>(gw[b], P.w13 + ((size_t)e * 2 * Tr::INTER + r0 + b) * Tr::HID, lane);
-      load_scales<8>(gsc, P.w13_s + ((size_t)e * (2 * Tr::INTER / Tr::QB) + r0 / Tr::QB) * Tr::KB_HID, lane);
+      for (int b = 0; b < 16; ++b)
+        ld_kcols(gw[2 * b], gw[2 * b + 1], we, 2 * Tr::INTER, Tr::HID, c0, kq * 512 + b * 32);
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        gsc[i] = P.w13_s[((size_t)e * (2 * Tr::INTER / Tr::QB) + c0 / Tr::QB) * Tr::KB_HID + kq * 4 + i];
     }
     {
       const int jd = s >> 2, ed = L.route_e[jd];
-      const int n = wg * 64 + (s & 3) * 16 + lane;
-      const uint8_t* rowd = P.w2 + ((size_t)ed * Tr::HID + n) * Tr::INTER;
+      const int n0 = wg * 64 + (s & 3) * 16;
+      const uint8_t* wde = P.w2 + (size_t)ed * Tr::HID * Tr::INTER;
 #pragma unroll
-      for (int c = 0; c < 16; ++c)
-        wd[c] = *reinterpret_cast<const sycl::uint4*>(rowd + c * 16);
+      for (int b = 0; b < 8; ++b)
+        ld_kcols(wd[2 * b], wd[2 * b + 1], wde, Tr::HID, Tr::INTER, n0, b * 32);
       const float* sd = P.w2_s + ((size_t)ed * Tr::KB_HID + (wg * 64) / Tr::QB) * (Tr::INTER / Tr::QB);
       dsc[0] = sd[0];
       dsc[1] = sd[1];
@@ -247,19 +253,28 @@ inline void tail(
         wsd[rr] = *reinterpret_cast<const sycl::uint4*>(P.sw2 + (size_t)(wg * 64 + 2 * s + rr) * Tr::INTER + lane * 16);
     }
     if (!SPLIT || X.seg == SEG_S56) {
-      float v[4];
+      // this lane's column over the SG's K quarter (x2 permuted in SLM: every
+      // lane reads the same K, a broadcast), per K block scaled
+      float v = 0.f;
 #pragma unroll
-      for (int b = 0; b < 4; ++b)
-        v[b] = dot_row_regs<8>(sg, lane, gw[b], L.xp32, gsc);
-      if (lane < 4)
-        L.qk[(s >> 4) * 64 + (s & 15) * 4 + lane] = (lane == 0   ? v[0]
-                                                     : lane == 1 ? v[1]
-                                                     : lane == 2 ? v[2]
-                                                                 : v[3]) *
-                                                    256.f;
+      for (int i = 0; i < 4; ++i) {
+        float t = 0.f;
+#pragma unroll
+        for (int c = 0; c < 8; ++c)
+          t += dot16_fp8(gw[i * 8 + c], L.xp32 + (kq * 512 + i * 128 + c * 16) / 2);
+        v += t * gsc[i];
+      }
+      L.qk[kq * 128 + (cg >> 2) * 64 + (cg & 3) * 16 + lane] = v;  // [K quarter][gate 64 | up 64]
       wg_bar(grp);
       if (lid < 64) {
-        const float g = L.qk[lid], u = L.qk[64 + lid];
+        float g = 0.f, u = 0.f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          g += L.qk[q * 128 + lid];
+          u += L.qk[q * 128 + 64 + lid];
+        }
+        g *= 256.f;
+        u *= 256.f;
         S.hbuf[j * Tr::INTER + q4 * 64 + lid] = toh<DT>(g / (1.f + sycl::exp(-g)) * u);
       }
     }
@@ -617,71 +632,84 @@ inline void tail_b(
   wg_bar(grp);
   const int nu = L.nu[0];
 
-  // --- S6: routed gate|up, tasks (union expert u, row eighth j) dealt to the
-  // WGs. Task rows: gate 32j .. +32 and the same up rows (+256) of w13 [E][512]
-  // [2048]. SG: gate (s < 16) or up (s >= 16), K slice s&15 (128 K: 8 chunks,
-  // one K block), two 16-row tiles (lane = row). Eight tasks per expert keep
-  // the WGs' task counts within one small task of each other.
+  // --- S6: routed gate|up, tasks (union expert u, row quarter j4) dealt to
+  // the WGs. Task rows: gate 64 j4 .. +64 and the same up rows (+256) of w13
+  // [E][512][2048] (Layout-B: K rows of 512 B, a task's rows one 64-B line of
+  // each K row). SG: gate (s < 16) or up (s >= 16), four 16-row tiles (lane =
+  // row), K slice ks = s&15 of 64 K in each of two rounds (K half r: 1024 r +
+  // 64 ks), 2 ld_kcols4 of 32 K a round. Four tasks per expert keep the WGs'
+  // task counts within one task of each other.
   if ((!SPLIT || X.seg == SEG_S56)) {  // (split: the S7 segments skip it)
-    const int ntask = nu * 8, gu = s >> 4, ks = s & 15;
-    auto wrow = [&](int task, int tl) {  // this lane's row of tile tl, K slice ks
-      return P.w13 +
-             ((size_t)L.uexp[task >> 3] * 2 * Tr::INTER + gu * Tr::INTER + (task & 7) * 32 + tl * 16 + lane) * Tr::HID +
-             ks * Tr::QB;
+    const int ntask = nu * 4, gu = s >> 4, ks = s & 15;
+    // item = (task, round): this SG's 4 tiles x 64 K
+    auto ld_item = [&](sycl::uint4(&w)[2][4][2], int task, int r) {
+      const uint8_t* we = P.w13 + (size_t)L.uexp[task >> 2] * 2 * Tr::INTER * Tr::HID;
+      const int n0 = gu * Tr::INTER + (task & 3) * 64, k0 = r * (Tr::HID / 2) + ks * 64;
+      ld_kcols4(w[0], we, 2 * Tr::INTER, Tr::HID, n0, k0);
+      ld_kcols4(w[1], we, 2 * Tr::INTER, Tr::HID, n0, k0 + 32);
     };
-    // the task's block scale, loaded ahead of its weights (behind them it
-    // waits for their last bytes)
-    auto wsc = [&](int task) {
+    // the item's block scale (64 rows in one N block, 64 K in one K block),
+    // loaded ahead of its weights (behind them it waits for their last bytes)
+    auto wsc = [&](int task, int r) {
       return P.w13_s
-          [((size_t)L.uexp[task >> 3] * (2 * Tr::INTER / Tr::QB) + (gu * Tr::INTER + (task & 7) * 32) / Tr::QB) *
+          [((size_t)L.uexp[task >> 2] * (2 * Tr::INTER / Tr::QB) + (gu * Tr::INTER + (task & 3) * 64) / Tr::QB) *
                Tr::KB_HID +
-           ks];
+           (r * (Tr::HID / 2) + ks * 64) / Tr::QB];
     };
-    sycl::uint4 wb[2][8];
+    sycl::uint4 wb[2][4][2];
     float scn = 0.f;
     if (wg < ntask) {
-      scn = wsc(wg);
-#pragma unroll
-      for (int tl = 0; tl < 2; ++tl)
-        ld_rows<8>(wb[tl], wrow(wg, tl));
+      scn = wsc(wg, 0);
+      ld_item(wb, wg, 0);
     }
     for (int task = wg; task < ntask; task += Tr::NWG) {
-      const int u = task >> 3, j8 = task & 7;
-      const int nxt = task + Tr::NWG;
-      const bool more = nxt < ntask;
-      // one N block (32 rows inside 128) and one K block per SG
-      const float sc = scn;
-      if (more) scn = wsc(nxt);
-      v8f c[2];
+      const int u = task >> 2, j4 = task & 3;
+      v8f c[4];
 #pragma unroll
-      for (int tl = 0; tl < 2; ++tl) {  // each consumed tile is refilled with the next task's
+      for (int tl = 0; tl < 4; ++tl)
         c[tl] = v8f(0.f);
-        mm_rows_u<8>(c[tl], wb[tl], L.xa, ks * 8, lane);
-        if (more) ld_rows<8>(wb[tl], wrow(nxt, tl));
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        // the next item: this task's second half, else the next task's first
+        const int nt = r == 0 ? task : task + Tr::NWG, nr = r ^ 1;
+        const bool more = nt < ntask;
+        const float sc = scn;
+        if (more) scn = wsc(nt, nr);
+        const int kc0 = (r * (Tr::HID / 2) + ks * 64) / 16;
+#pragma unroll
+        for (int tl = 0; tl < 4; ++tl) {
+          v8f t = v8f(0.f);
+#pragma unroll
+          for (int hb = 0; hb < 2; ++hb)
+            mm_rows_u<2>(t, wb[hb][tl], L.xa, kc0 + 2 * hb, lane);
+          c[tl] += t * sc;
+        }
+        if (more) ld_item(wb, nt, nr);  // the consumed tiles are refilled with the next item's
       }
 #pragma unroll
-      for (int tl = 0; tl < 2; ++tl)
+      for (int tl = 0; tl < 4; ++tl)
 #pragma unroll
         for (int i = 0; i < 8; ++i)
-          L.s6r[((s * 2 + tl) * 8 + i) * 16 + lane] = c[tl][i] * sc;
+          L.s6r[((s * 4 + tl) * 8 + i) * 16 + lane] = c[tl][i];
       wg_bar(grp);
-      if (lid < Tr::NBMAX * 32) {  // h[b][32 j8 + i] = silu(g) * u * w_b -> perm A
-                                   // tiles of expert u (padding rows 0)
-        const int b = lid >> 5, i = lid & 31;
+      {  // h[b][64 j4 + i] = silu(g) * u * w_b -> perm A tiles of expert u
+         // (padding rows 0), a work-item each (NBMAX x 64 = the WG)
+        static_assert(Tr::NBMAX * 64 == Tr::WGS, "one work-item per (row, column)");
+        const int b = lid >> 6, i = lid & 63;
         const int tl = i >> 4, l = i & 15;
         half hv = (half)0.f;
         if (b < NB) {
           float g = 0.f, up = 0.f;
 #pragma unroll
           for (int k2 = 0; k2 < 16; ++k2) {
-            g += L.s6r[((k2 * 2 + tl) * 8 + b) * 16 + l];
-            up += L.s6r[(((16 + k2) * 2 + tl) * 8 + b) * 16 + l];
+            g += L.s6r[((k2 * 4 + tl) * 8 + b) * 16 + l];
+            up += L.s6r[(((16 + k2) * 4 + tl) * 8 + b) * 16 + l];
           }
           g *= 256.f;
           up *= 256.f;
           hv = toh<DT>(g / (1.f + sycl::exp(-g)) * up * L.uw[u * Tr::NBMAX + b]);
         }
-        a_put_perm(SB.hA + (size_t)u * (Tr::INTER / 16) * 64, b, j8 * 32 + i, hv);
+        a_put_perm(SB.hA + (size_t)u * (Tr::INTER / 16) * 64, b, j4 * 64 + i, hv);
       }
       wg_bar(grp);
     }
@@ -690,15 +718,17 @@ inline void tail_b(
   if (SPLIT && X.seg == SEG_S56) return;
 
   // --- S7: down for this WG's 64 output rows ; shared down ; all-reduce #2.
-  // Blocks (union expert u, K quarter q: 64 K = 4 chunks = one 64-B line of
-  // each row, row-tile pair p) of 2 x 16 rows (lane = row of w2 [E][2048][256]),
+  // Blocks (union expert u, K quarter q: 64 K = 4 chunks, row-tile pair p) of
+  // 2 x 16 rows (lane = row of w2 [E][2048][256], Layout-B: K rows of 2048 B),
   // dealt round-robin to the SGs (8 per expert: the SGs' counts differ by at
   // most one block), 4 blocks in flight per SG; the first 2 are in flight
   // during the hand-off (they need the union only).
   const int nblk = nu * 8;
-  auto brow = [&](int j, int ct) {  // j = (u, q, p): u = j >> 3, q = (j >> 1) & 3, p = j & 1
-    return P.w2 + ((size_t)L.uexp[j >> 3] * Tr::HID + n0 + ((j & 1) * 2 + ct) * 16 + lane) * Tr::INTER +
-           ((j >> 1) & 3) * 64;
+  auto ld_blk = [&](sycl::uint4(&w)[2][4], int j) {  // j = (u, q, p): u = j >> 3, q = (j >> 1) & 3, p = j & 1
+    const uint8_t* we = P.w2 + (size_t)L.uexp[j >> 3] * Tr::HID * Tr::INTER;
+    const int c0 = n0 + (j & 1) * 32, k0 = ((j >> 1) & 3) * 64;
+    ld_kcols2(w[0][0], w[0][1], w[1][0], w[1][1], we, Tr::HID, Tr::INTER, c0, k0);
+    ld_kcols2(w[0][2], w[0][3], w[1][2], w[1][3], we, Tr::HID, Tr::INTER, c0, k0 + 32);
   };
   // block j's scale (the WG's 64 rows: one N block; K block q / 2), loaded
   // ahead of the block's weights
@@ -713,9 +743,7 @@ inline void tail_b(
     const int j = s + Tr::NSG * t;
     if (j < nblk) {
       sc7[t] = bsc(j);
-#pragma unroll
-      for (int ct = 0; ct < 2; ++ct)
-        ld_rows<4>(wb7[t][ct], brow(j, ct));
+      ld_blk(wb7[t], j);
     }
   }
   wait_for(it, S.cnt, C_GU, Tr::NWG * call);
@@ -724,9 +752,7 @@ inline void tail_b(
     const int j = s + Tr::NSG * t;
     if (j < nblk) {
       sc7[t] = bsc(j);
-#pragma unroll
-      for (int ct = 0; ct < 2; ++ct)
-        ld_rows<4>(wb7[t][ct], brow(j, ct));
+      ld_blk(wb7[t], j);
     }
   }
   if (!SPLIT && wg == 0 && lid == 0) {  // every WG has read the epoch and the mailbox tag (split: split_advance)
@@ -755,9 +781,7 @@ inline void tail_b(
           const int jn = j + 4 * Tr::NSG;
           if (jn < nblk) {
             sc7[t] = bsc(jn);
-#pragma unroll
-            for (int ct = 0; ct < 2; ++ct)
-              ld_rows<4>(wb7[t][ct], brow(jn, ct));
+            ld_blk(wb7[t], jn);
           }
           if (j & 1) {  // (a uniform branch: indexing acc by p would move it to private memory)
             acc[2] += c[0] * sc;

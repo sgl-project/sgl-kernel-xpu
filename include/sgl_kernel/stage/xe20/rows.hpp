@@ -5,7 +5,8 @@
 // batch with rows of KV slot 0, sequence length 1 and state slot 0): the same
 // one-kernel-per-layer structure as the single-row kernels, every GEMV as DPAS with
 // the activations as the A matrix (NB rows, zero padded to 8) and the weights
-// as B. All fp8 weights are [N][K] (rows = outputs, routed experts included):
+// as B. All fp8 weights are [N][K] (rows = outputs; the routed experts in
+// Layout-B, K rows of N bytes, read into the same registers by ld_kcols):
 // lane = output row, 16 B per 16-K chunk, fp8 -> fp16 with fp8x2_lo / hi; the K
 // order inside a chunk is permuted (0,2 | 1,3 | ...) on both sides (A tiles
 // "perm"). A 16-row tile lies in one 128-row block and 8 chunks in one 128-K

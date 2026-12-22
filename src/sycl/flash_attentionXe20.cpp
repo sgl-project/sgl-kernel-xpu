@@ -109,6 +109,9 @@ int* get_seqused_ptr(
 
 namespace decode {
 
+constexpr int kDecodeMinBlocksToSplit = 32;
+constexpr int kDecodeAlwaysSplitHeadSizeV = 512;
+
 // Non-paged (contiguous ragged KV) decode entry. Dedicated decode path: it
 // drives the decode kernel (FmhaDecodeRunner with PagedKV = false) rather than
 // reusing the prefill kernel, so the single-query decode batches selected by the
@@ -527,11 +530,9 @@ void mha_fwd(
       }
 
       int const effective_seqlen_k =
-          window_size_left >= 0 ? std::min(max_seqlen_k, window_size_left + 1) : max_seqlen_k;
+          (window_size_left >= 0 && window_size_left < max_seqlen_k) ? (window_size_left + 1) : max_seqlen_k;
       int const effective_blocks = (effective_seqlen_k + block_size - 1) / block_size;
-      constexpr int kMinBlocksToSplit = 32;
-      constexpr int kAlwaysSplitHeadSizeV = 512;
-      if (effective_blocks <= kMinBlocksToSplit && head_size_v < kAlwaysSplitHeadSizeV) {
+      if (effective_blocks <= kDecodeMinBlocksToSplit && head_size_v < kDecodeAlwaysSplitHeadSizeV) {
         return 1;
       }
 
@@ -1448,9 +1449,9 @@ namespace chunkprefill {
 
 // Two-launch mix-batch dispatcher (vllm-xpu-kernels#218).
 //
-// Build a per-batch ``is_prefill`` bool mask on device, then launch the
-// decode kernel skipping prefill batches and the prefill kernel skipping
-// decode batches. Both launches write into the same output tensor.
+// Build complementary per-batch ``skip_decode`` and ``skip_prefill`` masks
+// from ``seqlens_q``, then launch decode and prefill kernels. Both launches
+// write into the same output tensor.
 //
 // Limitations: paged KV cache required; rotary / q_v / descale / scheduler
 // metadata are not supported on this path. Sliding window and attention sinks
@@ -1505,8 +1506,16 @@ void mha_fwd(
   int64_t batch_size = cu_seqlens_q.size(0) - 1;
   TORCH_CHECK(batch_size >= 0, "cu_seqlens_q must have at least 1 element.");
 
+  // Caller precondition: cu_seqlens_q is int32, length batch_size + 1, non-decreasing,
+  // with cu_seqlens_q[-1] <= q.size(0) (rows past cu_seqlens_q[-1] are padding and
+  // left untouched). Offsets outside q/out are not validated (no D2H by design, to
+  // remain XPUGraph-capture safe) and are unsupported.
   auto seqlens_q = cu_seqlens_q.slice(0, 1, batch_size + 1).sub(cu_seqlens_q.slice(0, 0, batch_size));
-  auto is_prefill = seqlens_q.gt(1).contiguous();  // true for prefill batches
+  // Zero-length sentinel slots (seqlens_q <= 0, e.g. padded request slots in
+  // full prefill graphs) own no query or output rows and must be skipped by
+  // both sub-launches.
+  auto skip_decode = seqlens_q.ne(1).contiguous();
+  auto skip_prefill = seqlens_q.le(1).contiguous();
 
   // Forward every shared argument to a sub-kernel, overriding only the max query length and the per-batch
   // skip mask. Both launches write into the same caller-provided ``out`` and
@@ -1547,17 +1556,18 @@ void mha_fwd(
   };
 
   // Launch 1: decode writes the decode rows of ``out`` (and, when requested, of
-  // ``softmax_lse``) and skips prefill batches, leaving their rows untouched.
-  // Every batch it keeps has seqlen_q == 1; the batch-wide max_seqlen_q would size its grids by the prefill length.
-  launch(decode::mha_fwd, 1, is_prefill, std::nullopt, false, std::nullopt);
+  // ``softmax_lse``) and skips prefill and zero-length sentinel batches,
+  // leaving their rows untouched. Every batch it keeps has seqlen_q == 1; the
+  // batch-wide max_seqlen_q would size its grids by the prefill length.
+  launch(decode::mha_fwd, 1, std::move(skip_decode), std::nullopt, false, std::nullopt);
   // Launch 2: prefill writes the prefill rows into the same buffers and skips
-  // decode batches. The two complementary skip masks partition every query token
-  // across the launches, so the shared buffers end up fully written with no
-  // stitching or extra copies needed.
+  // decode and zero-length sentinel batches. The two skip masks partition every
+  // valid query token across the launches, so all active rows end up written
+  // with no stitching or extra copies needed.
   launch(
       prefill::mha_fwd,
       max_seqlen_q,
-      is_prefill.logical_not(),
+      std::move(skip_prefill),
       std::nullopt,
       block_id_,
       std::nullopt,
@@ -1605,6 +1615,7 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     std::optional<const at::Tensor>& seqused_q_,
     std::optional<const at::Tensor>& seqused_k_) {
   TORCH_CHECK(q.dim() == 3, "query must be in ragged format (total_q, h, d)");
+  TORCH_CHECK(k.dim() >= 3 && k.size(-2) > 0, "flash_attentionXe20: num_heads_k must be positive");
   if (alibi_slopes_.has_value()) {
     const at::Tensor& slopes = alibi_slopes_.value();
     TORCH_CHECK(
@@ -1729,11 +1740,11 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
   } else if (!page_table.has_value() || is_uniform_qlen) {
     // Pure prefill path
     //
-    // For ragged Q, q.size(0) == sum(seqlen_q). Since every
-    // seqlen_q <= max_seqlen_q, equality with
-    // batch_size * max_seqlen_q implies that every query length
-    // equals max_seqlen_q. Since max_seqlen_q > 1 on this branch,
-    // every row is prefill.
+    // Non-paged requests use pure prefill directly. Paged prefill requests with
+    // q.size(0) equal to the bucket capacity (batch_size * max_seqlen_q) also
+    // use this path. The live offsets may end before that capacity and include
+    // zero-length slots; prefill::mha_fwd skips them and leaves rows after
+    // cu_seqlens_q[-1] untouched.
     //
     // This condition is sufficient but not necessary: a non-uniform
     // all-prefill batch falls through to chunkprefill, which is still correct.
@@ -1747,5 +1758,21 @@ SGL_KERNEL_EXPORT std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     return {out, *softmax_lse};
   }
   return {out, c10::nullopt};
+}
+
+SGL_KERNEL_EXPORT int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks) {
+  TORCH_CHECK(head_size_v > 0, "mha_decode_max_nosplit_seqlen_k: head_size_v must be positive, got ", head_size_v);
+  TORCH_CHECK(
+      page_size == 1 || page_size == 64 || page_size == 128,
+      "mha_decode_max_nosplit_seqlen_k: supported page_size values are 1, 64, or 128, got ",
+      page_size);
+  if (page_size == 1) {
+    return -1;
+  }
+  (void)has_sinks;
+  if (head_size_v >= decode::kDecodeAlwaysSplitHeadSizeV) {
+    return 0;
+  }
+  return static_cast<int64_t>(decode::kDecodeMinBlocksToSplit) * page_size;
 }
 #undef SYCL_INTEL_TARGET

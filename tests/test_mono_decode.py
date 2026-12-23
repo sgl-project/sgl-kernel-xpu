@@ -433,6 +433,191 @@ def test_routed_experts_layout_b():
             q35.qwen35_layer_desc(False, bad, mb, mb)
 
 
+def _expert_views(t):
+    """w13, w2 as (name, tensor, N, K)."""
+    return (("w13", t[6], 512, 2048), ("w2", t[8], 2048, 256))
+
+
+@requires_mono
+def test_prepare_layer_refuses_before_converting():
+    """A wrong list or wrong experts raise RuntimeError and leave the experts untouched
+    (no in-place conversion before the checks)."""
+    q35 = _q35()
+    gen = torch.Generator().manual_seed(22)
+    t = gdn_tensors(gen, DEVICE, F16)
+    before = [(w.data_ptr(), tuple(w.stride())) for _, w, _, _ in _expert_views(t)]
+
+    def untouched():
+        assert before == [
+            (w.data_ptr(), tuple(w.stride())) for _, w, _, _ in _expert_views(t)
+        ]
+
+    for n in (
+        5,
+        10,
+        20,
+    ):  # shorter and longer than the 21 tensors of a GatedDeltaNet layer
+        with pytest.raises(RuntimeError, match="tensors expected"):
+            q35.qwen35_prepare_layer(False, t[:n])
+        untouched()
+    with pytest.raises(RuntimeError, match="tensors expected"):
+        q35.qwen35_prepare_layer(True, t)  # 21 tensors for an attention layer (18)
+    untouched()
+    bad = list(t)
+    bad[6] = t[6].view(torch.uint8)  # wrong dtype
+    with pytest.raises(RuntimeError, match="e4m3"):
+        q35.qwen35_prepare_layer(False, bad)
+    untouched()
+    bad = list(t)
+    bad[6] = t[6].transpose(0, 2)  # [K][N][E]
+    with pytest.raises(RuntimeError, match="e4m3"):
+        q35.qwen35_prepare_layer(False, bad)
+    untouched()
+    bad = list(t)
+    bad[8] = t[8][:128]  # wrong number of experts
+    with pytest.raises(RuntimeError, match="e4m3"):
+        q35.qwen35_prepare_layer(False, bad)
+    untouched()
+    bad = list(t)
+    bad[6] = t[6].cpu()
+    with pytest.raises(RuntimeError):
+        q35.qwen35_prepare_layer(False, bad)
+    untouched()
+
+
+def _layout_b_storage(w, pad_n=0, offset=0):
+    """A copy of the [E][N][K] expert tensor w in Layout-B strides (N * K, 1, N + pad_n) inside a larger
+    buffer, starting `offset` bytes after a 64-B boundary."""
+    e, n, k = w.shape
+    stride = (n * k + pad_n * k, 1, n + pad_n)
+    buf = torch.zeros(e * stride[0] + 128, dtype=torch.uint8, device=w.device)
+    base = (-buf.data_ptr()) % 64 + offset
+    out = (
+        buf[base : base + e * stride[0]]
+        .view(torch.float8_e4m3fn)
+        .as_strided((e, n, k), stride)
+    )
+    out.copy_(w)
+    return out
+
+
+@requires_mono
+def test_experts_layout_b_other_layouts_refused():
+    """Layout-B with a padded stride or an unaligned base, and the wrong dtype, never reach the
+    kernels: qwen35_prepare_layer refuses a padded one and re-aligns an unaligned one, and
+    qwen35_layer_desc refuses all three if they are passed to it directly.
+    """
+    q35 = _q35()
+    gen = torch.Generator().manual_seed(23)
+    mb = mailbox(DEVICE)
+    t = gdn_tensors(gen, DEVICE, F16)
+    good = q35.qwen35_prepare_layer(False, t)
+    q35.qwen35_layer_desc(False, good, mb, mb)  # the packed, aligned layout is accepted
+    for i, name, n, k in ((6, "w13", 512, 2048), (8, "w2", 2048, 256)):
+        for kw in ({"pad_n": 16}, {"offset": 16}):
+            w = _layout_b_storage(t[i], **kw)
+            if "offset" in kw:
+                assert w.data_ptr() % 64 == 16
+            else:
+                assert w.stride(2) == n + 16
+            bad = list(t)
+            bad[i] = w
+            if "offset" in kw:
+                # prepare_moe_weights moves an unaligned base to an aligned buffer
+                ref = w.float().clone()
+                fixed = q35.qwen35_prepare_layer(False, bad)[i]
+                assert fixed.data_ptr() % 64 == 0
+                assert torch.equal(fixed.float(), ref)
+            else:
+                with pytest.raises(RuntimeError, match="Layout-B"):
+                    q35.qwen35_prepare_layer(False, bad)
+            bad = list(good)
+            bad[i] = _layout_b_storage(t[i], **kw)  # (the call above realigned w itself)
+            with pytest.raises(RuntimeError, match="Layout-B"):
+                q35.qwen35_layer_desc(False, bad, mb, mb)
+        bad = list(good)
+        bad[i] = good[i].view(torch.uint8)  # wrong dtype, Layout-B strides
+        with pytest.raises(RuntimeError, match="Layout-B"):
+            q35.qwen35_layer_desc(False, bad, mb, mb)
+
+
+@requires_mono
+def test_prepare_layer_shared_storage_alias():
+    """When the experts' storage is shared with another tensor, the conversion rebinds the
+    tensor to a new Layout-B buffer: the alias keeps its bytes, and the values are unchanged.
+    """
+    q35 = _q35()
+    gen = torch.Generator().manual_seed(24)
+    t = gdn_tensors(gen, DEVICE, F16)
+    aliases = {
+        i: t[i].view(torch.uint8).view(-1) for i in (6, 8)
+    }  # same storage as the experts
+    saved = {i: (aliases[i].clone(), t[i].clone()) for i in (6, 8)}
+    q35.qwen35_prepare_layer(False, t)
+    for i in (6, 8):
+        ref, w_nk = saved[i]
+        assert torch.equal(aliases[i].cpu(), ref.cpu())  # the alias was not corrupted
+        e, n, k = w_nk.shape
+        assert t[i].stride() == (n * k, 1, n)
+        assert torch.equal(t[i].view(torch.uint8).cpu(), w_nk.view(torch.uint8).cpu())
+        assert t[i].data_ptr() % 64 == 0
+
+
+@requires_mono
+def test_fused_experts_and_prepare_layer_share_the_converted_weights():
+    """#669: sgl_kernel.fused_experts converts the experts at its first call. Run in either order
+    with qwen35_prepare_layer on the same tensors, the experts are converted once (same data_ptr
+    and strides afterwards, same values) and fused_experts gives the same output."""
+    sgl_moe = pytest.importorskip("sgl_kernel.moe")
+    q35 = _q35()
+    tokens, topk = 16, 8
+    x = torch.randn(
+        tokens, 2048, generator=torch.Generator().manual_seed(25), dtype=torch.float32
+    ).to(DEVICE, torch.bfloat16)
+    scores = torch.randn(tokens, 256, generator=torch.Generator().manual_seed(26)).to(
+        DEVICE
+    )
+    topk_w, topk_ids = torch.topk(torch.softmax(scores, -1), topk)
+    outs = []
+    for prepare_first in (True, False):
+        t = gdn_tensors(torch.Generator().manual_seed(27), DEVICE, F16)
+        w13_ref = t[6].clone()
+
+        def run():
+            return sgl_moe.fused_experts(
+                x,
+                t[6],
+                t[8],
+                topk_w,
+                topk_ids,
+                use_fp8_w8a8=True,
+                w1_scale=t[7],
+                w2_scale=t[9],
+                block_shape=[128, 128],
+            )
+
+        if prepare_first:
+            p = q35.qwen35_prepare_layer(False, t)
+            ptrs = (t[6].data_ptr(), t[8].data_ptr())
+            outs.append(run())
+        else:
+            outs.append(run())
+            ptrs = (t[6].data_ptr(), t[8].data_ptr())
+            p = q35.qwen35_prepare_layer(False, t)
+        assert (t[6].data_ptr(), t[8].data_ptr()) == ptrs  # converted once
+        assert t[6].stride() == (512 * 2048, 1, 512) and t[8].stride() == (
+            2048 * 256,
+            1,
+            2048,
+        )
+        assert torch.equal(
+            t[6].view(torch.uint8).cpu(), w13_ref.view(torch.uint8).cpu()
+        )
+        mb = mailbox(DEVICE)
+        q35.qwen35_layer_desc(False, p, mb, mb)
+    torch.testing.assert_close(outs[0], outs[1], rtol=0, atol=0)
+
+
 @requires_mono
 def test_layer_table_checks():
     """qwen35_decode_step reads the CPU layer table: a layer without bound

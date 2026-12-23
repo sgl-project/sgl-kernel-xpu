@@ -161,11 +161,31 @@ def qwen35_prepare_layer(attn: bool, tensors: Sequence[torch.Tensor]) -> list:
     place to Layout-B by sgl_kernel.prepare_moe_weights, the layout the Xe2
     MoE GEMMs read (fused_experts converts them the same way at its first
     call, keeping the storage), so the kernels and the standard path share
-    one copy; a no-op if they already are."""
+    one copy; a no-op if they already are. The list, the experts' dtype,
+    shape and device and the scales are checked first (nothing is modified
+    when they are wrong); the experts must end up in the packed Layout-B of
+    qwen35_layer_desc (a padded one is refused here; an unaligned base is moved to an
+    aligned buffer by prepare_moe_weights)."""
     from sgl_kernel.moe import prepare_moe_weights
 
-    prepare_moe_weights(tensors[6], tensors[8], use_fp8_w8a8=True)
-    return list(_ops.qwen35_prepare_layer(attn, list(tensors)))
+    out = list(_ops.qwen35_prepare_layer(attn, list(tensors)))  # checks, no conversion
+    try:
+        prepare_moe_weights(tensors[6], tensors[8], use_fp8_w8a8=True)
+    except AssertionError as err:  # a layout the conversion does not accept
+        raise RuntimeError(
+            f"qwen35_prepare_layer: the routed experts cannot be converted to Layout-B: {err}"
+        ) from err
+    for i, name in ((6, "w13"), (8, "w2")):
+        w = tensors[i]
+        e, n, k = w.shape
+        if w.stride() != (n * k, 1, n) or w.data_ptr() % 64 != 0:
+            raise RuntimeError(
+                f"qwen35_prepare_layer: {name} is not in the packed Layout-B of "
+                f"sgl_kernel.prepare_moe_weights (strides ({n * k}, 1, {n}), 64-B "
+                f"aligned): strides {tuple(w.stride())}, data_ptr % 64 = {w.data_ptr() % 64}"
+            )
+        out[i] = w  # the converted tensor (it may have been rebound to a new storage)
+    return out
 
 
 def qwen35_layer_desc(

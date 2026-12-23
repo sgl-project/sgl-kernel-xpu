@@ -13,7 +13,7 @@
 // block, so a tile's partial over 8 chunks takes one block scale.
 // A tiles (8 rows x 16 K per chunk, DPAS A layout): dword a_dw(kc, b, p) holds
 // the K pair p of row b. MoE: the union U of the rows' top-8 experts; tasks
-// (expert, row eighth) are dealt to the work-groups, the rows' routing weights
+// (expert, row quarter: 64 rows) are dealt to the work-groups, the rows' routing weights
 // are folded into the hidden activations, down is split by output rows.
 //
 // Also the batched scratch and the mailbox regions of the row configurations.

@@ -238,7 +238,7 @@ inline void tail(
       for (int i = 0; i < 4; ++i)
         gsc[i] = P.w13_s[((size_t)e * (2 * Tr::INTER / Tr::QB) + c0 / Tr::QB) * Tr::KB_HID + kq * 4 + i];
     }
-    {
+    if (!SPLIT || X.seg != SEG_S56) {  // (the S56 segment returns before S7: the block loads would stay live)
       const int jd = s >> 2, ed = L.route_e[jd];
       const int n0 = wg * 64 + (s & 3) * 16;
       const uint8_t* wde = P.w2 + (size_t)ed * Tr::HID * Tr::INTER;

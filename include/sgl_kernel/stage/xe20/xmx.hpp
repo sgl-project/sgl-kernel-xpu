@@ -113,6 +113,27 @@ inline void ld_kcols2(
   a0 = a1 = b0 = b1 = sycl::uint4(0u);
 #endif
 }
+// as ld_kcols for four adjacent 16-column tiles (n0 .. +63: a whole 64-B line
+// of every K row) in one load: w[t][0], w[t][1] = tile n0 + 16 t
+inline void ld_kcols4(sycl::uint4 (&w)[4][2], const uint8_t* base, int pitch, int rows, int n0, int k0) {
+#ifdef __SYCL_DEVICE_ONLY__
+  const v32u r = __builtin_IB_subgroup_block_read_flat_transform_u8_k32v4(
+      (intptr_t)base, pitch - 1, rows - 1, pitch - 1, v2i{n0, k0});
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    w[t][0] = sycl::uint4(r[8 * t], r[8 * t + 1], r[8 * t + 2], r[8 * t + 3]);
+    w[t][1] = sycl::uint4(r[8 * t + 4], r[8 * t + 5], r[8 * t + 6], r[8 * t + 7]);
+  }
+#else
+  (void)base;
+  (void)pitch;
+  (void)rows;
+  (void)n0;
+  (void)k0;
+  for (int t = 0; t < 4; ++t)
+    w[t][0] = w[t][1] = sycl::uint4(0u);
+#endif
+}
 // d[8 rows x 16 cols] (lane = column, element i = row i) += a[8 x 16 half] .
 // b[16 x 16 half]
 //   a: dpas A layout, lane l element j = (A[2j + l/8][2(l%8)], A[2j +
@@ -154,28 +175,6 @@ inline void dpas16(v8f& d, const v4u& a, const v8u& b) {
     (void)b;
 #endif
   }
-}
-
-// as ld_kcols for four adjacent 16-column tiles (n0 .. +63: a whole 64-B line
-// of every K row) in one load: w[t][0], w[t][1] = tile n0 + 16 t
-inline void ld_kcols4(sycl::uint4 (&w)[4][2], const uint8_t* base, int pitch, int rows, int n0, int k0) {
-#ifdef __SYCL_DEVICE_ONLY__
-  const v32u r = __builtin_IB_subgroup_block_read_flat_transform_u8_k32v4(
-      (intptr_t)base, pitch - 1, rows - 1, pitch - 1, v2i{n0, k0});
-#pragma unroll
-  for (int t = 0; t < 4; ++t) {
-    w[t][0] = sycl::uint4(r[8 * t], r[8 * t + 1], r[8 * t + 2], r[8 * t + 3]);
-    w[t][1] = sycl::uint4(r[8 * t + 4], r[8 * t + 5], r[8 * t + 6], r[8 * t + 7]);
-  }
-#else
-  (void)base;
-  (void)pitch;
-  (void)rows;
-  (void)n0;
-  (void)k0;
-  for (int t = 0; t < 4; ++t)
-    w[t][0] = w[t][1] = sycl::uint4(0u);
-#endif
 }
 
 }  // namespace sgl_kernel::stage::xe20

@@ -565,13 +565,39 @@ const uint8_t* experts_lb(const at::Tensor& t, int64_t n, int64_t k, const char*
       n * k,
       ", 1, ",
       n,
-      "), 64-B aligned: sgl_kernel.prepare_moe_weights; qwen35_prepare_layer converts it), got ",
+      "), 64-B aligned: sgl_kernel.prepare_moe_weights; the Python sgl_kernel.qwen35_decode.qwen35_prepare_layer "
+      "converts it), got ",
       t.scalar_type(),
       " ",
       t.sizes(),
       " strides ",
-      t.strides());
+      t.strides(),
+      " data_ptr % 64 = ",
+      reinterpret_cast<uintptr_t>(t.data_ptr()) % 64);
   return static_cast<const uint8_t*>(t.data_ptr());
+}
+
+// The routed experts as qwen35_prepare_layer gets them, before the Python side converts them in place:
+// e4m3 [E][n][k] on the layer's device (the strides are checked after the conversion).
+void experts_in(const at::Tensor& t, const at::Tensor& dev_ref, int64_t n, int64_t k, const char* name) {
+  using namespace sgl_mono;
+  TORCH_CHECK(
+      t.scalar_type() == at::kFloat8_e4m3fn && t.dim() == 3 && t.size(0) == NE && t.size(1) == n && t.size(2) == k &&
+          t.device() == dev_ref.device(),
+      "qwen35_prepare_layer: ",
+      name,
+      " must be e4m3 [",
+      NE,
+      ", ",
+      n,
+      ", ",
+      k,
+      "] on the layer's device, got ",
+      t.scalar_type(),
+      " ",
+      t.sizes(),
+      " on ",
+      t.device());
 }
 
 // The tensor list of qwen35_layer_desc from a layer's SGLang tensors (used in
@@ -593,6 +619,8 @@ std::vector<at::Tensor> qwen35_prepare_layer(bool attn, const std::vector<at::Te
   TORCH_CHECK(t.size() == (attn ? 18u : 21u), "qwen35_prepare_layer: ", attn ? 18 : 21, " tensors expected");
   std::vector<at::Tensor> o(t.begin(), t.end());
   const int64_t ok = attn ? NQ * HD : VD;
+  experts_in(t[6], t[0], 2 * INTER, HID, "w13");
+  experts_in(t[8], t[0], HID, INTER, "w2");
   o[5] = scale_blk(t[5], HID / QB, ok / QB, "out scale");
   o[7] = scale_exp(t[7], NE, 2 * INTER / QB, HID / QB, "w13 scale");
   o[9] = scale_exp(t[9], NE, HID / QB, INTER / QB, "w2 scale");

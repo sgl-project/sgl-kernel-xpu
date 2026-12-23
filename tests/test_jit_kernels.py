@@ -903,6 +903,44 @@ def test_per_token_group_quant_8bit_v2_jit_vs_aot(
         )
 
 
+@pytest.mark.skipif(not HAS_SGL_KERNEL, reason="Requires AOT sgl_kernel")
+@pytest.mark.skipif(not HAS_SGLANG_JIT, reason="Requires SGLang for JIT compilation")
+@pytest.mark.skipif(not HAS_XPU, reason="Requires XPU device")
+def test_per_token_group_quant_8bit_v2_jit_vs_aot_negative_gate():
+    """Fused SiLU JIT helper must avoid tanh cancellation on large negative gates."""
+    device = "xpu"
+    group_size = 128
+    gate = torch.full((1, group_size), -20.0, dtype=torch.bfloat16, device=device)
+    up = torch.full((1, group_size), float(2**24), dtype=torch.bfloat16, device=device)
+    x = torch.cat([gate, up], dim=-1)
+
+    q_aot = torch.empty((1, group_size), dtype=torch.float8_e4m3fn, device=device)
+    s_aot = torch.empty((1, 1), dtype=torch.float32, device=device)
+    torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+        x, q_aot, s_aot, group_size, 1e-10, -448.0, 448.0, False, True, None
+    )
+
+    q_jit = torch.empty((1, group_size), dtype=torch.float8_e4m3fn, device=device)
+    s_jit = torch.empty((1, 1), dtype=torch.float32, device=device)
+    jit_per_token_group_quant_8bit_v2(
+        x,
+        q_jit,
+        s_jit,
+        group_size,
+        1e-10,
+        -448.0,
+        448.0,
+        scale_ue8m0=False,
+        fuse_silu_and_mul=True,
+        masked_m=None,
+    )
+
+    torch.testing.assert_close(s_jit.cpu(), s_aot.cpu(), rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(
+        q_jit.view(torch.uint8).cpu(), q_aot.view(torch.uint8).cpu(), rtol=0, atol=0
+    )
+
+
 def _reference_act_and_mul(op_name: str, x: torch.Tensor) -> torch.Tensor:
     """PyTorch reference for the fused gated activations (fp32 compute)."""
     import torch.nn.functional as F

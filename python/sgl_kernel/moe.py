@@ -1791,7 +1791,6 @@ def fused_experts(
         c1_cols = N if activation_type == 3 else 2 * N
         need_c2 = activation_type != 2
         use_unfused_act = True
-        gate_factor = 1 if activation_type == 3 else 2
     else:
         # Gated activations (silu/gelu/swiglu) split w1's output into gate+up, so
         # w1.shape[1] == 2*N; non-gated relu2 has w1.shape[1] == N. Compare against
@@ -1827,11 +1826,8 @@ def fused_experts(
         c1_cols = (gate_factor * N) if use_unfused_act else N
         need_c2 = use_unfused_act and (activation_type != 2)
 
-    # Stateless bucket-rounded scratch allocations per invocation (OP-6):
-    # one `int32` metadata tensor and one `act_dtype` activation tensor (no
-    # dtype `.view()` casts). `input_A_shuffle` is dead after GEMM1 and
-    # `intermediate_cache3` is first written at GEMM2, so they share one
-    # 64B-aligned slot.
+    # Two stateless bucket-rounded scratch tensors per call (OP-6):
+    # one `int32` metadata buffer and one `act_dtype` activation buffer.
     num_ids = topk_ids.numel()
     meta_e_n = _align_up(E, 16)
     meta_ids_n = _align_up(num_ids, 16)
@@ -1885,7 +1881,7 @@ def fused_experts(
     pingpong_s1 = _align_up(max(c1_raw, c3_raw), act_align)
     io_n = _align_up(max(a_n, c3_raw), act_align)
     c1_n = _align_up(c1_raw, act_align)
-    c2_n = _align_up(c2_raw, act_align) if need_c2 else 0
+    c2_n = _align_up(c2_raw, act_align)
     use_pingpong = need_c2 and (pingpong_s0 + pingpong_s1 < io_n + c1_n + c2_n)
 
     total_act = (pingpong_s0 + pingpong_s1) if use_pingpong else (io_n + c1_n + c2_n)
@@ -1906,8 +1902,11 @@ def fused_experts(
     else:
         intermediate_cache1 = act_buf[io_n : io_n + c1_raw].view(num_routed, c1_cols)
         intermediate_cache3 = act_buf[:c3_raw].view(num_routed, OutK)
-        if need_c2:
-            c2_buf = act_buf[io_n + c1_n : io_n + c1_n + c2_raw].view(num_routed, N)
+        c2_buf = (
+            act_buf[io_n + c1_n : io_n + c1_n + c2_raw].view(num_routed, N)
+            if need_c2
+            else intermediate_cache1
+        )
 
     if use_small_prepare:
         # TODO: Support strided topk_ids in the prepare kernels and remove this copy.
@@ -1964,24 +1963,14 @@ def fused_experts(
                 E,
             )
 
-        if activation_type == 2:
-            intermediate_cache2 = _apply_unfused_moe_activation(
-                intermediate_cache1,
-                activation_type,
-                gemm1_alpha,
-                gemm1_limit,
-                swiglu_limit,
-                intermediate_cache1,
-            )
-        else:
-            intermediate_cache2 = _apply_unfused_moe_activation(
-                intermediate_cache1,
-                activation_type,
-                gemm1_alpha,
-                gemm1_limit,
-                swiglu_limit,
-                c2_buf,
-            )
+        intermediate_cache2 = _apply_unfused_moe_activation(
+            intermediate_cache1,
+            activation_type,
+            gemm1_alpha,
+            gemm1_limit,
+            swiglu_limit,
+            c2_buf,
+        )
 
         if use_int8_w8a8:
             q_act2, s_act2 = _quantize_moe_int8_activations(
@@ -2069,24 +2058,14 @@ def fused_experts(
                 gemm1_alpha=float(gemm1_alpha) if gemm1_alpha is not None else 1.702,
                 gemm1_limit=float(gemm1_limit) if gemm1_limit is not None else 7.0,
             )
-        if activation_type == 2:
-            intermediate_cache2 = _apply_unfused_moe_activation(
-                intermediate_cache1,
-                activation_type,
-                gemm1_alpha,
-                gemm1_limit,
-                swiglu_limit,
-                intermediate_cache1,
-            )
-        else:
-            intermediate_cache2 = _apply_unfused_moe_activation(
-                intermediate_cache1,
-                activation_type,
-                gemm1_alpha,
-                gemm1_limit,
-                swiglu_limit,
-                c2_buf,
-            )
+        intermediate_cache2 = _apply_unfused_moe_activation(
+            intermediate_cache1,
+            activation_type,
+            gemm1_alpha,
+            gemm1_limit,
+            swiglu_limit,
+            c2_buf,
+        )
         if w2_g_idx_perm is not None:
             # GPTQ desc_act/g_idx: reorder each expert's activation slice to
             # match the K-dim sort applied to w2 at weight-load time.

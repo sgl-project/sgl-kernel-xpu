@@ -532,7 +532,8 @@ def test_experts_layout_b_other_layouts_refused():
                 with pytest.raises(RuntimeError, match="Layout-B"):
                     q35.qwen35_prepare_layer(False, bad)
             bad = list(good)
-            bad[i] = _layout_b_storage(t[i], **kw)  # (the call above realigned w itself)
+            # (the call above realigned w itself)
+            bad[i] = _layout_b_storage(t[i], **kw)
             with pytest.raises(RuntimeError, match="Layout-B"):
                 q35.qwen35_layer_desc(False, bad, mb, mb)
         bad = list(good)

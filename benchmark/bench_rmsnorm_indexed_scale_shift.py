@@ -75,11 +75,16 @@ def run_case(rows, hidden, warmup, rep):
     else:
         # F.rms_norm sums in another order from torch 2.16 (intel/torch-xpu-ops #5721, vec_size 4->8); after
         # + shift that is within 2 BF16 steps of the row's largest value (tests/utils.py NORM_ADD_ROW_TOL).
-        err = (candidate.float() - reference.float()).nan_to_num(0).abs()
-        row_max = reference.float().nan_to_num(0).abs().amax(dim=-1, keepdim=True)
-        assert bool(
-            (err <= 2 * 2.0**-7 * row_max).all()
-        ), "fused output differs from eager"
+        # Non-finite values must match exactly, as in tests/utils.py::assert_matches_eager_norm.
+        a, e = candidate.float(), reference.float()
+        finite = torch.isfinite(a) & torch.isfinite(e)
+        same_special = (a == e) | (a.isnan() & e.isnan())
+        row_max = torch.where(finite, e.abs(), 0).amax(dim=-1, keepdim=True)
+        err = torch.where(finite, (a - e).abs(), 0)
+        bad = (err > 2 * 2.0**-7 * row_max) | (~finite & ~same_special)
+        assert not bool(
+            bad.any()
+        ), f"fused output differs from eager in {int(bad.sum())} elements"
     fused_ms = measure_ms(fused, warmup, rep)
     rmsnorm_plus_eager_ms = measure_ms(rmsnorm_plus_eager, warmup, rep)
     eager_ms = measure_ms(eager, warmup, rep)

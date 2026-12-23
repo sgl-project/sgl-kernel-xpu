@@ -3,38 +3,23 @@
 // Ports sglang/python/sglang/kernels/ops/diffusion/norm/scale_residual_norm_scale_shift_triton.py
 
 #include <ATen/ATen.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
 #include <cstdint>
 #include <sycl/sycl.hpp>
 #include <tuple>
-#include <type_traits>
-#include <vector>
 
 #include "SYCLHelpers.h"
 #include "Utils.h"
 #include "VecUtils.h"
+#include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
 namespace at::native::xpu {
 
 namespace {
-
-// Global access is vectorized through vec_t, as in per_tensor_quant_fp8.cpp and
-// TopKRenormProbs.cpp, but by dereferencing a vec_t pointer rather than vec_t::load/store:
-// the member functions scalarize, measured 119 vs 392 GB/s for bf16 at S=32760 H=5120.
-// vec_t<U, N> is aligned to N * sizeof(U); get_vec_size() on the host picks the widest
-// width that divides hidden and every vectorized operand's alignment.
-template <typename U, int N>
-inline vec_t<U, N> load_global(const U* ptr) {
-  return *reinterpret_cast<const vec_t<U, N>*>(ptr);
-}
-
-template <typename U, int N>
-inline void store_global(const vec_t<U, N>& v, U* ptr) {
-  *reinterpret_cast<vec_t<U, N>*>(ptr) = v;
-}
 
 constexpr int kSrnssSubGroupSize = 16;
 constexpr int kSrnssThreadsPerBlock = 256;
@@ -42,13 +27,13 @@ constexpr int kSrnssThreadsPerBlock = 256;
 // Mirrors MAX_FUSED_HIDDEN in the Triton reference; also bounds row_vals below.
 constexpr int kSrnssMaxHidden = 8192;
 
-template <typename T, typename P, int kVecSize>
+template <typename T, typename P, int VEC_SIZE>
 class ScaleResidualNormScaleShiftKernel {
  public:
-  using Vec = vec_t<T, kVecSize>;
-  using PVec = vec_t<P, kVecSize>;
+  using Vec = aligned_vec<T, VEC_SIZE>;
+  using PVec = aligned_vec<P, VEC_SIZE>;
 
-  static constexpr int kMaxVecsPerThread = kSrnssMaxHidden / (kSrnssThreadsPerBlock * kVecSize);
+  static constexpr int kMaxVecsPerThread = kSrnssMaxHidden / (kSrnssThreadsPerBlock * VEC_SIZE);
 
   ScaleResidualNormScaleShiftKernel(
       T* residual_out,
@@ -89,7 +74,7 @@ class ScaleResidualNormScaleShiftKernel {
     if (row >= num_rows_) return;
 
     const uint32_t tid = static_cast<uint32_t>(item.get_local_id(0));
-    const uint32_t num_vecs = hidden_ / kVecSize;
+    const uint32_t num_vecs = hidden_ / VEC_SIZE;
     const size_t row_base = static_cast<size_t>(row) * hidden_;
 
     const T* x_row = x_ + row_base;
@@ -101,21 +86,21 @@ class ScaleResidualNormScaleShiftKernel {
     const P* gate_row =
         gate_ == nullptr ? nullptr : gate_ + static_cast<size_t>(row / gate_row_div_) * gate_row_stride_;
 
-    float row_vals[kMaxVecsPerThread][kVecSize];
+    float row_vals[kMaxVecsPerThread][VEC_SIZE];
     float thread_sum = 0.0f;
 
 #pragma unroll
     for (int j = 0; j < kMaxVecsPerThread; ++j) {
       const uint32_t i = tid + static_cast<uint32_t>(j) * kSrnssThreadsPerBlock;
       if (i < num_vecs) {
-        const size_t col = static_cast<size_t>(i) * kVecSize;
-        const Vec xv = load_global<T, kVecSize>(x_row + col);
-        const Vec rv = load_global<T, kVecSize>(residual_row + col);
+        const size_t col = static_cast<size_t>(i) * VEC_SIZE;
+        const Vec xv = load_aligned<T, VEC_SIZE>(x_row + col);
+        const Vec rv = load_aligned<T, VEC_SIZE>(residual_row + col);
         PVec gv;
-        if (gate_row != nullptr) gv = load_global<P, kVecSize>(gate_row + col);
+        if (gate_row != nullptr) gv = load_aligned<P, VEC_SIZE>(gate_row + col);
         Vec res_out;
 #pragma unroll
-        for (int v = 0; v < kVecSize; ++v) {
+        for (int v = 0; v < VEC_SIZE; ++v) {
           float scaled = static_cast<float>(xv[v]);
           if (gate_row != nullptr) scaled *= static_cast<float>(gv[v]);
           const float val = static_cast<float>(rv[v]) + scaled;
@@ -123,7 +108,7 @@ class ScaleResidualNormScaleShiftKernel {
           thread_sum += val;
           res_out[v] = static_cast<T>(val);
         }
-        store_global<T, kVecSize>(res_out, residual_out_row + col);
+        store_aligned<T, VEC_SIZE>(residual_out_row + col, res_out);
       }
     }
 
@@ -136,7 +121,7 @@ class ScaleResidualNormScaleShiftKernel {
       const uint32_t i = tid + static_cast<uint32_t>(j) * kSrnssThreadsPerBlock;
       if (i < num_vecs) {
 #pragma unroll
-        for (int v = 0; v < kVecSize; ++v) {
+        for (int v = 0; v < VEC_SIZE; ++v) {
           const float centered = row_vals[j][v] - mean;
           row_vals[j][v] = centered;
           thread_var += centered * centered;
@@ -156,16 +141,16 @@ class ScaleResidualNormScaleShiftKernel {
     for (int j = 0; j < kMaxVecsPerThread; ++j) {
       const uint32_t i = tid + static_cast<uint32_t>(j) * kSrnssThreadsPerBlock;
       if (i < num_vecs) {
-        const size_t col = static_cast<size_t>(i) * kVecSize;
+        const size_t col = static_cast<size_t>(i) * VEC_SIZE;
         PVec wv, bv, scv, shv;
-        if (weight_ != nullptr) wv = load_global<P, kVecSize>(weight_ + col);
-        if (bias_ != nullptr) bv = load_global<P, kVecSize>(bias_ + col);
-        if (scale_is_vec_) scv = load_global<P, kVecSize>(scale_ + col);
-        if (shift_is_vec_) shv = load_global<P, kVecSize>(shift_ + col);
+        if (weight_ != nullptr) wv = load_aligned<P, VEC_SIZE>(weight_ + col);
+        if (bias_ != nullptr) bv = load_aligned<P, VEC_SIZE>(bias_ + col);
+        if (scale_is_vec_) scv = load_aligned<P, VEC_SIZE>(scale_ + col);
+        if (shift_is_vec_) shv = load_aligned<P, VEC_SIZE>(shift_ + col);
 
         Vec ov;
 #pragma unroll
-        for (int v = 0; v < kVecSize; ++v) {
+        for (int v = 0; v < VEC_SIZE; ++v) {
           float normed = row_vals[j][v] * inv_std;
           if (weight_ != nullptr) normed *= static_cast<float>(wv[v]);
           if (bias_ != nullptr) normed += static_cast<float>(bv[v]);
@@ -173,7 +158,7 @@ class ScaleResidualNormScaleShiftKernel {
           const float sh = shift_is_vec_ ? static_cast<float>(shv[v]) : scalar_shift;
           ov[v] = static_cast<T>(normed * (1.0f + sc) + sh);
         }
-        store_global<T, kVecSize>(ov, out_row + col);
+        store_aligned<T, VEC_SIZE>(out_row + col, ov);
       }
     }
   }
@@ -331,6 +316,7 @@ SGL_KERNEL_EXPORT std::tuple<torch::Tensor, torch::Tensor> fused_scale_residual_
     bias_ptr = bias.value().data_ptr();
   }
 
+  c10::DeviceGuard guard(x.device());
   torch::Tensor out = at::empty_like(x);
   torch::Tensor residual_output = at::empty_like(x);
 

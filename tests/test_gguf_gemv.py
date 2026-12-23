@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import torch
 from gguf_utils import (
@@ -8,7 +9,6 @@ from gguf_utils import (
     op,
     prepare,
     random_raw,
-    reference_weight,
     split_k,
 )
 
@@ -46,7 +46,7 @@ def test_gemv_matches_reference(fmt, dtype, n, k):
     x = activations(k, dtype, seed=k)
     actual = op(fmt, "gemv")(x, prepare(fmt, raw))
     assert actual.shape == (1, n) and actual.dtype == dtype
-    assert_matmul_close(actual.cpu(), x.cpu(), reference_weight(fmt, raw))
+    assert_matmul_close(actual.cpu(), x.cpu(), fmt, raw)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -121,7 +121,7 @@ def test_gemv_accepts_input_at_a_16_byte_offset():
     raw = random_raw("q4_k", 8, 512, seed=4)
     x = at_byte_offset(activations(512, torch.bfloat16, seed=4), 16)
     actual = op("q4_k", "gemv")(x, prepare("q4_k", raw))
-    assert_matmul_close(actual.cpu(), x.cpu(), reference_weight("q4_k", raw))
+    assert_matmul_close(actual.cpu(), x.cpu(), "q4_k", raw)
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
@@ -251,6 +251,35 @@ def test_gemv_rejects_empty_weights(fmt):
         gemv_op(fmt)(out, x, *(p[:0] for p in planes))
 
 
+def cancelling_raw(fmt: str, n: int, k: int) -> np.ndarray:
+    """Raw K-quant blocks whose every value is code * scale - offset = 0 with
+    nonzero terms: Q4_K/Q5_K code 5, d = dmin = 0.01, scale code 1, minimum
+    code 5; Q6_K code 32 (low nibble 0, high bits 2), d = 0.01, scale 1."""
+    block = np.zeros({"q4_k": 144, "q5_k": 176, "q6_k": 210}[fmt], dtype=np.uint8)
+    d = np.array([0.01], dtype=np.float16).view(np.uint8)
+    if fmt == "q6_k":
+        block[128:192] = 0xAA  # every 2-bit high field 2
+        block[192:208] = 1
+        block[208:210] = d
+    else:
+        block[0:2] = block[2:4] = d
+        block[4:8], block[8:12], block[12:16] = 1, 5, 0x51
+        block[{"q4_k": 16, "q5_k": 48}[fmt] :] = 0x55  # both nibbles 5
+    return np.tile(block, (n, k // 256))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("fmt", ["q4_k", "q5_k", "q6_k"])
+def test_gemv_bounds_rows_whose_terms_cancel(fmt, dtype):
+    # The kernel adds the offset once per group (sum(x) * minimum, 32 * sum(x)),
+    # so a zero weight from nonzero terms leaves an fp32 residual the size of
+    # those terms, which the bound must cover.
+    raw = cancelling_raw(fmt, 3, 1024)
+    x = activations(1024, dtype, seed=6)
+    actual = op(fmt, "gemv")(x, prepare(fmt, raw))
+    assert_matmul_close(actual.cpu(), x.cpu(), fmt, raw)
+
+
 @pytest.mark.parametrize("fmt", FORMATS)
 def test_gemv_reads_planes_prepared_at_a_64_byte_offset(fmt):
     # prepare and gemv check the same plane alignment, so what prepare accepts
@@ -263,7 +292,7 @@ def test_gemv_reads_planes_prepared_at_a_64_byte_offset(fmt):
     )
     x = activations(512, torch.bfloat16, seed=5)
     actual = op(fmt, "gemv")(x, weight._replace(planes=moved))
-    assert_matmul_close(actual.cpu(), x.cpu(), reference_weight(fmt, raw))
+    assert_matmul_close(actual.cpu(), x.cpu(), fmt, raw)
 
 
 @pytest.mark.parametrize("k", [1024, 1536])  # two rows per subgroup, and one
@@ -288,4 +317,4 @@ def test_gemv_replays_in_an_xpu_graph(fmt, k):
         graph.replay()
         eager = op(fmt, "gemv")(x, weight)
         torch.testing.assert_close(out, eager, rtol=0, atol=0)
-        assert_matmul_close(out.cpu(), x.cpu(), reference_weight(fmt, raw))
+        assert_matmul_close(out.cpu(), x.cpu(), fmt, raw)

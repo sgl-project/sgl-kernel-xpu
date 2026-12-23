@@ -49,8 +49,35 @@ def reference_weight(fmt: str, raw: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(dequantize(raw, GGML_TYPE[fmt]).astype(np.float32))
 
 
+def reference_magnitude(fmt: str, raw: np.ndarray) -> torch.Tensor:
+    """|code * scale| + |offset| per value [n, k], for the offset a K-quant
+    subtracts from code * scale (the group's minimum for Q4_K/Q5_K, 32 * scale for
+    Q6_K; none for Q8_0): the size of the two terms a kernel that applies the
+    offset separately adds, which matter when they cancel."""
+    n = raw.shape[0]
+    blocks = raw.reshape(n, -1, BLOCK_BYTES[fmt])
+    if fmt == "q8_0":
+        offset = np.zeros((n, blocks.shape[1] * 32))
+    elif fmt == "q6_k":
+        d = blocks[..., 208:210].copy().view(np.float16).astype(np.float64)
+        scale = blocks[..., 192:208].copy().view(np.int8) * d  # per 16 values
+        offset = np.repeat(32 * scale, 16, axis=-1).reshape(n, -1)
+    else:
+        # GGUF's get_scale_min_k4, minimum codes only: groups 0..3 in the low 6
+        # bits of header bytes 8..11, groups 4..7 split over bytes 12..15 and 8..11.
+        q = blocks[..., 4:16].astype(np.int64)
+        m = np.concatenate(
+            (q[..., 4:8] & 63, (q[..., 8:12] >> 4) | ((q[..., 4:8] >> 6) << 4)),
+            axis=-1,
+        )
+        dmin = blocks[..., 2:4].copy().view(np.float16).astype(np.float64)
+        offset = np.repeat(dmin * m, 32, axis=-1).reshape(n, -1)
+    weight = dequantize(raw, GGML_TYPE[fmt]).astype(np.float64)
+    return torch.from_numpy(np.abs(weight + offset) + np.abs(offset))
+
+
 def matmul_error_ratio(
-    actual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor
+    actual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, magnitude: torch.Tensor
 ) -> float:
     """The largest |actual - y| / bound over the elements of actual [m, n], for
     y = x [m, k] @ weight [n, k].T.
@@ -60,7 +87,7 @@ def matmul_error_ratio(
     decodes and accumulates in fp32 and rounds once to the output dtype has
 
         |actual - y| <= u * |y| + 4 * 2^-24 * sqrt(k) * S,
-        S = sqrt(sum_k (x[k] * weight[n, k])^2)
+        S = sqrt(sum_k (x[k] * magnitude[n, k])^2)
 
     - u * |y|: the rounding of the fp32 result to the output dtype, u = 2^-p for
       p significant bits (bf16 8, fp16 11).
@@ -69,21 +96,31 @@ def matmul_error_ratio(
       independent, so their sum grows like sqrt(k) times the size of one term;
       the factor 4 covers the few roundings per value (product, sum, the group's
       scale or minimum) and the spread of the largest of many outputs.
+
+    magnitude (reference_magnitude) is |weight| except where the kernel adds the
+    K-quant offset as a separate term: there the partial sums are as large as
+    code * scale and the offset, even where the two cancel to a small weight.
     """
     u = {torch.bfloat16: 2.0**-8, torch.float16: 2.0**-11}[actual.dtype]
     x64, w64 = x.double(), weight.double()
     y = x64 @ w64.T
-    s = ((x64**2) @ (w64**2).T).sqrt()
+    s = ((x64**2) @ (magnitude.double() ** 2).T).sqrt()
     tol = u * y.abs() + 4 * 2.0**-24 * x.shape[1] ** 0.5 * s
     err = (actual.double() - y).abs()
-    # An all-zero weight row has S = 0 and y = 0: the output must then be exactly 0.
+    # A row with all terms zero (zero scales and offsets) has S = 0 and y = 0:
+    # the output must then be exactly 0.
     if bool((err[tol == 0] > 0).any()):
         return float("inf")
     return (err / tol.clamp_min(torch.finfo(torch.float64).tiny)).max().item()
 
 
-def assert_matmul_close(actual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor):
-    ratio = matmul_error_ratio(actual, x, weight)
+def assert_matmul_close(
+    actual: torch.Tensor, x: torch.Tensor, fmt: str, raw: np.ndarray
+):
+    """actual [m, n] is x [m, k] times the GGUF weight of raw blocks [n, ..]."""
+    ratio = matmul_error_ratio(
+        actual, x, reference_weight(fmt, raw), reference_magnitude(fmt, raw)
+    )
     assert ratio <= 1, f"max error is {ratio:.2f}x the derived bound ({actual.dtype})"
 
 

@@ -48,8 +48,8 @@ static_assert(gguf::kPlaneAlignment % alignof(Bytes16) == 0, "the plane stores n
 // are not 4-byte multiples, so every read of raw is kept a byte load: a volatile
 // read cannot be merged with its neighbours into a 2- or 4-byte load, which would
 // be misaligned whenever raw or the block is, and then slow.
-inline uint8_t raw_byte(const uint8_t* src) {
-  return *reinterpret_cast<const volatile uint8_t*>(src);
+inline uint8_t raw_byte(const volatile uint8_t* src) {
+  return *src;
 }
 
 inline uint16_t load_u16(const uint8_t* src) {
@@ -215,6 +215,9 @@ void launch_q6_k_prepare(
             }
             high[row_block * 16 + p * 8 + group] = bits;
           }
+          // The group's two int8 scales as one 2-byte store, aligned since the plane
+          // is and the offset is even; load_u16 reads the first byte into the low
+          // byte, so the little-endian store keeps the raw byte order.
           *reinterpret_cast<uint16_t*>(scales + row_block * kQ6KScaleGroupsPerBlock + 2 * group) =
               load_u16(block + 192 + 2 * group);
           if (group == 0) {

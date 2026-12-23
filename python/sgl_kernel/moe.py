@@ -489,47 +489,13 @@ def cutlass_fp4_group_mm(
     return c.to(dtype=out_dtype)
 
 
-_MOE_WS_HEADROOM = 1
+# Signal to callers (e.g. sglang's xpu_scratchpad_patch) that MoE wrappers keep
+# no process-global device scratch buffers and are natively XPU Graph safe (OP-6).
+_XPU_GRAPH_SAFE = True
+
 _MOE_SMALL_PREPARE_MAX_ROUTES = 64
 _MOE_SMALL_PREPARE_MAX_TOPK = 16
 _MOE_SMALL_PREPARE_MAX_ELEMENTS = 163840
-_moe_ws_cache: Dict[Tuple[str, torch.device], torch.Tensor] = {}
-_moe_ws_view_cache: Dict[
-    Tuple[str, torch.device], Tuple[torch.Tensor, tuple, torch.Tensor]
-] = {}
-
-
-def _get_moe_ws(
-    name: str,
-    shape: tuple,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> torch.Tensor:
-    """Return a tensor of `shape`/`dtype` on `device`, backed by a flat 1-D
-    process-wide scratch buffer cached grow-only inside sgl-kernel-xpu.
-    Reusing stable buffers across calls and MoE layers avoids the XPU caching
-    allocator accumulating differently-shaped cached blocks."""
-    numel = 1
-    for d in shape:
-        numel *= d
-    key = (name, device)
-    cur = _moe_ws_cache.get(key)
-    if cur is None or cur.numel() < numel or cur.dtype != dtype:
-        # Grow the buffer with headroom so reallocations are rare.
-        # No explicit sync is needed: PyTorch's caching allocator inserts a
-        # stream-ordered deallocation event when the old tensor is dropped, so
-        # its memory cannot be reused until all in-flight kernels referencing
-        # it have completed.
-        new_numel = max(numel, int(numel * _MOE_WS_HEADROOM))
-        cur = torch.empty(new_numel, dtype=dtype, device=device)
-        _moe_ws_cache[key] = cur
-    cached_view = _moe_ws_view_cache.get(key)
-    shape = tuple(shape)
-    if cached_view is None or cached_view[0] is not cur or cached_view[1] != shape:
-        view = cur.narrow(0, 0, numel).view(shape)
-        _moe_ws_view_cache[key] = (cur, shape, view)
-        return view
-    return cached_view[2]
 
 
 def _should_use_small_moe_prepare(
@@ -1788,18 +1754,17 @@ def fused_experts(
     else:
         out_hidden_states = torch.empty_like(hidden_states)
 
-    expert_offsets = _get_moe_ws(
-        "expert_offsets", (E,), torch.int32, hidden_states.device
-    )
+    expert_offsets = torch.empty((E,), dtype=torch.int32, device=hidden_states.device)
     use_small_prepare = _should_use_small_moe_prepare(M, TopK, hidden_dims, E) and (
         use_fp8_weight or use_int8_w8a8
     )
-    c_map = _get_moe_ws("c_map", (topk_ids.numel(),), torch.int32, hidden_states.device)
-    input_A_shuffle = _get_moe_ws(
-        "input_A_shuffle",
+    c_map = torch.empty(
+        (topk_ids.numel(),), dtype=torch.int32, device=hidden_states.device
+    )
+    input_A_shuffle = torch.empty(
         (num_tokens * TopK, K),
-        hidden_states.dtype,
-        hidden_states.device,
+        dtype=hidden_states.dtype,
+        device=hidden_states.device,
     )
     if use_small_prepare:
         # TODO: Support strided topk_ids in the prepare kernels and remove this copy.
@@ -1809,20 +1774,20 @@ def fused_experts(
         )
     else:
         if topk_ids.dtype == torch.long:
-            topk_ids_int = _get_moe_ws(
-                "topk_ids_int", topk_ids.shape, torch.int32, hidden_states.device
+            topk_ids_int = torch.empty(
+                topk_ids.shape, dtype=torch.int32, device=hidden_states.device
             )
             topk_ids_int.copy_(topk_ids)
         else:
             topk_ids_int = topk_ids
-        problem_sizes1 = _get_moe_ws(
-            "problem_sizes1", (E, 3), torch.int32, hidden_states.device
+        problem_sizes1 = torch.empty(
+            (E, 3), dtype=torch.int32, device=hidden_states.device
         )
-        problem_sizes2 = _get_moe_ws(
-            "problem_sizes2", (E, 3), torch.int32, hidden_states.device
+        problem_sizes2 = torch.empty(
+            (E, 3), dtype=torch.int32, device=hidden_states.device
         )
-        a_map = _get_moe_ws(
-            "a_map", (topk_ids.numel(),), torch.int32, hidden_states.device
+        a_map = torch.empty(
+            (topk_ids.numel(),), dtype=torch.int32, device=hidden_states.device
         )
         torch.ops.sgl_kernel.prepare_moe_input.default(
             topk_ids_int,
@@ -1846,11 +1811,10 @@ def fused_experts(
             input_A_shuffle, w1_g_idx_perm, expert_offsets, E
         )
 
-    intermediate_cache3 = _get_moe_ws(
-        "intermediate_cache3",
+    intermediate_cache3 = torch.empty(
         (M * TopK, OutK),
-        hidden_states.dtype,
-        hidden_states.device,
+        dtype=hidden_states.dtype,
+        device=hidden_states.device,
     )
 
     if use_fp8_weight or use_int8_w8a8:
@@ -1862,11 +1826,10 @@ def fused_experts(
         )
 
         gemm1_output_width = N if activation_type == 3 else 2 * N
-        intermediate_cache1 = _get_moe_ws(
-            "intermediate_cache1",
+        intermediate_cache1 = torch.empty(
             (M * TopK, gemm1_output_width),
-            hidden_states.dtype,
-            hidden_states.device,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
         )
         if use_int8_w8a8:
             q_act1, s_act1 = _quantize_moe_int8_activations(
@@ -1903,11 +1866,10 @@ def fused_experts(
                 intermediate_cache1,
             )
         else:
-            intermediate_cache2 = _get_moe_ws(
-                "intermediate_cache2",
+            intermediate_cache2 = torch.empty(
                 (M * TopK, N),
-                hidden_states.dtype,
-                hidden_states.device,
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
             )
             intermediate_cache2 = _apply_unfused_moe_activation(
                 intermediate_cache1,
@@ -2006,11 +1968,10 @@ def fused_experts(
         else torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20
     )
     if use_unfused_act:
-        intermediate_cache1 = _get_moe_ws(
-            "intermediate_cache1_unfused",
+        intermediate_cache1 = torch.empty(
             (M * TopK, gate_factor * N),
-            hidden_states.dtype,
-            hidden_states.device,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
         )
         # GEMM1: B = w1 (gate+up).
         if use_mxfp4_xe3:
@@ -2064,11 +2025,10 @@ def fused_experts(
                 intermediate_cache1,
             )
         else:
-            intermediate_cache2 = _get_moe_ws(
-                "intermediate_cache2",
+            intermediate_cache2 = torch.empty(
                 (M * TopK, N),
-                hidden_states.dtype,
-                hidden_states.device,
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
             )
             intermediate_cache2 = _apply_unfused_moe_activation(
                 intermediate_cache1,
@@ -2126,11 +2086,10 @@ def fused_experts(
                 gemm1_limit=float(gemm1_limit) if gemm1_limit is not None else 7.0,
             )
     else:
-        intermediate_cache1 = _get_moe_ws(
-            "intermediate_cache1_fused",
+        intermediate_cache1 = torch.empty(
             (M * TopK, N),
-            hidden_states.dtype,
-            hidden_states.device,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
         )
         # GEMM1 (fused act): B = w1 (gate+up). The 4-bit W4A16 paths always use the
         # separate GEMM1 -> activation -> GEMM2 sequence above, so this branch is

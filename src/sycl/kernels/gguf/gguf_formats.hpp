@@ -95,4 +95,73 @@ inline uint32_t high_bits(const uint32_t (&word)[2], int v) {
   return (word[v & 1] >> (kBits * (v >> 1))) & ((1u << kBits) - 1);
 }
 
+// Decoding, shared by the kernels that read the planes: the codes of a run of
+// values, and the scales that turn codes into values. A kernel applies the scales
+// itself (dequantize to every value, the GEMV once per group of a dot product).
+
+enum class Format { kQ8_0, kQ4K, kQ5K, kQ6K };
+
+// The index within a K-quant plane of the 256-value block holding value `local`
+// of `row` of a slice of slice_k values.
+inline int64_t kquant_block(int64_t row, int slice_k, int local) {
+  return row * (slice_k / 256) + local / 256;
+}
+
+// The codes of the N values at `local` (a multiple of N) of `row` of a slice of
+// slice_k values: constructing it loads them, and codes(j) is the code of value
+// j as a float, Q8_0's signed code or a K-quant's unsigned code (Q6_K's before
+// its offset of 32). N is 8 or 32. The codes are one vector load at an offset
+// from the plane base that is a multiple of its size (rows hold whole blocks),
+// so the plane alignment keeps it aligned.
+template <Format F, int N>
+struct FragmentCodes {
+  static_assert(N == 8 || N == 32, "a fragment is 8 or 32 values");
+  using Words = sycl::vec<uint32_t, F == Format::kQ8_0 ? N / 4 : N / 8>;
+  static_assert(kPlaneAlignment % alignof(Words) == 0, "the code load needs aligned planes");
+
+  Words words;
+  uint32_t high_word[2] = {0, 0};
+  // The fragment's first value within its group, written as a multiple of N so
+  // that the parity of first + j, which picks the high-bit word, folds to a
+  // constant (and first to 0 when N = 32).
+  int first;
+
+  FragmentCodes(const Planes& planes, int64_t row, int slice_k, int local) : first(local % 32 / N * N) {
+    if constexpr (F == Format::kQ8_0) {
+      words = *reinterpret_cast<const Words*>(planes.weights + row * slice_k + local);
+    } else {
+      // Two 4-bit values per byte, low nibble first.
+      words = *reinterpret_cast<const Words*>(planes.weights + row * (slice_k / 2) + local / 2);
+      const int64_t block = kquant_block(row, slice_k, local);
+      if constexpr (F == Format::kQ5K) high_words<uint16_t>(planes.p1, block, local % 256 / 32, high_word);
+      if constexpr (F == Format::kQ6K) high_words<uint32_t>(planes.p1, block, local % 256 / 32, high_word);
+    }
+  }
+
+  float operator()(int j) const {
+    if constexpr (F == Format::kQ8_0) {
+      return static_cast<float>(static_cast<int8_t>(words[j / 4] >> (8 * (j % 4))));
+    } else {
+      int q = static_cast<int>(words[j / 8] >> (4 * (j % 8))) & 15;
+      if constexpr (F == Format::kQ5K) q |= static_cast<int>(high_bits<uint16_t>(high_word, first + j) << 4);
+      if constexpr (F == Format::kQ6K) q |= static_cast<int>(high_bits<uint32_t>(high_word, first + j) << 4);
+      return static_cast<float>(q);
+    }
+  }
+};
+
+// The scale of the Q8_0 block holding value `local` of `row` of a slice.
+inline float q8_0_scale(const Planes& planes, int64_t row, int slice_k, int local) {
+  return static_cast<float>(reinterpret_cast<const sycl::half*>(planes.p0)[row * (slice_k / 32) + local / 32]);
+}
+
+// Q6_K block `block`'s d, and the int8 scale of its 16-value half `half`
+// (0..15); the half's scale is their product.
+inline float q6_k_d(const Planes& planes, int64_t block) {
+  return static_cast<float>(reinterpret_cast<const sycl::half*>(planes.p2)[block]);
+}
+inline float q6_k_half_scale(const Planes& planes, int64_t block, int half) {
+  return reinterpret_cast<const int8_t*>(planes.p0)[block * 16 + half];
+}
+
 }  // namespace gguf

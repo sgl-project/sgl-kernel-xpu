@@ -21,56 +21,35 @@ namespace {
 constexpr int kFragment = 8;
 constexpr int kLocalSize = 256;
 
-using Codes8 = sycl::vec<int8_t, kFragment>;
 using Out8 = sycl::vec<uint16_t, kFragment>;  // FP16/BF16 bit patterns
-
-enum class Format { kQ8_0, kQ4K, kQ5K, kQ6K };
 
 using gguf::bytes;
 using gguf::check_aligned;
+using gguf::Format;
 using gguf::Planes;
 using gguf::PlaneSpec;
 
 // The 8 values at `local` (a multiple of 8) of `row` of a slice of slice_k values.
 template <Format F>
 inline void fragment_values(const Planes& planes, int64_t row, int slice_k, int local, float (&value)[kFragment]) {
+  const gguf::FragmentCodes<F, kFragment> codes(planes, row, slice_k, local);
   if constexpr (F == Format::kQ8_0) {
-    const Codes8 codes =
-        *reinterpret_cast<const Codes8*>(reinterpret_cast<const int8_t*>(planes.weights) + row * slice_k + local);
-    const float scale =
-        static_cast<float>(reinterpret_cast<const sycl::half*>(planes.p0)[row * (slice_k / 32) + local / 32]);
+    const float scale = gguf::q8_0_scale(planes, row, slice_k, local);
 #pragma unroll
     for (int j = 0; j < kFragment; ++j)
-      value[j] = static_cast<float>(codes[j]) * scale;
+      value[j] = codes(j) * scale;
+  } else if constexpr (F == Format::kQ6K) {
+    const int64_t block = gguf::kquant_block(row, slice_k, local);
+    const float scale = gguf::q6_k_d(planes, block) * gguf::q6_k_half_scale(planes, block, local % 256 / 16);
+#pragma unroll
+    for (int j = 0; j < kFragment; ++j)
+      value[j] = (codes(j) - 32) * scale;
   } else {
-    // Two 4-bit values per byte, low nibble first: value j at bits 4j.
-    const uint32_t packed = *reinterpret_cast<const uint32_t*>(planes.weights + row * (slice_k / 2) + local / 2);
-    const int64_t block = row * (slice_k / 256) + local / 256;  // block index within the slice's plane
-    const int group = local % 256 / 32;
-    const int first = local % 32;  // the fragment's first value within its 32-value group
-    if constexpr (F == Format::kQ6K) {
-      uint32_t high_word[2];
-      gguf::high_words<uint32_t>(planes.p1, block, group, high_word);
-      const int8_t sc = reinterpret_cast<const int8_t*>(planes.p0)[block * 16 + local % 256 / 16];
-      const float scale = static_cast<float>(reinterpret_cast<const sycl::half*>(planes.p2)[block]) * sc;
+    float scale, minimum;
+    gguf::kquant_group_scale_min(planes.p0, gguf::kquant_block(row, slice_k, local), local % 256 / 32, scale, minimum);
 #pragma unroll
-      for (int j = 0; j < kFragment; ++j) {
-        const int q = ((packed >> (4 * j)) & 15) | (gguf::high_bits<uint32_t>(high_word, first + j) << 4);
-        value[j] = static_cast<float>(q - 32) * scale;
-      }
-    } else {
-      // Q4_K / Q5_K: the group's scale and minimum from the 16-byte block header.
-      float scale, minimum;
-      gguf::kquant_group_scale_min(planes.p0, block, group, scale, minimum);
-      uint32_t high_word[2] = {0, 0};
-      if constexpr (F == Format::kQ5K) gguf::high_words<uint16_t>(planes.p1, block, group, high_word);
-#pragma unroll
-      for (int j = 0; j < kFragment; ++j) {
-        int q = (packed >> (4 * j)) & 15;
-        if constexpr (F == Format::kQ5K) q |= gguf::high_bits<uint16_t>(high_word, first + j) << 4;
-        value[j] = static_cast<float>(q) * scale - minimum;
-      }
-    }
+    for (int j = 0; j < kFragment; ++j)
+      value[j] = codes(j) * scale - minimum;
   }
 }
 

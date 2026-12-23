@@ -21,19 +21,12 @@ constexpr int kFragment = 32;                 // values per lane per step
 constexpr int kStep = kSubgroup * kFragment;  // values per subgroup per step
 constexpr int kSubgroupsPerGroup = 4;
 
-enum class Format { kQ8_0, kQ4K, kQ5K, kQ6K };
-
 using gguf::bytes;
 using gguf::check_aligned;
+using gguf::Format;
 using gguf::Planes;
 using gguf::PlaneSpec;
 using Bytes16 = sycl::vec<uint32_t, 4>;
-
-// The Q8_0 codes and the 4-bit low nibbles are read with 16-byte vector loads at
-// offsets from the plane base that are multiples of 16 (rows hold whole blocks
-// and a lane starts at a 32-value boundary), so the plane alignment keeps them
-// aligned.
-static_assert(gguf::kPlaneAlignment % alignof(Bytes16) == 0, "the lane loads need 16-byte aligned planes");
 
 // One lane's 32 activations, as FP32. A BF16 value is the high half of its FP32
 // value, so each 32-bit word of two BF16 values gives both with one shift and one
@@ -61,56 +54,39 @@ inline void load_activations(const T* input, int offset, float (&x)[kFragment]) 
 // slice of slice_k values with the activations x.
 template <Format F>
 inline float lane_dot(const Planes& planes, int64_t row, int slice_k, int local, const float (&x)[kFragment]) {
+  const gguf::FragmentCodes<F, kFragment> codes(planes, row, slice_k, local);
   if constexpr (F == Format::kQ8_0) {
-    const Bytes16* src = reinterpret_cast<const Bytes16*>(planes.weights + row * slice_k + local);
-    const Bytes16 codes[2] = {src[0], src[1]};
-    const float scale =
-        static_cast<float>(reinterpret_cast<const sycl::half*>(planes.p0)[row * (slice_k / 32) + local / 32]);
+    const float scale = gguf::q8_0_scale(planes, row, slice_k, local);
     float dot = 0;
 #pragma unroll
-    for (int j = 0; j < kFragment; ++j) {
-      const int8_t code = static_cast<int8_t>(codes[j / 16][j % 16 / 4] >> (8 * (j % 4)));
-      dot = sycl::fma(x[j], static_cast<float>(code), dot);
-    }
+    for (int j = 0; j < kFragment; ++j)
+      dot = sycl::fma(x[j], codes(j), dot);
     return dot * scale;
-  } else {
-    // Two 4-bit values per byte, low nibble first.
-    const Bytes16 packed = *reinterpret_cast<const Bytes16*>(planes.weights + row * (slice_k / 2) + local / 2);
-    const int64_t block = row * (slice_k / 256) + local / 256;  // block index within the slice's plane
-    const int group = local % 256 / 32;
-    uint32_t high_word[2] = {0, 0};
-    if constexpr (F == Format::kQ5K) gguf::high_words<uint16_t>(planes.p1, block, group, high_word);
-    if constexpr (F == Format::kQ6K) gguf::high_words<uint32_t>(planes.p1, block, group, high_word);
-    auto code = [&](int j) {
-      int q = static_cast<int>(packed[j / 8] >> (4 * (j % 8))) & 15;
-      if constexpr (F == Format::kQ5K) q |= static_cast<int>(gguf::high_bits<uint16_t>(high_word, j) << 4);
-      if constexpr (F == Format::kQ6K) q |= static_cast<int>(gguf::high_bits<uint32_t>(high_word, j) << 4);
-      return static_cast<float>(q);
-    };
-    if constexpr (F == Format::kQ6K) {
-      const int8_t* sc = reinterpret_cast<const int8_t*>(planes.p0) + block * 16 + group * 2;
-      const float d = static_cast<float>(reinterpret_cast<const sycl::half*>(planes.p2)[block]);
-      // The group's two 16-value halves have their own scales. The offset 32 is
-      // subtracted once per half, as 32 * sum(x), instead of from every code.
-      float dot[2] = {0, 0}, sum[2] = {0, 0};
+  } else if constexpr (F == Format::kQ6K) {
+    const int64_t block = gguf::kquant_block(row, slice_k, local);
+    const int half = local % 256 / 32 * 2;
+    const float d = gguf::q6_k_d(planes, block);
+    const float sc[2] = {gguf::q6_k_half_scale(planes, block, half), gguf::q6_k_half_scale(planes, block, half + 1)};
+    // The group's two 16-value halves have their own scales. The offset 32 is
+    // subtracted once per half, as 32 * sum(x), instead of from every code.
+    float dot[2] = {0, 0}, sum[2] = {0, 0};
 #pragma unroll
-      for (int j = 0; j < kFragment; ++j) {
-        dot[j / 16] = sycl::fma(x[j], code(j), dot[j / 16]);
-        sum[j / 16] += x[j];
-      }
-      return d *
-             (static_cast<float>(sc[0]) * (dot[0] - 32 * sum[0]) + static_cast<float>(sc[1]) * (dot[1] - 32 * sum[1]));
-    } else {
-      float scale, minimum;
-      gguf::kquant_group_scale_min(planes.p0, block, group, scale, minimum);
-      float dot = 0, sum = 0;
-#pragma unroll
-      for (int j = 0; j < kFragment; ++j) {
-        dot = sycl::fma(x[j], code(j), dot);
-        sum += x[j];
-      }
-      return dot * scale - sum * minimum;
+    for (int j = 0; j < kFragment; ++j) {
+      dot[j / 16] = sycl::fma(x[j], codes(j), dot[j / 16]);
+      sum[j / 16] += x[j];
     }
+    return d * (sc[0] * (dot[0] - 32 * sum[0]) + sc[1] * (dot[1] - 32 * sum[1]));
+  } else {
+    float scale, minimum;
+    gguf::kquant_group_scale_min(planes.p0, gguf::kquant_block(row, slice_k, local), local % 256 / 32, scale, minimum);
+    // The minimum is applied once per group, as sum(x) * minimum.
+    float dot = 0, sum = 0;
+#pragma unroll
+    for (int j = 0; j < kFragment; ++j) {
+      dot = sycl::fma(x[j], codes(j), dot);
+      sum += x[j];
+    }
+    return dot * scale - sum * minimum;
   }
 }
 

@@ -103,36 +103,6 @@ inline void reference_b1_shared_finish(sycl::nd_item<1> item, Weights weights, W
   }
 }
 
-#if defined(MINICPM5_MONO_BF16_FP8_HALF_ENABLED)
-constexpr bool ProjectionPermuted = true;
-#else
-constexpr bool ProjectionPermuted = false;
-#endif
-
-template <int Rows, int K, bool Permuted = false>
-inline void pack_projection_input(sycl::nd_item<1> item, const scalar_t* input, int64_t stride, uint32_t* packed) {
-  for (int index = item.get_local_linear_id(); index < (K / 16) * Rows * 8; index += Local) {
-    const int row = index / 8 % Rows, tile = index / (Rows * 8);
-    const int pair = 2 * (index % 8);
-    const int position = Permuted ? (pair & ~3) | ((pair >> 1) & 1) : pair;
-    const int column = tile * 16 + position;
-    packed[index] = pack16(input[row * stride + column], input[row * stride + column + (Permuted ? 2 : 1)]);
-  }
-}
-
-template <int Rows>
-inline UInt4 projection_a(const uint32_t* packed, int tile, int lane) {
-  UInt4 result{};
-  // DPAS consumes a subgroup matrix. Keep operand loads converged: repeat1
-  // ignores the second row, whose lanes can safely mirror row0 here.
-#pragma unroll
-  for (int word = 0; word < (Rows + 1) / 2; ++word) {
-    const int row = operand_row(lane, word) % Rows;
-    result[word] = packed[tile * Rows * 8 + row * 8 + lane % 8];
-  }
-  return result;
-}
-
 template <int NC, int ChunkStride = 16>
 inline void reference_load_rows(sycl::uint4 (&weight)[NC], const uint8_t* row) {
 #pragma unroll
@@ -156,13 +126,8 @@ inline UInt8 reference_fp8_tile(sycl::uint4 value) {
   UInt8 result;
 #pragma unroll
   for (int word = 0; word < 4; ++word) {
-    if constexpr (ProjectionPermuted) {
-      result[2 * word] = fp8_lanes_rows<Rows>(value[word] & 0x00ff00ffu);
-      result[2 * word + 1] = fp8_lanes_rows<Rows>((value[word] >> 8) & 0x00ff00ffu);
-    } else {
-      result[2 * word] = fp8_pair_rows<Rows>(value[word]);
-      result[2 * word + 1] = fp8_pair_rows<Rows>(value[word] >> 16);
-    }
+    result[2 * word] = fp8_lanes_rows<Rows>(value[word] & 0x00ff00ffu);
+    result[2 * word + 1] = fp8_lanes_rows<Rows>((value[word] >> 8) & 0x00ff00ffu);
   }
   return result;
 }
@@ -176,12 +141,7 @@ reference_mm_rows(Float8& out, const sycl::uint4 (&weight)[NC], const uint32_t* 
 }
 
 template <int Chunks>
-constexpr int ProjectionPreload =
-#if defined(MINICPM5_MONO_BF16_FP8_HALF_ENABLED)
-    Chunks > 2 ? 2 : Chunks;
-#else
-    Chunks;
-#endif
+constexpr int ProjectionPreload = Chunks > 2 ? 2 : Chunks;
 
 template <int Rows, int Chunks, int Depth, int ChunkStride = 16>
 inline void reference_mm_rows_stream(
@@ -214,7 +174,6 @@ template <
     bool FullWeightPreload = false,
     bool ExternalPreload = false,
     bool BalancedOutput = false,
-    bool TiledWeight = false,
     int BalancedSlices = 8>
 inline bool reference_projection_nk(
     sycl::nd_item<1> item,
@@ -246,7 +205,6 @@ inline bool reference_projection_nk(
   const int s = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
   const int tile = s / Slices, slice = s % Slices;
   const auto physical_row = [](int n) { return QueriesOnly ? (n / D) * 2 * D + n % D : n; };
-  static_assert(!TiledWeight || BalancedOutput);
   if constexpr (BalancedOutput) {
     // Stripe independent (output tile, K slice) jobs across subgroups.
     // Each output has the same contiguous K slices and ascending FP32
@@ -255,29 +213,23 @@ inline bool reference_projection_nk(
     constexpr int SliceChunks = K / BalancedSlices / 16;
     const int count = Tiles / Groups + int(wg < Tiles % Groups);
     const int begin = wg * (Tiles / Groups) + sycl::min(wg, Tiles % Groups);
-    constexpr int WeightStride = TiledWeight ? 256 : 16;
-    const auto row_pointer = [&](int n, int part) {
-      if constexpr (TiledWeight)
-        return weight + (size_t(n / 16) * (K / 16) + part * SliceChunks) * 256 + (n % 16) * 16;
-      else
-        return weight + size_t(n) * K + part * SliceChunks * 16;
-    };
+    const auto row_pointer = [&](int n, int part) { return weight + size_t(n) * K + part * SliceChunks * 16; };
     sycl::uint4 raw[ProjectionPreload<SliceChunks>];
     const int initial_n = (begin + s / BalancedSlices) * 16 + lane;
-    reference_load_rows<ProjectionPreload<SliceChunks>, WeightStride>(raw, row_pointer(initial_n, s % BalancedSlices));
-    pack_projection_input<Rows, K, ProjectionPermuted>(item, input, input_stride, packed);
+    reference_load_rows<ProjectionPreload<SliceChunks>>(raw, row_pointer(initial_n, s % BalancedSlices));
+    pack_projection_input<Rows, K, true>(item, input, input_stride, packed);
     wg_bar(item.get_group());
 #pragma unroll 1
     for (int task = s; task < count * BalancedSlices; task += Subgroups) {
       const int n = (begin + task / BalancedSlices) * 16 + lane;
       const int part = task % BalancedSlices;
       Float8 values{};
-      reference_mm_rows_stream<Rows, SliceChunks, ProjectionPreload<SliceChunks>, WeightStride>(
+      reference_mm_rows_stream<Rows, SliceChunks, ProjectionPreload<SliceChunks>>(
           values, raw, row_pointer(n, part), packed, part * SliceChunks, lane);
       partial[task * 16 + lane] = values[0];
       const int next = task + Subgroups;
       if (next < count * BalancedSlices)
-        reference_load_rows<ProjectionPreload<SliceChunks>, WeightStride>(
+        reference_load_rows<ProjectionPreload<SliceChunks>>(
             raw, row_pointer((begin + next / BalancedSlices) * 16 + lane, next % BalancedSlices));
     }
     wg_bar(item.get_group());
@@ -303,7 +255,7 @@ inline bool reference_projection_nk(
       for (int begin = 0; begin < K; begin += PackedK) {
         sycl::uint4 registers[ProjectionPreload<SegmentChunks>];
         reference_load_rows(registers, weight + size_t(physical_row(n)) * K + begin + slice * SegmentChunks * 16);
-        pack_projection_input<Rows, PackedK, ProjectionPermuted>(item, input + begin, input_stride, packed);
+        pack_projection_input<Rows, PackedK, true>(item, input + begin, input_stride, packed);
         wg_bar(item.get_group());
         reference_mm_rows_stream<Rows, SegmentChunks>(
             values,
@@ -346,7 +298,7 @@ inline bool reference_projection_nk(
     }
     if constexpr (WaitPhase >= 0)
       if (!grid_wait(item, control, WaitPhase, call, health)) return false;
-    pack_projection_input<Rows, K, ProjectionPermuted>(item, input, input_stride, packed);
+    pack_projection_input<Rows, K, true>(item, input, input_stride, packed);
     wg_bar(item.get_group());
     for (int first = wg * GroupTiles; first < Tiles; first += Groups * GroupTiles) {
 #pragma unroll 1
@@ -402,7 +354,7 @@ inline void reference_shared_gateup(
     reference_load_rows(gate, weight + size_t(n) * H + s * Chunks * 16);
     reference_load_rows(up, weight + size_t(Intermediate + n) * H + s * Chunks * 16);
   }
-  pack_projection_input<Rows, H, ProjectionPermuted>(item, input, input_stride, packed);
+  pack_projection_input<Rows, H, true>(item, input, input_stride, packed);
   wg_bar(item.get_group());
   if (wg * 16 >= Intermediate) return;
   Float8 g{}, u{};

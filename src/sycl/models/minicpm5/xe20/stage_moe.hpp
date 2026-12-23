@@ -136,26 +136,17 @@ inline bool pack_expert_activations(
   return half;
 }
 
-template <int Rows, bool Preselected = false, bool IgnorePadding = false>
-inline void reference_expert_union(
-    sycl::nd_item<1> item,
-    Workspace work,
-    int* selected,
-    int* experts,
-    int* choices,
-    int* count,
-    const int64_t* slots) {
+template <int Rows>
+inline void reference_expert_union(sycl::nd_item<1> item, const int* selected, int* experts, int* choices, int* count) {
   const int lid = item.get_local_linear_id();
   auto sg = item.get_sub_group();
   const int lane = sg.get_local_linear_id();
-  if constexpr (!Preselected)
-    if (lid < Rows * Top) selected[lid] = work.experts[lid];
   wg_bar(item.get_group());
   if (sg.get_group_linear_id() == 0) {
     uint32_t mask = 0;
 #pragma unroll
     for (int j = 0; j < Rows * Top; ++j)
-      if ((!IgnorePadding || slots[j / Top] >= 0) && selected[j] / 16 == lane) mask |= 1u << (selected[j] % 16);
+      if (selected[j] / 16 == lane) mask |= 1u << (selected[j] % 16);
     const int size = sycl::popcount(mask);
     int pos = sycl::exclusive_scan_over_group(sg, size, sycl::plus<int>());
     if (lane == 15) count[0] = pos + size;
@@ -169,7 +160,7 @@ inline void reference_expert_union(
     int choice = -1;
 #pragma unroll
     for (int k = 0; k < Top; ++k)
-      if ((!IgnorePadding || slots[r] >= 0) && selected[r * Top + k] == experts[u]) choice = k;
+      if (selected[r * Top + k] == experts[u]) choice = k;
     choices[index] = choice;
   }
   wg_bar(item.get_group());
@@ -178,15 +169,9 @@ inline void reference_expert_union(
 template <int TP, int Rows>
 constexpr bool WideMoeGateUp = (TP == 1 && Rows > 2) || (TP == 2 && Rows == 8);
 
-template <int Rows, bool IgnorePadding>
+template <int Rows>
 inline void reference_expert_union_indexed(
-    sycl::nd_item<1> item,
-    const int* selected,
-    int* experts,
-    int* choices,
-    int* count,
-    const int64_t* slots,
-    int* row_choices) {
+    sycl::nd_item<1> item, const int* selected, int* experts, int* choices, int* count, int* row_choices) {
   static_assert(E % 16 == 0 && E <= Local && E / 16 <= 16);
   const int lid = item.get_local_linear_id();
   auto sg = item.get_sub_group();
@@ -198,7 +183,7 @@ inline void reference_expert_union_indexed(
   wg_bar(item.get_group());
   if (lid < Rows * Top) {
     const int row = lid / Top;
-    if (!IgnorePadding || slots[row] >= 0) row_choices[row * E + selected[lid]] = lid % Top;
+    row_choices[row * E + selected[lid]] = lid % Top;
   }
   wg_bar(item.get_group());
   int selected_choices[Rows];
@@ -230,7 +215,9 @@ inline void reference_expert_union_indexed(
   wg_bar(item.get_group());
 }
 
-template <int TP, int Rows, int TileColumns = 64, bool AlternatePartial = false>
+constexpr int WideMoeGateUpColumns = 64;
+
+template <int TP, int Rows>
 inline void reference_moe_gateup_wide(
     sycl::nd_item<1> item,
     Weights weights,
@@ -243,14 +230,12 @@ inline void reference_moe_gateup_wide(
     int count) {
   static_assert(WideMoeGateUp<TP, Rows>);
   constexpr int I = 512 / TP;
-  constexpr bool ScaleRows = Rows == 8 || (TP == 1 && Rows == 4 && !AlternatePartial);
+  constexpr bool ScaleRows = Rows == 8 || (TP == 1 && Rows == 4);
   // Wider batches amortize the work-group barriers across more output tiles.
   constexpr int KParts = Rows >= 6 ? 8 : 16;
   constexpr int Span = H / KParts, Blocks = Span / 32;
-  static_assert(TileColumns == 64 || TileColumns == 32 || TileColumns == 16);
+  constexpr int TileColumns = WideMoeGateUpColumns;
   constexpr int Outputs = TileColumns / 16;
-  constexpr int PartialWords = Subgroups * Outputs * Rows * 16;
-  static_assert(!AlternatePartial || (TP == 1 && Rows == 4));
   constexpr int TileGroups = Subgroups / (2 * KParts);
   constexpr int GroupColumns = TileGroups * TileColumns, Columns = I / GroupColumns;
   static_assert(Subgroups % (2 * KParts) == 0 && I % GroupColumns == 0);
@@ -275,8 +260,6 @@ inline void reference_moe_gateup_wide(
   const auto run = [&]<bool Half>() {
     for (int task = wg; task < tasks; task += Groups) {
       const int u = task / Columns, n0 = task % Columns * GroupColumns, e = experts[u];
-      float* task_partial = partial;
-      if constexpr (AlternatePartial) task_partial += ((task / Groups) & 1) * PartialWords;
       Float8 out[Outputs]{};
 #pragma unroll 1
       for (int block = 0; block < Blocks; block += 2) {
@@ -296,7 +279,7 @@ inline void reference_moe_gateup_wide(
       for (int tile = 0; tile < Outputs; ++tile)
 #pragma unroll
         for (int r = 0; r < Rows; ++r)
-          task_partial[((s * Outputs + tile) * Rows + r) * 16 + lane] = out[tile][r];
+          partial[((s * Outputs + tile) * Rows + r) * 16 + lane] = out[tile][r];
       wg_bar(item.get_group());
       if (lid < Rows * (GroupColumns / 2)) {
         const int r = lid / (GroupColumns / 2), col = lid % (GroupColumns / 2) * 2;
@@ -310,8 +293,8 @@ inline void reference_moe_gateup_wide(
               for (int half = 0; half < 2; ++half) {
                 const int c = (col + half) % TileColumns;
                 const int group = (col + half) / TileColumns * (2 * KParts);
-                gates[half] += task_partial[(((group + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
-                ups[half] += task_partial[(((group + KParts + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
+                gates[half] += partial[(((group + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
+                ups[half] += partial[(((group + KParts + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
               }
           }
 #pragma unroll
@@ -325,8 +308,8 @@ inline void reference_moe_gateup_wide(
               const int group = (col + half) / TileColumns * (2 * KParts);
 #pragma unroll
               for (int k = 0; k < KParts; ++k) {
-                g += task_partial[(((group + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
-                up += task_partial[(((group + KParts + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
+                g += partial[(((group + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
+                up += partial[(((group + KParts + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
               }
             }
             if constexpr (Half) {
@@ -349,7 +332,7 @@ inline void reference_moe_gateup_wide(
       }
       // Task t+1 publishes through its producer barrier before task t+2
       // can reuse the plane read by task t. Phase 9 publishes the final GU pack.
-      if constexpr (!AlternatePartial) wg_bar(item.get_group());
+      wg_bar(item.get_group());
     }
   };
   if constexpr (ScaleRows) {
@@ -361,7 +344,7 @@ inline void reference_moe_gateup_wide(
   run.template operator()<false>();
 }
 
-template <int TP, int Rows, bool AlternatePartial = false>
+template <int TP, int Rows>
 inline void reference_moe_gateup(
     sycl::nd_item<1> item,
     Weights weights,
@@ -381,16 +364,12 @@ inline void reference_moe_gateup(
   constexpr int Outputs = TileColumns / 16;
   constexpr int TileGroups = Subgroups / (2 * KParts);
   constexpr int GroupColumns = TileGroups * TileColumns, Columns = I / GroupColumns;
-  constexpr int PartialWords = Subgroups * Outputs * Rows * 16;
   static_assert(Subgroups % (2 * KParts) == 0 && I % GroupColumns == 0);
-  static_assert(
-      !AlternatePartial || (TP == 2 && Rows == 8 && PartialWords * sizeof(float) <= Rows * H * sizeof(scalar_t)));
   const int wg = item.get_group_linear_id(), lid = item.get_local_linear_id();
   auto sg = item.get_sub_group();
   const int s = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
   const int tile_group = s / (2 * KParts), gu = (s / KParts) % 2, ks = s % KParts;
-  constexpr bool PrefetchWeights =
-      TP == 2 && Rows == 1 && Groups == FullGrid::NWG && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
+  constexpr bool PrefetchWeights = TP == 2 && Rows == 1 && Groups == FullGrid::NWG;
   Float8 restore{};
   bool use_half = false;
   const auto pack_input = [&]() {
@@ -412,8 +391,6 @@ inline void reference_moe_gateup(
   const auto run = [&]<bool Half>() {
     for (int task = wg; task < tasks; task += Groups) {
       const int u = task / Columns, n0 = task % Columns * GroupColumns, e = experts[u];
-      float* task_partial = partial;
-      if constexpr (AlternatePartial) task_partial += ((task / Groups) & 1) * PartialWords;
       Float8 out[Outputs]{};
 #pragma unroll 1
       for (int block = 0; block < Blocks; block += 2) {
@@ -446,7 +423,7 @@ inline void reference_moe_gateup(
       for (int tile = 0; tile < Outputs; ++tile)
 #pragma unroll
         for (int r = 0; r < Rows; ++r)
-          task_partial[((s * Outputs + tile) * Rows + r) * 16 + lane] = out[tile][r];
+          partial[((s * Outputs + tile) * Rows + r) * 16 + lane] = out[tile][r];
       wg_bar(item.get_group());
       if (lid < Rows * (GroupColumns / 2)) {
         const int r = lid / (GroupColumns / 2), col = lid % (GroupColumns / 2) * 2;
@@ -459,8 +436,8 @@ inline void reference_moe_gateup(
             float g = 0.f, up = 0.f;
 #pragma unroll
             for (int k = 0; k < KParts; ++k) {
-              g += task_partial[(((group + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
-              up += task_partial[(((group + KParts + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
+              g += partial[(((group + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
+              up += partial[(((group + KParts + k) * Outputs + c / 16) * Rows + r) * 16 + c % 16];
             }
             if constexpr (Half) {
               g *= restore[r];
@@ -482,7 +459,7 @@ inline void reference_moe_gateup(
       }
       // The producer barrier of task t+1 closes task t's reads before t+2
       // reuses that plane. Phase 9 still releases the final global activation.
-      if constexpr (!AlternatePartial) wg_bar(item.get_group());
+      wg_bar(item.get_group());
     }
   };
   if constexpr (ScaleRows) {
@@ -543,7 +520,7 @@ inline void reference_moe_down_two_rows(
     }
 }
 
-template <int TP, int Rows, bool IgnorePadding, bool CompactExperts>
+template <int TP, int Rows, bool CompactExperts>
 inline bool reference_moe_down(
     sycl::nd_item<1> item,
     Weights weights,
@@ -567,11 +544,7 @@ inline bool reference_moe_down(
   constexpr int Parts = Rows == 1 ? 2 : 1;
   constexpr int Span = I / Parts;
   const int initial = s / Parts, begin = (s % Parts) * Span;
-#if defined(MINICPM5_MONO_BF16_FP8_HALF_ENABLED)
   constexpr int CacheLines = 1;
-#else
-  constexpr int CacheLines = 2;
-#endif
   constexpr int WgColumns = 64, TileColumns = WgColumns;
   constexpr int Outputs = TileColumns / 16;
   uint32_t blocks[CacheLines][2][TileColumns / 2];
@@ -720,10 +693,7 @@ inline bool reference_moe_down(
   if (lid < Rows * 32) {
     const int r = lid / 32, pair = lid % 32;
     float values[2]{};
-    // Padding has no expert outputs in the opt-in masked union. Do not read
-    // its unwritten SLM entries; live rows retain the original top-k order.
-    const bool live = !IgnorePadding || step.slots[r] >= 0;
-    for (int k = 0; k < Top && live; ++k)
+    for (int k = 0; k < Top; ++k)
 #pragma unroll
       for (int j = 0; j < 2; ++j)
         values[j] += routing[r * Top + k] * float(local_output[(r * Top + k) * 64 + 2 * pair + j]);

@@ -5,32 +5,30 @@
 #include <cute/tensor.hpp>
 #include <sycl/ext/oneapi/bfloat16.hpp>
 #include <sycl/sycl.hpp>
-#include <type_traits>
+
+#include "sgl_kernel/stage/xe20/xmx.hpp"
 
 namespace sgl_kernel::minicpm5::xe20::MINICPM5_MONO_NAMESPACE {
 using scalar_t = sycl::ext::oneapi::bfloat16;
-using Float8 = float __attribute__((vector_size(32)));
-using UInt8 = unsigned int __attribute__((vector_size(32)));
-using UInt4 = unsigned int __attribute__((vector_size(16)));
-using UInt2 = unsigned int __attribute__((vector_size(8)));
-using Int2 = int __attribute__((vector_size(8)));
+using Float8 = stage::xe20::v8f;
+using UInt8 = stage::xe20::v8u;
+using UInt4 = stage::xe20::v4u;
+using Int2 = stage::xe20::v2i;
+
+#ifdef __SYCL_DEVICE_ONLY__
+using stage::xe20::__builtin_IB_subgroup_block_read_flat_transform_u16_k16;
+using stage::xe20::__builtin_IB_subgroup_block_read_flat_transpose_u32_k8;
+#endif
 
 inline uint16_t fp8_bits(uint8_t value) {
   const uint16_t sign = (value & 128) << 8;
   const uint16_t magnitude = value & 127;
   if (magnitude == 127) return sign | 0x7fc0;
-#ifdef MINICPM5_MONO_FAST_FP8_ENABLED
   // The seven finite subnormals need only fixed shifts; normal values retain
   // the exponent rebias used by the scalar reference.
   const uint16_t subnormal =
       magnitude < 2 ? magnitude * 0x3b00u
                     : (magnitude < 4 ? 0x3b80u + ((magnitude - 2u) << 6) : 0x3c00u + ((magnitude - 4u) << 5));
-#else
-  // An indexed constexpr table is copied to private memory by this compiler.
-  // Normalize the three-bit subnormal mantissa entirely in registers.
-  const uint32_t highest = 31u - sycl::clz(uint32_t(magnitude) | 1u);
-  const uint16_t subnormal = ((118u + highest) << 7) | ((uint32_t(magnitude) << (7u - highest)) & 127u);
-#endif
   const uint16_t normal = (magnitude << 4) + 0x3c00;
   return sign | (magnitude == 0 ? 0 : (magnitude < 8 ? subnormal : normal));
 }
@@ -104,54 +102,20 @@ inline uint32_t half_pair_to_bf16(uint32_t pair) {
 }
 
 inline uint32_t fp8_pair_bf16(uint32_t bytes) {
-#ifdef MINICPM5_MONO_BF16_FP8_HALF_ENABLED
   // Weight conversion alone uses FP16; BF16 activations retain their range.
   return half_pair_to_bf16(fp8_pair_half(bytes));
-#elif defined(MINICPM5_MONO_FAST_FP8_ENABLED)
-  // Vector masks keep both exceptional bytes in straight-line integer code.
-  // Scalar early returns/branches inflate every unrolled DPAS tile and stop
-  // the reference register pipelines from being fully scalarized by IGC.
-  const UInt2 raw{bytes & 255u, (bytes >> 8) & 255u};
-  const UInt2 magnitude = raw & 127u;
-  const auto pick = [](UInt2 a, UInt2 b, Int2 predicate) {
-    const UInt2 mask = sycl::bit_cast<UInt2>(predicate);
-    return (a & mask) | (b & ~mask);
-  };
-  const UInt2 subnormal = pick(
-      magnitude * 0x3b00u,
-      pick(0x3b80u + ((magnitude - 2u) << 6), 0x3c00u + ((magnitude - 4u) << 5), magnitude < 4u),
-      magnitude < 2u);
-  const UInt2 finite = pick(subnormal, (magnitude << 4) + 0x3c00u, magnitude < 8u);
-  const UInt2 result = pick(UInt2{0x7fc0u, 0x7fc0u}, finite, magnitude == 127u) | ((raw & 128u) << 8);
-  return result[0] | (result[1] << 16);
-#else
-  return uint32_t(fp8_bits(bytes & 255u)) | (uint32_t(fp8_bits((bytes >> 8) & 255u)) << 16);
-#endif
-}
-
-inline uint32_t fp8_pair(uint32_t bytes) {
-  return fp8_pair_bf16(bytes);
 }
 
 // Two E4M3 bytes already occupy bits0..7 and16..23. NK projections pair
 // K(0,2) and K(1,3), matching the reference's permuted packed-A layout.
 inline uint32_t fp8_lanes(uint32_t lanes) {
-#if defined(MINICPM5_MONO_BF16_FP8_HALF_ENABLED)
   return half_pair_to_bf16(fp8_half_lanes(lanes));
-#else
-  return fp8_pair_bf16((lanes & 255u) | ((lanes >> 8) & 0xff00u));
-#endif
 }
 
 // Keep BF16 M8's measured shift/OR schedule. Other shapes use an exactly
 // equivalent packed NaN correction with fewer integer instructions.
 template <int Rows>
-constexpr bool FP8NanMultiply =
-#if defined(MINICPM5_MONO_BF16_FP8_HALF_ENABLED)
-    Rows != 8;
-#else
-    false;
-#endif
+constexpr bool FP8NanMultiply = Rows != 8;
 
 inline uint32_t fp8_half_lanes_multiply(uint32_t lanes) {
   const uint32_t magnitude = lanes & 0x007f007fu;
@@ -175,24 +139,11 @@ inline uint32_t fp8_pair_rows(uint32_t bytes) {
   if constexpr (FP8NanMultiply<Rows>)
     return fp8_lanes_rows<Rows>((bytes & 255u) | ((bytes & 0xff00u) << 8));
   else
-    return fp8_pair(bytes);
+    return fp8_pair_bf16(bytes);
 }
 
 inline void dpas16(Float8& out, const UInt4& a, const UInt8& b) {
-#ifdef __SYCL_DEVICE_ONLY__
-  asm("{\n"
-      ".decl DST v_type=G type=f num_elts=128 alias=<%0,0>\n"
-      ".decl SRC1_UD v_type=G type=UD num_elts=128 alias=<%2,0>\n"
-      ".decl SRC2_UD v_type=G type=UD num_elts=64 alias=<%1,0>\n"
-      "dpas.bf.bf.8.8 (M1, 16) DST.0 DST.0 SRC1_UD.0 SRC2_UD(0,0)\n"
-      "}\n"
-      : "+rw"(out)
-      : "rw"(a), "rw"(b));
-#else
-  (void)out;
-  (void)a;
-  (void)b;
-#endif
+  stage::xe20::dpas16<scalar_t>(out, a, b);
 }
 
 template <int Rows>
@@ -215,8 +166,11 @@ inline void dpas_rows(Float8& out, const UInt4& a, const UInt8& b) {
     dpas_rows<4, Half>(out, a, b);
   } else if constexpr (Rows > 4 && Rows < 8) {
     dpas_rows<8, Half>(out, a, b);
-  } else if constexpr (Rows == 8 && !Half) {
-    dpas16(out, a, b);
+  } else if constexpr (Rows == 8) {
+    if constexpr (Half)
+      stage::xe20::dpas_hf(out, a, b);
+    else
+      dpas16(out, a, b);
   } else {
     ProjectionAccumulator<Rows> values;
 #pragma unroll
@@ -244,7 +198,6 @@ inline void dpas_rows(Float8& out, const UInt4& a, const UInt8& b) {
     MINICPM5_REPEAT(1, 16)
     MINICPM5_REPEAT(2, 32)
     MINICPM5_REPEAT(4, 64)
-    MINICPM5_REPEAT(8, 128)
 #undef MINICPM5_REPEAT
 #undef MINICPM5_ROW_DPAS_CASE
 #else
@@ -288,15 +241,10 @@ inline Float8 projection_nk(
   for (int k = begin; k < end; k += 16) {
     sycl::uint4 next;
     if (k + 16 < end) next = *reinterpret_cast<const sycl::uint4*>(weight + k + 16);
-    const auto bytes = sycl::bit_cast<sycl::vec<uint8_t, 16>>(current);
     UInt8 b;
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
-#if defined(MINICPM5_MONO_FAST_FP8_ENABLED)
       b[p] = fp8_pair_rows<Rows>(current[p / 2] >> (16 * (p % 2)));
-#else
-      b[p] = uint32_t(fp8_bits(bytes[2 * p])) | (uint32_t(fp8_bits(bytes[2 * p + 1])) << 16);
-#endif
     }
     dpas_rows<Rows>(result, input_tile<Rows>(lane, input, k, offsets), b);
     if (k + 16 < end) current = next;

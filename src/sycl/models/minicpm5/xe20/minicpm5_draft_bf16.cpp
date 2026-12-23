@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #define MINICPM5_MONO_NAMESPACE bf16_draft
-#define MINICPM5_MONO_BF16_FP8_HALF_ENABLED
-#define MINICPM5_MONO_DPAS_ENABLED
-#define MINICPM5_MONO_REFERENCE_ATTENTION_ENABLED
-#define MINICPM5_MONO_REFERENCE_PROJECTION_ENABLED
-#include "launch.hpp"
+#include "projection_input.hpp"
+#include "runtime.hpp"
 
 namespace sgl_kernel::minicpm5::xe20::bf16_draft {
+
+#include "stage_attention.hpp"
+#include "stage_norm.hpp"
+
 template <int TP, bool FP8>
 class DraftLayer;
 

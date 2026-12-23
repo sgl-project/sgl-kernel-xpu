@@ -3,22 +3,7 @@
 
 // Attention operates on BF16 KV pages with FP32 score and value accumulation.
 
-#ifdef __SYCL_DEVICE_ONLY__
-extern "C" SYCL_EXTERNAL UInt8 __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(
-    intptr_t base, int width_m1, int height_m1, int pitch_m1, Int2 xy);
-extern "C" SYCL_EXTERNAL UInt8 __builtin_IB_subgroup_block_read_flat_transform_u16_k16(
-    intptr_t base, int width_m1, int height_m1, int pitch_m1, Int2 xy);
-#endif
-
 constexpr int DynamicAttentionTokens = 96 * 1024;
-
-inline int attention_partial_groups(int tp) {
-#ifdef MINICPM5_MONO_REFERENCE_ATTENTION_ENABLED
-  return Groups * Subgroups / (MaxRows * (2 / tp) * 2);
-#else
-  return Groups;
-#endif
-}
 
 template <int TP, int Rows, bool SharedSequence = false>
 struct AttentionChunks {
@@ -207,8 +192,7 @@ template <
 inline void reference_attention(
     sycl::nd_item<1> item, Workspace work, Step step, uint32_t* packed, int* plan, uint32_t* verify_kv = nullptr) {
   constexpr bool SingleDecode = TP == 1 && Rows == 1 && Gated && Groups == FullGrid::NWG;
-  constexpr bool DirectProbabilityPack =
-      (FixedPages && (std::is_same_v<scalar_t, sycl::half> || VerifyProbabilityPack)) || SingleDecode;
+  constexpr bool DirectProbabilityPack = (FixedPages && VerifyProbabilityPack) || SingleDecode;
   constexpr int Q = 32 / TP, KV = 2 / TP;
   constexpr int QStride = (Gated ? 2 : 1) * D, QKV = Q * QStride + 2 * KV * D;
   constexpr int Words = (D / 16) * 16 * 4;
@@ -217,8 +201,7 @@ inline void reference_attention(
   constexpr bool CanGroupByChunk = SharedDraft || ShareVerifyKv || (TP == 1 && Rows == 8 && FixedPages && Gated);
   static_assert(!ShareVerifyKv || SharedTp2Draft || ((TP == 1 || TP == 2) && Rows == 8 && FixedPages && Gated));
   constexpr bool CanStageKv = SharedDraft || ShareVerifyKv;
-  constexpr bool StaticVerify =
-      Gated && TP == 2 && Rows == 8 && FixedPages && std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
+  constexpr bool StaticVerify = Gated && TP == 2 && Rows == 8 && FixedPages;
   using Chunks = AttentionChunks<TP, Rows, !Gated>;
   const int lid = item.get_local_linear_id();
   auto sg = item.get_sub_group();
@@ -561,9 +544,7 @@ inline void reference_attention_merge(sycl::nd_item<1> item, Workspace work, Ste
   constexpr int Q = 32 / TP, QKV = 2 * Q * D + 2 * (2 / TP) * D;
   using Chunks = AttentionChunks<TP, Rows, !Gated>;
   constexpr int Slots = Chunks::Slots;
-  constexpr bool ParallelOrdinaryWidths = Gated && Groups == FullGrid::NWG &&
-                                          std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16> &&
-                                          (Rows == 3 || (Rows >= 5 && Rows <= 7));
+  constexpr bool ParallelOrdinaryWidths = Gated && Groups == FullGrid::NWG && (Rows == 3 || (Rows >= 5 && Rows <= 7));
   const SharedAttentionChunks chunks(plan);
   const int lid = item.get_local_linear_id();
   for (int job = item.get_group_linear_id(); job < Q * 2; job += Groups) {

@@ -19,10 +19,10 @@ from sgl_kernel import minicpm5_decode as mono
 
 def measure(args, tp, rank, dense, rows):
     # Reuse the checkpoint-free inputs from the native decode tests.
-    from test_decode import Inputs, set_long_shared_history
+    from decode_inputs import DecodeInputs, set_long_shared_history
 
     data = [
-        Inputs(
+        DecodeInputs(
             tp,
             rank,
             dense=dense,
@@ -52,9 +52,10 @@ def measure(args, tp, rank, dense, rows):
     if tp == 2:
         dist.barrier()
     graph = torch.xpu.XPUGraph()
+    outputs = []
     with torch.xpu.graph(graph):
         for layer, workspace, table in zip(data, workspaces, tables, strict=True):
-            layer.step(workspace, table)
+            outputs.extend(layer.step(workspace, table))
     for _ in range(10):
         graph.replay()
     torch.xpu.synchronize()
@@ -77,6 +78,8 @@ def measure(args, tp, rank, dense, rows):
         samples.append(layer_us)
     for workspace in workspaces:
         workspace.check_health()
+    if not all(torch.isfinite(output).all().item() for output in outputs):
+        raise RuntimeError("MiniCPM5 benchmark produced non-finite outputs")
     return statistics.median(samples)
 
 
@@ -121,9 +124,14 @@ def main():
                 if rank == 0:
                     kind = "dense" if dense else "moe"
                     mode = "decode" if args.verify_context is None else "verify"
+                    context = (
+                        ""
+                        if args.verify_context is None
+                        else f" context={args.verify_context}"
+                    )
                     print(
                         f"TP{tp} {args.groups or groups}-WG {kind} {mode} "
-                        f"rows={rows}: {result:.2f} us/layer"
+                        f"rows={rows}{context}: {result:.2f} us/layer"
                     )
     finally:
         if tp == 2:

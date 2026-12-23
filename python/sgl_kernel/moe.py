@@ -1873,21 +1873,41 @@ def fused_experts(
 
     act_elem_bytes = act_dtype.itemsize
     act_align = max(1, _SCRATCH_ALIGN_BYTES // act_elem_bytes)
-    io_n = _align_up(max(num_routed * K, num_routed * OutK), act_align)
-    c1_n = _align_up(num_routed * c1_cols, act_align)
-    c2_n = _align_up(num_routed * N, act_align) if need_c2 else 0
+    a_n = num_routed * K
+    c1_raw = num_routed * c1_cols
+    c2_raw = num_routed * N if need_c2 else 0
+    c3_raw = num_routed * OutK
+
+    # Static (shape-only, never switches per batch size) choice between:
+    #   - 2-slot ping-pong: Slot0=(A, c2), Slot1=(c1, c3) — smaller when I is large
+    #   - 3-slot:           Slot0=(A, c3), Slot1=c1, Slot2=c2 — smaller when H > 3*I
+    pingpong_s0 = _align_up(max(a_n, c2_raw), act_align)
+    pingpong_s1 = _align_up(max(c1_raw, c3_raw), act_align)
+    io_n = _align_up(max(a_n, c3_raw), act_align)
+    c1_n = _align_up(c1_raw, act_align)
+    c2_n = _align_up(c2_raw, act_align) if need_c2 else 0
+    use_pingpong = need_c2 and (pingpong_s0 + pingpong_s1 < io_n + c1_n + c2_n)
+
+    total_act = (pingpong_s0 + pingpong_s1) if use_pingpong else (io_n + c1_n + c2_n)
     act_buf = torch.empty(
-        (_round_up_scratch_elems(io_n + c1_n + c2_n, act_elem_bytes),),
+        (_round_up_scratch_elems(total_act, act_elem_bytes),),
         dtype=act_dtype,
         device=dev,
     )
-    input_A_shuffle = act_buf[: num_routed * K].view(num_routed, K)
-    intermediate_cache1 = act_buf[io_n : io_n + num_routed * c1_cols].view(
-        num_routed, c1_cols
-    )
-    intermediate_cache3 = act_buf[: num_routed * OutK].view(num_routed, OutK)
-    if need_c2:
-        c2_buf = act_buf[io_n + c1_n : io_n + c1_n + num_routed * N].view(num_routed, N)
+    input_A_shuffle = act_buf[:a_n].view(num_routed, K)
+    if use_pingpong:
+        intermediate_cache1 = act_buf[pingpong_s0 : pingpong_s0 + c1_raw].view(
+            num_routed, c1_cols
+        )
+        c2_buf = act_buf[:c2_raw].view(num_routed, N)
+        intermediate_cache3 = act_buf[pingpong_s0 : pingpong_s0 + c3_raw].view(
+            num_routed, OutK
+        )
+    else:
+        intermediate_cache1 = act_buf[io_n : io_n + c1_raw].view(num_routed, c1_cols)
+        intermediate_cache3 = act_buf[:c3_raw].view(num_routed, OutK)
+        if need_c2:
+            c2_buf = act_buf[io_n + c1_n : io_n + c1_n + c2_raw].view(num_routed, N)
 
     if use_small_prepare:
         # TODO: Support strided topk_ids in the prepare kernels and remove this copy.

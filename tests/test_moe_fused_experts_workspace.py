@@ -17,6 +17,7 @@ import sys
 import pytest
 import sgl_kernel.moe as moe_mod
 import torch
+import utils
 from sgl_kernel import fused_experts
 from test_moe_gemm import create_random_xpu_tensor, torch_naive_moe
 
@@ -129,6 +130,48 @@ def test_fused_experts_xpu_graph_interleaved_with_eager():
         graphs[m].replay()
         torch.xpu.synchronize()
         torch.testing.assert_close(out, eager_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not utils.is_xe2_device(),
+    reason="Requires Intel Xe2 for FP8 W8A16 unfused MoE",
+)
+@pytest.mark.parametrize(
+    "hidden,inter",
+    [
+        (256, 256),  # 3*I > H -> selects 2-slot ping-pong
+        (256, 64),  # H > 3*I -> selects 3-slot layout
+    ],
+)
+def test_fused_experts_unfused_slot_layouts_match_reference(hidden, inter):
+    """Cover both static 2-slot ping-pong and 3-slot act_buf layouts on FP8 W8A16."""
+    torch.manual_seed(303)
+    torch.xpu.manual_seed_all(303)
+    e, num_tokens, topk = 4, 17, 2
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="xpu") * 0.2
+    w1_f = torch.randn((e, 2 * inter, hidden), dtype=torch.bfloat16, device="xpu") * 0.1
+    w2_f = torch.randn((e, hidden, inter), dtype=torch.bfloat16, device="xpu") * 0.1
+    w1 = w1_f.to(torch.float8_e4m3fn)
+    w2 = w2_f.to(torch.float8_e4m3fn)
+    s1 = torch.full((e, 1), 1.0, dtype=torch.float32, device="xpu")
+    s2 = torch.full((e, 1), 1.0, dtype=torch.float32, device="xpu")
+    scores = torch.softmax(torch.randn((num_tokens, e), device="xpu"), dim=-1)
+    topk_w, topk_i = torch.topk(scores, topk, dim=-1)
+
+    out = fused_experts(
+        x, w1, w2, topk_w, topk_i, use_fp8_w8a8=True, w1_scale=s1, w2_scale=s2
+    )
+    ref = torch_naive_moe(
+        x.cpu(),
+        w1.to(torch.bfloat16).cpu(),
+        w2.to(torch.bfloat16).cpu(),
+        topk_i.cpu(),
+        topk_w.cpu(),
+        topk,
+        None,
+        None,
+    ).to("xpu")
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

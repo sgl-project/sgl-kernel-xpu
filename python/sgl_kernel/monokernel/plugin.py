@@ -4,6 +4,8 @@ to SGLang, which does it only with --enable-xpu-monokernel."""
 
 import logging
 
+from sgl_kernel.monokernel.minicpm5.plugin import register as register_minicpm5
+
 logger = logging.getLogger(__name__)
 
 # HF architectures -> spec
@@ -24,3 +26,4 @@ def register() -> None:
         return
     for architecture, path in SPECS.items():
         register_spec(backend=BACKEND, architecture=architecture, path=path)
+    register_minicpm5()

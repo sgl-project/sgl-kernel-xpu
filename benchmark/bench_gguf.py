@@ -1,10 +1,11 @@
-# Op-level benchmark for the GGUF prepare and dequantize ops, on
+# Op-level benchmark for the GGUF prepare, dequantize and gemv ops, on
 # Q4_K / Q5_K / Q6_K / Q8_0 weights (prepared planes are as large as the GGUF ones).
 #
 # Run:
 #   python benchmark/bench_gguf.py [--types q4_k q8_0]
 
 import argparse
+import itertools
 
 import numpy as np
 import sgl_kernel
@@ -32,6 +33,14 @@ DEQUANT_SPEC = BenchSpec(
     shape=ProblemShape(("type", "N", "K"), "prepared W[N, K] -> dense W[N, K]"),
     metrics=("time_us", "bandwidth_gbs"),
 )
+GEMV_SPEC = BenchSpec(
+    kernel="gguf_gemv",
+    shape=ProblemShape(("type", "N", "K"), "x[1, K] @ W[N, K].T, W prepared"),
+    metrics=("time_us", "bandwidth_gbs"),
+)
+# The GEMV rows cycle through copies of the weights totalling at least this many
+# bytes, so that they are read from memory rather than from the L2 cache.
+ROTATION_BYTES = 256 << 20
 
 
 def make_raw(qtype, offsets, n, k):
@@ -99,7 +108,61 @@ def bench(name, n, k, dtype):
             / 1e3,
         )
     )
+    rows += bench_gemv(name, weight, dense, dtype)
     return rows
+
+
+def cycling(fn, copies):
+    # A function that calls fn on the next of copies each time.
+    nxt = itertools.cycle(copies).__next__
+    return lambda: fn(nxt())
+
+
+def bench_gemv(name, weight, dense, dtype):
+    # Decode: one activation row. The gemv reads the prepared weight once; the
+    # references are a dense GEMM on the dense weight (1.9x to 3.6x the bytes)
+    # and what a prepared weight takes without the gemv, dequantize plus that GEMM.
+    n, k = weight.n, weight.k
+    weight_bytes = sum(p.numel() * p.element_size() for p in weight.planes)
+    dense_bytes = dense.numel() * dense.element_size()
+    ops = torch.ops.sgl_kernel
+    gemv_op = getattr(ops, f"gguf_{name}_gemv")
+    dequant_op = getattr(ops, f"gguf_{name}_dequantize")
+    x = torch.randn((1, k), dtype=dtype, device="xpu")
+    y = torch.empty((1, n), dtype=dtype, device="xpu")
+    planes = [weight.planes] + [
+        tuple(p.clone() for p in weight.planes)
+        for _ in range(-(-ROTATION_BYTES // weight_bytes) - 1)
+    ]
+    denses = [dense] + [
+        dense.clone() for _ in range(-(-ROTATION_BYTES // dense_bytes) - 1)
+    ]
+
+    def dequant_matmul(p):
+        dequant_op(dense, *p)
+        torch.matmul(x, dense.T, out=y)
+
+    t_gemv = time_us(cycling(lambda p: gemv_op(y, x, *p), planes))
+    t_dense = time_us(cycling(lambda w: torch.matmul(x, w.T, out=y), denses))
+    t_dequant_matmul = time_us(cycling(dequant_matmul, planes))
+    activation_bytes = (k + n) * x.element_size()
+
+    def row(provider, t, nbytes):
+        return make_row(
+            GEMV_SPEC,
+            dtype=dtype,
+            size=(name, n, k),
+            time_us=t,
+            bandwidth_gbs=(nbytes + activation_bytes) / t / 1e3,
+            provider=provider,
+            reference_provider="dense_matmul",
+            reference_time_us=t_dense,
+        )
+
+    return [
+        row("gemv", t_gemv, weight_bytes),
+        row("dequantize+matmul", t_dequant_matmul, weight_bytes + 2 * dense_bytes),
+    ]
 
 
 def main():

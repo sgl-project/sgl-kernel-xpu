@@ -180,15 +180,19 @@ int64_t check_gemv(
   const int64_t n = weights.size(weights.dim() - 2), k = input.size(1);
   TORCH_CHECK(n > 0 && k > 0 && slices > 0, op, ": empty weights");
   // The kernel indexes rows and columns with 32-bit ints (offsets are 64-bit):
-  // the launch has up to 32 work-items per row, and the position along K steps
-  // up to kStep past K.
+  // the launch range, up to 32 work-items per row rounded up to whole
+  // work-groups, must fit in int (SYCL's default id range), and the position
+  // along K steps up to kStep past K.
+  constexpr int64_t kMaxN = INT32_MAX / (kSubgroupsPerGroup * kSubgroup) * kSubgroupsPerGroup;
   TORCH_CHECK(
-      n <= INT32_MAX / kSubgroup && k <= INT32_MAX - kStep,
+      n <= kMaxN && k <= INT32_MAX - kStep,
       op,
-      ": N must be below 2^26 and K below 2^31 - ",
+      ": N must be at most ",
+      kMaxN,
+      " and K below 2^31 - ",
       kStep,
       " (32-bit indexing)");
-  TORCH_CHECK(k % (block * slices) == 0, op, ": each split-K slice must hold whole ", block, "-value blocks");
+  gguf::check_slice_blocks(op, k, block, slices);
   TORCH_CHECK(
       output.device() == input.device() && output.dim() == 2 && output.is_contiguous(),
       op,

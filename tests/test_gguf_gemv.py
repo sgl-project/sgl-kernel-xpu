@@ -1,6 +1,7 @@
 import pytest
 import torch
 from gguf_utils import (
+    BLOCK_VALUES,
     FORMATS,
     assert_matmul_close,
     at_byte_offset,
@@ -136,6 +137,18 @@ def test_gemv_rejects_a_slice_without_whole_blocks(fmt):
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
+def test_gemv_rejects_a_slice_count_that_overflows_with_the_block(fmt):
+    # S * block = 2^64 wraps to 0 in int64: the check must reject S, not divide
+    # by zero. An expanded first plane carries the S without memory.
+    planes = prepare(fmt, random_raw(fmt, 1, 256, seed=1)).planes
+    x = activations(256, torch.float16, seed=1)
+    out = torch.empty((1, 1), dtype=torch.float16, device="xpu")
+    huge = planes[0][:1, :1][None].expand(2**64 // BLOCK_VALUES[fmt], 1, 1)
+    with pytest.raises(RuntimeError, match="whole"):
+        gemv_op(fmt)(out, x, huge, *planes[1:])
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
 def test_gemv_rejects_a_plane_not_aligned_to_64_bytes(fmt):
     planes = prepare(fmt, random_raw(fmt, 4, 512, seed=1)).planes
     x = activations(512, torch.float16, seed=1)
@@ -216,13 +229,15 @@ def test_gemv_rejects_k_near_int32_max():
     torch.xpu.empty_cache()  # give the 4 GiB back to the device
 
 
-def test_gemv_rejects_n_of_2_to_the_26():
-    # The launch has up to 32 work-items per row. The bound is checked before the
-    # plane contiguity, so an expanded (non-contiguous) plane carries the N.
+def test_gemv_rejects_n_whose_launch_range_exceeds_int32():
+    # The launch has 32 work-items per row, rounded up to work-groups of 4 rows,
+    # and the range must fit in int (SYCL's default id range): N <= 2^26 - 4.
+    # The bound is checked before the plane contiguity, so an expanded
+    # (non-contiguous) plane carries the N.
     planes = prepare("q4_k", random_raw("q4_k", 1, 256, seed=1)).planes
     x = activations(256, torch.float16, seed=1)
     out = torch.empty((1, 1), dtype=torch.float16, device="xpu")
-    tall = tuple(p.expand(2**26, p.shape[1]) for p in planes)
+    tall = tuple(p.expand(2**26 - 3, p.shape[1]) for p in planes)
     with pytest.raises(RuntimeError, match="32-bit indexing"):
         torch.ops.sgl_kernel.gguf_q4_k_gemv(out, x, *tall)
 

@@ -1,6 +1,7 @@
 import pytest
 import torch
 from gguf_utils import (
+    BLOCK_VALUES,
     FORMATS,
     at_byte_offset,
     op,
@@ -96,6 +97,18 @@ def test_dequantize_rejects_a_slice_without_whole_blocks(fmt):
     dequantize = getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_dequantize")
     with pytest.raises(RuntimeError, match="whole"):
         dequantize(out, sliced, *planes[1:])
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_dequantize_rejects_a_slice_count_that_overflows_with_the_block(fmt):
+    # S * block = 2^64 wraps to 0 in int64: the check must reject S, not divide
+    # by zero. An expanded first plane carries the S without memory.
+    planes = prepare(fmt, random_raw(fmt, 1, 256, seed=1)).planes
+    out = torch.empty((1, 256), dtype=torch.float16, device="xpu")
+    huge = planes[0][:1, :1][None].expand(2**64 // BLOCK_VALUES[fmt], 1, 1)
+    dequantize = getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_dequantize")
+    with pytest.raises(RuntimeError, match="whole"):
+        dequantize(out, huge, *planes[1:])
 
 
 @pytest.mark.parametrize("fmt", FORMATS)

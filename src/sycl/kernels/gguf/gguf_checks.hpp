@@ -34,6 +34,14 @@ inline int64_t plane_slices(const char* op, std::initializer_list<PlaneSpec> pla
   return weights.dim() == 3 ? weights.size(0) : 1;
 }
 
+// Each of the S split-K slices of K holds whole `block`-value blocks. Divides
+// rather than multiplying block * S, which overflows for the S of an expanded
+// tensor.
+inline void check_slice_blocks(const char* op, int64_t k, int block, int64_t slices) {
+  TORCH_CHECK(
+      k % block == 0 && (k / block) % slices == 0, op, ": each split-K slice must hold whole ", block, "-value blocks");
+}
+
 // Every plane on `device` (`device_of` names the tensor it comes from), not
 // aliasing `output`, contiguous, of its dtype, kPlaneAlignment-aligned, and
 // [N, K/div] or split-K [S, N, K/S/div] like the first plane.

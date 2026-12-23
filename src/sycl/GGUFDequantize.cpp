@@ -113,7 +113,7 @@ check_dequantize(const char* op, const torch::Tensor& output, int block, std::in
   TORCH_CHECK(n > 0 && k > 0 && slices > 0, op, ": empty weights");
   // The kernel indexes rows and columns with 32-bit ints (offsets are 64-bit).
   TORCH_CHECK(n <= INT32_MAX && k <= INT32_MAX, op, ": N and K must each fit in 32 bits");
-  TORCH_CHECK(k % (block * slices) == 0, op, ": each split-K slice must hold whole ", block, "-value blocks");
+  gguf::check_slice_blocks(op, k, block, slices);
   gguf::check_planes(op, planes, output, "output", n, k, slices);
   return slices;
 }

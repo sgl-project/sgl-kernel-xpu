@@ -45,7 +45,7 @@ constexpr float kLog2E = 1.4426950408889634074f;
 constexpr float kNegInfinity = -std::numeric_limits<float>::infinity();
 
 inline float fast_sigmoid(float x) {
-  return 1.0f / (1.0f + sycl::native::exp2(-x * kLog2E));
+  return sycl::native::recip(1.0f + sycl::native::exp2(-x * kLog2E));
 }
 
 template <typename scalar_t>
@@ -71,14 +71,29 @@ template <GateKind Kind, typename scalar_t>
 struct FusedTopkGateFallback {
   TopkGateParams<scalar_t> p;
 
+  static inline int calc_lanes_per_token(const int experts) {
+    if (experts > kSubGroupSize) return kSubGroupSize;
+    int lanes = 1;
+    while (lanes < experts)
+      lanes <<= 1;
+    return lanes;
+  }
+
   static inline sycl::nd_range<3> get_nd_range(const int64_t tokens, const int experts) {
-    const int calc_per_item = div_up(experts, kSubGroupSize);
-    int group_size = div_up(experts, calc_per_item);
-    group_size = group_size < kSubGroupSize ? kSubGroupSize : group_size;
-    group_size = group_size < kMaxGroupSize ? group_size : kMaxGroupSize;
-    const int sub_groups_per_group = div_up(group_size, kSubGroupSize);
-    group_size = sub_groups_per_group * kSubGroupSize;
-    const int64_t global_size = div_up<int64_t>(tokens, sub_groups_per_group);
+    const int lanes_per_token = calc_lanes_per_token(experts);
+    const int tokens_per_sg = kSubGroupSize / lanes_per_token;
+    const int64_t total_sgs = div_up<int64_t>(tokens, tokens_per_sg);
+    int sub_groups_per_group = kWarpsPerCta;
+    if (experts > kSubGroupSize) {
+      const int calc_per_item = div_up(experts, kSubGroupSize);
+      int group_size = div_up(experts, calc_per_item);
+      constexpr int kMinGroupSize = kWarpsPerCta * kSubGroupSize;
+      group_size = group_size < kMinGroupSize ? kMinGroupSize : group_size;
+      group_size = group_size < kMaxGroupSize ? group_size : kMaxGroupSize;
+      sub_groups_per_group = div_up(group_size, kSubGroupSize);
+    }
+    const int group_size = sub_groups_per_group * kSubGroupSize;
+    const int64_t global_size = div_up<int64_t>(total_sgs, sub_groups_per_group);
     sycl::range<3> local(1, 1, static_cast<size_t>(group_size));
     sycl::range<3> global(1, 1, static_cast<size_t>(global_size));
     return sycl::nd_range<3>(global * local, local);
@@ -93,75 +108,142 @@ struct FusedTopkGateFallback {
     const int sg_id = static_cast<int>(sg.get_group_id());
     const int sg_local_id = static_cast<int>(sg.get_local_id());
 
+    if (p.num_experts <= kSubGroupSize) {
+      // Register-only fast path: pack tokens_per_sg = 32 / next_pow2(E) tokens per sub-group.
+      // All 32 lanes participate in subgroup_reduce_xor (no early return for inactive lanes).
+      const int lanes_per_token = calc_lanes_per_token(p.num_experts);
+      const int tokens_per_sg = kSubGroupSize / lanes_per_token;
+      const int lane_in_token = sg_local_id & (lanes_per_token - 1);
+      const int token_in_sg = sg_local_id / lanes_per_token;
+      const int64_t tid = (group_id * sub_groups_per_group + sg_id) * tokens_per_sg + token_in_sg;
+      const bool active = tid < p.num_tokens;
+      const bool has_expert = active && (lane_in_token < p.num_experts);
+      const int64_t row_offset = active ? (tid * p.num_experts) : 0;
+      const int64_t output_offset = active ? (tid * p.total_topk) : 0;
+
+      float my_weight = 0.0f;
+      float my_score = kNegInfinity;
+      if (has_expert) {
+        const float logit = static_cast<float>(p.gating_output[row_offset + lane_in_token]);
+        if constexpr (Kind == GateKind::Sigmoid) {
+          my_weight = fast_sigmoid(logit);
+          my_score = my_weight + (p.correction_bias != nullptr ? p.correction_bias[lane_in_token] : 0.0f);
+        } else {
+          my_score = logit;
+        }
+      }
+      if constexpr (Kind == GateKind::Softmax) {
+        float thread_max = my_score;
+        sgl_sycl::subgroup_reduce_xor<sgl_sycl::MaxOp>(sg, thread_max, lanes_per_token);
+        float exp_val = has_expert ? sycl::native::exp2((my_score - thread_max) * kLog2E) : 0.0f;
+        float thread_sum = exp_val;
+        sgl_sycl::subgroup_reduce_xor<sgl_sycl::SumOp>(sg, thread_sum, lanes_per_token);
+        my_weight = has_expert ? (exp_val * sycl::native::recip(thread_sum)) : 0.0f;
+        my_score = has_expert ? my_weight : kNegInfinity;
+      }
+
+      float row_sum_for_renormalize = 0.0f;
+      bool alive = has_expert;
+      for (int k = 0; k < p.routed_topk; ++k) {
+        sgl_sycl::WeightedArgMaxState best{
+            alive ? my_score : kNegInfinity, my_weight, alive ? lane_in_token : p.num_experts};
+        sgl_sycl::subgroup_reduce_xor<sgl_sycl::WeightedArgMaxOp>(sg, best, lanes_per_token);
+        if (active && lane_in_token == 0) {
+          p.topk_weights[output_offset + k] = best.weight;
+          p.topk_ids[output_offset + k] = best.idx;
+          row_sum_for_renormalize += best.weight;
+        }
+        if (lane_in_token == best.idx) alive = false;
+      }
+
+      if (active && lane_in_token == 0) {
+        if constexpr (Kind == GateKind::Sigmoid) {
+          if (p.num_fused_shared_experts > 0) {
+            const int64_t shared_idx = output_offset + p.routed_topk;
+            p.topk_ids[shared_idx] = p.num_experts;
+            p.topk_weights[shared_idx] = p.renormalize ? 1.0f : row_sum_for_renormalize / p.routed_scaling_factor;
+          }
+          if (p.renormalize) {
+            const float scale = p.routed_scaling_factor / (row_sum_for_renormalize + 1e-20f);
+            for (int i = 0; i < p.routed_topk; ++i) {
+              p.topk_weights[output_offset + i] *= scale;
+            }
+          }
+        } else {
+          if (p.renormalize && row_sum_for_renormalize > 0.0f) {
+            const float scale = 1.0f / row_sum_for_renormalize;
+            for (int i = 0; i < p.routed_topk; ++i) {
+              p.topk_weights[output_offset + i] *= scale;
+            }
+          }
+        }
+      }
+      return;
+    }
+
     const int64_t tid = group_id * sub_groups_per_group + sg_id;
     if (tid >= p.num_tokens) return;
 
     const int64_t row_offset = tid * p.num_experts;
     const int64_t output_offset = tid * p.total_topk;
 
-    float thread_max = kNegInfinity;
-    float thread_sum = 0.0f;
-    if constexpr (Kind == GateKind::Softmax) {
-      for (int expert = sg_local_id; expert < p.num_experts; expert += kSubGroupSize) {
-        thread_max = sycl::max(thread_max, static_cast<float>(p.gating_output[row_offset + expert]));
-      }
-      for (int offset = kSubGroupSize / 2; offset > 0; offset /= 2) {
-        thread_max = sycl::max(thread_max, sycl::permute_group_by_xor(sg, thread_max, offset));
-      }
-      for (int expert = sg_local_id; expert < p.num_experts; expert += kSubGroupSize) {
-        thread_sum += sycl::native::exp(static_cast<float>(p.gating_output[row_offset + expert]) - thread_max);
-      }
-      for (int offset = kSubGroupSize / 2; offset > 0; offset /= 2) {
-        thread_sum += sycl::permute_group_by_xor(sg, thread_sum, offset);
-      }
-    }
-
     float row_sum_for_renormalize = 0.0f;
-    for (int k = 0; k < p.routed_topk; ++k) {
-      float max_score = kNegInfinity;
-      int max_expert = p.num_experts;
-      for (int expert = sg_local_id; expert < p.num_experts; expert += kSubGroupSize) {
-        bool selected = false;
-        for (int prior_k = 0; prior_k < k; ++prior_k) {
-          selected |= p.topk_ids[output_offset + prior_k] == expert;
+    {
+      float thread_max = kNegInfinity;
+      float thread_sum = 0.0f;
+      if constexpr (Kind == GateKind::Softmax) {
+        for (int expert = sg_local_id; expert < p.num_experts; expert += kSubGroupSize) {
+          thread_max = sycl::max(thread_max, static_cast<float>(p.gating_output[row_offset + expert]));
         }
-        if (!selected) {
-          const float logit = static_cast<float>(p.gating_output[row_offset + expert]);
-          float score = logit;
+        sgl_sycl::subgroup_reduce_xor<sgl_sycl::MaxOp>(sg, thread_max);
+        for (int expert = sg_local_id; expert < p.num_experts; expert += kSubGroupSize) {
+          thread_sum += sycl::native::exp(static_cast<float>(p.gating_output[row_offset + expert]) - thread_max);
+        }
+        sgl_sycl::subgroup_reduce_xor<sgl_sycl::SumOp>(sg, thread_sum);
+      }
+
+      for (int k = 0; k < p.routed_topk; ++k) {
+        float max_score = kNegInfinity;
+        int max_expert = p.num_experts;
+        for (int expert = sg_local_id; expert < p.num_experts; expert += kSubGroupSize) {
+          bool selected = false;
+          for (int prior_k = 0; prior_k < k; ++prior_k) {
+            selected |= p.topk_ids[output_offset + prior_k] == expert;
+          }
+          if (!selected) {
+            const float logit = static_cast<float>(p.gating_output[row_offset + expert]);
+            float score = logit;
+            if constexpr (Kind == GateKind::Sigmoid) {
+              score = fast_sigmoid(logit);
+              if (p.correction_bias != nullptr) score += p.correction_bias[expert];
+            }
+            if (score > max_score || (score == max_score && expert < max_expert)) {
+              max_score = score;
+              max_expert = expert;
+            }
+          }
+        }
+
+        sgl_sycl::ArgMaxState best{max_score, max_expert};
+        sgl_sycl::subgroup_reduce_xor<sgl_sycl::ArgMaxOp>(sg, best);
+        max_score = best.val;
+        max_expert = best.idx;
+
+        if (sg_local_id == 0) {
+          float weight;
           if constexpr (Kind == GateKind::Sigmoid) {
-            score = 1.0f / (1.0f + sycl::native::exp(-logit));
-            if (p.correction_bias != nullptr) score += p.correction_bias[expert];
+            const float logit = static_cast<float>(p.gating_output[row_offset + max_expert]);
+            weight = fast_sigmoid(logit);
+          } else {
+            weight = sycl::native::exp(max_score - thread_max) / thread_sum;
           }
-          if (score > max_score || (score == max_score && expert < max_expert)) {
-            max_score = score;
-            max_expert = expert;
-          }
+          p.topk_weights[output_offset + k] = weight;
+          p.topk_ids[output_offset + k] = max_expert;
+          row_sum_for_renormalize += weight;
         }
+        // Order lane 0's store to topk_ids[output_offset + k] before next iteration's reads.
+        sycl::group_barrier(sg);
       }
-
-      for (int offset = kSubGroupSize / 2; offset > 0; offset /= 2) {
-        const float other_score = sycl::permute_group_by_xor(sg, max_score, offset);
-        const int other_expert = sycl::permute_group_by_xor(sg, max_expert, offset);
-        if (other_score > max_score || (other_score == max_score && other_expert < max_expert)) {
-          max_score = other_score;
-          max_expert = other_expert;
-        }
-      }
-
-      if (sg_local_id == 0) {
-        float weight;
-        if constexpr (Kind == GateKind::Sigmoid) {
-          const float logit = static_cast<float>(p.gating_output[row_offset + max_expert]);
-          weight = 1.0f / (1.0f + sycl::native::exp(-logit));
-        } else {
-          weight = sycl::native::exp(max_score - thread_max) / thread_sum;
-        }
-        p.topk_weights[output_offset + k] = weight;
-        p.topk_ids[output_offset + k] = max_expert;
-        row_sum_for_renormalize += weight;
-      }
-      // Order lane 0's store to topk_ids[output_offset + k] before next iteration's reads.
-      sycl::group_barrier(sg);
     }
 
     if (sg_local_id == 0) {

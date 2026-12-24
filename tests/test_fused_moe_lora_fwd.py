@@ -600,6 +600,24 @@ def _make_valid_kwargs():
             id="adapter_enabled_dtype",
         ),
         pytest.param(
+            "topk_weights_cpu",
+            RuntimeError,
+            "topk_weights must be on XPU",
+            id="topk_weights_cpu",
+        ),
+        pytest.param(
+            "adapter_enabled_short",
+            RuntimeError,
+            "adapter_enabled must have at least sorted_token_ids.size\\(0\\)",
+            id="adapter_enabled_short",
+        ),
+        pytest.param(
+            "alignment_rows_exceed_adapters",
+            RuntimeError,
+            "sorted_token_ids.size\\(0\\) \\(max_loras\\) must not exceed the adapter dim",
+            id="alignment_rows_exceed_adapters",
+        ),
+        pytest.param(
             "block_size_m", ValueError, "block_size_m", id="block_size_m_mismatch"
         ),
     ],
@@ -624,6 +642,16 @@ def test_fused_moe_lora_input_validation(bad_case, error, expected_msg):
         kwargs["sorted_token_ids"] = kwargs["sorted_token_ids"].long()
     elif bad_case == "adapter_enabled_dtype":
         kwargs["adapter_enabled"] = kwargs["adapter_enabled"].float()
+    elif bad_case == "topk_weights_cpu":
+        kwargs["topk_weights"] = kwargs["topk_weights"].cpu()
+        kwargs["mul_routed_weight"] = True
+    elif bad_case == "adapter_enabled_short":
+        kwargs["adapter_enabled"] = kwargs["adapter_enabled"][:-1]
+    elif bad_case == "alignment_rows_exceed_adapters":
+        # One more alignment row (adapter id) than the weights hold.
+        for k in ("sorted_token_ids", "expert_ids", "num_tokens_post_padded"):
+            t = kwargs[k]
+            kwargs[k] = torch.cat([t, t[:1]])
     elif bad_case == "block_size_m":
         kwargs["expand_block_size_m"] = 32
 

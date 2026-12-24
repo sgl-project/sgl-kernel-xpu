@@ -152,6 +152,7 @@ SGL_KERNEL_EXPORT void fused_moe_lora_fwd(
   check_weight_stack(lora_a, "lora_a", output);
   check_weight_stack(lora_b, "lora_b", output);
 
+  TORCH_CHECK(topk_weights.is_xpu(), "fused_moe_lora_fwd: topk_weights must be on XPU");
   TORCH_CHECK(
       topk_weights.dim() == 2 && topk_weights.size(1) == top_k, "fused_moe_lora_fwd: topk_weights must be (M, top_k)");
   const int64_t M = topk_weights.size(0);
@@ -207,7 +208,11 @@ SGL_KERNEL_EXPORT void fused_moe_lora_fwd(
   TORCH_CHECK(
       expert_ids.dim() == 2 && expert_ids.stride(1) == 1,
       "fused_moe_lora_fwd: expert_ids must be 2D with a unit last stride");
+  // The kernel indexes the weights and adapter_enabled with adapter ids below num_lora_rows.
   const int64_t num_lora_rows = sorted_token_ids.size(0);
+  TORCH_CHECK(
+      num_lora_rows <= wa0.size(0),
+      "fused_moe_lora_fwd: sorted_token_ids.size(0) (max_loras) must not exceed the adapter dim of lora_a / lora_b");
   const int64_t EM = sorted_token_ids.size(1);
   TORCH_CHECK(
       EM % block_size_m == 0, "fused_moe_lora_fwd: sorted_token_ids.size(1) must be a multiple of block_size_m");
@@ -223,6 +228,9 @@ SGL_KERNEL_EXPORT void fused_moe_lora_fwd(
       adapter_enabled.is_xpu() && adapter_enabled.dim() == 1 && adapter_enabled.is_contiguous() &&
           (adapter_enabled.scalar_type() == torch::kInt32 || adapter_enabled.scalar_type() == torch::kInt64),
       "fused_moe_lora_fwd: adapter_enabled must be a 1D contiguous int32 / int64 XPU tensor");
+  TORCH_CHECK(
+      adapter_enabled.numel() >= num_lora_rows,
+      "fused_moe_lora_fwd: adapter_enabled must have at least sorted_token_ids.size(0) (max_loras) entries");
 
   TORCH_CHECK(
       max_lora_rank >= 0 && max_lora_rank <= 128,

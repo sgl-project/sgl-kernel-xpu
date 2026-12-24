@@ -729,10 +729,14 @@ def fused_moe_lora(
     lora_b_stacked : list of torch.Tensor
         Same number of slices, ``(max_loras, num_experts, N, max_lora_rank)``.
     topk_weights : torch.Tensor
-        ``(M, top_k)`` router weights, float32. Read only when ``mul_routed_weight``.
+        ``(M, top_k)`` router weights on XPU, float32 (any strides). Read only when
+        ``mul_routed_weight``.
     sorted_token_ids, expert_ids, num_tokens_post_padded : torch.Tensor
         int32 LoRA alignment tensors (``moe_lora_align_block_size`` layout), shapes
-        ``(max_loras, EM)``, ``(max_loras, EM // 64)`` and ``(max_loras,)``.
+        ``(max_loras, EM)``, ``(max_loras, EM // 64)`` and ``(max_loras,)``, with ``max_loras``
+        at most the adapter dim of the weights. Their values are trusted as produced by
+        ``moe_lora_align_block_size`` (expert ids in ``[-1, num_experts)``, route ids
+        ``>= 0`` with ``M * top_k`` or more marking padding); they are not read back to the host.
     max_lora_rank : int
         Rank of the weight buffers (at most 128).
     top_k_num : int
@@ -740,7 +744,8 @@ def fused_moe_lora(
     lora_ids : torch.Tensor
         int32 adapter ids to process, ``-1`` entries are skipped.
     adapter_enabled : torch.Tensor
-        int32 or int64, nonzero for adapters with MoE LoRA weights.
+        int32 or int64 with at least ``max_loras`` entries, nonzero for adapters with MoE LoRA
+        weights.
     shrink_block_size_m, expand_block_size_m : int
         The alignment block size of ``sorted_token_ids`` / ``expert_ids``; must be 64.
     shrink_block_size_n ... expand_split_k : int

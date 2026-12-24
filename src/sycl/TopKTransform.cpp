@@ -1,12 +1,15 @@
 #include <ATen/ATen.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/all.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <sycl/sycl.hpp>
+#include <type_traits>
 
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
@@ -648,6 +651,216 @@ struct TopKTransformPagedKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   }
 };
 
+// One row's candidate columns for the DSA top-k: column i scores position
+// blocks[i / block_size] * block_size + i % block_size; -inf when its block is
+// -1 or the position is past min(length, width). Writes positions straight to
+// the output, -1 for picks of -inf (and so of non-candidate) columns.
+template <typename score_t>
+struct BlockCandidates {
+  const score_t* scores;  // the row
+  const int32_t* blocks;  // the row's candidate block ids
+  int32_t* out;           // the row's output positions
+  uint32_t topk;
+  uint32_t seq_len;  // candidate columns, up to the last live block
+  int64_t score_col_stride;
+  int64_t limit;  // min(length, width)
+  int block_size;
+  int block_shift;  // log2(block_size), -1 when not a power of two
+
+  float score(int64_t pos) const {
+    return pos < 0 ? -std::numeric_limits<float>::infinity() : static_cast<float>(scores[pos * score_col_stride]);
+  }
+  int64_t position(uint32_t i) const {
+    const uint32_t slot = block_shift >= 0 ? i >> block_shift : i / block_size;
+    const uint32_t offset = block_shift >= 0 ? i & (block_size - 1) : i % block_size;
+    const int32_t block = blocks[slot];
+    const int64_t pos = static_cast<int64_t>(block) * block_size + offset;
+    return block < 0 || pos >= limit ? -1 : pos;
+  }
+  float load(uint32_t i) const {
+    return score(position(i));
+  }
+  void write(uint32_t slot, uint32_t idx, float value) const {
+    out[slot] = value == -std::numeric_limits<float>::infinity() ? -1 : static_cast<int32_t>(position(idx));
+  }
+  // One block per thread: its id is read once and its scores are contiguous.
+  template <typename F>
+  void for_each(const sycl::nd_item<1>& item, F&& fn) const {
+    const uint32_t slots = seq_len / block_size;
+    [[maybe_unused]] const bool vec4 =
+        score_col_stride == 1 && block_size % 4 == 0 && (reinterpret_cast<uintptr_t>(scores) & 0xF) == 0;
+    for (uint32_t s = item.get_local_linear_id(); s < slots; s += kThreadsPerBlock) {
+      const int32_t block = blocks[s];
+      const int64_t base = static_cast<int64_t>(block) * block_size;
+      int j = 0;
+      if constexpr (std::is_same_v<score_t, float>) {
+        if (vec4 && block >= 0) {
+          for (; j + 4 <= block_size && base + j + 4 <= limit; j += 4) {
+            const auto v = *reinterpret_cast<const sycl::vec<float, 4>*>(scores + base + j);
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+              fn(v[e], s * block_size + j + e);
+          }
+        }
+      }
+      for (; j < block_size; ++j) {
+        const int64_t pos = block < 0 || base + j >= limit ? -1 : base + j;
+        fn(score(pos), s * block_size + j);
+      }
+    }
+  }
+};
+
+template <typename score_t>
+struct TopKAmongBlocksKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
+  const score_t* scores;
+  const int32_t* lengths;
+  const int32_t* blocks;
+  int32_t* output;
+  int64_t score_row_stride;
+  int64_t score_col_stride;
+  int64_t width;
+  int block_count;
+  int block_size;
+  int block_shift;
+  int topk;
+  sycl::local_accessor<sgl_kernel::dsa_topk::Smem, 1> smem;
+
+  TopKAmongBlocksKernel(
+      const score_t* scores,
+      const int32_t* lengths,
+      const int32_t* blocks,
+      int32_t* output,
+      int64_t score_row_stride,
+      int64_t score_col_stride,
+      int64_t width,
+      int block_count,
+      int block_size,
+      int block_shift,
+      int topk)
+      : scores(scores),
+        lengths(lengths),
+        blocks(blocks),
+        output(output),
+        score_row_stride(score_row_stride),
+        score_col_stride(score_col_stride),
+        width(width),
+        block_count(block_count),
+        block_size(block_size),
+        block_shift(block_shift),
+        topk(topk) {}
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem = sycl::local_accessor<sgl_kernel::dsa_topk::Smem, 1>(1, cgh);
+  }
+
+  [[sycl::reqd_sub_group_size(32)]] void operator()(sycl::nd_item<1> item) const {
+    const int64_t row = item.get_group(0);
+    const int tid = item.get_local_id(0);
+    const int32_t* row_blocks = blocks + row * block_count;
+    // Trailing -1 blocks hold only -inf columns: stop the row at its last live block.
+    int live = 0;
+    for (int s = tid; s < block_count; s += kThreadsPerBlock)
+      if (row_blocks[s] >= 0) live = s + 1;
+    live = sycl::reduce_over_group(item.get_group(), live, sycl::maximum<int>());
+
+    BlockCandidates<score_t> problem{
+        scores + row * score_row_stride,
+        row_blocks,
+        output + row * topk,
+        static_cast<uint32_t>(topk),
+        static_cast<uint32_t>(live) * static_cast<uint32_t>(block_size),
+        score_col_stride,
+        sycl::min(static_cast<int64_t>(lengths[row]), width),
+        block_size,
+        block_shift};
+    if (problem.seq_len <= problem.topk) {
+      for (uint32_t i = tid; i < problem.topk; i += kThreadsPerBlock)
+        problem.write(i, i, i < problem.seq_len ? problem.load(i) : -std::numeric_limits<float>::infinity());
+    } else {
+      sgl_kernel::dsa_topk::select(item, problem, &smem[0]);
+    }
+  }
+};
+
+// A whole row as the candidates, column i being position i: the DSA top-k of
+// fast_topk for any k, with -1 for picks of -inf columns.
+template <typename score_t>
+struct RowCandidates {
+  const score_t* scores;  // the row
+  int32_t* out;           // the row's output positions
+  uint32_t topk;
+  uint32_t seq_len;  // min(length, width)
+  int64_t score_col_stride;
+
+  float load(uint32_t i) const {
+    return static_cast<float>(scores[static_cast<int64_t>(i) * score_col_stride]);
+  }
+  void write(uint32_t slot, uint32_t idx, float value) const {
+    out[slot] = value == -std::numeric_limits<float>::infinity() ? -1 : static_cast<int32_t>(idx);
+  }
+  template <typename F>
+  void for_each(const sycl::nd_item<1>& item, F&& fn) const {
+    if constexpr (std::is_same_v<score_t, float>) {
+      if (score_col_stride == 1) {
+        sgl_kernel::dsa_topk::for_each_input(item, scores, seq_len, fn);
+        return;
+      }
+    }
+    for (uint32_t i = item.get_local_linear_id(); i < seq_len; i += kThreadsPerBlock)
+      fn(load(i), i);
+  }
+};
+
+template <typename score_t>
+struct TopKAmongRowKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
+  const score_t* scores;
+  const int32_t* lengths;
+  int32_t* output;
+  int64_t score_row_stride;
+  int64_t score_col_stride;
+  int64_t width;
+  int topk;
+  sycl::local_accessor<sgl_kernel::dsa_topk::Smem, 1> smem;
+
+  TopKAmongRowKernel(
+      const score_t* scores,
+      const int32_t* lengths,
+      int32_t* output,
+      int64_t score_row_stride,
+      int64_t score_col_stride,
+      int64_t width,
+      int topk)
+      : scores(scores),
+        lengths(lengths),
+        output(output),
+        score_row_stride(score_row_stride),
+        score_col_stride(score_col_stride),
+        width(width),
+        topk(topk) {}
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    smem = sycl::local_accessor<sgl_kernel::dsa_topk::Smem, 1>(1, cgh);
+  }
+
+  [[sycl::reqd_sub_group_size(32)]] void operator()(sycl::nd_item<1> item) const {
+    const int64_t row = item.get_group(0);
+    const int64_t length = sycl::clamp(static_cast<int64_t>(lengths[row]), int64_t{0}, width);
+    RowCandidates<score_t> problem{
+        scores + row * score_row_stride,
+        output + row * topk,
+        static_cast<uint32_t>(topk),
+        static_cast<uint32_t>(length),
+        score_col_stride};
+    if (problem.seq_len <= problem.topk) {
+      for (uint32_t i = item.get_local_id(0); i < problem.topk; i += kThreadsPerBlock)
+        problem.write(i, i, i < problem.seq_len ? problem.load(i) : -std::numeric_limits<float>::infinity());
+    } else {
+      sgl_kernel::dsa_topk::select(item, problem, &smem[0]);
+    }
+  }
+};
+
 struct TopKTransformRaggedKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   const float* score;
   const int32_t* seq_lens;
@@ -811,13 +1024,19 @@ SGL_KERNEL_EXPORT at::Tensor fast_topk_transform_ragged_fused(
 }
 
 namespace {
-void topk_transform_paged_launch(
+struct PagedArgs {
+  at::Tensor seq_lens;
+  int64_t topk;
+  int page_bits;
+};
+
+PagedArgs check_topk_transform_paged_args(
     const at::Tensor& scores,
     const at::Tensor& seq_lens,
-    std::optional<at::Tensor> page_tables_opt,
-    at::Tensor& out_page_indices,
+    const std::optional<at::Tensor>& page_tables_opt,
+    const at::Tensor& out_page_indices,
     int64_t page_size,
-    std::optional<at::Tensor> out_raw_indices_opt) {
+    const std::optional<at::Tensor>& out_raw_indices_opt) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, at::kFloat, scores);
 
   const int64_t B = scores.size(0);
@@ -842,84 +1061,21 @@ void topk_transform_paged_launch(
   TORCH_CHECK(0 < topk && topk <= kMaxTopK, "topk (out_page_indices.size(1)) must be in (0, ", kMaxTopK, "]");
   TORCH_CHECK(page_size > 0, "page_size must be positive");
   TORCH_CHECK((page_size & (page_size - 1)) == 0, "page_size must be a power of 2");
-  const int page_bits = __builtin_ctzll(static_cast<uint64_t>(page_size));
 
-  int32_t* out_raw_ptr = nullptr;
   if (out_raw_indices_opt.has_value()) {
     const auto& out_raw_indices = out_raw_indices_opt.value();
     CHECK_INPUT(2, at::kInt, out_raw_indices);
     CHECK_SHAPE(out_raw_indices, B, topk);
-    out_raw_ptr = out_raw_indices.data_ptr<int32_t>();
   }
-
-  auto stream = at::xpu::getCurrentXPUStream();
-  auto& queue = stream.queue();
-
-  TopKTransformPagedKernel kernel(
-      scores.data_ptr<float>(),
-      seq_lens_flat.data_ptr<int32_t>(),
-      page_tables_opt.has_value() ? page_tables_opt->data_ptr<int32_t>() : nullptr,
-      out_page_indices.data_ptr<int32_t>(),
-      out_raw_ptr,
-      scores.stride(0),
-      page_tables_opt.has_value() ? page_tables_opt->stride(0) : 0,
-      page_bits,
-      static_cast<int>(topk));
-  sycl_kernel_submit(
-      sycl::range<1>(static_cast<size_t>(B) * kThreadsPerBlock), sycl::range<1>(kThreadsPerBlock), queue, kernel);
+  return {seq_lens_flat, topk, __builtin_ctzll(static_cast<uint64_t>(page_size))};
 }
 
-}  // namespace
-
-SGL_KERNEL_EXPORT void topk_transform(
+int64_t check_topk_transform_ragged_args(
     const at::Tensor& scores,
     const at::Tensor& seq_lens,
-    const at::Tensor& page_tables,
-    at::Tensor& out_page_indices,
-    int64_t page_size,
-    std::optional<at::Tensor> out_raw_indices_opt) {
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
-  SGL_KERNEL_PERF_BEGIN(perf, "topk_transform", profiling_queue);
-#endif
-  topk_transform_paged_launch(scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices_opt);
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  const double flops = 2.0 * static_cast<double>(scores.numel());
-  const double bytes =
-      static_cast<double>(scores.numel()) * static_cast<double>(scores.element_size()) +
-      static_cast<double>(out_page_indices.numel()) * static_cast<double>(out_page_indices.element_size());
-  SGL_KERNEL_PERF_END(perf, bytes, flops);
-#endif
-}
-
-SGL_KERNEL_EXPORT void topk_transform_paged(
-    const at::Tensor& scores,
-    const at::Tensor& seq_lens,
-    std::optional<at::Tensor> page_tables_opt,
-    at::Tensor& out_page_indices,
-    int64_t page_size,
-    const at::Tensor& metadata) {
-  (void)metadata;
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
-  SGL_KERNEL_PERF_BEGIN(perf, "topk_transform_paged", profiling_queue);
-#endif
-  topk_transform_paged_launch(scores, seq_lens, page_tables_opt, out_page_indices, page_size, std::nullopt);
-#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  const double flops = 2.0 * static_cast<double>(scores.numel());
-  const double bytes =
-      static_cast<double>(scores.numel()) * static_cast<double>(scores.element_size()) +
-      static_cast<double>(out_page_indices.numel()) * static_cast<double>(out_page_indices.element_size());
-  SGL_KERNEL_PERF_END(perf, bytes, flops);
-#endif
-}
-
-SGL_KERNEL_EXPORT void topk_transform_ragged(
-    const at::Tensor& scores,
-    const at::Tensor& seq_lens,
-    at::Tensor& out_indices,
+    const at::Tensor& out_indices,
     const at::Tensor& out_offsets,
-    std::optional<at::Tensor> row_starts_opt) {
+    const std::optional<at::Tensor>& row_starts_opt) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, at::kFloat, scores);
 
   const int64_t B = scores.size(0);
@@ -940,6 +1096,268 @@ SGL_KERNEL_EXPORT void topk_transform_ragged(
   CHECK_SHAPE(out_indices, B, out_indices.size(1));
   const int64_t topk = out_indices.size(1);
   TORCH_CHECK(0 < topk && topk <= kMaxTopK, "topk (out_indices.size(1)) must be in (0, ", kMaxTopK, "]");
+  return topk;
+}
+
+// Writes fast_topk positions as the radix transform kernels do: pool slots through
+// the row's page table into out_pages, positions plus offsets into out_raw; -1
+// stays -1.
+template <int kVec>
+struct WriteSelectionKernel {
+  using Vec = sycl::vec<int32_t, kVec>;
+  const int32_t* positions;
+  const int32_t* page_table;
+  const int32_t* offsets;
+  int32_t* out_pages;
+  int32_t* out_raw;
+  int64_t page_stride;
+  int page_bits;
+  int64_t topk;
+
+  void operator()(sycl::nd_item<2> item) const {
+    const int64_t row = static_cast<int64_t>(item.get_global_id(0));
+    const int64_t i = row * topk + static_cast<int64_t>(item.get_global_id(1)) * kVec;
+    const Vec p = *reinterpret_cast<const Vec*>(positions + i);
+    if (out_pages) {
+      const int32_t page_mask = (1 << page_bits) - 1;
+      const int32_t* table = page_table + row * page_stride;
+      Vec slot;
+#pragma unroll
+      for (int v = 0; v < kVec; ++v)
+        slot[v] = p[v] < 0 ? -1 : (table[p[v] >> page_bits] << page_bits) | (p[v] & page_mask);
+      *reinterpret_cast<Vec*>(out_pages + i) = slot;
+    }
+    if (out_raw) {
+      const int32_t offset = offsets ? offsets[row] : 0;
+      Vec raw;
+#pragma unroll
+      for (int v = 0; v < kVec; ++v)
+        raw[v] = p[v] < 0 ? -1 : p[v] + offset;
+      *reinterpret_cast<Vec*>(out_raw + i) = raw;
+    }
+  }
+};
+
+void write_selection(
+    const at::Tensor& positions,
+    const int32_t* page_table,
+    int64_t page_stride,
+    int page_bits,
+    const int32_t* offsets,
+    int32_t* out_pages,
+    int32_t* out_raw) {
+  const int64_t topk = positions.size(1);
+  const auto aligned = [](const void* p) { return p == nullptr || reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+  auto launch = [&](auto vec_tag) {
+    constexpr int kVec = decltype(vec_tag)::value;
+    // topk is 512 or 2048, so whole work-groups tile each row.
+    const size_t cols = static_cast<size_t>(topk / kVec);
+    sycl_kernel_submit(
+        sycl::range<2>(static_cast<size_t>(positions.size(0)), cols),
+        sycl::range<2>(1, std::min<size_t>(cols, 256)),
+        at::xpu::getCurrentXPUStream().queue(),
+        WriteSelectionKernel<kVec>{
+            positions.data_ptr<int32_t>(), page_table, offsets, out_pages, out_raw, page_stride, page_bits, topk});
+  };
+  if (aligned(positions.data_ptr()) && aligned(out_pages) && aligned(out_raw)) {
+    launch(std::integral_constant<int, 4>{});
+  } else {
+    launch(std::integral_constant<int, 1>{});
+  }
+}
+
+// The DSA kernels behind fast_topk replace the radix select for these inputs.
+bool use_fast_topk(const at::Tensor& scores, int64_t topk) {
+  return is_supported_topk(topk) && scores.size(0) > 0 && scores.is_contiguous();
+}
+
+void topk_transform_paged_launch(
+    const at::Tensor& scores,
+    const at::Tensor& seq_lens,
+    std::optional<at::Tensor> page_tables_opt,
+    at::Tensor& out_page_indices,
+    int64_t page_size,
+    std::optional<at::Tensor> out_raw_indices_opt,
+    bool allow_fast_topk) {
+  const auto args = check_topk_transform_paged_args(
+      scores, seq_lens, page_tables_opt, out_page_indices, page_size, out_raw_indices_opt);
+  const int64_t B = scores.size(0);
+  int32_t* out_raw_ptr = out_raw_indices_opt.has_value() ? out_raw_indices_opt->data_ptr<int32_t>() : nullptr;
+
+  if (allow_fast_topk && page_tables_opt.has_value() && use_fast_topk(scores, args.topk)) {
+    const auto positions = fast_topk(scores, args.seq_lens, args.topk, std::nullopt);
+    write_selection(
+        positions,
+        page_tables_opt->data_ptr<int32_t>(),
+        page_tables_opt->stride(0),
+        args.page_bits,
+        nullptr,
+        out_page_indices.data_ptr<int32_t>(),
+        out_raw_ptr);
+    return;
+  }
+
+  auto stream = at::xpu::getCurrentXPUStream();
+  auto& queue = stream.queue();
+
+  TopKTransformPagedKernel kernel(
+      scores.data_ptr<float>(),
+      args.seq_lens.data_ptr<int32_t>(),
+      page_tables_opt.has_value() ? page_tables_opt->data_ptr<int32_t>() : nullptr,
+      out_page_indices.data_ptr<int32_t>(),
+      out_raw_ptr,
+      scores.stride(0),
+      page_tables_opt.has_value() ? page_tables_opt->stride(0) : 0,
+      args.page_bits,
+      static_cast<int>(args.topk));
+  sycl_kernel_submit(
+      sycl::range<1>(static_cast<size_t>(B) * kThreadsPerBlock), sycl::range<1>(kThreadsPerBlock), queue, kernel);
+}
+
+}  // namespace
+
+SGL_KERNEL_EXPORT void topk_transform(
+    const at::Tensor& scores,
+    const at::Tensor& seq_lens,
+    const at::Tensor& page_tables,
+    at::Tensor& out_page_indices,
+    int64_t page_size,
+    std::optional<at::Tensor> out_raw_indices_opt) {
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
+  SGL_KERNEL_PERF_BEGIN(perf, "topk_transform", profiling_queue);
+#endif
+  topk_transform_paged_launch(
+      scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices_opt, /*allow_fast_topk=*/true);
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  const double flops = 2.0 * static_cast<double>(scores.numel());
+  const double bytes =
+      static_cast<double>(scores.numel()) * static_cast<double>(scores.element_size()) +
+      static_cast<double>(out_page_indices.numel()) * static_cast<double>(out_page_indices.element_size());
+  SGL_KERNEL_PERF_END(perf, bytes, flops);
+#endif
+}
+
+SGL_KERNEL_EXPORT at::Tensor topk_among_blocks(
+    const at::Tensor& scores,
+    const at::Tensor& lengths,
+    const std::optional<at::Tensor>& blocks_opt,
+    int64_t topk,
+    int64_t block_size) {
+  CHECK_DEVICE(scores);
+  CHECK_DIM(2, scores);
+  TORCH_CHECK(scores.device() == lengths.device(), "inputs must share a device");
+  TORCH_CHECK(
+      scores.scalar_type() == at::kFloat || scores.scalar_type() == at::kHalf || scores.scalar_type() == at::kBFloat16,
+      "scores must be float32, float16, or bfloat16");
+  CHECK_INPUT(lengths);
+  CHECK_SHAPE(lengths, scores.size(0));
+  TORCH_CHECK(
+      lengths.scalar_type() == at::kInt || lengths.scalar_type() == at::kLong, "lengths must be int32 or int64");
+  constexpr int64_t kIntMax = std::numeric_limits<int>::max();
+  // int32 ids and lengths in the kernel; only int64 inputs pay a conversion.
+  const auto lengths_i32 = lengths.scalar_type() == at::kInt ? lengths : lengths.clamp(0, kIntMax).to(at::kInt);
+  const int64_t max_loop_extent = kIntMax - (kThreadsPerBlock - 1);
+  TORCH_CHECK(topk >= 0 && topk <= max_loop_extent, "invalid topk");
+  const c10::DeviceGuard guard(scores.device());
+  auto output = at::empty({scores.size(0), topk}, scores.options().dtype(at::kInt));
+  auto& queue = c10::xpu::getCurrentXPUStream().queue();
+
+  if (!blocks_opt.has_value()) {
+    TORCH_CHECK(scores.size(1) <= max_loop_extent, "too many candidate positions");
+    if (scores.size(0) == 0 || topk == 0) return output;
+    if (scores.size(1) == 0) return output.fill_(-1);
+    AT_DISPATCH_FLOATING_TYPES_V2(scores.scalar_type(), "topk_among_blocks", [&] {
+      TopKAmongRowKernel<scalar_t> kernel(
+          scores.data_ptr<scalar_t>(),
+          lengths_i32.data_ptr<int32_t>(),
+          output.data_ptr<int32_t>(),
+          scores.stride(0),
+          scores.stride(1),
+          scores.size(1),
+          static_cast<int>(topk));
+      sycl_kernel_submit(
+          sycl::range<1>(static_cast<size_t>(scores.size(0)) * kThreadsPerBlock),
+          sycl::range<1>(kThreadsPerBlock),
+          queue,
+          kernel);
+    });
+    return output;
+  }
+
+  const at::Tensor& blocks = *blocks_opt;
+  TORCH_CHECK(scores.device() == blocks.device(), "inputs must share a device");
+  CHECK_INPUT(blocks);
+  CHECK_DIM(2, blocks);
+  TORCH_CHECK(blocks.scalar_type() == at::kInt || blocks.scalar_type() == at::kLong, "blocks must be int32 or int64");
+  TORCH_CHECK(blocks.size(0) == scores.size(0), "blocks.size(0) must equal scores.size(0)");
+  const auto blocks_i32 = blocks.scalar_type() == at::kInt ? blocks : blocks.clamp(-1, kIntMax).to(at::kInt);
+  TORCH_CHECK(block_size > 0 && block_size <= kIntMax, "invalid block_size");
+  TORCH_CHECK(blocks.size(1) <= max_loop_extent / block_size, "too many candidate positions");
+  if (scores.size(0) == 0 || topk == 0) return output;
+  if (scores.size(1) == 0 || blocks.size(1) == 0) return output.fill_(-1);
+  const int block_shift =
+      (block_size & (block_size - 1)) == 0 ? __builtin_ctzll(static_cast<uint64_t>(block_size)) : -1;
+  AT_DISPATCH_FLOATING_TYPES_V2(scores.scalar_type(), "topk_among_blocks", [&] {
+    TopKAmongBlocksKernel<scalar_t> kernel(
+        scores.data_ptr<scalar_t>(),
+        lengths_i32.data_ptr<int32_t>(),
+        blocks_i32.data_ptr<int32_t>(),
+        output.data_ptr<int32_t>(),
+        scores.stride(0),
+        scores.stride(1),
+        scores.size(1),
+        static_cast<int>(blocks.size(1)),
+        static_cast<int>(block_size),
+        block_shift,
+        static_cast<int>(topk));
+    sycl_kernel_submit(
+        sycl::range<1>(static_cast<size_t>(scores.size(0)) * kThreadsPerBlock),
+        sycl::range<1>(kThreadsPerBlock),
+        queue,
+        kernel);
+  });
+  return output;
+}
+
+SGL_KERNEL_EXPORT void topk_transform_paged(
+    const at::Tensor& scores,
+    const at::Tensor& seq_lens,
+    std::optional<at::Tensor> page_tables_opt,
+    at::Tensor& out_page_indices,
+    int64_t page_size,
+    const at::Tensor& metadata) {
+  (void)metadata;
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
+  SGL_KERNEL_PERF_BEGIN(perf, "topk_transform_paged", profiling_queue);
+#endif
+  topk_transform_paged_launch(
+      scores, seq_lens, page_tables_opt, out_page_indices, page_size, std::nullopt, /*allow_fast_topk=*/false);
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  const double flops = 2.0 * static_cast<double>(scores.numel());
+  const double bytes =
+      static_cast<double>(scores.numel()) * static_cast<double>(scores.element_size()) +
+      static_cast<double>(out_page_indices.numel()) * static_cast<double>(out_page_indices.element_size());
+  SGL_KERNEL_PERF_END(perf, bytes, flops);
+#endif
+}
+
+SGL_KERNEL_EXPORT void topk_transform_ragged(
+    const at::Tensor& scores,
+    const at::Tensor& seq_lens,
+    at::Tensor& out_indices,
+    const at::Tensor& out_offsets,
+    std::optional<at::Tensor> row_starts_opt) {
+  const int64_t topk = check_topk_transform_ragged_args(scores, seq_lens, out_indices, out_offsets, row_starts_opt);
+  const int64_t B = scores.size(0);
+
+  if (use_fast_topk(scores, topk)) {
+    const auto positions = fast_topk(scores, seq_lens, topk, row_starts_opt);
+    write_selection(
+        positions, nullptr, 0, 0, out_offsets.data_ptr<int32_t>(), nullptr, out_indices.data_ptr<int32_t>());
+    return;
+  }
 
   auto stream = at::xpu::getCurrentXPUStream();
   auto& queue = stream.queue();

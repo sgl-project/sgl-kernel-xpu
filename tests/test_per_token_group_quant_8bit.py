@@ -416,6 +416,35 @@ class TestPerTokenGroupQuantXPU:
         ).item()
         assert cos >= 0.99, f"dequant cosine too low: {cos}"
 
+    def test_fp8_wide_bounds_clamp_to_e4m3_range(self):
+        """Caller-supplied min/max wider than +-448 must still saturate to E4M3FN max."""
+        x = torch.ones((1, 128), device=self.device, dtype=torch.bfloat16)
+        q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        s = torch.empty((1, 1), device=self.device, dtype=torch.float32)
+        torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit.default(
+            x, q, s, 128, self.eps, -1024.0, 1024.0, False
+        )
+        # Constant 1.0 with max_8bit=1024 gives inv_scale=1024 -> saturates to +448 (0x7E)
+        assert (q.view(torch.uint8) == 0x7E).all()
+
+    def test_single_group_tail_participation(self):
+        """Single 32-elem FP16 group exercises padded sub-group lanes."""
+        self._test_against_reference(
+            1, 32, 32, torch.float8_e4m3fn, src_dtype=torch.float16
+        )
+
+    def test_unaligned_input_rejected(self):
+        """16-byte alignment precondition must reject misaligned views."""
+        buf = torch.randn(130, device=self.device, dtype=torch.bfloat16)
+        x_unaligned = buf[1:129].view(1, 128)
+        q = torch.empty((1, 128), device=self.device, dtype=torch.float8_e4m3fn)
+        s = torch.empty((1, 1), device=self.device, dtype=torch.float32)
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit.default(
+                x_unaligned, q, s, 128, self.eps, -fp8_max, fp8_max, False
+            )
+
 
 @triton.jit
 def _per_token_group_quant_fp8(

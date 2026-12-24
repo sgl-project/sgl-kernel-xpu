@@ -115,7 +115,7 @@ jobs:
             uv pip install pytest expecttest ray huggingface_hub scipy tabulate pandas matplotlib einops numpy
             # Same extras as the pr-test-xpu.yml image (benchmark/utils.py needs transformers);
             # torch pinned so the resolver cannot swap it.
-            uv pip install "torch==$TORCH" transformers msgspec blake3 py-cpuinfo compressed_tensors gguf partial_json_parser aiohttp
+            uv pip install "torch==$TORCH" transformers msgspec blake3 py-cpuinfo compressed_tensors gguf==0.19.0 partial_json_parser aiohttp
             hf auth login --token "$HF_TOKEN"
             uv pip show sglang-kernel-xpu
           '

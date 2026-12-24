@@ -933,5 +933,135 @@ def test_plain_row_major_ue8m0_v2(num_tokens, hidden_dim, group_size):
     assert cos >= 0.99, f"dequant cosine too low: {cos}"
 
 
+@pytest.mark.parametrize("fuse_silu_and_mul", [False, True])
+def test_v2_unmasked_3d_flattens_leading_dims(fuse_silu_and_mul):
+    """Unmasked v2 with dim() > 2 must flatten all leading dims into tokens."""
+    device = torch.device("xpu")
+    torch.manual_seed(7)
+    group_size = 128
+    hidden = 128
+    in_width = hidden * (2 if fuse_silu_and_mul else 1)
+    fp8_max_ = torch.finfo(fp8_dtype).max
+
+    x_3d = torch.randn(2, 16, in_width, device=device, dtype=torch.bfloat16)
+    q_3d = torch.full((2, 16, hidden), 0x5A, device=device, dtype=torch.uint8).view(
+        fp8_dtype
+    )
+    s_3d = torch.empty((32, 1), device=device, dtype=torch.float32)
+
+    torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+        x_3d,
+        q_3d,
+        s_3d,
+        group_size,
+        1e-10,
+        -fp8_max_,
+        fp8_max_,
+        False,
+        fuse_silu_and_mul,
+        None,
+    )
+
+    x_2d = x_3d.view(32, in_width)
+    q_2d = torch.empty((32, hidden), device=device, dtype=fp8_dtype)
+    s_2d = torch.empty((32, 1), device=device, dtype=torch.float32)
+    torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+        x_2d,
+        q_2d,
+        s_2d,
+        group_size,
+        1e-10,
+        -fp8_max_,
+        fp8_max_,
+        False,
+        fuse_silu_and_mul,
+        None,
+    )
+
+    torch.testing.assert_close(
+        q_3d.view(torch.uint8).view(32, hidden),
+        q_2d.view(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(s_3d, s_2d, rtol=0, atol=0)
+
+    # Also verify against independent PyTorch reference.
+    ref_q, ref_s = per_token_group_quant_fp8_ref(
+        x_2d.cpu(), group_size=group_size, eps=1e-10, fuse_silu_mul=fuse_silu_and_mul
+    )
+    torch.testing.assert_close(s_3d.cpu(), ref_s, rtol=1e-3, atol=1e-5)
+    dq_3d = q_3d.cpu().view(32, hidden).float() * s_3d.cpu()
+    dq_ref = ref_q.float() * ref_s
+    torch.testing.assert_close(dq_3d, dq_ref, rtol=1e-1, atol=1e-1)
+
+
+def test_v2_shape_validation():
+    """Reject mismatched input/output_q shapes, undersized output_s, and unaligned views."""
+    device = torch.device("xpu")
+    fp8_max_ = torch.finfo(fp8_dtype).max
+
+    # Misaligned 2-byte-offset input view
+    buf = torch.randn(130, device=device, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+            buf[1:129].view(1, 128),
+            torch.empty(1, 128, device=device, dtype=fp8_dtype),
+            torch.empty(1, 1, device=device, dtype=torch.float32),
+            128,
+            1e-10,
+            -fp8_max_,
+            fp8_max_,
+            False,
+            False,
+            None,
+        )
+
+    # Narrow input vs wider output_q (would OOB-read input)
+    with pytest.raises(RuntimeError):
+        torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+            torch.randn(1, 128, device=device, dtype=torch.bfloat16),
+            torch.empty(2, 128, device=device, dtype=fp8_dtype),
+            torch.empty(2, 1, device=device, dtype=torch.float32),
+            128,
+            1e-10,
+            -fp8_max_,
+            fp8_max_,
+            False,
+            False,
+            None,
+        )
+
+    # Fused width mismatch (input must be 2x output_q width)
+    with pytest.raises(RuntimeError):
+        torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+            torch.randn(2, 128, device=device, dtype=torch.bfloat16),
+            torch.empty(2, 128, device=device, dtype=fp8_dtype),
+            torch.empty(2, 1, device=device, dtype=torch.float32),
+            128,
+            1e-10,
+            -fp8_max_,
+            fp8_max_,
+            False,
+            True,
+            None,
+        )
+
+    # Undersized output_s
+    with pytest.raises(RuntimeError):
+        torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+            torch.randn(2, 128, device=device, dtype=torch.bfloat16),
+            torch.empty(2, 128, device=device, dtype=fp8_dtype),
+            torch.empty(1, 1, device=device, dtype=torch.float32),
+            128,
+            1e-10,
+            -fp8_max_,
+            fp8_max_,
+            False,
+            False,
+            None,
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

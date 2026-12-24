@@ -57,6 +57,63 @@ def is_fa3_supported(device=None) -> bool:
         return False
 
 
+def get_decode_max_nosplit_seqlen_k(
+    page_size: int,
+    head_size_v: int,
+    has_sinks: bool = False,
+) -> int:
+    """Return the inclusive max effective KV sequence length at which decode
+    attention stays on the single-stage non-split kernel for the loaded
+    XPU target architecture:
+
+    Requires ``page_size`` to be one of ``1``, ``64``, or ``128`` and
+    ``head_size_v > 0``. The underlying op raises ``RuntimeError`` otherwise.
+
+    - ``> 0``: single-stage non-split for ``[1, threshold]``; may use split-KV
+      above ``threshold`` depending on occupancy.
+    - ``0``: no guaranteed non-split short regime (may split at any length).
+    - ``-1``: never splits at any sequence length.
+    """
+    op = getattr(
+        getattr(torch.ops, "sgl_kernel", None),
+        "mha_decode_max_nosplit_seqlen_k",
+        None,
+    )
+    if op is not None:
+        return int(op.default(page_size, head_size_v, has_sinks))
+    return 0
+
+
+def get_decode_context_tier_limits(
+    max_context_len: int,
+    page_size: int,
+    layer_shapes: Sequence[Union[Tuple[int, int], Tuple[int, int, bool]]],
+) -> Tuple[Tuple[str, int], ...]:
+    """Return the tightest single ``"short"`` tier across ``layer_shapes``.
+
+    Each entry in ``layer_shapes`` is either ``(v_head_dim, sliding_window_size)``
+    or ``(v_head_dim, sliding_window_size, has_sinks)``, where ``sliding_window_size < 0``
+    denotes full (unwindowed) attention. The result is ``(("short", min_threshold),)``
+    when at least one layer has a usable non-split threshold below its effective
+    context bound, or ``()`` when no such threshold applies. The tuple return
+    shape is retained for possible additional tiers. ``page_size`` must be one
+    of ``1``, ``64``, or ``128``, and each ``v_head_dim`` must be positive;
+    invalid values are rejected by the underlying op with ``RuntimeError``.
+    """
+    threshold_set = set()
+    for shape in layer_shapes:
+        v_head_dim = shape[0]
+        sw = shape[1]
+        has_sinks = bool(shape[2]) if len(shape) > 2 else False
+        effective_bound = min(max_context_len, sw + 1) if sw >= 0 else max_context_len
+        threshold = get_decode_max_nosplit_seqlen_k(page_size, v_head_dim, has_sinks)
+        if 0 < threshold < effective_bound:
+            threshold_set.add(threshold)
+
+    thresholds = sorted(threshold_set)
+    return (("short", thresholds[0]),) if thresholds else ()
+
+
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
@@ -225,6 +282,11 @@ def flash_attn_with_kvcache(
         k [optional]: (batch_size, seqlen_new, nheads_k, headdim). If not None, we concatenate
             k with k_cache, starting at the indices specified by cache_seqlens.
         v [optional]: (batch_size, seqlen_new, nheads_k, headdim_v). Similar to k.
+        cu_seqlens_q [optional]: int32 cumulative query sequence offsets with shape
+            (batch_size + 1,). Must be non-decreasing with cu_seqlens_q[-1] <= q.size(0);
+            rows past cu_seqlens_q[-1] are padding and are left untouched. Out-of-bounds
+            or non-monotonic offsets are not validated on the host (no D2H sync, to stay
+            XPUGraph-capture safe) and are unsupported.
         qv [optional]: (batch_size, seqlen, nheads, headdim_v)
         rotary_cos [optional]: (seqlen_ro, rotary_dim / 2). If not None, we apply rotary embedding
             to k and q. Only applicable if k and v are passed in. rotary_dim must be divisible by 16.

@@ -111,8 +111,7 @@ struct MainKernel {
   static_assert(sizeof(scale_packed_t) % sizeof(scale_element_t) == 0);
 
   inline float silu(float val) const {
-    float half = 0.5f * val;
-    return half * (1.0f + ::sycl::tanh(half));
+    return val / (1.0f + ::sycl::exp(-val));
   }
 
   void compute(
@@ -519,10 +518,18 @@ void dispatch_flags(
         SGL_PTGQV2_CALL(false, true, true, false);
       }
     } else {
-      SGL_PTGQV2_CALL(false, true, false, false);
+      if (fuse_silu_and_mul) {
+        SGL_PTGQV2_CALL(false, true, false, true);
+      } else {
+        SGL_PTGQV2_CALL(false, true, false, false);
+      }
     }
   } else {
-    SGL_PTGQV2_CALL(false, false, false, false);
+    if (fuse_silu_and_mul) {
+      SGL_PTGQV2_CALL(false, false, false, true);
+    } else {
+      SGL_PTGQV2_CALL(false, false, false, false);
+    }
   }
 #undef SGL_PTGQV2_CALL
 }

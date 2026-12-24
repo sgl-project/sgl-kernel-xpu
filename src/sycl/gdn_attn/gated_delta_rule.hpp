@@ -1115,7 +1115,7 @@ void gated_delta_rule_verify(
   TORCH_CHECK(A_log.scalar_type() == at::kFloat, "A_log dtype must be float32, but got ", A_log.scalar_type());
   TORCH_CHECK(
       dt_bias.scalar_type() == core_attn_out.scalar_type(),
-      "dt_bias dtype must match core_attn_out dtype (float16/bfloat16), but "
+      "dt_bias dtype must match core_attn_out dtype (bfloat16/float16/float32), but "
       "got dt_bias=",
       dt_bias.scalar_type(),
       ", core_attn_out=",
@@ -1127,6 +1127,10 @@ void gated_delta_rule_verify(
   TORCH_CHECK(head_k_dim > 0 && head_k_dim % sub_group_size == 0, "head_k_dim must be positive and divisible by 32");
   const int k_bucket_size = head_k_dim / sub_group_size;
 
+  if (num_spec_tokens == 0) {
+    return;
+  }
+
   const auto A_log_in = A_log.contiguous();
   const auto dt_bias_in = dt_bias.contiguous();
   std::optional<torch::Tensor> token_indx_in =
@@ -1136,7 +1140,7 @@ void gated_delta_rule_verify(
   // `stride(1)` are honoured (the `gated_delta_rule_kernel` contract). A
   // caller passing `stride(2) != 1` is made contiguous here, which is the only
   // case that still copies; b/a accept arbitrary 2D strides with zero copies.
-  // `contiguous()` is a no-op for an already unit-inner-stride tensor, so the
+  // The ternary skips `contiguous()` whenever `stride(2) == 1`, so the
   // strided target-verify views from SGLang stay copy-free.
   const auto q_in = (q.stride(2) == 1) ? q : q.contiguous();
   const auto k_in = (k.stride(2) == 1) ? k : k.contiguous();

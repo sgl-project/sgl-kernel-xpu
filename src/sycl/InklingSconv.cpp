@@ -34,7 +34,7 @@
  * - FusedDecodeUpdateW4PackedKernel<scalar_t, Vec> (FP16/BF16, W == 4, Vec in {4, 8}):
  *     x [T, D] -> view [T, D/Vec, Vec], parallel on (t, d_block), serial on cache_pos in [0, 3).
  * - UpdateSconvCache / GatherScatter / DraftExtend / SaveWindows Packed kernels:
- *     16-byte aligned_vec<uint32_t, 4> row copies along contiguous D with scalar tail,
+ *     16-byte aligned_vec<scalar_t, kPackElems> row copies along contiguous D with scalar tail,
  *     runtime W1 to avoid multi-way static width instantiation bloat.
  */
 
@@ -569,7 +569,6 @@ struct FusedDecodeUpdateW4PackedKernel {
       }
     }
 
-    const float res_scale = p.use_residual ? 1.0f : 0.0f;
 #pragma unroll
     for (int v = 0; v < Vec; ++v) {
       const scalar_t w = weight_pack[v][3];
@@ -577,7 +576,9 @@ struct FusedDecodeUpdateW4PackedKernel {
       if constexpr (UseSilu) {
         acc[v] = acc[v] / (1.0f + sycl::native::exp(-acc[v]));
       }
-      acc[v] += res_scale * to_float_device(x_value[v]);
+      if (p.use_residual) {
+        acc[v] += to_float_device(x_value[v]);
+      }
     }
 
 #pragma unroll

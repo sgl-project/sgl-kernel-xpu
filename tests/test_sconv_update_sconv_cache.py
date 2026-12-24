@@ -8,13 +8,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_update_sconv_cache_matches_inkling_pr_semantics(dtype):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("D", [6, 8, 16])
+def test_update_sconv_cache_matches_inkling_pr_semantics(dtype, D):
     from sgl_kernel.inkling_sconv import update_sconv_cache
 
     torch.manual_seed(2)
-    x = rand((7, 6), dtype)
-    cache = rand((5, 3, 6), dtype, scale=0.1)
+    x = rand((7, D), dtype)
+    cache = rand((5, 3, D), dtype, scale=0.1)
     cache_indices = torch.tensor([0, 1, -1, 3], dtype=torch.int32, device="xpu")
     has_initial_state = torch.tensor(
         [True, False, True, True], dtype=torch.bool, device="xpu"

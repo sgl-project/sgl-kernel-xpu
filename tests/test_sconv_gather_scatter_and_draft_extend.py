@@ -8,13 +8,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_gather_scatter_sconv_cache_matches_inkling_pr_semantics(dtype):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("D", [6, 8, 16])
+def test_gather_scatter_sconv_cache_matches_inkling_pr_semantics(dtype, D):
     from sgl_kernel.inkling_sconv import fused_gather_scatter_to_sconv_cache
 
     torch.manual_seed(4)
-    hidden = rand((12, 6), dtype)
-    cache = rand((8, 3, 6), dtype, scale=0.1)
+    hidden = rand((12, D), dtype)
+    cache = rand((8, 3, D), dtype, scale=0.1)
     track_idx = torch.tensor(
         [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]], dtype=torch.int32, device="xpu"
     )

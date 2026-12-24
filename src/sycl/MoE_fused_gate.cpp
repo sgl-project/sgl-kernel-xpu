@@ -153,19 +153,17 @@ struct MoeFusedGateSG32Kernel {
         (scoring_func_ == static_cast<int32_t>(ScoringFunc::kSigmoid)) ? (top2.top1 + top2.top2) : top2.top1;
 
     // Select topk_group_ highest-scoring groups (smaller group_id wins ties).
+    // Kept groups pass sentinel index kSubGroupSize so they always lose ties even at -inf.
     bool group_kept = false;
     for (int g = 0; g < topk_group_; ++g) {
-      sgl_sycl::ArgMaxState best_grp{group_kept ? kNegInf : my_group_score, group_id};
+      sgl_sycl::ArgMaxState best_grp{group_kept ? kNegInf : my_group_score, group_kept ? kSubGroupSize : group_id};
       sgl_sycl::subgroup_reduce_xor_strided<sgl_sycl::ArgMaxOp>(sg, best_grp, lanes_per_group_);
       if (group_id == best_grp.idx) group_kept = true;
     }
 
-    if (!group_kept) {
-#pragma unroll
-      for (int i = 0; i < VPT; ++i) {
-        biased[i] = kNegInf;
-      }
-    }
+    // Track selectable experts per lane independently of -inf so finite scores/biases that
+    // overflow to -inf never collide with the cleared sentinel.
+    uint32_t alive_mask = group_kept ? ((VPT == 32) ? ~0u : ((1u << VPT) - 1u)) : 0u;
 
     // Global top-k across all 32 lanes; carry unbiased weight in the butterfly so lane 0 writes directly.
     const int32_t routed_topk = topk_ - num_fused_shared_experts_;
@@ -173,11 +171,14 @@ struct MoeFusedGateSG32Kernel {
     float output_sum = 0.0f;
 
     for (int k_idx = 0; k_idx < routed_topk; ++k_idx) {
-      sgl_sycl::WeightedArgMaxState best{biased[0], scores[0], lane_expert_base};
+      sgl_sycl::WeightedArgMaxState best{kNegInf, 0.0f, kNumExperts};
 #pragma unroll
-      for (int i = 1; i < VPT; ++i) {
-        if (biased[i] > best.val) {
-          best = {biased[i], scores[i], lane_expert_base + i};
+      for (int i = 0; i < VPT; ++i) {
+        if ((alive_mask & (1u << i)) != 0u) {
+          const int expert_idx = lane_expert_base + i;
+          if (biased[i] > best.val || (biased[i] == best.val && expert_idx < best.idx)) {
+            best = {biased[i], scores[i], expert_idx};
+          }
         }
       }
 
@@ -192,10 +193,7 @@ struct MoeFusedGateSG32Kernel {
       if (k_idx + 1 < routed_topk) {
         if (lane == (best.idx / VPT)) {
           const int local_clear = best.idx & (VPT - 1);
-#pragma unroll
-          for (int i = 0; i < VPT; ++i) {
-            if (i == local_clear) biased[i] = kNegInf;
-          }
+          alive_mask &= ~(1u << local_clear);
         }
       }
     }
@@ -259,11 +257,13 @@ struct moe_fused_gate_impl {
     }
   }
 
-  inline void apply_softmax_scoring(float row_chunk[kMaxExpertsPerGroup], sycl::sub_group sg) const {
+  inline void apply_softmax_scoring(float row_chunk[kMaxExpertsPerGroup], sycl::sub_group sg, bool active) const {
     float local_max = -kTypeMaxF;
+    if (active) {
 #pragma unroll
-    for (int i = 0; i < params_.VPT; ++i) {
-      local_max = sycl::fmax(local_max, row_chunk[i]);
+      for (int i = 0; i < params_.VPT; ++i) {
+        local_max = sycl::fmax(local_max, row_chunk[i]);
+      }
     }
 
     for (int mask = params_.NUM_EXPERT_GROUPS / 2; mask > 0; mask >>= 1) {
@@ -272,11 +272,13 @@ struct moe_fused_gate_impl {
     }
 
     float local_sum = 0.0f;
+    if (active) {
 #pragma unroll
-    for (int i = 0; i < params_.VPT; ++i) {
-      float exp_val = sycl::exp(row_chunk[i] - local_max);
-      row_chunk[i] = exp_val;
-      local_sum += exp_val;
+      for (int i = 0; i < params_.VPT; ++i) {
+        float exp_val = sycl::exp(row_chunk[i] - local_max);
+        row_chunk[i] = exp_val;
+        local_sum += exp_val;
+      }
     }
 
     for (int mask = params_.NUM_EXPERT_GROUPS / 2; mask > 0; mask >>= 1) {
@@ -284,10 +286,12 @@ struct moe_fused_gate_impl {
       local_sum += other_sum;
     }
 
-    float inv_sum = (local_sum > 0.0f) ? (1.0f / local_sum) : 0.0f;
+    if (active) {
+      float inv_sum = (local_sum > 0.0f) ? (1.0f / local_sum) : 0.0f;
 #pragma unroll
-    for (int i = 0; i < params_.VPT; ++i) {
-      row_chunk[i] *= inv_sum;
+      for (int i = 0; i < params_.VPT; ++i) {
+        row_chunk[i] *= inv_sum;
+      }
     }
   }
 
@@ -314,7 +318,8 @@ struct moe_fused_gate_impl {
 
     float row_chunk[kMaxExpertsPerGroup];
     float bias_chunk[kMaxExpertsPerGroup];
-    if (sg.get_local_id()[0] < params_.NUM_EXPERT_GROUPS) {
+    const bool lane_active = sg.get_local_id()[0] < params_.NUM_EXPERT_GROUPS;
+    if (lane_active) {
 #pragma unroll
       for (int i = 0; i < params_.VPT; ++i) {
         row_chunk[i] = static_cast<float>(thread_row_ptr[i]);
@@ -322,10 +327,12 @@ struct moe_fused_gate_impl {
 
       if (scoring_func_ == static_cast<int32_t>(ScoringFunc::kSigmoid)) {
         apply_sigmoid_scoring(row_chunk);
-      } else {
-        apply_softmax_scoring(row_chunk, sg);
       }
-
+    }
+    if (scoring_func_ != static_cast<int32_t>(ScoringFunc::kSigmoid)) {
+      apply_softmax_scoring(row_chunk, sg, lane_active);
+    }
+    if (lane_active) {
 ////////////////////// Add Bias //////////////////////
 #pragma unroll
       for (int i = 0; i < params_.VPT; ++i) {
@@ -448,20 +455,21 @@ struct moe_fused_gate_impl {
       }
 
       // Select Topk indices and weight
+      int64_t const idx = static_cast<int64_t>(topk_) * thread_row + k_idx;
+      int const thread_group_idx = static_cast<int>(sg.get_local_id()[0]);
       if (sg.get_local_id()[0] < params_.NUM_EXPERT_GROUPS) {
         int const thread_to_clear_in_group = expert / params_.VPT;
-        int64_t const idx = static_cast<int64_t>(topk_) * thread_row + k_idx;
-        int thread_group_idx = item.get_global_linear_id() % params_.NUM_EXPERT_GROUPS;
         if (thread_group_idx == thread_to_clear_in_group) {
           int expert_to_clear_in_thread = expert % params_.VPT;
           bias_chunk[expert_to_clear_in_thread] = -kTypeMaxF;
           output_[idx] = row_chunk[expert_to_clear_in_thread];
           indices_[idx] = static_cast<int32_t>(expert);
         }
-
-        if (thread_group_idx == 0) {
-          output_sum += output_[idx];
-        }
+      }
+      // Order the owning lane's global store to output_[idx] before lane 0 reads it back.
+      sycl::group_barrier(sg);
+      if (thread_group_idx == 0) {
+        output_sum += output_[idx];
       }
     }
 
@@ -691,6 +699,10 @@ SGL_KERNEL_EXPORT std::vector<at::Tensor> moe_fused_gate(
       kMaxExpertsPerGroup,
       ")");
   TORCH_CHECK(
+      scoring_func == static_cast<int64_t>(ScoringFunc::kSoftmax) || computed_vpt_i64 >= 2,
+      "Per group experts: num_experts / num_expert_group must be >= 2 for sigmoid top-2 group scoring, got ",
+      computed_vpt_i64);
+  TORCH_CHECK(
       topk_group > 0 && topk_group <= num_expert_group,
       "topk_group must be in (0, num_expert_group], but got ",
       topk_group,
@@ -720,7 +732,7 @@ SGL_KERNEL_EXPORT std::vector<at::Tensor> moe_fused_gate(
   }
 
   auto queue = at::xpu::getCurrentXPUStream().queue();
-  SGL_PERF_SCOPE(
+  SGL_KERNEL_PERF_SCOPE(
       "moe_fused_gate",
       queue,
       static_cast<double>(num_rows) * static_cast<double>(num_experts) * static_cast<double>(input.element_size()) +

@@ -147,7 +147,6 @@ struct KernelPerfScope {
 #define SGL_PERF_CAT(a, b) SGL_PERF_CAT_(a, b)
 #define SGL_KERNEL_PERF_SCOPE(op, queue, bytes, flops) \
   ::sglkernel::KernelPerfScope SGL_PERF_CAT(sgl_perf_scope_, __LINE__)((op), (queue), (bytes), (flops))
-#define SGL_PERF_SCOPE(op, queue, bytes, flops) SGL_KERNEL_PERF_SCOPE((op), (queue), (bytes), (flops))
 #define SGL_KERNEL_PERF_BEGIN(handle, op, queue) ::sglkernel::KernelPerfTimer handle((op), (queue))
 #define SGL_KERNEL_PERF_END(handle, bytes, flops) (handle).finish((bytes), (flops))
 
@@ -158,8 +157,6 @@ struct KernelPerfScope {
 // evaluates each cast then discards the result; the compiler drops the whole
 // thing.
 #define SGL_KERNEL_PERF_SCOPE(op, queue, bytes, flops) ((void)(op), (void)&(queue), (void)(bytes), (void)(flops))
-// Lazy no-op in non-profiling builds so callers do not need `#if defined(CUTLASS_SYCL_PROFILING_ENABLED)` guards.
-#define SGL_PERF_SCOPE(op, queue, bytes, flops) ((void)0)
 #define SGL_KERNEL_PERF_BEGIN(handle, op, queue) ((void)0)
 #define SGL_KERNEL_PERF_END(handle, bytes, flops) ((void)0)
 

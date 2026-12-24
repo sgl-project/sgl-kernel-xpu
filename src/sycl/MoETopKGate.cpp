@@ -215,22 +215,35 @@ struct TopkGatingWarpKernel {
     const int rows_per_cta = kWarpsPerCta * rows_per_warp;
     const int64_t thread_row =
         group_id_x * rows_per_cta + local_id_y * rows_per_warp + ((FIXED_TPR != 0) ? 0 : (local_id_x >> tpr_shift));
-    if (thread_row >= p.num_tokens) return;
+    const bool active = thread_row < p.num_tokens;
+    // When FIXED_TPR == 32 the entire sub-group shares one row, so an early return is converged.
+    // When FIXED_TPR == 0 (rows_per_warp > 1), inactive lanes must still reach subgroup_reduce_xor below.
+    if constexpr (FIXED_TPR != 0) {
+      if (!active) return;
+    }
 
     const int num_experts = (FIXED_TPR != 0) ? (VPT * FIXED_TPR) : p.num_experts;
-    const scalar_t* thread_row_ptr = p.gating_output + thread_row * num_experts;
+    const int64_t safe_thread_row = active ? thread_row : 0;
+    const scalar_t* thread_row_ptr = p.gating_output + safe_thread_row * num_experts;
     const int thread_group_idx = (FIXED_TPR != 0) ? local_id_x : (local_id_x & (threads_per_row - 1));
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const scalar_t* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
 
     using AccessType = aligned_vec<scalar_t, ELTS_PER_LDG>;
     scalar_t row_chunk_temp[VPT];
-    auto* row_chunk_vec_ptr = reinterpret_cast<AccessType*>(row_chunk_temp);
-    const auto* vec_thread_read_ptr = reinterpret_cast<const AccessType*>(thread_read_ptr);
+    if (active) {
+      auto* row_chunk_vec_ptr = reinterpret_cast<AccessType*>(row_chunk_temp);
+      const auto* vec_thread_read_ptr = reinterpret_cast<const AccessType*>(thread_read_ptr);
 
 #pragma unroll
-    for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
-      row_chunk_vec_ptr[ii] = vec_thread_read_ptr[ii * threads_per_row];
+      for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+        row_chunk_vec_ptr[ii] = vec_thread_read_ptr[ii * threads_per_row];
+      }
+    } else {
+#pragma unroll
+      for (int ii = 0; ii < VPT; ++ii) {
+        row_chunk_temp[ii] = static_cast<scalar_t>(0);
+      }
     }
 
     const int cols_per_group_ldg = ELTS_PER_LDG * threads_per_row;
@@ -311,7 +324,7 @@ struct TopkGatingWarpKernel {
       max_val = best.val;
       expert = best.idx;
 
-      if (thread_group_idx == 0) {
+      if (active && thread_group_idx == 0) {
         const int64_t idx = out_row_base + k_idx;
         if constexpr (Kind == GateKind::Sigmoid) {
           if (p.correction_bias != nullptr) {
@@ -338,7 +351,7 @@ struct TopkGatingWarpKernel {
       }
     }
 
-    if (thread_group_idx == 0) {
+    if (active && thread_group_idx == 0) {
       if constexpr (Kind == GateKind::Sigmoid) {
         if (p.num_fused_shared_experts > 0) {
           const int64_t last_idx = out_row_base + p.routed_topk;
@@ -466,7 +479,7 @@ SGL_KERNEL_EXPORT void topk_sigmoid(
 
   auto queue = at::xpu::getCurrentXPUStream().queue();
 
-  SGL_PERF_SCOPE(
+  SGL_KERNEL_PERF_SCOPE(
       "topk_sigmoid",
       queue,
       static_cast<double>(gating_output.numel()) * static_cast<double>(gating_output.element_size()) +
@@ -544,7 +557,7 @@ topk_softmax(at::Tensor& topk_weights, at::Tensor& topk_indices, at::Tensor& gat
 
   auto queue = at::xpu::getCurrentXPUStream().queue();
 
-  SGL_PERF_SCOPE(
+  SGL_KERNEL_PERF_SCOPE(
       "topk_softmax",
       queue,
       static_cast<double>(n_tokens) * static_cast<double>(n_experts) *

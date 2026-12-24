@@ -14,7 +14,7 @@
  *   topk_ids      : [num_tokens, topk]          (int32, written)
  *   correction_bias : [num_experts] fp32 or null
  *
- * Self-contained JIT port of the AOT kernel in src/sycl/TopKSigMoid.cpp. Keeps
+ * Self-contained JIT port of the AOT kernel in src/sycl/MoETopKGate.cpp. Keeps
  * both AOT code paths, selected at runtime by num_experts (dtype is the only
  * compile-time specialization, so one .so per dtype serves every expert count,
  * mirroring the CUDA JIT moe_topk_sigmoid.cuh design):

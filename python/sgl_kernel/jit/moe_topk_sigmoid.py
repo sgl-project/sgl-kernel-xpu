@@ -2,7 +2,7 @@
 XPU/SYCL fused sigmoid top-k MoE gate kernel wrapper.
 
 JIT-compiled port of the AOT sgl_kernel.topk_sigmoid op
-(src/sycl/TopKSigMoid.cpp). Fuses sigmoid + top-k selection + optional
+(src/sycl/MoETopKGate.cpp). Fuses sigmoid + top-k selection + optional
 bias-aware ranking, renormalization, routed scaling, and a fused shared expert.
 One compiled .so per dtype serves every expert count (num_experts is a runtime
 arg), mirroring the CUDA JIT moe_topk_sigmoid design.

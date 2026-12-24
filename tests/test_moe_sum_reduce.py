@@ -126,3 +126,28 @@ def test_moe_sum_rejects_invalid_inputs():
         )
     with pytest.raises(RuntimeError):
         moe_sum(inp, torch.empty((2, 16), device="cpu", dtype=torch.bfloat16))
+
+
+def test_moe_sum_xpu_graph():
+    device = "xpu"
+    torch.manual_seed(13)
+    inp = torch.randn((16, 8, 1024), device=device, dtype=torch.bfloat16)
+
+    for op_name in ["moe_sum", "moe_sum_reduce"]:
+        eo = torch.empty((16, 1024), device=device, dtype=torch.bfloat16)
+        go = torch.empty_like(eo)
+
+        def call(out):
+            if op_name == "moe_sum":
+                moe_sum(inp, out)
+            else:
+                moe_sum_reduce(inp, out, 0.5)
+
+        call(eo)
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(graph):
+            call(go)
+        go.zero_()
+        graph.replay()
+        torch.xpu.synchronize()
+        assert torch.equal(go, eo)

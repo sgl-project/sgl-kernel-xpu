@@ -123,7 +123,7 @@ void moe_sum_common(at::Tensor& input, at::Tensor& output, double routed_scaling
   auto queue = at::xpu::getCurrentXPUStream().queue();
   const int64_t max_wg_size = static_cast<int64_t>(device_max_work_group_size(current_device_id()));
 
-  SGL_PERF_SCOPE(
+  SGL_KERNEL_PERF_SCOPE(
       is_reduce ? "moe_sum_reduce" : "moe_sum",
       queue,
       static_cast<double>(input.numel()) * static_cast<double>(input.element_size()) +

@@ -12,7 +12,7 @@ device = utils.get_device()
 
 def _rtol_atol(dtype):
     # Outputs are always float32, computed from input.float() via native::exp2 (~2-3 ULP) + renorm division.
-    return 1e-3, 1e-4
+    return 1e-5, 1e-5
 
 
 def assert_equal(
@@ -465,6 +465,39 @@ def test_topk_softmax_none_pow_2_experts(dtype, n_token, n_topk, n_expert, renor
 def test_topk_softmax_small_experts_and_empty(dtype, n_token, n_expert, renormalize):
     n_topk = min(2, n_expert)
     test_topk_softmax(dtype, n_token, n_topk, n_expert, renormalize)
+
+
+@pytest.mark.parametrize("n_expert", [128, 256])
+def test_topk_gate_xpu_graph(n_expert):
+    torch.manual_seed(11)
+    n_token, n_topk = 16, 4
+    g = torch.randn((n_token, n_expert), dtype=torch.bfloat16, device=device)
+    bias = torch.randn((n_expert,), dtype=torch.float32, device=device)
+
+    for op_name, use_bias in [("topk_sigmoid", True), ("topk_softmax", False)]:
+        ew = torch.empty((n_token, n_topk), dtype=torch.float32, device=device)
+        ei = torch.empty((n_token, n_topk), dtype=torch.int32, device=device)
+        gw = torch.empty_like(ew)
+        gi = torch.empty_like(ei)
+
+        def call(w, idx):
+            if op_name == "topk_sigmoid":
+                sgl_kernel.topk_sigmoid(
+                    w, idx, g, True, bias if use_bias else None, 1.0, 0
+                )
+            else:
+                sgl_kernel.topk_softmax(w, idx, g, True)
+
+        call(ew, ei)
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(graph):
+            call(gw, gi)
+        gw.zero_()
+        gi.fill_(-1)
+        graph.replay()
+        torch.xpu.synchronize()
+        assert torch.equal(gw, ew)
+        assert torch.equal(gi, ei)
 
 
 if __name__ == "__main__":

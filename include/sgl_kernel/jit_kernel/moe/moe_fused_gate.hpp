@@ -207,20 +207,21 @@ class MoeFusedGateKernel {
       }
 
       // Store the selected top-k index/weight and clear it for the next round.
+      const int64_t idx = static_cast<int64_t>(topk_) * thread_row + k_idx;
+      const int thread_group_idx = static_cast<int>(sg.get_local_id()[0]);
       if (sg.get_local_id()[0] < static_cast<size_t>(num_expert_groups)) {
         const int thread_to_clear_in_group = expert / vpt;
-        const int64_t idx = static_cast<int64_t>(topk_) * thread_row + k_idx;
-        const int thread_group_idx = item.get_global_linear_id() % num_expert_groups;
         if (thread_group_idx == thread_to_clear_in_group) {
           const int expert_to_clear_in_thread = expert % vpt;
           bias_chunk[expert_to_clear_in_thread] = -kTypeMaxF;
           output_[idx] = row_chunk[expert_to_clear_in_thread];
           indices_[idx] = static_cast<int32_t>(expert);
         }
-
-        if (thread_group_idx == 0) {
-          output_sum += output_[idx];
-        }
+      }
+      // Order the owning lane's global store to output_[idx] before lane 0 reads it back.
+      sycl::group_barrier(sg);
+      if (thread_group_idx == 0) {
+        output_sum += output_[idx];
       }
     }
 

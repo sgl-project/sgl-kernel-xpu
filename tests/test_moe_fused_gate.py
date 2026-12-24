@@ -156,12 +156,12 @@ def biased_grouped_topk_native(
 
 def _sg32_rtol_atol(dtype):
     # MoeFusedGateSG32Kernel computes scores/biased/renorm in FP32 from the input dtype.
-    return 1e-3, 1e-4
+    return 1e-5, 1e-5
 
 
 def _fallback_rtol_atol(dtype):
     # Dynamic fallback also computes scores/bias_chunk/renorm in FP32 from the input dtype.
-    return 1e-3, 1e-4
+    return 1e-5, 1e-5
 
 
 @pytest.mark.parametrize(
@@ -256,6 +256,7 @@ def test_moe_fused_gate_combined(
                 (shared_ref_indices >= valid_min) & (shared_ref_indices < valid_max)
             ), f"Shared expert reference indices out of range: found values outside [{valid_min}, {valid_max})"
 
+    rtol, atol = _sg32_rtol_atol(dtype)
     assert_equal(
         selection_scores,
         ref_indices,
@@ -263,8 +264,8 @@ def test_moe_fused_gate_combined(
         ref_output,
         output,
         seq_length,
-        rtol=1e-3,
-        atol=1e-4,
+        rtol=rtol,
+        atol=atol,
     )
 
 
@@ -552,6 +553,67 @@ def test_moe_fused_gate_rejects_invalid_inputs():
             topk_group=4,
             topk=8,
         )
+    # computed_vpt == 1 is invalid for sigmoid top-2 group scoring
+    with pytest.raises(RuntimeError):
+        moe_fused_gate(
+            torch.randn((4, 16), dtype=torch.bfloat16, device="xpu"),
+            None,
+            num_expert_group=16,
+            topk_group=4,
+            topk=4,
+            scoring_func="sigmoid",
+        )
+
+
+@pytest.mark.parametrize("bias_val", [-2e38, float("-inf")])
+def test_moe_fused_gate_sg32_neg_inf_no_duplicates(bias_val):
+    """Regression: finite overflow or -inf bias must not re-select kept groups/experts."""
+    torch.manual_seed(42)
+    x = torch.randn((4, 256), dtype=torch.float32, device="xpu")
+    bias = torch.full((256,), bias_val, dtype=torch.float32, device="xpu")
+    topk = 40 if bias_val != float("-inf") else 8
+    _, ids = moe_fused_gate(
+        x,
+        bias,
+        num_expert_group=8,
+        topk_group=4,
+        topk=topk,
+        scoring_func="sigmoid",
+    )
+    for row in range(ids.shape[0]):
+        assert ids[row].unique().numel() == topk, f"duplicate experts: {ids[row]}"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        (256, 8, 4, 8, "sigmoid"),  # MoeFusedGateSG32Kernel
+        (64, 4, 2, 4, "softmax"),  # dynamic fallback
+    ],
+)
+def test_moe_fused_gate_xpu_graph(params):
+    num_experts, num_expert_group, topk_group, topk, scoring_func = params
+    torch.manual_seed(7)
+    x = torch.randn((16, num_experts), dtype=torch.bfloat16, device="xpu")
+    bias = (
+        None
+        if scoring_func == "softmax"
+        else torch.randn((num_experts,), dtype=torch.bfloat16, device="xpu")
+    )
+    eager_w, eager_idx = moe_fused_gate(
+        x, bias, num_expert_group, topk_group, topk, scoring_func=scoring_func
+    )
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        graph_w, graph_idx = moe_fused_gate(
+            x, bias, num_expert_group, topk_group, topk, scoring_func=scoring_func
+        )
+    graph_w.zero_()
+    graph_idx.fill_(-1)
+    graph.replay()
+    torch.xpu.synchronize()
+    assert torch.equal(graph_w, eager_w)
+    assert torch.equal(graph_idx, eager_idx)
 
 
 if __name__ == "__main__":

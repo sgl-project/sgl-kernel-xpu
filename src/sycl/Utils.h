@@ -23,9 +23,27 @@
   TORCH_CHECK((x).dim() > 0 && (x).stride(-1) == 1, #x " must be contiguous at last dimension")
 #define CHECK_DIM(d, x) TORCH_CHECK((x).dim() == (d), #x " must be a " #d "D tensor")
 
+// Fast divmod using uint32_t when numerator fits in 32 bits (avoids slow 64-bit
+// software division on Xe GPUs while preserving full int64_t safety).
+inline void divmod_idx(int64_t num, int64_t den, bool fits_u32, int64_t& q, int64_t& r) {
+  if (fits_u32) {
+    const uint32_t n32 = static_cast<uint32_t>(num);
+    const uint32_t d32 = static_cast<uint32_t>(den);
+    q = static_cast<int64_t>(n32 / d32);
+    r = static_cast<int64_t>(n32 % d32);
+  } else {
+    q = num / den;
+    r = num % den;
+  }
+}
+
+inline bool is_ptr_aligned(const void* ptr, size_t alignment) {
+  return (reinterpret_cast<std::uintptr_t>(ptr) % alignment) == 0;
+}
+
 // CHECK_ALIGNMENT(positive byte constant, tensor): checks the base pointer only.
 #define CHECK_ALIGNMENT(bytes, x) \
-  TORCH_CHECK(reinterpret_cast<std::uintptr_t>((x).data_ptr()) % (bytes) == 0, #x " must be ", (bytes), "-byte aligned")
+  TORCH_CHECK(is_ptr_aligned((x).data_ptr(), (bytes)), #x " must be ", (bytes), "-byte aligned")
 
 #define CHECK_DTYPE(dtype, x) \
   TORCH_CHECK((x).scalar_type() == (dtype), #x " must have dtype ", (dtype), ", got ", (x).scalar_type())

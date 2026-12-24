@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 import sgl_kernel  # noqa: F401, E402 — triggers op registration
-from sgl_kernel.nsa import _fp8_mqa_logits_impl
+from sgl_kernel.nsa import _fp8_mqa_logits_impl, _fp8_paged_mqa_logits_torch
 
 
 def make_fp8_tensor(shape, device="xpu"):
@@ -206,6 +206,21 @@ def test_fp8_paged_mqa_logits(B, H, D, page_size):
     logits_cpu = logits.cpu()
     torch.testing.assert_close(logits_cpu, ref, rtol=2e-3, atol=0.1)
     assert logits_cpu[:, seq_len:].abs().max().item() == 0.0
+
+
+def test_fp8_paged_mqa_logits_torch_rejects_undersized_block_table():
+    page_size = 2
+    head_dim = 4
+    q_fp8 = torch.zeros((1, 1, 1, head_dim), dtype=torch.uint8)
+    kv_cache = torch.zeros((1, page_size, 1, head_dim + 4), dtype=torch.uint8)
+    weights = torch.ones((1, 1), dtype=torch.float32)
+    seq_lens = torch.tensor([3], dtype=torch.int32)
+    block_tables = torch.zeros((1, 1), dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="block table does not cover max_seq_len"):
+        _fp8_paged_mqa_logits_torch(
+            q_fp8, kv_cache, weights, seq_lens, block_tables, max_seq_len=3
+        )
 
 
 def test_fp8_paged_mqa_logits_noncontiguous_pages():

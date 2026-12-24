@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 // Fixed-size aligned array for wide vector loads/stores; sizeof(T) * N must be a
 // power of two, and pointer alignment and bounds remain the caller's responsibility.
 template <typename T, int N>
@@ -51,6 +53,9 @@ struct alignas(sizeof(T) * N) aligned_vec {
 };
 
 static_assert(sizeof(aligned_vec<float, 4>) == 16 && alignof(aligned_vec<float, 4>) == 16);
+static_assert(sizeof(aligned_vec<uint8_t, 16>) == 16 && alignof(aligned_vec<uint8_t, 16>) == 16);
+static_assert(sizeof(aligned_vec<int8_t, 16>) == 16 && alignof(aligned_vec<int8_t, 16>) == 16);
+static_assert(sizeof(aligned_vec<uint16_t, 8>) == 16 && alignof(aligned_vec<uint16_t, 8>) == 16);
 
 template <typename T, int N>
 inline aligned_vec<T, N> load_aligned(const T* ptr) {

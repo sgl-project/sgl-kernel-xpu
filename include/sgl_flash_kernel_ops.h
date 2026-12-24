@@ -94,6 +94,20 @@ std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     std::optional<const at::Tensor>& seqused_q_,
     std::optional<const at::Tensor>& seqused_k_);
 
+// Return the inclusive max effective KV sequence length at which decode stays
+// on the single-stage non-split kernel for the compiled XPU target.
+// Preconditions: page_size is one of 1, 64, or 128 and head_size_v is positive.
+// For page_size == 1, Xe20 returns -1 because non-paged varlen attention never
+// splits; Xe35 applies its sequence-length heuristic (1023 without sinks, -1
+// with sinks).
+// has_sinks is architecture-specific: Xe20 keeps its heuristic unchanged, while
+// Xe35 never splits when sinks are enabled.
+//   > 0: single-stage non-split for [1, threshold], may use split-KV above
+//        threshold depending on occupancy
+//     0: no guaranteed non-split short regime (may split at any length)
+//    -1: never splits at any sequence length
+int64_t mha_decode_max_nosplit_seqlen_k(int64_t page_size, int64_t head_size_v, bool has_sinks);
+
 void flash_mla_decode(
     torch::Tensor& out,
     const std::optional<torch::Tensor>& lse,

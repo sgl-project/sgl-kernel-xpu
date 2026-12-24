@@ -615,6 +615,25 @@ class TestPerTokenGroupQuantFP4XPU:
                     f"expected ~{expected_val}, got {actual_val}"
                 )
 
+    def test_unaligned_and_undersized_scale_rejected(self):
+        """Reject misaligned input views and undersized scale tensors."""
+        buf = torch.randn(34, device=self.device, dtype=torch.bfloat16)
+        x_unaligned = buf[1:33].view(1, 32)
+        q = torch.empty((1, 16), device=self.device, dtype=torch.uint8)
+        s = torch.empty((1, 1), device=self.device, dtype=torch.uint8)
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            torch.ops.sgl_kernel.sgl_per_token_group_quant_fp4.default(
+                x_unaligned, q, s, MXFP4_BLOCK_SIZE, self.eps, None
+            )
+
+        x_ok = torch.randn((2, 32), device=self.device, dtype=torch.bfloat16)
+        q_ok = torch.empty((2, 16), device=self.device, dtype=torch.uint8)
+        s_small = torch.empty((1, 1), device=self.device, dtype=torch.uint8)
+        with pytest.raises(RuntimeError, match="output_s is too small"):
+            torch.ops.sgl_kernel.sgl_per_token_group_quant_fp4.default(
+                x_ok, q_ok, s_small, MXFP4_BLOCK_SIZE, self.eps, None
+            )
+
 
 if __name__ == "__main__":
     import sys

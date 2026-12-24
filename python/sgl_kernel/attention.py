@@ -1,4 +1,4 @@
-from typing import Optional, Tuple, Union
+from typing import NamedTuple, Optional, Tuple, Union
 
 import torch
 
@@ -305,6 +305,27 @@ def flash_mla_prefill_get_workspace_size(
     )
 
 
+class FlashMlaFeatures(NamedTuple):
+    """Optional DeepSeek-V4 FlashMLA capabilities of this build.
+
+    Callers check these before choosing a path that needs them.
+
+    - ``v41_new_cache``: the attention reads the ``"v41_new"`` K cache (528 B
+      records, each token's 16 scales right after its 512 e4m3 bytes).
+      ``"v4"`` is always supported.
+    - ``fp8_paged_prefill``: ``flash_mla_with_kvcache(is_prefill=True)``.
+    """
+
+    v41_new_cache: bool
+    fp8_paged_prefill: bool
+
+
+def flash_mla_features() -> FlashMlaFeatures:
+    """The optional FlashMLA capabilities of this build (see :class:`FlashMlaFeatures`)."""
+    # TODO: will be optimized with kernel libs.
+    return FlashMlaFeatures(v41_new_cache=False, fp8_paged_prefill=False)
+
+
 def flash_mla_with_kvcache(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -322,6 +343,7 @@ def flash_mla_with_kvcache(
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
+    is_prefill: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     DeepSeek V4 MLA Decode Attention with KVCache.
@@ -329,10 +351,19 @@ def flash_mla_with_kvcache(
     When block_table is None: Performs sparse attention via indices.
     When block_table is provided: Performs dense attention via block_table.
 
+    ``is_prefill=True`` asks for the sparse prefill that reads the paged FP8
+    cache directly. It is only accepted when
+    ``flash_mla_features().fp8_paged_prefill`` is True.
+
     Returns:
         out: [B, s_q, H, head_dim_v]  bf16 — final output
         lse: [B, H, s_q]              fp32 — log-sum-exp
     """
+    if is_prefill:
+        raise NotImplementedError(
+            "flash_mla_with_kvcache(is_prefill=True) is not supported: "
+            "flash_mla_features().fp8_paged_prefill is False"
+        )
     assert (
         tile_scheduler_metadata is None
     ), "tile_scheduler_metadata is not supported for xpu"

@@ -98,6 +98,8 @@ def _capturing() -> bool:
     return bool(get_is_capture_mode())
 
 
+# Adapted from monokernel/qwen3_5/runtime.py, as is the layer/cache binding glue of
+# MonoQwen4.
 def _check_call(get_embedding, pp_proxy_tensors, extra: dict):
     """The model forward's other arguments: ``input_embeds`` is served, the
     rest is refused instead of ignored."""

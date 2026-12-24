@@ -10,8 +10,8 @@ the measurement) and replays it ROUNDS times between XPU events. The inputs are
 the tests' synthetic steps (contexts of 2304 to 3328 tokens).
 
 Run (two cards with 32 Xe cores):
-  ZE_AFFINITY_MASK=2,3 python benchmark/bench_mono_decode_qwen4.py
-  ZE_AFFINITY_MASK=2,3 python benchmark/bench_mono_decode_qwen4.py --rows 1 4 --ncp 4
+  ZE_AFFINITY_MASK=0,1 python benchmark/bench_mono_decode_qwen4.py
+  ZE_AFFINITY_MASK=0,1 python benchmark/bench_mono_decode_qwen4.py --rows 1 4 --ncp 4
 """
 
 import argparse

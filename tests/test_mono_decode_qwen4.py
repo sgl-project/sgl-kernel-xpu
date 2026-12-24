@@ -559,6 +559,8 @@ def launch_pair(jobs):
             ]
             files.append(os.path.join(tmp, f"jobs{rank}.pt"))
             torch.save(rank_jobs, files[-1])
+        # the two-process harness of test_mono_decode_tp2.py: start, EOF on a dead
+        # worker, join, cleanup
         c0, c1 = ctx.Pipe(), ctx.Pipe()
         procs = [
             ctx.Process(target=_worker, args=(0, path, files[0], c0[1])),
@@ -729,6 +731,7 @@ def test_a_kernel_whose_peer_never_launches_fails_stop_within_the_deadline():
     ends well before the driver's job timeout (5 s); the code reaches the pinned host
     copy without a device sync and the fail-stop watch stops with an error that
     names the deadline."""
+    pytest.importorskip("sglang.kernels.plugin_kernels.xpu.spec")
     jobs = [
         {
             "kind": kind,
@@ -896,6 +899,7 @@ def test_the_fail_watch_stops_on_any_instance_fail_word_and_names_it():
     """The watch polls the host copy of the instances' fail words (as the kernels
     write it, no device sync): any non-zero word stops the server and the error
     names the instance and the code; ``check`` raises in the caller's thread."""
+    pytest.importorskip("sglang.kernels.plugin_kernels.xpu.spec")
     from sgl_kernel.monokernel.qwen4 import runtime
 
     words = torch.zeros(6, dtype=torch.int32)
@@ -919,6 +923,11 @@ def test_the_fail_watch_stops_on_any_instance_fail_word_and_names_it():
 def test_the_graph_choice_asks_the_built_monokernel():
     pytest.importorskip("sglang.kernels.plugin_kernels.xpu.spec")
     binding = pytest.importorskip("sglang.srt.kernel_plugins.amd.binding")
+    if not hasattr(binding, "monokernel_can_run_graph"):
+        pytest.skip(
+            "the installed SGLang binding has no monokernel_can_run_graph "
+            "(it comes with SGLang's Qwen4 monokernel support)"
+        )
     mono = _runtime_with_max(LOWER_CONTEXT)
     model = torch.nn.Module()
     # a model without a monokernel forward never refuses a graph

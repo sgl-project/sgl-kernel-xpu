@@ -70,6 +70,8 @@ WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8)
 ISA = "xe2"
 
 
+# Adapted from monokernel/qwen3_5/spec.py: text_config, the RoPE and dtype helpers
+# and the server-config checks of config_disable_reasons.
 def text_config(hf_config: Any) -> Any:
     return getattr(hf_config, "text_config", None) or hf_config
 

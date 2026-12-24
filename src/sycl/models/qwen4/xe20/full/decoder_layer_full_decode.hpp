@@ -2132,9 +2132,10 @@ static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
   {
     const uint32_t tg = grid_arrive(it, ctrl);
 #pragma unroll
-    for (int c = 0; c < KL_W2; ++c)
+    for (int c = 0; c < KL_W2; ++c) {
       sgl_kernel::stage::xe20::ld_kcols(w2r[c][0], w2r[c][1], w2e, HS, EI, n2, 32 * c);
-      // shared down storage rows 64 wg + sgid + 32 i: K = 256 = one 256 B message per row
+    }
+    // shared down storage rows 64 wg + sgid + 32 i: K = 256 = one 256 B message per row
 #pragma unroll
     for (int i = 0; i < 2; ++i)
       wsd[i] = *reinterpret_cast<const v4u32*>(P.w_sdn + (size_t)(wg * 64 + sgid + 32 * i) * EI + lane * 16);

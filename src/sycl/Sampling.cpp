@@ -29,7 +29,13 @@
  *    probs [B, V] -> renorm_probs [B, V]; 4-round 8-bit radix histogram select, aligned_vec<float, VEC_SIZE>.
  * 4. top_k_renorm_probs:
  *    probs [B, V] (fp32/fp16/bf16) -> renorm_probs [B, V]; radix select + 16B aligned_vec<scalar_t,
- * 16/sizeof(scalar_t)>.
+ *    16/sizeof(scalar_t)>.
+ *
+ * SLM bank-conflict avoidance (renorm histograms, 32 KiB exact / 32 banks x 4B):
+ * - XOR-swizzle per-SG bins as `bucket ^ (sg_id & 31)` (inverse `bin ^ (s & 31)` on reduce) to spread cross-SG hits
+ *   across banks without adding padding that would cross the 4 KiB SLM allocation granule.
+ * - Round 0 merges lanes in-SG (`reduce_over_group` / `group_ballot` + `popcount`) and writes its exclusive slice
+ *   with plain `+=` instead of per-element SLM atomics.
  */
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
@@ -460,7 +466,10 @@ struct TopPRenormProbsRadixWG : public __SYCL_KER_CONFIG_CONVENTION__ {
     }
 
     sycl::sub_group sg = item.get_sub_group();
-    const uint32_t hist_base = (sg.get_group_id()[0] % kNumHistCopies) * kRadix;
+    const uint32_t sg_id = sg.get_group_id()[0];
+    const uint32_t hist_copy = sg_id % kNumHistCopies;
+    const uint32_t hist_base = hist_copy * kRadix;
+    const uint32_t swizzle_mask = hist_copy & 31u;
 
     if (tid == 0) {
       prefix_[0] = 0u;
@@ -482,19 +491,39 @@ struct TopPRenormProbsRadixWG : public __SYCL_KER_CONFIG_CONVENTION__ {
 
       if (round == 0u) {
         histogram_pass<true>(
-            sg, tid, row_offset, vocab_u32, num_vec_elems, vec_tail_start, cur_prefix, prefix_mask, shift, hist_base);
+            sg,
+            tid,
+            row_offset,
+            vocab_u32,
+            num_vec_elems,
+            vec_tail_start,
+            cur_prefix,
+            prefix_mask,
+            shift,
+            hist_base,
+            swizzle_mask);
       } else {
         histogram_pass<false>(
-            sg, tid, row_offset, vocab_u32, num_vec_elems, vec_tail_start, cur_prefix, prefix_mask, shift, hist_base);
+            sg,
+            tid,
+            row_offset,
+            vocab_u32,
+            num_vec_elems,
+            vec_tail_start,
+            cur_prefix,
+            prefix_mask,
+            shift,
+            hist_base,
+            swizzle_mask);
       }
       sycl::group_barrier(item.get_group());
 
       for (uint32_t bin = tid; bin < kRadix; bin += kWgSize) {
-        float total = 0.0f;
+        float total = sg_hist_[bin];
         for (uint32_t s = 1; s < kNumHistCopies; ++s) {
-          total += sg_hist_[s * kRadix + bin];
+          total += sg_hist_[s * kRadix + (bin ^ (s & 31u))];
         }
-        sg_hist_[bin] += total;
+        sg_hist_[bin] = total;
       }
       sycl::group_barrier(item.get_group());
 
@@ -533,7 +562,8 @@ struct TopPRenormProbsRadixWG : public __SYCL_KER_CONFIG_CONVENTION__ {
       uint32_t cur_prefix,
       uint32_t prefix_mask,
       uint32_t shift,
-      uint32_t hist_base) const {
+      uint32_t hist_base,
+      uint32_t swizzle_mask) const {
     const uint32_t vec_iters = div_up(num_vec_elems, kWgSize);
     for (uint32_t it = 0; it < vec_iters; ++it) {
       const uint32_t i = it * kWgSize + tid;
@@ -543,21 +573,33 @@ struct TopPRenormProbsRadixWG : public __SYCL_KER_CONFIG_CONVENTION__ {
       }
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j) {
-        accumulate<kBallot>(sg, i < num_vec_elems ? v[j] : 0.0f, cur_prefix, prefix_mask, shift, hist_base);
+        accumulate<kBallot>(
+            sg, i < num_vec_elems ? v[j] : 0.0f, cur_prefix, prefix_mask, shift, hist_base, swizzle_mask);
       }
     }
     const uint32_t tail_iters = div_up(vocab_u32 - vec_tail_start, kWgSize);
     for (uint32_t it = 0; it < tail_iters; ++it) {
       const uint32_t col = vec_tail_start + it * kWgSize + tid;
       accumulate<kBallot>(
-          sg, col < vocab_u32 ? probs[row_offset + col] : 0.0f, cur_prefix, prefix_mask, shift, hist_base);
+          sg,
+          col < vocab_u32 ? probs[row_offset + col] : 0.0f,
+          cur_prefix,
+          prefix_mask,
+          shift,
+          hist_base,
+          swizzle_mask);
     }
   }
 
   template <bool kBallot>
   inline void accumulate(
-      sycl::sub_group sg, float val, uint32_t cur_prefix, uint32_t prefix_mask, uint32_t shift, uint32_t hist_base)
-      const {
+      sycl::sub_group sg,
+      float val,
+      uint32_t cur_prefix,
+      uint32_t prefix_mask,
+      uint32_t shift,
+      uint32_t hist_base,
+      uint32_t swizzle_mask) const {
     const uint32_t ordered = Traits::to_ordered(val);
     const bool active = (ordered & prefix_mask) == cur_prefix;
 
@@ -568,7 +610,7 @@ struct TopPRenormProbsRadixWG : public __SYCL_KER_CONFIG_CONVENTION__ {
             float,
             sycl::memory_order::relaxed,
             sycl::memory_scope::work_group,
-            sycl::access::address_space::local_space>(sg_hist_[hist_base + bucket])
+            sycl::access::address_space::local_space>(sg_hist_[hist_base + (bucket ^ swizzle_mask)])
             .fetch_add(val);
       }
       return;
@@ -580,13 +622,9 @@ struct TopPRenormProbsRadixWG : public __SYCL_KER_CONFIG_CONVENTION__ {
            lead = sycl::reduce_over_group(sg, bucket, sycl::minimum<uint32_t>())) {
         const bool mine = (bucket == lead);
         const float bucket_sum = sycl::reduce_over_group(sg, mine ? val : 0.0f, sycl::plus<float>());
+        // Each sub-group owns its histogram slice exclusively, so plain += is race-free.
         if (sg.leader()) {
-          sycl::atomic_ref<
-              float,
-              sycl::memory_order::relaxed,
-              sycl::memory_scope::work_group,
-              sycl::access::address_space::local_space>(sg_hist_[hist_base + lead])
-              .fetch_add(bucket_sum);
+          sg_hist_[hist_base + (lead ^ swizzle_mask)] += bucket_sum;
         }
         if (mine) bucket = kSentinel;
       }
@@ -712,21 +750,51 @@ struct TopKRenormProbsWG : public __SYCL_KER_CONFIG_CONVENTION__ {
         sycl::group_barrier(item.get_group());
 
         const uint32_t hist_base = sg_id * kRadix;
+        const uint32_t swizzle_mask = sg_id & 31u;
 
         if (vec_aligned) {
-          for (uint32_t i = tid; i < num_vec_elems; i += kWgSize) {
-            const Vec v = Vec::load(probs_row + i * kVecSize);
+          if (round == 0u) {
+            constexpr uint32_t kSentinel = ~0u;
+            const uint32_t vec_iters = div_up(num_vec_elems, kWgSize);
+            for (uint32_t it = 0; it < vec_iters; ++it) {
+              const uint32_t i = it * kWgSize + tid;
+              const bool inb = i < num_vec_elems;
+              Vec v{};
+              if (inb) {
+                v = Vec::load(probs_row + i * kVecSize);
+              }
 #pragma unroll
-            for (uint32_t j = 0; j < kVecSize; ++j) {
-              const OrderedType ordered = Traits::to_ordered(v[j]);
-              if ((ordered & prefix_mask) == static_cast<OrderedType>(prefix)) {
-                const uint32_t bucket = (ordered >> shift) & 0xFFu;
-                sycl::atomic_ref<
-                    uint32_t,
-                    sycl::memory_order::relaxed,
-                    sycl::memory_scope::work_group,
-                    sycl::access::address_space::local_space>(subgroup_hist_[hist_base + bucket])
-                    .fetch_add(1u);
+              for (uint32_t j = 0; j < kVecSize; ++j) {
+                uint32_t bucket = inb ? ((Traits::to_ordered(v[j]) >> shift) & 0xFFu) : kSentinel;
+                for (uint32_t lead = sycl::reduce_over_group(sg, bucket, sycl::minimum<uint32_t>()); lead != kSentinel;
+                     lead = sycl::reduce_over_group(sg, bucket, sycl::minimum<uint32_t>())) {
+                  const bool mine = (bucket == lead);
+                  uint32_t mask_bits = 0u;
+                  sycl::ext::oneapi::group_ballot(sg, mine).extract_bits(mask_bits);
+                  // Each sub-group owns its histogram slice exclusively, so plain += is race-free.
+                  if (sg_lid == 0) {
+                    subgroup_hist_[hist_base + (lead ^ swizzle_mask)] +=
+                        static_cast<uint32_t>(sycl::popcount(mask_bits));
+                  }
+                  if (mine) bucket = kSentinel;
+                }
+              }
+            }
+          } else {
+            for (uint32_t i = tid; i < num_vec_elems; i += kWgSize) {
+              const Vec v = Vec::load(probs_row + i * kVecSize);
+#pragma unroll
+              for (uint32_t j = 0; j < kVecSize; ++j) {
+                const OrderedType ordered = Traits::to_ordered(v[j]);
+                if ((ordered & prefix_mask) == static_cast<OrderedType>(prefix)) {
+                  const uint32_t bucket = (ordered >> shift) & 0xFFu;
+                  sycl::atomic_ref<
+                      uint32_t,
+                      sycl::memory_order::relaxed,
+                      sycl::memory_scope::work_group,
+                      sycl::access::address_space::local_space>(subgroup_hist_[hist_base + (bucket ^ swizzle_mask)])
+                      .fetch_add(1u);
+                }
               }
             }
           }
@@ -739,7 +807,7 @@ struct TopKRenormProbsWG : public __SYCL_KER_CONFIG_CONVENTION__ {
                   uint32_t,
                   sycl::memory_order::relaxed,
                   sycl::memory_scope::work_group,
-                  sycl::access::address_space::local_space>(subgroup_hist_[hist_base + bucket])
+                  sycl::access::address_space::local_space>(subgroup_hist_[hist_base + (bucket ^ swizzle_mask)])
                   .fetch_add(1u);
             }
           }
@@ -747,9 +815,9 @@ struct TopKRenormProbsWG : public __SYCL_KER_CONFIG_CONVENTION__ {
         sycl::group_barrier(item.get_group());
 
         for (uint32_t bin = tid; bin < kRadix; bin += kWgSize) {
-          uint32_t total = 0u;
-          for (uint32_t s = 0; s < kNumSubGroups; ++s) {
-            total += subgroup_hist_[s * kRadix + bin];
+          uint32_t total = subgroup_hist_[bin];
+          for (uint32_t s = 1; s < kNumSubGroups; ++s) {
+            total += subgroup_hist_[s * kRadix + (bin ^ (s & 31u))];
           }
           subgroup_hist_[bin] = total;
         }

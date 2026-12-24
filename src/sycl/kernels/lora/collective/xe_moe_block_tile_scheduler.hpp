@@ -125,8 +125,8 @@ struct MoeBlockTileScheduler {
   // N and each recompute the block's shrink. Pick the split that minimizes
   //   max(throughput, latency) = max(busy * (3 * s * shrink + expand) / slots, shrink / 2 + expand / s),
   // where the recomputed shrinks cost machine throughput and the split shortens each
-  // work-group's serial path. The weights were fitted to n_split sweeps on BMG and CRI (both
-  // within ~2% of the per-case best). From host-known sizes only:
+  // work-group's serial path. The weights were fitted to measured n_split sweeps (within ~2% of
+  // the per-case best). From host-known sizes only:
   //   busy  : busy blocks if the routes spread evenly over the (adapter, expert) groups, times slices;
   //   rows  : routes per busy block;
   //   shrink: x rows + A [r, K];  expand: B [N, r] + the output rows read and written.

@@ -958,36 +958,64 @@ def test_gated_delta_rule_verify_wide_stride_not_truncated():
 def test_gated_delta_rule_verify_stride_crossing_2gb():
     """Opt-in: a *dereferenced* token stride above ``2**31`` elements. An
     ``int32`` narrowing anywhere in the path would read the wrong row (or wrap
-    to a negative offset) instead of reproducing the reference."""
+    to a negative offset) instead of reproducing the reference.
+
+    Covers both ``t_base * stride_0`` (``num_spec_decodes=2, num_spec_tokens=1``)
+    and token-loop pointer increments ``ptr += stride_0`` (``num_spec_decodes=1,
+    num_spec_tokens=2``) across ``q`` and ``k``, checking both outputs and
+    recurrence state snapshots (since ``q`` only enters the readout while ``k``
+    updates ``state_local``).
+    """
     device = torch.device("xpu")
-    num_spec_decodes, num_spec_tokens = 2, 1
-    i = _make_inputs(num_spec_decodes, num_spec_tokens, torch.bfloat16, device)
-    expected = {key: value.clone() for key, value in i.items()}
-
     wide = 2**31 + 128
-    flat = torch.empty(
-        wide + NUM_K_HEADS * HEAD_K_DIM, dtype=torch.bfloat16, device=device
-    )
-    i["q"] = torch.as_strided(flat, (2, NUM_K_HEADS, HEAD_K_DIM), (wide, HEAD_K_DIM, 1))
-    i["q"][0].copy_(expected["q"][0])
-    i["q"][1].fill_(0.5)  # distinct second row so a truncation cannot cancel out
-    assert i["q"].stride(0) > 2**31
+    hk_elems = NUM_K_HEADS * HEAD_K_DIM
+    flat = torch.empty(wide + 2 * hk_elems, dtype=torch.bfloat16, device=device)
 
-    _run_verify(i, num_spec_tokens)
-    ref_out, _ = _reference_verify(
-        i["q"],
-        i["k"],
-        i["v"],
-        i["b"],
-        i["a"],
-        i["A_log"],
-        i["dt_bias"],
-        i["ssm_state"],
-        i["cache_indices"],
-        num_spec_tokens,
-    )
-    _assert_close(i["core_attn_out"], ref_out, torch.bfloat16, "out", "wide")
-    del flat
+    try:
+        for num_spec_decodes, num_spec_tokens in ((2, 1), (1, 2)):
+            i = _make_inputs(num_spec_decodes, num_spec_tokens, torch.bfloat16, device)
+            expected = {key: value.clone() for key, value in i.items()}
+            ssm_before = i["ssm_state"].clone()
+
+            q_flat = flat[: wide + hk_elems]
+            k_flat = flat[hk_elems : wide + 2 * hk_elems]
+            i["q"] = torch.as_strided(
+                q_flat, (2, NUM_K_HEADS, HEAD_K_DIM), (wide, HEAD_K_DIM, 1)
+            )
+            i["k"] = torch.as_strided(
+                k_flat, (2, NUM_K_HEADS, HEAD_K_DIM), (wide, HEAD_K_DIM, 1)
+            )
+            i["q"][0].copy_(expected["q"][0])
+            i["q"][1].fill_(0.5)
+            i["k"][0].copy_(expected["k"][0])
+            i["k"][1].fill_(-0.25)
+            assert i["q"].stride(0) > 2**31 and i["k"].stride(0) > 2**31
+
+            _run_verify(i, num_spec_tokens)
+            ref_out, ref_snap = _reference_verify(
+                i["q"],
+                i["k"],
+                i["v"],
+                i["b"],
+                i["a"],
+                i["A_log"],
+                i["dt_bias"],
+                ssm_before,
+                i["cache_indices"],
+                num_spec_tokens,
+            )
+            tag = f"wide_B{num_spec_decodes}_T{num_spec_tokens}"
+            _assert_close(i["core_attn_out"], ref_out, torch.bfloat16, "out", tag)
+            snaps = torch.stack(
+                [
+                    i["intermediate_states_buffer"][int(row)]
+                    for row in i["intermediate_state_indices"]
+                ]
+            )
+            _assert_close(snaps, ref_snap, torch.bfloat16, "snap", tag)
+            assert torch.equal(i["ssm_state"], ssm_before)
+    finally:
+        del flat
 
 
 # ---------------------------------------------------------------------------
@@ -1087,3 +1115,32 @@ def test_gated_delta_rule_verify_unsupported_head_k_dim_rejected():
     )
     with pytest.raises(RuntimeError, match="bucket size"):
         _run_verify(i, 2)
+
+
+def test_gated_delta_rule_verify_empty_tokens_noop():
+    """An empty token batch (``q.size(0) == 0``) with positive
+    ``num_spec_decodes`` must return cleanly without mutating outputs or state."""
+    device = torch.device("xpu")
+    num_spec_decodes, cache_steps = 2, 4
+    i = _make_inputs(num_spec_decodes, 0, torch.bfloat16, device)
+    i["core_attn_out"] = torch.zeros(
+        1, NUM_V_HEADS, HEAD_V_DIM, dtype=torch.bfloat16, device=device
+    )
+    i["intermediate_states_buffer"] = torch.zeros(
+        64,
+        cache_steps,
+        NUM_V_HEADS,
+        HEAD_V_DIM,
+        HEAD_K_DIM,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    out_before = i["core_attn_out"].clone()
+    ssm_before = i["ssm_state"].clone()
+    snap_before = i["intermediate_states_buffer"].clone()
+
+    _run_verify(i, cache_steps)
+
+    assert torch.equal(i["core_attn_out"], out_before)
+    assert torch.equal(i["ssm_state"], ssm_before)
+    assert torch.equal(i["intermediate_states_buffer"], snap_before)

@@ -640,7 +640,7 @@ def test_attn_prologue_decode_xpu_graph_capture():
     torch.manual_seed(17)
     dtype = torch.bfloat16
     T, dq, dkv, W = 4, 256, 128, 4
-    _, q, q_off, k_off, v_off = packed_q_view(T, dq, dkv, dtype)
+    packed, q, q_off, k_off, v_off = packed_q_view(T, dq, dkv, dtype)
     k_cache_init = rand((6, W - 1, dkv), dtype, scale=0.1)
     v_cache_init = rand((6, W - 1, dkv), dtype, scale=0.1)
     cache_indices = torch.arange(T, dtype=torch.int32, device="xpu")
@@ -705,14 +705,14 @@ def test_attn_prologue_decode_xpu_graph_capture():
             dkv,
             activation="silu",
         )
-    q_new = torch.randn_like(q)
-    q.copy_(q_new)
+    packed_new = torch.randn_like(packed)
+    packed.copy_(packed_new)
     k_cache_ref = k_cache_init.clone()
     v_cache_ref = v_cache_init.clone()
     k_buf_ref = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
     v_buf_ref = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
     q_ref, k_ref, v_ref, _ = inkling_attn_prologue_decode(
-        q_new,
+        q,
         k_cache_ref,
         v_cache_ref,
         cache_indices,

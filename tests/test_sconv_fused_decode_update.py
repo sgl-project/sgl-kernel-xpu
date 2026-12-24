@@ -53,8 +53,8 @@ def test_forward_decode_matches_fused_decode(dtype, activation, use_residual):
     assert_close(forward, fused.detach().cpu().float(), dtype)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("W,D", [(3, 7), (4, 8)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("W,D", [(3, 7), (4, 8), (4, 12)])
 @pytest.mark.parametrize("activation", [None, "silu"])
 @pytest.mark.parametrize("use_residual", [False, True])
 def test_fused_decode_update_matches_inkling_pr_semantics(
@@ -102,3 +102,29 @@ def test_fused_decode_update_matches_inkling_pr_semantics(
     torch.testing.assert_close(
         cache.detach().cpu(), expected_cache, atol=0, rtol=0, check_dtype=False
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_decode_update_no_residual_preserves_inf(dtype):
+    from sgl_kernel.inkling_sconv import fused_causal_conv1d_update_decode
+
+    B, D, W = 2, 8, 4
+    x = torch.full((B, D), float("inf"), dtype=dtype, device="xpu")
+    weight = torch.zeros((D, W), dtype=dtype, device="xpu")
+    weight[:, 3] = 1.0
+    cache = torch.zeros((B, W - 1, D), dtype=dtype, device="xpu")
+    cache_indices = torch.arange(B, dtype=torch.int32, device="xpu")
+    cache_mask = torch.ones(B, dtype=torch.bool, device="xpu")
+
+    actual = fused_causal_conv1d_update_decode(
+        x,
+        weight,
+        cache,
+        cache_indices,
+        cache_mask,
+        activation=None,
+        use_residual=False,
+    )
+    out = actual.detach().cpu()
+    assert not torch.isnan(out).any()
+    assert torch.isposinf(out).all()

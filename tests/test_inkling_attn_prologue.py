@@ -705,13 +705,47 @@ def test_attn_prologue_decode_xpu_graph_capture():
             dkv,
             activation="silu",
         )
+    q_new = torch.randn_like(q)
+    q.copy_(q_new)
+    k_cache_ref = k_cache_init.clone()
+    v_cache_ref = v_cache_init.clone()
+    k_buf_ref = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
+    v_buf_ref = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
+    q_ref, k_ref, v_ref, _ = inkling_attn_prologue_decode(
+        q_new,
+        k_cache_ref,
+        v_cache_ref,
+        cache_indices,
+        cache_mask,
+        k_weight,
+        v_weight,
+        q_gamma,
+        k_gamma,
+        1.0e-5,
+        loc,
+        k_buf_ref,
+        v_buf_ref,
+        q_off,
+        k_off,
+        v_off,
+        dq,
+        dkv,
+        activation="silu",
+    )
+
     k_cache.copy_(k_cache_init)
     v_cache.copy_(v_cache_init)
+    k_buf.zero_()
+    v_buf.zero_()
     g.replay()
     torch.xpu.synchronize()
     assert_close_xpu(q_out, q_ref.cpu(), dtype)
     assert_close_xpu(k_out, k_ref.cpu(), dtype)
     assert_close_xpu(v_out, v_ref.cpu(), dtype)
+    assert_close_xpu(k_cache, k_cache_ref.cpu(), dtype)
+    assert_close_xpu(v_cache, v_cache_ref.cpu(), dtype)
+    assert_close_xpu(k_buf, k_buf_ref.cpu(), dtype)
+    assert_close_xpu(v_buf, v_buf_ref.cpu(), dtype)
 
 
 def extend_cache_update_ref(

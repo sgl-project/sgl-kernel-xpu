@@ -87,18 +87,6 @@ def test_causal_conv1d_xpu_graph_capture():
     cu = torch.tensor([0, 8, 16], dtype=torch.int64, device="xpu")
     si = torch.tensor([0] * 8 + [1] * 8, dtype=torch.int32, device="xpu")
 
-    eager = causal_conv1d(
-        x,
-        weight,
-        cache,
-        cache_mask,
-        safe_idx,
-        cu,
-        si,
-        activation="silu",
-        use_residual=True,
-    )
-
     g = torch.xpu.XPUGraph()
     with torch.xpu.graph(g):
         captured = causal_conv1d(
@@ -112,6 +100,19 @@ def test_causal_conv1d_xpu_graph_capture():
             activation="silu",
             use_residual=True,
         )
+    x_new = rand((T, D), dtype)
+    x.copy_(x_new)
+    eager_new = causal_conv1d(
+        x_new,
+        weight,
+        cache,
+        cache_mask,
+        safe_idx,
+        cu,
+        si,
+        activation="silu",
+        use_residual=True,
+    )
     g.replay()
     torch.xpu.synchronize()
-    assert_close(captured, eager.cpu(), dtype)
+    assert_close(captured, eager_new.cpu(), dtype)

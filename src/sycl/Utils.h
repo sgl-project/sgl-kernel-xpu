@@ -25,6 +25,7 @@
 
 // Fast divmod using uint32_t when numerator fits in 32 bits (avoids slow 64-bit
 // software division on Xe GPUs while preserving full int64_t safety).
+// Precondition: num >= 0 && den > 0 && den <= UINT32_MAX; when fits_u32 is true, num <= UINT32_MAX.
 inline void divmod_idx(int64_t num, int64_t den, bool fits_u32, int64_t& q, int64_t& r) {
   if (fits_u32) {
     const uint32_t n32 = static_cast<uint32_t>(num);

@@ -6,9 +6,6 @@
 // power of two, and pointer alignment and bounds remain the caller's responsibility.
 template <typename T, int N>
 struct alignas(sizeof(T) * N) aligned_vec {
-  static constexpr int kSize = N;
-  static constexpr int kBytes = sizeof(T) * N;
-
   T val[N];
 
   T& operator[](int index) {
@@ -17,15 +14,6 @@ struct alignas(sizeof(T) * N) aligned_vec {
 
   const T& operator[](int index) const {
     return val[index];
-  }
-
-  static inline aligned_vec fill(T v) {
-    aligned_vec out;
-#pragma unroll
-    for (int i = 0; i < N; ++i) {
-      out.val[i] = v;
-    }
-    return out;
   }
 
   static inline aligned_vec zero() {
@@ -44,11 +32,21 @@ struct alignas(sizeof(T) * N) aligned_vec {
   }
 
   static inline aligned_vec load(const T* ptr) {
-    return *reinterpret_cast<const aligned_vec*>(ptr);
+    if constexpr (sizeof(T) * N == 16) {
+      using raw_t = uint32_t __attribute__((vector_size(16)));
+      return __builtin_bit_cast(aligned_vec, *reinterpret_cast<const raw_t*>(ptr));
+    } else {
+      return *reinterpret_cast<const aligned_vec*>(ptr);
+    }
   }
 
   inline void store(T* ptr) const {
-    *reinterpret_cast<aligned_vec*>(ptr) = *this;
+    if constexpr (sizeof(T) * N == 16) {
+      using raw_t = uint32_t __attribute__((vector_size(16)));
+      *reinterpret_cast<raw_t*>(ptr) = __builtin_bit_cast(raw_t, *this);
+    } else {
+      *reinterpret_cast<aligned_vec*>(ptr) = *this;
+    }
   }
 };
 

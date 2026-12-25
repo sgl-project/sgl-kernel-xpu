@@ -36,7 +36,7 @@ There are also opt-in switches (default `OFF`):
 | Variable | Default | Set to `ON`/`1` to enable |
 | --- | --- | --- |
 | `USE_SYCL_JIT` | `OFF` | Runtime-JIT kernels (FMHA/MLA/MoE/GDN compiled on demand instead of AOT) |
-| `USE_MONO_DECODE` | `OFF` | Xe2 mono decode kernels for Qwen3.5 / Qwen3.6 MoE at TP2, used by SGLang's `--enable-xpu-monokernel` (e.g. `USE_MONO_DECODE=ON pip install -v .`) |
+| `USE_MONO_DECODE` | `OFF` | Xe2 mono decode kernels for Qwen3.5 / Qwen3.6 MoE at TP2 and [MiniCPM5](doc/minicpm5.md), used by SGLang's `--enable-xpu-monokernel` (e.g. `USE_MONO_DECODE=ON pip install -v .`) |
 
 Notes:
 - `OFF` and `0` are both accepted.

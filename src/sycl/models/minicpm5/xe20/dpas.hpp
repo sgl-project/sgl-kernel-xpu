@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <cute/tensor.hpp>
+#include <sycl/ext/oneapi/bfloat16.hpp>
+#include <sycl/sycl.hpp>
+
+#include "sgl_kernel/stage/xe20/xmx.hpp"
+
+namespace sgl_kernel::minicpm5::xe20::MINICPM5_MONO_NAMESPACE {
+using scalar_t = sycl::ext::oneapi::bfloat16;
+using Float8 = stage::xe20::v8f;
+using UInt8 = stage::xe20::v8u;
+using UInt4 = stage::xe20::v4u;
+using Int2 = stage::xe20::v2i;
+
+#ifdef __SYCL_DEVICE_ONLY__
+using stage::xe20::__builtin_IB_subgroup_block_read_flat_transform_u16_k16;
+using stage::xe20::__builtin_IB_subgroup_block_read_flat_transpose_u32_k8;
+#endif
+
+inline uint16_t fp8_bits(uint8_t value) {
+  const uint16_t sign = (value & 128) << 8;
+  const uint16_t magnitude = value & 127;
+  if (magnitude == 127) return sign | 0x7fc0;
+  // The seven finite subnormals need only fixed shifts; normal values retain
+  // the exponent rebias used by the scalar reference.
+  const uint16_t subnormal =
+      magnitude < 2 ? magnitude * 0x3b00u
+                    : (magnitude < 4 ? 0x3b80u + ((magnitude - 2u) << 6) : 0x3c00u + ((magnitude - 4u) << 5));
+  const uint16_t normal = (magnitude << 4) + 0x3c00;
+  return sign | (magnitude == 0 ? 0 : (magnitude < 8 ? subnormal : normal));
+}
+
+constexpr int operand_row(int lane, int word) {
+  return 2 * word + lane / 8;
+}
+
+constexpr int operand_column(int lane) {
+  return 2 * (lane % 8);
+}
+
+inline uint32_t pack16(scalar_t a, scalar_t b) {
+  return uint32_t(sycl::bit_cast<uint16_t>(a)) | (uint32_t(sycl::bit_cast<uint16_t>(b)) << 16);
+}
+
+// E4M3 maps exactly to FP16/256, including signed zeros and subnormals.
+inline uint32_t fp8_half_lanes(uint32_t lanes) {
+  const uint32_t magnitude = lanes & 0x007f007fu;
+  const uint32_t nan = (magnitude + 0x00010001u) & 0x00800080u;
+  // Only E4M3 magnitude127 needs correction: 0x3f80 xor 0x4180=0x7e00.
+  // Each half's sign is disjoint from the correction; all other codes keep
+  // the exact scaled-half expansion, including zero and subnormals.
+  return (((lanes & 0x00800080u) << 8) | (magnitude << 7)) ^ (nan | (nan << 1) | (nan << 7));
+}
+
+inline uint32_t fp8_pair_half(uint32_t bytes) {
+  return fp8_half_lanes((bytes & 255u) | ((bytes & 0xff00u) << 8));
+}
+
+// Bind rejects both NaN encodings. Remaining E4M3 values, including signed
+// zeros and subnormals, map exactly to a half multiplied by 2^-8.
+inline uint32_t finite_fp8_half_lanes(uint32_t lanes) {
+  return ((lanes & 0x00800080u) << 8) | ((lanes & 0x007f007fu) << 7);
+}
+
+inline uint32_t finite_fp8_half_pair(uint32_t bytes) {
+  return finite_fp8_half_lanes((bytes & 255u) | ((bytes & 0xff00u) << 8));
+}
+
+inline int bf16_binary_exponent(uint32_t bits) {
+  const int exponent = int(bits >> 7);
+  return exponent ? exponent - 127 : -102 - int(sycl::clz(bits));
+}
+
+inline float row_half_scale(uint32_t minimum, uint32_t maximum) {
+  if (!maximum) return 1.f;
+  if (maximum >= 0x7f80u) return 0.f;
+  const int shift = sycl::clamp(13 - bf16_binary_exponent(maximum), -114, 118);
+  // A BF16 significand has seven fraction bits. Above this threshold it
+  // fits exactly even in a half subnormal; wider rows use BF16 DPAS.
+  if (bf16_binary_exponent(minimum) + shift < -17) return 0.f;
+  return sycl::bit_cast<float>(uint32_t(127 + shift) << 23);
+}
+
+inline float fp8_restore(float scale) {
+  const uint32_t exponent = sycl::bit_cast<uint32_t>(scale) >> 23;
+  return sycl::bit_cast<float>((262u - exponent) << 23);
+}
+
+inline uint32_t pack_scaled_half(scalar_t first, scalar_t second, float scale) {
+  const uint16_t lo = sycl::bit_cast<uint16_t>(sycl::half(float(first) * scale));
+  const uint16_t hi = sycl::bit_cast<uint16_t>(sycl::half(float(second) * scale));
+  return uint32_t(lo) | (uint32_t(hi) << 16);
+}
+
+inline uint32_t half_pair_to_bf16(uint32_t pair) {
+  const auto halves = sycl::bit_cast<sycl::vec<sycl::half, 2>>(pair);
+  const auto bits = (halves.convert<float>() * 256.f).as<sycl::vec<uint32_t, 2>>();
+  return (bits[0] >> 16) | (bits[1] & 0xffff0000u);
+}
+
+inline uint32_t fp8_pair_bf16(uint32_t bytes) {
+  // Weight conversion alone uses FP16; BF16 activations retain their range.
+  return half_pair_to_bf16(fp8_pair_half(bytes));
+}
+
+// Two E4M3 bytes already occupy bits0..7 and16..23. NK projections pair
+// K(0,2) and K(1,3), matching the reference's permuted packed-A layout.
+inline uint32_t fp8_lanes(uint32_t lanes) {
+  return half_pair_to_bf16(fp8_half_lanes(lanes));
+}
+
+// Keep BF16 M8's measured shift/OR schedule. Other shapes use an exactly
+// equivalent packed NaN correction with fewer integer instructions.
+template <int Rows>
+constexpr bool FP8NanMultiply = Rows != 8;
+
+inline uint32_t fp8_half_lanes_multiply(uint32_t lanes) {
+  const uint32_t magnitude = lanes & 0x007f007fu;
+  const uint32_t nan = (magnitude + 0x00010001u) & 0x00800080u;
+  return (((lanes & 0x00800080u) << 8) | (magnitude << 7)) ^ (nan * 0x83u);
+}
+
+template <int Rows>
+inline uint32_t fp8_lanes_rows(uint32_t lanes) {
+  static_assert(Rows >= 1 && Rows <= 8);
+  if constexpr (FP8NanMultiply<Rows>) {
+    const uint32_t halves = fp8_half_lanes_multiply(lanes);
+    return half_pair_to_bf16(halves);
+  } else {
+    return fp8_lanes(lanes);
+  }
+}
+
+template <int Rows>
+inline uint32_t fp8_pair_rows(uint32_t bytes) {
+  if constexpr (FP8NanMultiply<Rows>)
+    return fp8_lanes_rows<Rows>((bytes & 255u) | ((bytes & 0xff00u) << 8));
+  else
+    return fp8_pair_bf16(bytes);
+}
+
+inline void dpas16(Float8& out, const UInt4& a, const UInt8& b) {
+  stage::xe20::dpas16<scalar_t>(out, a, b);
+}
+
+template <int Rows>
+#ifdef __clang__
+using ProjectionAccumulator = float __attribute__((ext_vector_type(Rows)));
+#else
+using ProjectionAccumulator = sycl::vec<float, Rows>;
+#endif
+
+// Projection rows are batch items, unlike the eight simultaneous Q heads in
+// attention. Use the smallest supported physical repeat; non-power-of-two
+// batches ignore the extra physical rows and store only real request rows.
+// The inline form consumes the existing lane-packed operands directly and
+// pins the physical repeat and FP32 accumulator. The CuTe MMA atoms expose a
+// separate A fragment for each repeat, which needs a matching lane packing.
+template <int Rows, bool Half = false>
+inline void dpas_rows(Float8& out, const UInt4& a, const UInt8& b) {
+  static_assert(Rows >= 1 && Rows <= 8);
+  if constexpr (Rows == 3) {
+    dpas_rows<4, Half>(out, a, b);
+  } else if constexpr (Rows > 4 && Rows < 8) {
+    dpas_rows<8, Half>(out, a, b);
+  } else if constexpr (Rows == 8) {
+    if constexpr (Half)
+      stage::xe20::dpas_hf(out, a, b);
+    else
+      dpas16(out, a, b);
+  } else {
+    ProjectionAccumulator<Rows> values;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+      values[r] = out[r];
+#ifdef __SYCL_DEVICE_ONLY__
+#define MINICPM5_ROW_DPAS_CASE(Kind, R, N)                         \
+  asm("{\n"                                                        \
+      ".decl DST v_type=G type=f num_elts=" #N                     \
+      " alias=<%0,0>\n"                                            \
+      ".decl SRC1_UD v_type=G type=UD num_elts=128 alias=<%2,0>\n" \
+      ".decl SRC2_UD v_type=G type=UD num_elts=64 "                \
+      "alias=<%1,0>\n" Kind #R                                     \
+      " (M1, 16) DST.0 DST.0 SRC1_UD.0 SRC2_UD(0,0)\n"             \
+      "}\n"                                                        \
+      : "+rw"(values)                                              \
+      : "rw"(a), "rw"(b))
+#define MINICPM5_REPEAT(R, N)                        \
+  if constexpr (Rows == R) {                         \
+    if constexpr (Half)                              \
+      MINICPM5_ROW_DPAS_CASE("dpas.hf.hf.8.", R, N); \
+    else                                             \
+      MINICPM5_ROW_DPAS_CASE("dpas.bf.bf.8.", R, N); \
+  }
+    MINICPM5_REPEAT(1, 16)
+    MINICPM5_REPEAT(2, 32)
+    MINICPM5_REPEAT(4, 64)
+#undef MINICPM5_REPEAT
+#undef MINICPM5_ROW_DPAS_CASE
+#else
+    (void)a;
+    (void)b;
+#endif
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+      out[r] = values[r];
+  }
+}
+
+template <int Rows>
+inline UInt4 input_tile(int lane, const scalar_t* input, int k, const int (&offsets)[Rows]) {
+  UInt4 a;
+#pragma unroll
+  for (int word = 0; word < 4; ++word) {
+    const int row = operand_row(lane, word);
+    const int column = k + operand_column(lane);
+    a[word] =
+        row < Rows && offsets[row] >= 0 ? pack16(input[offsets[row] + column], input[offsets[row] + column + 1]) : 0u;
+  }
+  return a;
+}
+
+// NK storage: one lane reads sixteen contiguous K elements of one output.
+// FP8 is converted exactly to BF16 before FP32 DPAS accumulation.
+template <int Rows, int K>
+inline Float8 projection_nk(
+    sycl::sub_group sg,
+    const uint8_t* weight,
+    const scalar_t* input,
+    const int (&offsets)[Rows],
+    int begin = 0,
+    int end = K) {
+  static_assert(K % 16 == 0);
+  const int lane = sg.get_local_linear_id();
+  weight += size_t(lane) * K;
+  Float8 result{};
+  auto current = *reinterpret_cast<const sycl::uint4*>(weight + begin);
+  for (int k = begin; k < end; k += 16) {
+    sycl::uint4 next;
+    if (k + 16 < end) next = *reinterpret_cast<const sycl::uint4*>(weight + k + 16);
+    UInt8 b;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      b[p] = fp8_pair_rows<Rows>(current[p / 2] >> (16 * (p % 2)));
+    }
+    dpas_rows<Rows>(result, input_tile<Rows>(lane, input, k, offsets), b);
+    if (k + 16 < end) current = next;
+  }
+  return result;
+}
+
+// Layout-B stores contiguous N columns per K row. The VNNI copy gives
+// each lane four consecutive K bytes per dword for its output column.
+template <int Columns, int N, int K>
+inline void load_expert_tile(uint32_t (&out)[Columns / 2], const uint8_t* weight, int column, int k) {
+  static_assert(Columns == 16 || Columns == 32 || Columns == 64);
+  static_assert(N % Columns == 0 && K % 32 == 0);
+  using Copy = std::conditional_t<
+      Columns == 16,
+      cute::XE_2D_U8x32x16_LD_V,
+      std::conditional_t<Columns == 32, cute::XE_2D_U8x32x32_LD_V, cute::XE_2D_U8x32x64_LD_V>>;
+  Copy::copy(weight, N, K, N, cute::intel::coord_t{column, k}, reinterpret_cast<uint8_t*>(out));
+}
+
+template <int Rows, int K, int N>
+inline Float8 projection_layout_b(
+    sycl::sub_group sg,
+    const uint8_t* weight,
+    int column,
+    const scalar_t* input,
+    const int (&offsets)[Rows],
+    int begin = 0,
+    int end = K) {
+  const int lane = sg.get_local_linear_id();
+  Float8 result{};
+  for (int k = begin; k < end; k += 32) {
+    uint32_t tile[8];
+    load_expert_tile<16, N, K>(tile, weight, column, k);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      UInt8 b;
+#pragma unroll
+      for (int pair = 0; pair < 8; ++pair)
+        b[pair] = fp8_pair_rows<Rows>(tile[half * 4 + pair / 2] >> (16 * (pair % 2)));
+      dpas_rows<Rows>(result, input_tile<Rows>(lane, input, k + half * 16, offsets), b);
+    }
+  }
+  return result;
+}
+
+}  // namespace sgl_kernel::minicpm5::xe20::MINICPM5_MONO_NAMESPACE

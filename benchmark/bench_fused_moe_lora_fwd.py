@@ -750,6 +750,16 @@ def _cost(inp, elem: int):
     return flops, weight_bytes + act_bytes
 
 
+def _max_abs_diff(x: torch.Tensor, y: torch.Tensor, chunk: int = 1 << 24) -> float:
+    """max |x - y| in fp32, chunked: a full fp32 copy of a large output does not fit on 12 GB."""
+    x, y = x.reshape(-1), y.reshape(-1)
+    diff = 0.0
+    for i in range(0, x.numel(), chunk):
+        d = (x[i : i + chunk].float() - y[i : i + chunk].float()).abs().max()
+        diff = max(diff, d.item())
+    return diff
+
+
 def run(suite: str, dtype, check: bool):
     cfg = SUITES[suite]
     rows: List[dict] = []
@@ -759,18 +769,13 @@ def run(suite: str, dtype, check: bool):
                 for M in cfg["tokens"]:
                     inp = make_inputs(model, launch, M, rank, dtype)
                     if check:
-                        a, b = dict(inp), dict(inp)
-                        a["output"] = inp["output"].clone()
-                        b["output"] = inp["output"].clone()
+                        # One clone for SYCL; Triton adds into inp["output"] itself (the timed
+                        # calls below accumulate into it anyway).
+                        a = dict(inp, output=inp["output"].clone())
                         _call(fused_moe_lora, a)
-                        _call(_fused_moe_lora, b)
-                        diff = (
-                            (a["output"].float() - b["output"].float())
-                            .abs()
-                            .max()
-                            .item()
-                        )
-                        del a, b
+                        _call(_fused_moe_lora, inp)
+                        diff = _max_abs_diff(a["output"], inp["output"])
+                        del a
                     else:
                         diff = float("nan")
                     t_sycl = triton.testing.do_bench(
@@ -813,6 +818,8 @@ def run(suite: str, dtype, check: bool):
                         flush=True,
                     )
                     del inp
+                    # Return cached blocks so large cases fit on 12 GB cards.
+                    torch.xpu.empty_cache()
     df = pd.DataFrame(rows)
     print("\n" + df.round(3).to_string(index=False))
     print("\nSummary by provider (mean / min / max over all cases):")

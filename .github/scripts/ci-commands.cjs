@@ -66,11 +66,20 @@ module.exports = async function handleCommand({ github, context, core }) {
         messages.push(`${workflow}: no failed run for the current PR head.`);
       }
     } else if (workflow === "pr-test-xpu.yml") {
-      await github.rest.actions.createWorkflowDispatch({
-        ...repo, workflow_id: workflow, ref: repository.default_branch,
-        inputs: { pr_number: String(pr.number), head_sha: pr.head.sha },
-      });
-      messages.push(`${workflow}: dispatched for PR #${pr.number} at \`${pr.head.sha}\`.`);
+      // Re-run an existing non-skipped pull_request run so GitHub updates the PR check
+      // status in place; fall back to workflow_dispatch when no eligible PR run exists
+      // (e.g., the PR run was skipped before `run-ci` was added).
+      const latestPr = candidates.find((run) => run.event === "pull_request");
+      if (latestPr && latestPr.conclusion !== "skipped") {
+        await github.rest.actions.reRunWorkflow({ ...repo, run_id: latestPr.id });
+        messages.push(`${workflow}: requested full rerun: ${latestPr.html_url}`);
+      } else {
+        await github.rest.actions.createWorkflowDispatch({
+          ...repo, workflow_id: workflow, ref: repository.default_branch,
+          inputs: { pr_number: String(pr.number), head_sha: pr.head.sha },
+        });
+        messages.push(`${workflow}: dispatched for PR #${pr.number} at \`${pr.head.sha}\`.`);
+      }
     } else if (latest && latest.conclusion !== "skipped") {
       await github.rest.actions.reRunWorkflow({ ...repo, run_id: latest.id });
       messages.push(`${workflow}: requested full rerun: ${latest.html_url}`);

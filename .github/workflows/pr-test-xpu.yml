@@ -234,6 +234,7 @@ jobs:
           contains(join(github.event.pull_request.labels.*.name, ','), 'perf') &&
           github.event.pull_request.head.repo.full_name != github.repository &&
           hashFiles('ci_has_lower.txt') != ''
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: baseline-update-pr-${{ github.event.pull_request.number }}
@@ -376,6 +377,7 @@ jobs:
 
       - name: Upload build log
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: cri-build-log-${{ github.event.pull_request.number || github.sha }}

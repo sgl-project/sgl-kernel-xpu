@@ -226,7 +226,7 @@ def causal_conv1d_update_ref(
     return (out if activation is None else F.silu(out)).to(dtype=dtype_in)
 
 
-@pytest.mark.parametrize("itype", [torch.bfloat16, torch.float])
+@pytest.mark.parametrize("itype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("silu_activation", [True])
 @pytest.mark.parametrize("has_bias", [True])
 @pytest.mark.parametrize("has_initial_state", [True, False])
@@ -308,7 +308,7 @@ def test_causal_conv1d_update(dim, width, seqlen, has_bias, silu_activation, ity
     assert torch.allclose(out, out_ref, rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize("itype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("itype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("silu_activation", [False, True])
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("seqlen", [1, 4, 5])
@@ -328,7 +328,7 @@ def test_causal_conv1d_update_with_batch_gather(
     padded_batch_size = batch_size + padding
     total_entries = 10 * batch_size
 
-    x = torch.randn(padded_batch_size, dim, 1, device=device, dtype=itype)
+    x = torch.randn(padded_batch_size, dim, seqlen, device=device, dtype=itype)
     x_ref = x.clone()
 
     conv_state_indices = torch.randperm(total_entries)[:batch_size].to(
@@ -539,6 +539,353 @@ def test_causal_conv1d_varlen_long_preserves_padding(pad_first, layout):
     torch.testing.assert_close(out[:, valid], expected.squeeze(0), rtol=1e-2, atol=5e-2)
     torch.testing.assert_close(conv_states[1:2], final_state, rtol=1e-2, atol=5e-2)
     assert torch.equal(conv_states[0], conv_states_before[0])
+
+
+def _tol_for_dtype(itype):
+    if itype == torch.float32:
+        return 3e-4, 1e-3
+    if itype == torch.float16:
+        return 3e-3, 5e-3
+    return 1e-2, 5e-2
+
+
+@pytest.mark.parametrize("itype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [2, 3, 4])
+@pytest.mark.parametrize("silu_activation", [False, True])
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("conv_state_layout", ["BDL", "BLD"])
+@pytest.mark.parametrize("dim", [63, 64, 2050])
+def test_causal_conv1d_varlen_token_major(
+    itype, width, silu_activation, has_bias, conv_state_layout, dim
+):
+    torch.manual_seed(42)
+    rtol, atol = _tol_for_dtype(itype)
+    # Mix short (<K), boundary (15/16/17/31/32/33/64/65), and long sequences + pad slots.
+    seqlens = [1, 3, 15, 16, 17, 63, 64, 65, 130]
+    total_tokens = sum(seqlens)
+    batch = len(seqlens)
+    total_slots = batch * 3
+
+    x = torch.randn(total_tokens, dim, device=device, dtype=itype).T
+    x_ref = x.clone()
+    weight = torch.randn(dim, width, device=device, dtype=itype)
+    bias = torch.randn(dim, device=device, dtype=itype) if has_bias else None
+
+    if conv_state_layout == "BDL":
+        conv_states = torch.randn(
+            total_slots, dim, width - 1, device=device, dtype=itype
+        )
+    else:
+        conv_states = torch.randn(
+            total_slots, width - 1, dim, device=device, dtype=itype
+        ).transpose(1, 2)
+    conv_states_ref = conv_states.clone()
+
+    query_start_loc = torch.tensor(
+        [0] + list(torch.cumsum(torch.tensor(seqlens), 0).tolist()),
+        dtype=torch.int32,
+        device=device,
+    )
+    slots = torch.randperm(total_slots, dtype=torch.int32, device=device)[:batch]
+    # Mark two entries as padded to verify non-destructive handling.
+    slots[1] = PAD_SLOT_ID
+    slots[6] = PAD_SLOT_ID
+    has_initial_state = torch.tensor(
+        [i % 2 == 0 for i in range(batch)], dtype=torch.bool, device=device
+    )
+    activation = "silu" if silu_activation else None
+
+    out = causal_conv1d_fn_xpu(
+        x,
+        weight,
+        bias=bias,
+        conv_states=conv_states,
+        query_start_loc=query_start_loc,
+        cache_indices=slots,
+        has_initial_state=has_initial_state,
+        activation=activation,
+        pad_slot_id=PAD_SLOT_ID,
+    )
+
+    offset = 0
+    for b, sl in enumerate(seqlens):
+        sl_slice = slice(offset, offset + sl)
+        offset += sl
+        slot = int(slots[b].item())
+        if slot == PAD_SLOT_ID:
+            assert torch.equal(out[:, sl_slice], x_ref[:, sl_slice])
+            continue
+        init_s = conv_states_ref[slot : slot + 1] if has_initial_state[b] else None
+        out_b, final_b = causal_conv1d_ref(
+            x_ref[:, sl_slice].unsqueeze(0),
+            weight,
+            bias,
+            initial_states=init_s,
+            return_final_states=True,
+            activation=activation,
+        )
+        torch.testing.assert_close(
+            out[:, sl_slice], out_b.squeeze(0), rtol=rtol, atol=atol
+        )
+        torch.testing.assert_close(
+            conv_states[slot : slot + 1], final_b, rtol=rtol, atol=atol
+        )
+
+
+@pytest.mark.parametrize("seqlen", [16, 1024])
+@pytest.mark.parametrize("dim", [63, 256])
+@pytest.mark.parametrize("itype", [torch.bfloat16, torch.float16])
+def test_causal_conv1d_3d_token_major(seqlen, dim, itype):
+    torch.manual_seed(7)
+    rtol, atol = _tol_for_dtype(itype)
+    batch, width = 3, 4
+    x = torch.randn(batch, seqlen, dim, device=device, dtype=itype).transpose(1, 2)
+    x_ref = x.clone()
+    weight = torch.randn(dim, width, device=device, dtype=itype)
+    bias = torch.randn(dim, device=device, dtype=itype)
+    conv_states = torch.randn(batch, dim, width - 1, device=device, dtype=itype)
+    conv_states_ref = conv_states.clone()
+    has_initial_state = torch.tensor(
+        [True, False, True], dtype=torch.bool, device=device
+    )
+
+    out = causal_conv1d_fn_xpu(
+        x,
+        weight,
+        bias=bias,
+        conv_states=conv_states,
+        has_initial_state=has_initial_state,
+        activation="silu",
+    )
+    for b in range(batch):
+        init_s = conv_states_ref[b : b + 1] if has_initial_state[b] else None
+        out_b, final_b = causal_conv1d_ref(
+            x_ref[b : b + 1],
+            weight,
+            bias,
+            initial_states=init_s,
+            return_final_states=True,
+            activation="silu",
+        )
+        torch.testing.assert_close(out[b : b + 1], out_b, rtol=rtol, atol=atol)
+        torch.testing.assert_close(
+            conv_states[b : b + 1], final_b, rtol=rtol, atol=atol
+        )
+
+
+@pytest.mark.parametrize("itype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [2, 3, 4])
+@pytest.mark.parametrize("state_layout", ["BDL", "BLD"])
+@pytest.mark.parametrize("dim", [63, 65, 256, 2050])
+@pytest.mark.parametrize("batch", [1, 16])
+def test_causal_conv1d_update_single_step_layouts(
+    itype, width, state_layout, dim, batch
+):
+    torch.manual_seed(11)
+    rtol, atol = _tol_for_dtype(itype)
+    x = torch.randn(batch, dim, device=device, dtype=itype)
+    x_ref = x.clone()
+    weight = torch.randn(dim, width, device=device, dtype=itype)
+    bias = torch.randn(dim, device=device, dtype=itype)
+    if state_layout == "BDL":
+        conv_state = torch.randn(batch, dim, width - 1, device=device, dtype=itype)
+    else:
+        conv_state = torch.randn(
+            batch, width - 1, dim, device=device, dtype=itype
+        ).transpose(1, 2)
+    conv_state_ref = conv_state.clone()
+
+    out = causal_conv1d_update_xpu(x, conv_state, weight, bias, activation="silu")
+    out_ref = causal_conv1d_update_ref(
+        x_ref, conv_state_ref, weight, bias, activation="silu"
+    )
+    assert torch.equal(conv_state, conv_state_ref)
+    torch.testing.assert_close(out, out_ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("itype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [2, 3, 4])
+@pytest.mark.parametrize("seqlen", [1, 4])
+@pytest.mark.parametrize("use_circular", [False, True])
+def test_causal_conv1d_update_state_len_and_circular(
+    itype, width, seqlen, use_circular
+):
+    torch.manual_seed(13)
+    rtol, atol = _tol_for_dtype(itype)
+    batch, dim = 4, 130
+    state_len = width + 2
+    x = torch.randn(batch, dim, seqlen, device=device, dtype=itype)
+    x_ref = x.clone()
+    weight = torch.randn(dim, width, device=device, dtype=itype)
+    bias = torch.randn(dim, device=device, dtype=itype)
+    conv_state = torch.randn(batch, dim, state_len, device=device, dtype=itype)
+    conv_state_ref = conv_state.clone()
+    cache_seqlens = (
+        torch.tensor([0, 2, 5, 11], dtype=torch.int32, device=device)
+        if use_circular
+        else None
+    )
+
+    out = causal_conv1d_update_xpu(
+        x, conv_state, weight, bias, activation="silu", cache_seqlens=cache_seqlens
+    )
+    out_ref = causal_conv1d_update_ref(
+        x_ref,
+        conv_state_ref,
+        weight,
+        bias,
+        activation="silu",
+        cache_seqlens=cache_seqlens,
+    )
+    assert torch.equal(conv_state, conv_state_ref)
+    torch.testing.assert_close(out, out_ref, rtol=rtol, atol=atol)
+
+
+def test_causal_conv1d_xpu_graph():
+    torch.manual_seed(21)
+    dim, width = 256, 4
+    # 1. Varlen Token-Major Prefill (long tiled path)
+    seqlens = [512, 512]
+    total_tokens = sum(seqlens)
+    batch = len(seqlens)
+    x = torch.randn(total_tokens, dim, device=device, dtype=torch.bfloat16).T
+    weight = torch.randn(dim, width, device=device, dtype=torch.bfloat16) * 0.1
+    bias = torch.randn(dim, device=device, dtype=torch.bfloat16)
+    conv_states = torch.randn(
+        batch, dim, width - 1, device=device, dtype=torch.bfloat16
+    )
+    query_start_loc = torch.tensor([0, 512, 1024], dtype=torch.int32, device=device)
+    cache_indices = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    has_initial_state = torch.tensor([True, False], dtype=torch.bool, device=device)
+
+    # Warmup
+    x_warm = x.clone()
+    cs_warm = conv_states.clone()
+    causal_conv1d_fn_xpu(
+        x_warm, weight, bias, cs_warm, query_start_loc, cache_indices, has_initial_state
+    )
+    torch.xpu.synchronize()
+
+    g_fwd = torch.xpu.XPUGraph()
+    x_cap = x.clone()
+    cs_cap = conv_states.clone()
+    with torch.xpu.graph(g_fwd):
+        causal_conv1d_fn_xpu(
+            x_cap,
+            weight,
+            bias,
+            cs_cap,
+            query_start_loc,
+            cache_indices,
+            has_initial_state,
+        )
+
+    # Replay with fresh data
+    x_new = torch.randn(total_tokens, dim, device=device, dtype=torch.bfloat16).T
+    cs_new = torch.randn(batch, dim, width - 1, device=device, dtype=torch.bfloat16)
+    x_cap.copy_(x_new)
+    cs_cap.copy_(cs_new)
+    g_fwd.replay()
+    torch.xpu.synchronize()
+
+    x_eager = x_new.clone()
+    cs_eager = cs_new.clone()
+    causal_conv1d_fn_xpu(
+        x_eager,
+        weight,
+        bias,
+        cs_eager,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+    )
+    torch.testing.assert_close(x_cap, x_eager)
+    torch.testing.assert_close(cs_cap, cs_eager)
+
+    # 2. Decode (BDL and BLD)
+    for layout in ["BDL", "BLD"]:
+        xd = torch.randn(16, dim, device=device, dtype=torch.bfloat16)
+        if layout == "BDL":
+            csd = torch.randn(16, dim, width - 1, device=device, dtype=torch.bfloat16)
+        else:
+            csd = torch.randn(
+                16, width - 1, dim, device=device, dtype=torch.bfloat16
+            ).transpose(1, 2)
+        g_dec = torch.xpu.XPUGraph()
+        xd_cap = xd.clone()
+        csd_cap = csd.clone()
+        with torch.xpu.graph(g_dec):
+            causal_conv1d_update_xpu(xd_cap, csd_cap, weight, bias, activation="silu")
+
+        xd_new = torch.randn_like(xd)
+        csd_new = torch.randn_like(csd)
+        xd_cap.copy_(xd_new)
+        csd_cap.copy_(csd_new)
+        g_dec.replay()
+        torch.xpu.synchronize()
+
+        xd_eager = xd_new.clone()
+        csd_eager = csd_new.clone()
+        causal_conv1d_update_xpu(xd_eager, csd_eager, weight, bias, activation="silu")
+        torch.testing.assert_close(xd_cap, xd_eager)
+        torch.testing.assert_close(csd_cap, csd_eager)
+
+
+def test_causal_conv1d_stride_overflow():
+    """Verify 64-bit stride handling with an unused outer stride > 2^31."""
+    torch.manual_seed(31)
+    huge_stride = (1 << 31) + 128
+    dim, width, seqlen = 64, 4, 8
+    weight = torch.randn(dim, width, device=device, dtype=torch.bfloat16)
+    bias = torch.randn(dim, device=device, dtype=torch.bfloat16)
+
+    # 3D fwd with huge batch stride (batch == 1, so index 0 is the only one accessed)
+    base_x = torch.randn(seqlen, dim, device=device, dtype=torch.bfloat16)
+    x_wide = torch.as_strided(base_x.clone(), (1, dim, seqlen), (huge_stride, 1, dim))
+    x_ref = base_x.clone().T.unsqueeze(0)
+    base_cs = torch.randn(dim, width - 1, device=device, dtype=torch.bfloat16)
+    cs_wide = torch.as_strided(
+        base_cs.clone(), (1, dim, width - 1), (huge_stride, width - 1, 1)
+    )
+    cs_ref = base_cs.clone().unsqueeze(0)
+    has_init = torch.ones(1, dtype=torch.bool, device=device)
+
+    causal_conv1d_fn_xpu(
+        x_wide, weight, bias=bias, conv_states=cs_wide, has_initial_state=has_init
+    )
+    out_ref, final_ref = causal_conv1d_ref(
+        x_ref, weight, bias, initial_states=cs_ref, return_final_states=True
+    )
+    torch.testing.assert_close(x_wide, out_ref, rtol=1e-2, atol=5e-2)
+    torch.testing.assert_close(cs_wide, final_ref, rtol=1e-2, atol=5e-2)
+
+    # Decode update with huge batch stride
+    xd_base = torch.randn(dim, device=device, dtype=torch.bfloat16)
+    xd_wide = torch.as_strided(xd_base.clone(), (1, dim, 1), (huge_stride, 1, 1))
+    csd_wide = torch.as_strided(
+        base_cs.clone(), (1, dim, width - 1), (huge_stride, width - 1, 1)
+    )
+    csd_ref = base_cs.clone().unsqueeze(0)
+    causal_conv1d_update_xpu(xd_wide, csd_wide, weight, bias=bias, activation="silu")
+    out_d_ref = causal_conv1d_update_ref(
+        xd_base.clone().unsqueeze(0).unsqueeze(-1),
+        csd_ref,
+        weight,
+        bias,
+        activation="silu",
+    )
+    torch.testing.assert_close(xd_wide, out_d_ref, rtol=1e-2, atol=5e-2)
+    assert torch.equal(csd_wide, csd_ref)
+
+
+def test_causal_conv1d_rejects_float32():
+    x = torch.randn(1, 64, 8, device=device, dtype=torch.float32)
+    w = torch.randn(64, 4, device=device, dtype=torch.float32)
+    cs = torch.randn(1, 64, 3, device=device, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="must have dtype"):
+        causal_conv1d_fn_xpu(x, w)
+    with pytest.raises(RuntimeError, match="must have dtype"):
+        causal_conv1d_update_xpu(x[:, :, :1], cs, w)
 
 
 if __name__ == "__main__":

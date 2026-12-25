@@ -11,7 +11,9 @@
 // - fp8 e4m3 linears [N][K] with 128x128 block scales [N / 128][K / 128] fp32:
 //   GDN in_proj_qkvz / out_proj, attention qkv_proj / o_proj, the shared
 //   expert, and the routed experts w13 [E][2 I][H] / w2 [E][H][I] with scales
-//   [E][2 I / 128][H / 128] / [E][H / 128][I / 128] (SGLang FusedMoE layout).
+//   [E][2 I / 128][H / 128] / [E][H / 128][I / 128] (SGLang FusedMoE). The
+//   expert weights in Layout-B (strides (N K, 1, N): K rows of N bytes), as
+//   sgl_kernel.prepare_moe_weights converts them for the Xe2 MoE GEMMs.
 // - 16-bit (the layer dtype DT): norms, router, shared-expert gate, GDN
 //   in_proj_ba (b | a) and conv1d, the MTP fc.
 // Caches (SGLang pools, used in place):

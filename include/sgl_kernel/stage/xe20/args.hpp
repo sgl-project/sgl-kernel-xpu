@@ -48,8 +48,9 @@ struct Ptrs {
   // layer, a rounded copy in a bf16 one (the router is read in the model's dtype
   // and rounded in the batched / verify kernels' loads)
   const e16* ba_h;
-  // out_proj / o_proj [2048][2048], w13 [E][512][2048], w2 [E][2048][256],
-  // shared w13 [512][2048], shared w2 [2048][256]
+  // out_proj / o_proj [2048][2048], w13 [E][512][2048], w2 [E][2048][256]
+  // (both Layout-B: an expert as K rows of N bytes), shared w13 [512][2048],
+  // shared w2 [2048][256]
   const uint8_t *out_w, *w13, *w2, *sw13, *sw2;
   // [16][16], [E][4][16], [E][16][2], [4][16], [16][2]
   const float *out_s, *w13_s, *w2_s, *sw13_s, *sw2_s;

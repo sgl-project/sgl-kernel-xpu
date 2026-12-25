@@ -544,6 +544,62 @@ int64_t qwen35_mailbox_never() {
   return (int64_t)sgl_mono::MB_NEVER;
 }
 
+// Routed experts [E][n][k] fp8 in Layout-B (sgl_kernel.prepare_moe_weights on
+// Xe2, the layout the Xe2 MoE GEMMs read): strides (n * k, 1, n), i.e. each
+// expert stored as k rows of n bytes, 64-B aligned (2D block loads).
+const uint8_t* experts_lb(const at::Tensor& t, int64_t n, int64_t k, const char* name) {
+  using namespace sgl_mono;
+  TORCH_CHECK(
+      t.scalar_type() == at::kFloat8_e4m3fn && t.dim() == 3 && t.size(0) == NE && t.size(1) == n && t.size(2) == k &&
+          t.stride(0) == n * k && t.stride(1) == 1 && t.stride(2) == n &&
+          reinterpret_cast<uintptr_t>(t.data_ptr()) % 64 == 0,
+      "qwen35: ",
+      name,
+      " must be e4m3 [",
+      NE,
+      ", ",
+      n,
+      ", ",
+      k,
+      "] in Layout-B (strides (",
+      n * k,
+      ", 1, ",
+      n,
+      "), 64-B aligned: sgl_kernel.prepare_moe_weights; the Python sgl_kernel.qwen35_decode.qwen35_prepare_layer "
+      "converts it), got ",
+      t.scalar_type(),
+      " ",
+      t.sizes(),
+      " strides ",
+      t.strides(),
+      " data_ptr % 64 = ",
+      reinterpret_cast<uintptr_t>(t.data_ptr()) % 64);
+  return static_cast<const uint8_t*>(t.data_ptr());
+}
+
+// The routed experts as qwen35_prepare_layer gets them, before the Python side converts them in place:
+// e4m3 [E][n][k] on the layer's device (the strides are checked after the conversion).
+void experts_in(const at::Tensor& t, const at::Tensor& dev_ref, int64_t n, int64_t k, const char* name) {
+  using namespace sgl_mono;
+  TORCH_CHECK(
+      t.scalar_type() == at::kFloat8_e4m3fn && t.dim() == 3 && t.size(0) == NE && t.size(1) == n && t.size(2) == k &&
+          t.device() == dev_ref.device(),
+      "qwen35_prepare_layer: ",
+      name,
+      " must be e4m3 [",
+      NE,
+      ", ",
+      n,
+      ", ",
+      k,
+      "] on the layer's device, got ",
+      t.scalar_type(),
+      " ",
+      t.sizes(),
+      " on ",
+      t.device());
+}
+
 // The tensor list of qwen35_layer_desc from a layer's SGLang tensors (used in
 // place where the kernels read them as they are, else copies the caller keeps
 // with the descriptor): the 128x128 block scales as row-major fp32, and for a
@@ -551,10 +607,10 @@ int64_t qwen35_mailbox_never() {
 // fp16: the tensor itself in an fp16 layer, a copy rounded once in a bf16 one).
 // Input order, both kinds: 0 input_layernorm [2048], 1 post_attention_layernorm
 // [2048], 2 router [256, 2048], 3 shared_expert_gate [1, 2048], 4 o_proj /
-// out_proj fp8 [2048, K], 5 its scales, 6 w13 fp8 [256, 512, 2048], 7 its
-// scales [256, 4, 16], 8 w2 fp8 [256, 2048, 256], 9 its scales [256, 16, 2], 10
-// shared gate_up fp8 [512, 2048], 11 its scales, 12 shared down fp8 [2048,
-// 256], 13 its scales; attention: 14 qkv_proj fp8 [4608, 2048], 15 its scales,
+// out_proj fp8 [2048, K], 5 its scales, 6 w13 fp8 [256, 512, 2048] (Layout-B), 7
+// its scales [256, 4, 16], 8 w2 fp8 [256, 2048, 256] (Layout-B), 9 its scales
+// [256, 16, 2], 10 shared gate_up fp8 [512, 2048], 11 its scales, 12 shared
+// down fp8 [2048, 256], 13 its scales; attention: 14 qkv_proj fp8 [4608, 2048], 15 its scales,
 // 16 q_norm [256], 17 k_norm [256]; GatedDeltaNet: 14 in_proj_qkvz fp8 [6144,
 // 2048], 15 its scales, 16 in_proj_ba [32, 2048], 17 conv1d [4096, (1,) 4], 18
 // A_log fp32 [16], 19 dt_bias [16], 20 norm [128].
@@ -563,6 +619,9 @@ std::vector<at::Tensor> qwen35_prepare_layer(bool attn, const std::vector<at::Te
   TORCH_CHECK(t.size() == (attn ? 18u : 21u), "qwen35_prepare_layer: ", attn ? 18 : 21, " tensors expected");
   std::vector<at::Tensor> o(t.begin(), t.end());
   const int64_t ok = attn ? NQ * HD : VD;
+  // dtype, shape and device only; the Python wrapper checks the strides before it converts
+  experts_in(t[6], t[0], 2 * INTER, HID, "w13");
+  experts_in(t[8], t[0], HID, INTER, "w2");
   o[5] = scale_blk(t[5], HID / QB, ok / QB, "out scale");
   o[7] = scale_exp(t[7], NE, 2 * INTER / QB, HID / QB, "w13 scale");
   o[9] = scale_exp(t[9], NE, HID / QB, INTER / QB, "w2 scale");
@@ -606,19 +665,9 @@ qwen35_layer_desc(bool attn, const std::vector<at::Tensor>& t, const at::Tensor&
   const int64_t ok = attn ? NQ * HD : VD;
   P.out_w = w_nk(t[4], HID, ok, attn ? "o_proj" : "out_proj");
   P.out_s = scale_rows(t[5], HID / QB, ok / QB, "out scale");
-  TORCH_CHECK(
-      t[6].scalar_type() == at::kFloat8_e4m3fn && t[6].is_contiguous() && t[6].dim() == 3 && t[6].size(0) == NE &&
-          t[6].size(1) == 2 * INTER && t[6].size(2) == HID,
-      "qwen35: w13 must be contiguous [256, 512, 2048] e4m3 (SGLang FusedMoE layout per rank), got ",
-      t[6].sizes());
-  TORCH_CHECK(
-      t[8].scalar_type() == at::kFloat8_e4m3fn && t[8].is_contiguous() && t[8].dim() == 3 && t[8].size(0) == NE &&
-          t[8].size(1) == HID && t[8].size(2) == INTER,
-      "qwen35: w2 must be contiguous [256, 2048, 256] e4m3, got ",
-      t[8].sizes());
-  P.w13 = static_cast<const uint8_t*>(t[6].data_ptr());
+  P.w13 = experts_lb(t[6], 2 * INTER, HID, "w13");
   P.w13_s = scale_exp_rows(t[7], NE, 2 * INTER / QB, HID / QB, "w13 scale");
-  P.w2 = static_cast<const uint8_t*>(t[8].data_ptr());
+  P.w2 = experts_lb(t[8], HID, INTER, "w2");
   P.w2_s = scale_exp_rows(t[9], NE, HID / QB, INTER / QB, "w2 scale");
   P.sw13 = w_nk(t[10], 2 * INTER, HID, "shared gate_up_proj");
   P.sw13_s = scale_rows(t[11], 2 * INTER / QB, HID / QB, "shared gate_up scale");

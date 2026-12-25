@@ -52,6 +52,7 @@ suites = {
         # removes the matching baseline keys instead of failing loudly. ---
         BenchFile("bench_flash_attn.py", tee_log="flash.log", estimated_time=75),
         BenchFile("bench_fused_moe.py", tee_log="fused_moe.log", estimated_time=90),
+        BenchFile("bench_lm_head_gemv.py", estimated_time=180),
         # --- attention / MLA ---
         BenchFile(
             "bench_flash_mla_decode.py",

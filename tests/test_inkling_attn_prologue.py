@@ -594,6 +594,160 @@ def test_attn_prologue_extend_updates_cache_and_track(dtype, dq, dkv):
     )
 
 
+def test_attn_prologue_rejects_float64():
+    from sgl_kernel.inkling_attn_prologue import inkling_attn_prologue_decode
+
+    T, dq, dkv, W = 2, 128, 128, 4
+    _, q, q_off, k_off, v_off = packed_q_view(T, dq, dkv, torch.float64)
+    k_cache = torch.randn((4, W - 1, dkv), dtype=torch.float64, device="xpu")
+    v_cache = torch.randn((4, W - 1, dkv), dtype=torch.float64, device="xpu")
+    cache_indices = torch.arange(T, dtype=torch.int32, device="xpu")
+    cache_mask = torch.ones((T,), dtype=torch.bool, device="xpu")
+    k_weight = torch.randn((dkv, W), dtype=torch.float64, device="xpu")
+    v_weight = torch.randn((dkv, W), dtype=torch.float64, device="xpu")
+    q_gamma = torch.ones((128,), dtype=torch.float64, device="xpu")
+    k_gamma = torch.ones((128,), dtype=torch.float64, device="xpu")
+    loc = torch.arange(T, dtype=torch.int64, device="xpu")
+    k_buf = torch.empty((4, dkv // 128, 128), dtype=torch.float64, device="xpu")
+    v_buf = torch.empty((4, dkv // 128, 128), dtype=torch.float64, device="xpu")
+
+    with pytest.raises(RuntimeError):
+        inkling_attn_prologue_decode(
+            q,
+            k_cache,
+            v_cache,
+            cache_indices,
+            cache_mask,
+            k_weight,
+            v_weight,
+            q_gamma,
+            k_gamma,
+            1.0e-5,
+            loc,
+            k_buf,
+            v_buf,
+            q_off,
+            k_off,
+            v_off,
+            dq,
+            dkv,
+        )
+
+
+def test_attn_prologue_decode_xpu_graph_capture():
+    from sgl_kernel.inkling_attn_prologue import inkling_attn_prologue_decode
+
+    torch.manual_seed(17)
+    dtype = torch.bfloat16
+    T, dq, dkv, W = 4, 256, 128, 4
+    packed, q, q_off, k_off, v_off = packed_q_view(T, dq, dkv, dtype)
+    k_cache_init = rand((6, W - 1, dkv), dtype, scale=0.1)
+    v_cache_init = rand((6, W - 1, dkv), dtype, scale=0.1)
+    cache_indices = torch.arange(T, dtype=torch.int32, device="xpu")
+    cache_mask = torch.ones((T,), dtype=torch.bool, device="xpu")
+    k_weight = rand((dkv, W), dtype, scale=0.1)
+    v_weight = rand((dkv, W), dtype, scale=0.1)
+    q_gamma = rand((128,), dtype, scale=0.2) + 1
+    k_gamma = rand((128,), dtype, scale=0.2) + 1
+    loc = torch.arange(T, dtype=torch.int64, device="xpu")
+
+    k_cache_ref = k_cache_init.clone()
+    v_cache_ref = v_cache_init.clone()
+    k_buf_ref = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
+    v_buf_ref = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
+    q_ref, k_ref, v_ref, _ = inkling_attn_prologue_decode(
+        q,
+        k_cache_ref,
+        v_cache_ref,
+        cache_indices,
+        cache_mask,
+        k_weight,
+        v_weight,
+        q_gamma,
+        k_gamma,
+        1.0e-5,
+        loc,
+        k_buf_ref,
+        v_buf_ref,
+        q_off,
+        k_off,
+        v_off,
+        dq,
+        dkv,
+        activation="silu",
+    )
+
+    k_cache = k_cache_init.clone()
+    v_cache = v_cache_init.clone()
+    k_buf = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
+    v_buf = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
+
+    g = torch.xpu.XPUGraph()
+    with torch.xpu.graph(g):
+        q_out, k_out, v_out, _ = inkling_attn_prologue_decode(
+            q,
+            k_cache,
+            v_cache,
+            cache_indices,
+            cache_mask,
+            k_weight,
+            v_weight,
+            q_gamma,
+            k_gamma,
+            1.0e-5,
+            loc,
+            k_buf,
+            v_buf,
+            q_off,
+            k_off,
+            v_off,
+            dq,
+            dkv,
+            activation="silu",
+        )
+    packed_new = torch.randn_like(packed)
+    packed.copy_(packed_new)
+    k_cache_ref = k_cache_init.clone()
+    v_cache_ref = v_cache_init.clone()
+    k_buf_ref = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
+    v_buf_ref = torch.zeros((6, dkv // 128, 128), dtype=dtype, device="xpu")
+    q_ref, k_ref, v_ref, _ = inkling_attn_prologue_decode(
+        q,
+        k_cache_ref,
+        v_cache_ref,
+        cache_indices,
+        cache_mask,
+        k_weight,
+        v_weight,
+        q_gamma,
+        k_gamma,
+        1.0e-5,
+        loc,
+        k_buf_ref,
+        v_buf_ref,
+        q_off,
+        k_off,
+        v_off,
+        dq,
+        dkv,
+        activation="silu",
+    )
+
+    k_cache.copy_(k_cache_init)
+    v_cache.copy_(v_cache_init)
+    k_buf.zero_()
+    v_buf.zero_()
+    g.replay()
+    torch.xpu.synchronize()
+    assert_close_xpu(q_out, q_ref.cpu(), dtype)
+    assert_close_xpu(k_out, k_ref.cpu(), dtype)
+    assert_close_xpu(v_out, v_ref.cpu(), dtype)
+    assert_close_xpu(k_cache, k_cache_ref.cpu(), dtype)
+    assert_close_xpu(v_cache, v_cache_ref.cpu(), dtype)
+    assert_close_xpu(k_buf, k_buf_ref.cpu(), dtype)
+    assert_close_xpu(v_buf, v_buf_ref.cpu(), dtype)
+
+
 def extend_cache_update_ref(
     packed,
     cache,

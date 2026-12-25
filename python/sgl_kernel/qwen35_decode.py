@@ -162,13 +162,26 @@ def qwen35_prepare_layer(attn: bool, tensors: Sequence[torch.Tensor]) -> list:
     MoE GEMMs read (fused_experts converts them the same way at its first
     call, keeping the storage), so the kernels and the standard path share
     one copy; a no-op if they already are. The list, the experts' dtype,
-    shape and device and the scales are checked first (nothing is modified
-    when they are wrong); the experts must end up in the packed Layout-B of
+    shape, device and strides and the scales are checked first, for both experts
+    (nothing is modified when they are wrong); the experts must end up in the packed Layout-B of
     qwen35_layer_desc (a padded one is refused here; an unaligned base is moved to an
     aligned buffer by prepare_moe_weights)."""
     from sgl_kernel.moe import prepare_moe_weights
 
     out = list(_ops.qwen35_prepare_layer(attn, list(tensors)))  # checks, no conversion
+    # Both experts must be convertible before either is touched: prepare_moe_weights
+    # converts w13 first, so a w2 it rejects (or one left padded) would otherwise
+    # leave w13 already converted. A checkpoint [E][N][K] has unit K stride; a
+    # Layout-B tensor must be the packed one (an unaligned base is re-aligned).
+    for i, name in ((6, "w13"), (8, "w2")):
+        w = tensors[i]
+        e, n, k = w.shape
+        if w.stride(2) != 1 and w.stride() != (n * k, 1, n):
+            raise RuntimeError(
+                f"qwen35_prepare_layer: {name} has strides {tuple(w.stride())}, neither "
+                f"the checkpoint layout [E][N][K] (unit K stride) nor the packed Layout-B "
+                f"{(n * k, 1, n)}; nothing was modified"
+            )
     try:
         prepare_moe_weights(tensors[6], tensors[8], use_fp8_w8a8=True)
     except AssertionError as err:  # a layout the conversion does not accept

@@ -619,6 +619,7 @@ std::vector<at::Tensor> qwen35_prepare_layer(bool attn, const std::vector<at::Te
   TORCH_CHECK(t.size() == (attn ? 18u : 21u), "qwen35_prepare_layer: ", attn ? 18 : 21, " tensors expected");
   std::vector<at::Tensor> o(t.begin(), t.end());
   const int64_t ok = attn ? NQ * HD : VD;
+  // dtype, shape and device only; the Python wrapper checks the strides before it converts
   experts_in(t[6], t[0], 2 * INTER, HID, "w13");
   experts_in(t[8], t[0], HID, INTER, "w2");
   o[5] = scale_blk(t[5], HID / QB, ok / QB, "out scale");

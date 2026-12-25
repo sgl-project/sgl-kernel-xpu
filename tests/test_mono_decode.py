@@ -502,6 +502,32 @@ def _layout_b_storage(w, pad_n=0, offset=0):
 
 
 @requires_mono
+def test_prepare_layer_mixed_experts_leave_both_untouched():
+    """A valid expert next to one that cannot be converted: the valid one is not converted
+    either (the conversion of w13 must not happen before w2 is rejected)."""
+    q35 = _q35()
+    gen = torch.Generator().manual_seed(24)
+    t = gdn_tensors(gen, DEVICE, F16)
+    snap = [(w.data_ptr(), tuple(w.stride())) for _, w, _, _ in _expert_views(t)]
+    assert tuple(t[6].stride())[2] == 1  # w13 still the checkpoint layout
+    e, n, k = t[8].shape
+    buf = torch.zeros(e * n * k * 2, dtype=torch.uint8, device=DEVICE)
+    odd = buf.view(torch.float8_e4m3fn).as_strided((e, n, k), (n * k * 2, k * 2, 2))
+    padded = _layout_b_storage(t[8], pad_n=16)
+    for bad_w2 in (odd, padded):  # neither unit K stride nor the packed Layout-B
+        bad = list(t)
+        bad[8] = bad_w2
+        with pytest.raises(RuntimeError, match="nothing was modified"):
+            q35.qwen35_prepare_layer(False, bad)
+        assert snap[0] == (t[6].data_ptr(), tuple(t[6].stride()))
+    swapped = list(t)  # the same with w13 the bad one and w2 valid
+    swapped[6] = _layout_b_storage(t[6], pad_n=16)
+    with pytest.raises(RuntimeError, match="nothing was modified"):
+        q35.qwen35_prepare_layer(False, swapped)
+    assert snap[1] == (t[8].data_ptr(), tuple(t[8].stride()))
+
+
+@requires_mono
 def test_experts_layout_b_other_layouts_refused():
     """Layout-B with a padded stride or an unaligned base, and the wrong dtype, never reach the
     kernels: qwen35_prepare_layer refuses a padded one and re-aligns an unaligned one, and

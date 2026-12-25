@@ -134,10 +134,10 @@ struct FusedTopkGateFallback {
       }
       if constexpr (Kind == GateKind::Softmax) {
         float thread_max = my_score;
-        sgl_sycl::subgroup_reduce_xor<sgl_sycl::MaxOp>(sg, thread_max, lanes_per_token);
+        reduce::subgroup_reduce_xor<reduce::MaxOp>(sg, thread_max, lanes_per_token);
         float exp_val = has_expert ? sycl::native::exp2((my_score - thread_max) * kLog2E) : 0.0f;
         float thread_sum = exp_val;
-        sgl_sycl::subgroup_reduce_xor<sgl_sycl::SumOp>(sg, thread_sum, lanes_per_token);
+        reduce::subgroup_reduce_xor<reduce::SumOp>(sg, thread_sum, lanes_per_token);
         my_weight = has_expert ? (exp_val * sycl::native::recip(thread_sum)) : 0.0f;
         my_score = has_expert ? my_weight : kNegInfinity;
       }
@@ -145,9 +145,9 @@ struct FusedTopkGateFallback {
       float row_sum_for_renormalize = 0.0f;
       bool alive = has_expert;
       for (int k = 0; k < p.routed_topk; ++k) {
-        sgl_sycl::WeightedArgMaxState best{
+        reduce::WeightedArgMaxState best{
             alive ? my_score : kNegInfinity, my_weight, alive ? lane_in_token : p.num_experts};
-        sgl_sycl::subgroup_reduce_xor<sgl_sycl::WeightedArgMaxOp>(sg, best, lanes_per_token);
+        reduce::subgroup_reduce_xor<reduce::WeightedArgMaxOp>(sg, best, lanes_per_token);
         if (active && lane_in_token == 0) {
           p.topk_weights[output_offset + k] = best.weight;
           p.topk_ids[output_offset + k] = best.idx;
@@ -195,11 +195,11 @@ struct FusedTopkGateFallback {
         for (int expert = sg_local_id; expert < p.num_experts; expert += kSubGroupSize) {
           thread_max = sycl::max(thread_max, static_cast<float>(p.gating_output[row_offset + expert]));
         }
-        sgl_sycl::subgroup_reduce_xor<sgl_sycl::MaxOp>(sg, thread_max);
+        reduce::subgroup_reduce_xor<reduce::MaxOp>(sg, thread_max);
         for (int expert = sg_local_id; expert < p.num_experts; expert += kSubGroupSize) {
           thread_sum += sycl::native::exp(static_cast<float>(p.gating_output[row_offset + expert]) - thread_max);
         }
-        sgl_sycl::subgroup_reduce_xor<sgl_sycl::SumOp>(sg, thread_sum);
+        reduce::subgroup_reduce_xor<reduce::SumOp>(sg, thread_sum);
       }
 
       for (int k = 0; k < p.routed_topk; ++k) {
@@ -224,8 +224,8 @@ struct FusedTopkGateFallback {
           }
         }
 
-        sgl_sycl::ArgMaxState best{max_score, max_expert};
-        sgl_sycl::subgroup_reduce_xor<sgl_sycl::ArgMaxOp>(sg, best);
+        reduce::ArgMaxState best{max_score, max_expert};
+        reduce::subgroup_reduce_xor<reduce::ArgMaxOp>(sg, best);
         max_score = best.val;
         max_expert = best.idx;
 
@@ -365,7 +365,7 @@ struct TopkGatingWarpKernel {
         thread_max = sycl::max(thread_max, row_chunk[ii]);
       }
 
-      sgl_sycl::subgroup_reduce_xor<sgl_sycl::MaxOp>(sg, thread_max, threads_per_row);
+      reduce::subgroup_reduce_xor<reduce::MaxOp>(sg, thread_max, threads_per_row);
 
       float row_sum = 0.0f;
 #pragma unroll
@@ -374,7 +374,7 @@ struct TopkGatingWarpKernel {
         row_sum += row_chunk[ii];
       }
 
-      sgl_sycl::subgroup_reduce_xor<sgl_sycl::SumOp>(sg, row_sum, threads_per_row);
+      reduce::subgroup_reduce_xor<reduce::SumOp>(sg, row_sum, threads_per_row);
 
       const float reciprocal_row_sum = 1.0f / row_sum;
 #pragma unroll
@@ -401,8 +401,8 @@ struct TopkGatingWarpKernel {
         }
       }
 
-      sgl_sycl::ArgMaxState best{max_val, expert};
-      sgl_sycl::subgroup_reduce_xor<sgl_sycl::ArgMaxOp>(sg, best, threads_per_row);
+      reduce::ArgMaxState best{max_val, expert};
+      reduce::subgroup_reduce_xor<reduce::ArgMaxOp>(sg, best, threads_per_row);
       max_val = best.val;
       expert = best.idx;
 

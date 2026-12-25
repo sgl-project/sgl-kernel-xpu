@@ -97,7 +97,7 @@ struct MoeFusedGateSG32Kernel {
         scores[i] = val;
         local_max = sycl::fmax(local_max, val);
       }
-      sgl_sycl::subgroup_reduce_xor<sgl_sycl::MaxOp>(sg, local_max);
+      reduce::subgroup_reduce_xor<reduce::MaxOp>(sg, local_max);
 
       float local_sum = 0.0f;
 #pragma unroll
@@ -106,7 +106,7 @@ struct MoeFusedGateSG32Kernel {
         scores[i] = e;
         local_sum += e;
       }
-      sgl_sycl::subgroup_reduce_xor<sgl_sycl::SumOp>(sg, local_sum);
+      reduce::subgroup_reduce_xor<reduce::SumOp>(sg, local_sum);
 
       const float inv_sum = (local_sum > 0.0f) ? (1.0f / local_sum) : 0.0f;
 #pragma unroll
@@ -136,7 +136,7 @@ struct MoeFusedGateSG32Kernel {
     }
 
     // Intra-group top-2 (sigmoid) or top-1 (softmax) score reduction across lanes_per_group_ lanes.
-    sgl_sycl::Top2State top2{kNegInf, kNegInf};
+    reduce::Top2State top2{kNegInf, kNegInf};
 #pragma unroll
     for (int i = 0; i < VPT; ++i) {
       const float val = biased[i];
@@ -147,7 +147,7 @@ struct MoeFusedGateSG32Kernel {
         top2.top2 = val;
       }
     }
-    sgl_sycl::subgroup_reduce_xor<sgl_sycl::Top2Op>(sg, top2, lanes_per_group_);
+    reduce::subgroup_reduce_xor<reduce::Top2Op>(sg, top2, lanes_per_group_);
 
     const float my_group_score =
         (scoring_func_ == static_cast<int32_t>(ScoringFunc::kSigmoid)) ? (top2.top1 + top2.top2) : top2.top1;
@@ -156,8 +156,8 @@ struct MoeFusedGateSG32Kernel {
     // Kept groups pass sentinel index kSubGroupSize so they always lose ties even at -inf.
     bool group_kept = false;
     for (int g = 0; g < topk_group_; ++g) {
-      sgl_sycl::ArgMaxState best_grp{group_kept ? kNegInf : my_group_score, group_kept ? kSubGroupSize : group_id};
-      sgl_sycl::subgroup_reduce_xor_strided<sgl_sycl::ArgMaxOp>(sg, best_grp, lanes_per_group_);
+      reduce::ArgMaxState best_grp{group_kept ? kNegInf : my_group_score, group_kept ? kSubGroupSize : group_id};
+      reduce::subgroup_reduce_xor_strided<reduce::ArgMaxOp>(sg, best_grp, lanes_per_group_);
       if (group_id == best_grp.idx) group_kept = true;
     }
 
@@ -171,7 +171,7 @@ struct MoeFusedGateSG32Kernel {
     float output_sum = 0.0f;
 
     for (int k_idx = 0; k_idx < routed_topk; ++k_idx) {
-      sgl_sycl::WeightedArgMaxState best{kNegInf, 0.0f, kNumExperts};
+      reduce::WeightedArgMaxState best{kNegInf, 0.0f, kNumExperts};
 #pragma unroll
       for (int i = 0; i < VPT; ++i) {
         if ((alive_mask & (1u << i)) != 0u) {
@@ -182,7 +182,7 @@ struct MoeFusedGateSG32Kernel {
         }
       }
 
-      sgl_sycl::subgroup_reduce_xor<sgl_sycl::WeightedArgMaxOp>(sg, best);
+      reduce::subgroup_reduce_xor<reduce::WeightedArgMaxOp>(sg, best);
 
       if (lane == 0) {
         output_[out_base + k_idx] = best.weight;

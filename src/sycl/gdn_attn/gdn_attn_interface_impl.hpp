@@ -6,13 +6,10 @@
 
 #include "../SGLKernelPerf.h"
 #include "../Utils.h"
-#include "causal_conv1d.hpp"
-#include "chunk_causal_conv1d.hpp"
-#include "chunk_causal_conv1d_tiled.hpp"
 #include "chunk_gated_delta_rule.h"
 #include "chunk_pack_inputs.hpp"
 #include "gated_delta_rule.hpp"
-#include "l2norm_kernel.hpp"
+#include "gdn_fused_conv1d.hpp"
 #include "sgl_kernel_export.h"
 
 // TODO: Further optimize these GDN kernel functions.
@@ -268,15 +265,11 @@ SGL_KERNEL_EXPORT void gdn_attention(
     }
     return zero_init ? torch::zeros(shape, opts) : torch::empty(shape, opts);
   };
-  gdn::ActMode act_mode;
-
-  if (activation == "silu") {
-    act_mode = gdn::ActMode::silu;
-  } else if (activation == "swish") {
-    act_mode = gdn::ActMode::swish;
-  } else {
-    TORCH_CHECK(false, "Unsupported activation=", activation, ". Expected 'silu' or 'swish'.");
-  }
+  TORCH_CHECK(
+      activation == "silu" || activation == "swish",
+      "Unsupported activation=",
+      activation,
+      ". Expected 'silu' or 'swish'.");
   const int pad_slot_id = -1;
 
   std::optional<torch::Tensor> empty_tensor{std::nullopt};
@@ -293,7 +286,7 @@ SGL_KERNEL_EXPORT void gdn_attention(
     torch::Tensor a =
         torch::empty({spec_token, num_v_heads / tp_size}, torch::dtype(dtype).device(device).requires_grad(false));
 
-    gdn::causal_conv1d(
+    gdn::fused_native_causal_conv1d(
         queue,
         q,
         k,
@@ -311,11 +304,7 @@ SGL_KERNEL_EXPORT void gdn_attention(
         spec_state_indices_tensor,
         empty_tensor,
         num_accepted_tokens,
-        act_mode,
         pad_slot_id,
-        num_prefills,
-        num_decodes,
-        num_spec_decodes,
         reorder_input);
     gdn::gated_delta_rule(
         queue,
@@ -339,77 +328,8 @@ SGL_KERNEL_EXPORT void gdn_attention(
   }
 
   if (non_spec_token > 0) {
-#define NATIVE_LAUNCHER                                                                                \
-  do {                                                                                                 \
-    auto dtype_st = projected_states_qkvz.scalar_type();                                               \
-    auto ws_sections = gdn::gdn_workspace_sections(                                                    \
-        /*num_prefills=*/0,                                                                            \
-        non_spec_token,                                                                                \
-        /*batch_size=*/0,                                                                              \
-        num_k_heads,                                                                                   \
-        num_v_heads,                                                                                   \
-        head_k_dim,                                                                                    \
-        head_v_dim,                                                                                    \
-        tp_size,                                                                                       \
-        dtype_st);                                                                                     \
-    torch::Tensor q = make_ws_tensor(ws_sections[0].shape, ws_sections[0].dtype, /*zero_init=*/false); \
-    torch::Tensor k = make_ws_tensor(ws_sections[1].shape, ws_sections[1].dtype, /*zero_init=*/false); \
-    torch::Tensor v = make_ws_tensor(ws_sections[2].shape, ws_sections[2].dtype, /*zero_init=*/false); \
-    torch::Tensor b = make_ws_tensor(ws_sections[3].shape, ws_sections[3].dtype, /*zero_init=*/false); \
-    torch::Tensor a = make_ws_tensor(ws_sections[4].shape, ws_sections[4].dtype, /*zero_init=*/false); \
-    gdn::causal_conv1d(                                                                                \
-        queue,                                                                                         \
-        q,                                                                                             \
-        k,                                                                                             \
-        v,                                                                                             \
-        z_active,                                                                                      \
-        b,                                                                                             \
-        a,                                                                                             \
-        projected_states_qkvz_active,                                                                  \
-        projected_states_ba_active,                                                                    \
-        conv_weights,                                                                                  \
-        conv_bias,                                                                                     \
-        conv_state,                                                                                    \
-        non_spec_query_start_loc,                                                                      \
-        non_spec_token_indx,                                                                           \
-        non_spec_state_indices_tensor,                                                                 \
-        has_initial_state,                                                                             \
-        empty_tensor,                                                                                  \
-        act_mode,                                                                                      \
-        pad_slot_id,                                                                                   \
-        num_prefills,                                                                                  \
-        num_decodes,                                                                                   \
-        num_spec_decodes,                                                                              \
-        reorder_input);                                                                                \
-    gdn::gated_delta_rule(                                                                             \
-        queue,                                                                                         \
-        core_attn_out_active,                                                                          \
-        q,                                                                                             \
-        k,                                                                                             \
-        v,                                                                                             \
-        b,                                                                                             \
-        a,                                                                                             \
-        A_log,                                                                                         \
-        dt_bias,                                                                                       \
-        ssm_state,                                                                                     \
-        non_spec_query_start_loc,                                                                      \
-        non_spec_token_indx,                                                                           \
-        non_spec_state_indices_tensor,                                                                 \
-        has_initial_state,                                                                             \
-        empty_tensor,                                                                                  \
-        num_prefills,                                                                                  \
-        num_decodes,                                                                                   \
-        num_spec_decodes);                                                                             \
-  } while (0)
-
-    // Chunk path handles all non-spec tokens whenever there are prefills,
-    // even when spec_decodes are also present. The kernels accept an
-    // optional token_indx so they can read mixed_qkvz/mixed_ba and write z /
-    // core_attn_out directly at the interleaved global slots indicated by
-    // non_spec_token_indx, avoiding host-side gather/scatter.
     if (num_prefills > 0) {
       int batch_size = non_spec_query_start_loc->size(0) - 1;
-
       const int* token_indx_ptr =
           non_spec_token_indx.has_value() ? reinterpret_cast<const int*>(non_spec_token_indx->data_ptr()) : nullptr;
 
@@ -424,76 +344,33 @@ SGL_KERNEL_EXPORT void gdn_attention(
           head_v_dim,
           tp_size,
           dtype_st);
-      torch::Tensor q = make_ws_tensor(ws_sections[0].shape, ws_sections[0].dtype, /*zero_init=*/true);
-      torch::Tensor k = make_ws_tensor(ws_sections[1].shape, ws_sections[1].dtype, /*zero_init=*/true);
-      torch::Tensor v = make_ws_tensor(ws_sections[2].shape, ws_sections[2].dtype, /*zero_init=*/true);
-      torch::Tensor b = make_ws_tensor(ws_sections[3].shape, ws_sections[3].dtype, /*zero_init=*/true);
-      torch::Tensor a = make_ws_tensor(ws_sections[4].shape, ws_sections[4].dtype, /*zero_init=*/true);
+      // Trailing chunk padding tokens are zero-filled inside fused_chunk_causal_conv1d.
+      torch::Tensor q = make_ws_tensor(ws_sections[0].shape, ws_sections[0].dtype, /*zero_init=*/false);
+      torch::Tensor k = make_ws_tensor(ws_sections[1].shape, ws_sections[1].dtype, /*zero_init=*/false);
+      torch::Tensor v = make_ws_tensor(ws_sections[2].shape, ws_sections[2].dtype, /*zero_init=*/false);
+      torch::Tensor b = make_ws_tensor(ws_sections[3].shape, ws_sections[3].dtype, /*zero_init=*/false);
+      torch::Tensor a = make_ws_tensor(ws_sections[4].shape, ws_sections[4].dtype, /*zero_init=*/false);
 
-      // Determine whether fused l2norm is valid for the chosen conv1d path.
-      // Tiled kernel: only valid when all Q+K features fit in a single
-      // feature chunk, i.e. 2 * head_k_dim <= feats_per_wg (256).
-      // Untiled kernel: always valid (entire QKV in one WG).
-      constexpr int tiled_feats_per_wg = 256;  // wg_size(64) * elems_per_item(4)
-      const bool use_tiled = (non_spec_token >= gdn::conv1d_tile_size);
-      const bool fuse_l2norm = use_tiled ? (2 * head_k_dim <= tiled_feats_per_wg) : true;
-
-      if (use_tiled) {
-        gdn::chunk_causal_conv1d_tiled(
-            queue,
-            q,
-            k,
-            v,
-            z_active,
-            b,
-            a,
-            projected_states_qkvz_active,
-            projected_states_ba_active,
-            conv_weights,
-            conv_bias,
-            conv_state,
-            *non_spec_query_start_loc,
-            *non_spec_state_indices_tensor,
-            has_initial_state,
-            act_mode,
-            pad_slot_id,
-            num_prefills,
-            num_decodes,
-            reorder_input,
-            token_indx_ptr,
-            non_spec_token,
-            fuse_l2norm);
-      } else {
-        gdn::chunk_causal_conv1d(
-            queue,
-            q,
-            k,
-            v,
-            z_active,
-            b,
-            a,
-            projected_states_qkvz_active,
-            projected_states_ba_active,
-            conv_weights,
-            conv_bias,
-            conv_state,
-            *non_spec_query_start_loc,
-            *non_spec_state_indices_tensor,
-            has_initial_state,
-            act_mode,
-            pad_slot_id,
-            num_prefills,
-            num_decodes,
-            reorder_input,
-            token_indx_ptr,
-            non_spec_token,
-            fuse_l2norm);
-      }
-
-      // Run standalone l2norm kernel when not fused into conv1d
-      if (!fuse_l2norm) {
-        l2norm(queue, q, k);
-      }
+      gdn::fused_chunk_causal_conv1d(
+          queue,
+          q,
+          k,
+          v,
+          z_active,
+          b,
+          a,
+          projected_states_qkvz_active,
+          projected_states_ba_active,
+          conv_weights,
+          conv_bias,
+          conv_state,
+          *non_spec_query_start_loc,
+          *non_spec_state_indices_tensor,
+          has_initial_state,
+          pad_slot_id,
+          reorder_input,
+          token_indx_ptr,
+          non_spec_token);
 
       chunk_gated_delta_rule(
           queue,
@@ -513,9 +390,63 @@ SGL_KERNEL_EXPORT void gdn_attention(
           num_decodes,
           token_indx_ptr);
     } else {
-      NATIVE_LAUNCHER;
+      auto dtype_st = projected_states_qkvz.scalar_type();
+      auto ws_sections = gdn::gdn_workspace_sections(
+          /*num_prefills=*/0,
+          non_spec_token,
+          /*batch_size=*/0,
+          num_k_heads,
+          num_v_heads,
+          head_k_dim,
+          head_v_dim,
+          tp_size,
+          dtype_st);
+      torch::Tensor q = make_ws_tensor(ws_sections[0].shape, ws_sections[0].dtype, /*zero_init=*/false);
+      torch::Tensor k = make_ws_tensor(ws_sections[1].shape, ws_sections[1].dtype, /*zero_init=*/false);
+      torch::Tensor v = make_ws_tensor(ws_sections[2].shape, ws_sections[2].dtype, /*zero_init=*/false);
+      torch::Tensor b = make_ws_tensor(ws_sections[3].shape, ws_sections[3].dtype, /*zero_init=*/false);
+      torch::Tensor a = make_ws_tensor(ws_sections[4].shape, ws_sections[4].dtype, /*zero_init=*/false);
+
+      gdn::fused_native_causal_conv1d(
+          queue,
+          q,
+          k,
+          v,
+          z_active,
+          b,
+          a,
+          projected_states_qkvz_active,
+          projected_states_ba_active,
+          conv_weights,
+          conv_bias,
+          conv_state,
+          non_spec_query_start_loc,
+          non_spec_token_indx,
+          non_spec_state_indices_tensor,
+          has_initial_state,
+          empty_tensor,
+          pad_slot_id,
+          reorder_input);
+      gdn::gated_delta_rule(
+          queue,
+          core_attn_out_active,
+          q,
+          k,
+          v,
+          b,
+          a,
+          A_log,
+          dt_bias,
+          ssm_state,
+          non_spec_query_start_loc,
+          non_spec_token_indx,
+          non_spec_state_indices_tensor,
+          has_initial_state,
+          empty_tensor,
+          num_prefills,
+          num_decodes,
+          num_spec_decodes);
     }
-#undef NATIVE_LAUNCHER
   }
 }
 

@@ -98,7 +98,7 @@ def build_binary_tree(batch, cache_steps):
 @pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize("cache_steps", [1, 4, 13])
 @pytest.mark.parametrize("tree", ["chain", "binary"])
-@pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("itype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("input_layout", ["contiguous", "transposed"])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 def test_causal_conv1d_update_verify(
@@ -172,7 +172,7 @@ def test_causal_conv1d_update_verify(
 
 @pytest.mark.parametrize("width", [2, 4])
 @pytest.mark.parametrize("cache_steps", [1, 5])
-@pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("itype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("input_layout", ["contiguous", "transposed"])
 @pytest.mark.parametrize("activation", [None, "silu"])
 def test_causal_conv1d_update_verify_implicit_chain(
@@ -237,13 +237,14 @@ def test_causal_conv1d_update_verify_implicit_chain(
 @pytest.mark.parametrize("input_layout", ["contiguous", "transposed"])
 def test_causal_conv1d_update_verify_implicit_chain_pad_slot(input_layout):
     batch, dim, cache_steps, width = 3, 32, 5, 3
+    itype = torch.bfloat16
     x = (
-        torch.randn(batch, cache_steps, dim, device=device).transpose(1, 2)
+        torch.randn(batch, cache_steps, dim, dtype=itype, device=device).transpose(1, 2)
         if input_layout == "transposed"
-        else torch.randn(batch, dim, cache_steps, device=device)
+        else torch.randn(batch, dim, cache_steps, dtype=itype, device=device)
     )
-    conv_state = torch.randn(batch, dim, width - 1, device=device)
-    weight = torch.randn(dim, width, device=device)
+    conv_state = torch.randn(batch, dim, width - 1, dtype=itype, device=device)
+    weight = torch.randn(dim, width, dtype=itype, device=device)
     cache_indices = torch.tensor([0, PAD_SLOT_ID, 2], dtype=torch.int32, device=device)
     intermediate_state_indices = torch.arange(batch, dtype=torch.int32, device=device)
     window = torch.full(
@@ -270,15 +271,19 @@ def test_causal_conv1d_update_verify_implicit_chain_pad_slot(input_layout):
         cache_indices=cache_indices,
     )
 
-    torch.testing.assert_close(output[[0, 2]].cpu(), expected[[0, 2]])
-    torch.testing.assert_close(window[[0, 2]].cpu(), expected_window[[0, 2]])
+    torch.testing.assert_close(
+        output[[0, 2]].cpu(), expected[[0, 2]], atol=2e-2, rtol=2e-2
+    )
+    torch.testing.assert_close(
+        window[[0, 2]].cpu(), expected_window[[0, 2]], atol=2e-2, rtol=2e-2
+    )
     torch.testing.assert_close(output[1], x[1])
     torch.testing.assert_close(window[1], torch.full_like(window[1], -42))
 
 
 @pytest.mark.parametrize("missing", ["next", "sibling", "parent"])
 def test_causal_conv1d_update_verify_rejects_partial_tree(missing):
-    x = torch.zeros(1, 32, 3, device=device)
+    x = torch.zeros(1, 32, 3, dtype=torch.bfloat16, device=device)
     next_token, next_sibling = build_chain_tree(1, 3)
     links = {
         "next": next_token.to(device),
@@ -289,9 +294,9 @@ def test_causal_conv1d_update_verify_rejects_partial_tree(missing):
     with pytest.raises(RuntimeError, match="all be present or all be None"):
         causal_conv1d_update_verify_xpu(
             x,
-            torch.zeros(1, 32, 2, device=device),
-            torch.zeros(32, 3, device=device),
-            torch.empty(1, 3, 32, 2, device=device),
+            torch.zeros(1, 32, 2, dtype=torch.bfloat16, device=device),
+            torch.zeros(32, 3, dtype=torch.bfloat16, device=device),
+            torch.empty(1, 3, 32, 2, dtype=torch.bfloat16, device=device),
             torch.zeros(1, dtype=torch.int32, device=device),
             links["next"],
             links["sibling"],
@@ -301,8 +306,8 @@ def test_causal_conv1d_update_verify_rejects_partial_tree(missing):
 
 @pytest.mark.parametrize("invalid", ["window_dtype", "indices_dtype"])
 def test_causal_conv1d_update_verify_rejects_invalid_intermediate(invalid):
-    x = torch.zeros(1, 32, 3, device=device)
-    window = torch.empty(1, 3, 32, 2, device=device)
+    x = torch.zeros(1, 32, 3, dtype=torch.bfloat16, device=device)
+    window = torch.empty(1, 3, 32, 2, dtype=torch.bfloat16, device=device)
     indices = torch.zeros(1, dtype=torch.int32, device=device)
     if invalid == "window_dtype":
         window = window.long()
@@ -313,8 +318,8 @@ def test_causal_conv1d_update_verify_rejects_invalid_intermediate(invalid):
     ):
         causal_conv1d_update_verify_xpu(
             x,
-            torch.zeros(1, 32, 2, device=device),
-            torch.zeros(32, 3, device=device),
+            torch.zeros(1, 32, 2, dtype=torch.bfloat16, device=device),
+            torch.zeros(32, 3, dtype=torch.bfloat16, device=device),
             window,
             indices,
         )
@@ -326,7 +331,7 @@ def test_causal_conv1d_update_verify_pad_slot(input_layout, index_dtype):
     width, dim, cache_steps = 4, 32, 5
     batch = 3
     num_cache_lines = batch
-    itype = torch.float32
+    itype = torch.bfloat16
 
     x = (
         torch.randn(batch, cache_steps, dim, dtype=itype, device=device).transpose(1, 2)
@@ -380,16 +385,196 @@ def test_causal_conv1d_update_verify_pad_slot(input_layout, index_dtype):
 def test_causal_conv1d_update_verify_rejects_invalid_tree_dtypes(
     sibling_dtype, parent_dtype
 ):
-    x = torch.zeros(1, 32, 3, device=device)
-    conv_state = torch.zeros(1, 32, 2, device=device)
-    weight = torch.zeros(32, 3, device=device)
+    x = torch.zeros(1, 32, 3, dtype=torch.bfloat16, device=device)
+    conv_state = torch.zeros(1, 32, 2, dtype=torch.bfloat16, device=device)
+    weight = torch.zeros(32, 3, dtype=torch.bfloat16, device=device)
     next_token = torch.tensor([[1, 2, -1]], dtype=torch.int32, device=device)
     next_sibling = torch.full((1, 3), -1, dtype=sibling_dtype, device=device)
     parent = torch.empty((1, 3), dtype=parent_dtype, device=device)
-    window = torch.empty(1, 3, 32, 2, device=device)
+    window = torch.empty(1, 3, 32, 2, dtype=torch.bfloat16, device=device)
     indices = torch.zeros(1, dtype=torch.int32, device=device)
 
     with pytest.raises(RuntimeError, match="int32 or int64|match retrieve_next_token"):
         causal_conv1d_update_verify_xpu(
             x, conv_state, weight, window, indices, next_token, next_sibling, parent
         )
+
+
+@pytest.mark.parametrize("dim", [63, 65, 163])
+@pytest.mark.parametrize("state_layout", ["BDL", "BLD"])
+def test_causal_conv1d_update_verify_odd_dim_and_layouts(dim, state_layout):
+    torch.manual_seed(99)
+    batch, cache_steps, width = 3, 6, 4
+    itype = torch.bfloat16
+    x = torch.randn(batch, cache_steps, dim, dtype=itype, device=device).transpose(1, 2)
+    if state_layout == "BDL":
+        conv_state = torch.randn(batch + 1, dim, width - 1, dtype=itype, device=device)
+    else:
+        conv_state = torch.randn(
+            batch + 1, width - 1, dim, dtype=itype, device=device
+        ).transpose(1, 2)
+    weight = torch.randn(dim, width, dtype=itype, device=device)
+    bias = torch.randn(dim, dtype=itype, device=device)
+    cache_indices = torch.tensor([2, PAD_SLOT_ID, 0], dtype=torch.int32, device=device)
+    inter_indices = torch.arange(batch, dtype=torch.int32, device=device)
+    window = torch.full(
+        (batch, cache_steps, dim, width - 1), -7, dtype=itype, device=device
+    )
+    next_token, next_sibling = build_binary_tree(batch, cache_steps)
+    next_token = next_token.to(device)
+    next_sibling = next_sibling.to(device)
+    parent_token = torch.empty_like(next_token)
+
+    x_ref, win_ref, par_ref = ref_causal_conv1d_update_verify(
+        x.cpu(),
+        conv_state.cpu(),
+        weight.cpu(),
+        bias.cpu(),
+        activation=True,
+        cache_indices=cache_indices.cpu(),
+        retrieve_next_token=next_token.cpu(),
+        retrieve_next_sibling=next_sibling.cpu(),
+    )
+    out = causal_conv1d_update_verify_xpu(
+        x,
+        conv_state,
+        weight,
+        window,
+        inter_indices,
+        next_token,
+        next_sibling,
+        parent_token,
+        bias=bias,
+        activation="silu",
+        cache_indices=cache_indices,
+    )
+    torch.testing.assert_close(
+        out[[0, 2]].float().cpu(), x_ref[[0, 2]].float(), atol=2e-2, rtol=2e-2
+    )
+    torch.testing.assert_close(out[1], x[1])
+    torch.testing.assert_close(
+        window[[0, 2]].float().cpu(), win_ref[[0, 2]].float(), atol=2e-2, rtol=2e-2
+    )
+    assert torch.equal(window[1], torch.full_like(window[1], -7))
+    torch.testing.assert_close(parent_token[[0, 2]].cpu(), par_ref[[0, 2]])
+
+
+def test_causal_conv1d_update_verify_xpu_graph():
+    torch.manual_seed(101)
+    batch, dim, cache_steps, width = 4, 256, 4, 4
+    itype = torch.bfloat16
+    x = torch.randn(batch, cache_steps, dim, dtype=itype, device=device).transpose(1, 2)
+    conv_state = torch.randn(batch, dim, width - 1, dtype=itype, device=device)
+    weight = torch.randn(dim, width, dtype=itype, device=device)
+    bias = torch.randn(dim, dtype=itype, device=device)
+    cache_indices = torch.arange(batch, dtype=torch.int32, device=device)
+    inter_indices = torch.arange(batch, dtype=torch.int32, device=device)
+    window = torch.empty(batch, cache_steps, dim, width - 1, dtype=itype, device=device)
+    next_token, next_sibling = build_binary_tree(batch, cache_steps)
+    next_token = next_token.to(device)
+    next_sibling = next_sibling.to(device)
+    parent_token = torch.empty_like(next_token)
+
+    # Warmup
+    _ = causal_conv1d_update_verify_xpu(
+        x,
+        conv_state,
+        weight,
+        window,
+        inter_indices,
+        next_token,
+        next_sibling,
+        parent_token,
+        bias=bias,
+        activation="silu",
+        cache_indices=cache_indices,
+    )
+    torch.xpu.synchronize()
+
+    g = torch.xpu.XPUGraph()
+    with torch.xpu.graph(g):
+        out_cap = causal_conv1d_update_verify_xpu(
+            x,
+            conv_state,
+            weight,
+            window,
+            inter_indices,
+            next_token,
+            next_sibling,
+            parent_token,
+            bias=bias,
+            activation="silu",
+            cache_indices=cache_indices,
+        )
+
+    x_new = torch.randn_like(x)
+    x.copy_(x_new)
+    g.replay()
+    torch.xpu.synchronize()
+
+    win_eager = torch.empty_like(window)
+    par_eager = torch.empty_like(parent_token)
+    out_eager = causal_conv1d_update_verify_xpu(
+        x_new,
+        conv_state,
+        weight,
+        win_eager,
+        inter_indices,
+        next_token,
+        next_sibling,
+        par_eager,
+        bias=bias,
+        activation="silu",
+        cache_indices=cache_indices,
+    )
+    torch.testing.assert_close(out_cap, out_eager)
+    torch.testing.assert_close(window, win_eager)
+    torch.testing.assert_close(parent_token, par_eager)
+
+
+def test_causal_conv1d_update_verify_stride_overflow():
+    """Verify 64-bit stride handling with an unused outer stride > 2^31."""
+    torch.manual_seed(103)
+    huge_stride = (1 << 31) + 128
+    dim, cache_steps, width = 64, 4, 4
+    itype = torch.bfloat16
+    base_x = torch.randn(cache_steps, dim, dtype=itype, device=device)
+    x_wide = torch.as_strided(base_x, (1, dim, cache_steps), (huge_stride, 1, dim))
+    base_cs = torch.randn(dim, width - 1, dtype=itype, device=device)
+    cs_wide = torch.as_strided(
+        base_cs, (1, dim, width - 1), (huge_stride, width - 1, 1)
+    )
+    weight = torch.randn(dim, width, dtype=itype, device=device)
+    bias = torch.randn(dim, dtype=itype, device=device)
+    cache_indices = torch.zeros(1, dtype=torch.int32, device=device)
+    inter_indices = torch.zeros(1, dtype=torch.int32, device=device)
+    base_win = torch.empty(cache_steps, dim, width - 1, dtype=itype, device=device)
+    win_wide = torch.as_strided(
+        base_win,
+        (1, cache_steps, dim, width - 1),
+        (huge_stride, dim * (width - 1), width - 1, 1),
+    )
+
+    out_wide = causal_conv1d_update_verify_xpu(
+        x_wide,
+        cs_wide,
+        weight,
+        win_wide,
+        inter_indices,
+        bias=bias,
+        activation="silu",
+        cache_indices=cache_indices,
+    )
+    win_ref = torch.empty(1, cache_steps, dim, width - 1, dtype=itype, device=device)
+    out_ref = causal_conv1d_update_verify_xpu(
+        base_x.T.unsqueeze(0),
+        base_cs.unsqueeze(0),
+        weight,
+        win_ref,
+        inter_indices,
+        bias=bias,
+        activation="silu",
+        cache_indices=cache_indices,
+    )
+    torch.testing.assert_close(out_wide, out_ref)
+    torch.testing.assert_close(win_wide, win_ref)

@@ -4,7 +4,7 @@
 #include <sycl/sycl.hpp>
 #include <type_traits>
 
-namespace sgl_sycl {
+namespace reduce {
 
 // Subgroup XOR butterfly reduction with compile-time constant masks (16, 8, 4, 2, 1)
 // so IGC lowers each shuffle to a single hardware register swizzle.
@@ -118,4 +118,4 @@ struct WeightedArgMaxOp {
   }
 };
 
-}  // namespace sgl_sycl
+}  // namespace reduce

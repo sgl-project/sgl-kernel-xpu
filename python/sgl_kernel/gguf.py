@@ -20,6 +20,15 @@ logical shape [N, K] of the weight. The prepared planes are read by
 - gguf_<type>_gemv: input [1, K] (FP16/BF16, 16-byte aligned) @ W.T -> [1, N]
   of the input's dtype, decoding and accumulating in FP32; for decode (M = 1).
   It reads split-K slices like dequantize.
+- gguf_<type>_grouped_mm: the grouped GEMM of MoE experts (Xe2 builds). Prepare
+  the E experts' raw rows [E * N, ..] as one weight; rows_per_expert (int32 [E],
+  on the device) splits input [total_m, K] (FP16/BF16) into each expert's rows,
+  in expert order, and the output [total_m, N] row of an input row is that row @
+  W_e.T, decoding the weight to the input's dtype and accumulating in FP32. The
+  counts are read on the device: their running sum is clamped to total_m, and
+  output rows past the sum are not written (the returned tensor is allocated
+  with torch.empty, so they hold unspecified values). N must be a multiple of 8,
+  and of 32 with several experts.
 
 Every plane must be 64-byte aligned. The prepare functions allocate the planes
 with torch.empty, which gives such tensors; a view at an offset into one may not
@@ -160,6 +169,26 @@ def _gemv(fmt: str, input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor
     return output
 
 
+def _grouped_mm(
+    fmt: str, input: torch.Tensor, weight: PreparedWeight, rows_per_expert: torch.Tensor
+) -> torch.Tensor:
+    _check_weight(fmt, "grouped_mm", weight)
+    if weight.planes[0].ndim != 2:
+        raise ValueError("grouped_mm takes a weight without split-K slices")
+    experts = rows_per_expert.numel()
+    if experts == 0 or weight.n % experts:
+        raise ValueError(
+            f"the weight's {weight.n} rows do not split into {experts} experts"
+        )
+    n = weight.n // experts
+    planes = tuple(plane.view(experts, n, -1) for plane in weight.planes)
+    output = torch.empty((input.shape[0], n), dtype=input.dtype, device=input.device)
+    getattr(torch.ops.sgl_kernel, f"gguf_{fmt}_grouped_mm")(
+        output, input, *planes, rows_per_expert
+    )
+    return output
+
+
 # Q8_0
 
 
@@ -176,6 +205,13 @@ def gguf_q8_0_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Te
 def gguf_q8_0_gemv(input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor:
     """input [1, K] @ W.T for a prepared Q8_0 weight W [N, K] -> [1, N] of input's dtype."""
     return _gemv("q8_0", input, weight)
+
+
+def gguf_q8_0_grouped_mm(
+    input: torch.Tensor, weight: PreparedWeight, rows_per_expert: torch.Tensor
+) -> torch.Tensor:
+    """Grouped input [total_m, K] @ W_e.T for prepared Q8_0 experts W [E * N, K] -> [total_m, N]."""
+    return _grouped_mm("q8_0", input, weight, rows_per_expert)
 
 
 # Q4_K
@@ -196,6 +232,13 @@ def gguf_q4_k_gemv(input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor:
     return _gemv("q4_k", input, weight)
 
 
+def gguf_q4_k_grouped_mm(
+    input: torch.Tensor, weight: PreparedWeight, rows_per_expert: torch.Tensor
+) -> torch.Tensor:
+    """Grouped input [total_m, K] @ W_e.T for prepared Q4_K experts W [E * N, K] -> [total_m, N]."""
+    return _grouped_mm("q4_k", input, weight, rows_per_expert)
+
+
 # Q5_K
 
 
@@ -212,6 +255,13 @@ def gguf_q5_k_dequantize(weight: PreparedWeight, dtype: torch.dtype) -> torch.Te
 def gguf_q5_k_gemv(input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor:
     """input [1, K] @ W.T for a prepared Q5_K weight W [N, K] -> [1, N] of input's dtype."""
     return _gemv("q5_k", input, weight)
+
+
+def gguf_q5_k_grouped_mm(
+    input: torch.Tensor, weight: PreparedWeight, rows_per_expert: torch.Tensor
+) -> torch.Tensor:
+    """Grouped input [total_m, K] @ W_e.T for prepared Q5_K experts W [E * N, K] -> [total_m, N]."""
+    return _grouped_mm("q5_k", input, weight, rows_per_expert)
 
 
 # Q6_K
@@ -233,18 +283,29 @@ def gguf_q6_k_gemv(input: torch.Tensor, weight: PreparedWeight) -> torch.Tensor:
     return _gemv("q6_k", input, weight)
 
 
+def gguf_q6_k_grouped_mm(
+    input: torch.Tensor, weight: PreparedWeight, rows_per_expert: torch.Tensor
+) -> torch.Tensor:
+    """Grouped input [total_m, K] @ W_e.T for prepared Q6_K experts W [E * N, K] -> [total_m, N]."""
+    return _grouped_mm("q6_k", input, weight, rows_per_expert)
+
+
 __all__ = [
     "PreparedWeight",
     "gguf_q8_0_prepare",
     "gguf_q8_0_dequantize",
     "gguf_q8_0_gemv",
+    "gguf_q8_0_grouped_mm",
     "gguf_q4_k_prepare",
     "gguf_q4_k_dequantize",
     "gguf_q4_k_gemv",
+    "gguf_q4_k_grouped_mm",
     "gguf_q5_k_prepare",
     "gguf_q5_k_dequantize",
     "gguf_q5_k_gemv",
+    "gguf_q5_k_grouped_mm",
     "gguf_q6_k_prepare",
     "gguf_q6_k_dequantize",
     "gguf_q6_k_gemv",
+    "gguf_q6_k_grouped_mm",
 ]

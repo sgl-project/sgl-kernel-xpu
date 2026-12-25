@@ -1066,6 +1066,37 @@ void gguf_q6_k_gemv(
     const torch::Tensor& high,
     const torch::Tensor& d);
 
+// Grouped GEMMs for MoE experts: output [total_m, N] = input [total_m, K] @ W_e.T,
+// every plane [E, N, ..]. The rows of expert e follow those of experts < e;
+// rows_per_expert [E] int32 on the device (a running sum past total_m is clamped).
+void gguf_q8_0_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& weights,
+    const torch::Tensor& scales,
+    const torch::Tensor& rows_per_expert);
+void gguf_q4_k_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& low,
+    const torch::Tensor& meta,
+    const torch::Tensor& rows_per_expert);
+void gguf_q5_k_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& low,
+    const torch::Tensor& meta,
+    const torch::Tensor& high,
+    const torch::Tensor& rows_per_expert);
+void gguf_q6_k_grouped_mm(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& low,
+    const torch::Tensor& scales,
+    const torch::Tensor& high,
+    const torch::Tensor& d,
+    const torch::Tensor& rows_per_expert);
+
 // W8A16 grouped GEMM. Activations are BF16, weights are 8-bit (FP8 E4M3),
 // and weight_scales supports scalar ([E] / [E, 1] / [E, 2], epilogue-scaled over
 // unscaled FP32 accumulation for float32/bfloat16), per-channel ([E, N] / [E, N, 1]),

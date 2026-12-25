@@ -1803,7 +1803,7 @@ def fused_k_norm_rope_flashmla_v41_reference(
     """Torch mirror of the V41 branch of sglang's CUDA `fused_k_norm_rope_flashmla`:
     fp32 rmsnorm with weight, round to the input dtype, GPT-J RoPE on the last 64
     dims and round again, then 512 e4m3 values + 16 ue8m0 scales (one per 32 values,
-    scale = 2^ceil(log2(max(amax / 448, 1e-4)))) into the paged cache."""
+    scale = 2^ceil(log2(max(amax, 1e-4) / 448))) into the paged cache."""
     x = kv.float()
     x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * kv_weight.float()
     x = x.to(kv.dtype).float()
@@ -1814,7 +1814,7 @@ def fused_k_norm_rope_flashmla_v41_reference(
     x[:, 448:] = torch.stack([re, im], dim=-1).flatten(1).to(kv.dtype).float()
 
     tiles = x.view(-1, 16, 32)
-    scale = (tiles.abs().amax(-1) / 448.0).clamp_min(1e-4)
+    scale = tiles.abs().amax(-1).clamp_min(1e-4) / 448.0
     bits = scale.view(torch.int32)
     exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
     scale = (exponent << 23).view(torch.float32)

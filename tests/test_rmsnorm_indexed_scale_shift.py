@@ -1,5 +1,7 @@
 """Correctness and contract checks for indexed RMSNorm with scale and shift."""
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -264,3 +266,74 @@ def test_rmsnorm_indexed_scale_shift_rejects_out_of_range_index(bad_index):
     indices[0] = bad_index
     with pytest.raises(RuntimeError, match="indices must be in"):
         rmsnorm_indexed_scale_shift(x, weight, shift, scale, indices, 1e-5)
+
+
+_DEBUG_CHECKS_BUILD = os.environ.get("SGL_KERNEL_DEBUG_CHECKS", "0").lower() in (
+    "1",
+    "on",
+    "true",
+    "yes",
+)
+
+
+@pytest.mark.skipif(
+    _DEBUG_CHECKS_BUILD,
+    reason="SGL_KERNEL_DEBUG_CHECKS enables device-to-host index validation inside capture",
+)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_rmsnorm_indexed_scale_shift_xpu_graph_capture_replay(index_dtype):
+    torch.manual_seed(1125)
+    x, weight, shift, scale, indices = make_inputs(128, 5376, index_dtype, True)
+    # Warm up outside graph capture.
+    _ = rmsnorm_indexed_scale_shift(x, weight, shift, scale, indices, 1e-5)
+    torch.xpu.synchronize()
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        captured = rmsnorm_indexed_scale_shift(x, weight, shift, scale, indices, 1e-5)
+
+    torch.manual_seed(1126)
+    new_x, new_weight, new_shift, new_scale, new_indices = make_inputs(
+        128, 5376, index_dtype, True
+    )
+    x.copy_(new_x)
+    weight.copy_(new_weight)
+    shift.copy_(new_shift)
+    scale.copy_(new_scale)
+    indices.copy_(new_indices)
+
+    graph.replay()
+    torch.xpu.synchronize()
+
+    expected = eager(x, weight, shift, scale, indices, 1e-5)
+    assert_matches_eager(captured, expected)
+    assert_within_one_bf16_ulp(captured, expected)
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "offset,extra_stride",
+    [
+        (1, 0),  # unaligned modulation base -> vec_size=1
+        (0, 2),  # table row stride % 4 == 2 -> vec_size=2 clamped to 1
+        (0, 1),  # odd table row stride -> vec_size=1
+    ],
+)
+def test_rmsnorm_indexed_scale_shift_fused_scalar_modulation_paths(
+    index_dtype, offset, extra_stride
+):
+    torch.manual_seed(1127)
+    rows, hidden = 17, 128
+    x = torch.randn(rows, hidden, device="xpu", dtype=torch.bfloat16)
+    weight = torch.randn(hidden, device="xpu", dtype=torch.bfloat16)
+    stride = hidden + extra_stride
+    shift_buf = torch.randn(offset + 3 * stride, device="xpu", dtype=torch.bfloat16)
+    scale_buf = torch.randn(offset + 3 * stride, device="xpu", dtype=torch.bfloat16)
+    shift = torch.as_strided(shift_buf, (3, hidden), (stride, 1), offset)
+    scale = torch.as_strided(scale_buf, (3, hidden), (stride, 1), offset)
+    indices = torch.randint(0, 3, (rows,), device="xpu", dtype=index_dtype)
+
+    expected = eager(x, weight, shift, scale, indices, 1e-5)
+    actual = rmsnorm_indexed_scale_shift(x, weight, shift, scale, indices, 1e-5)
+    assert_matches_eager(actual, expected)
+    assert_within_one_bf16_ulp(actual, expected)

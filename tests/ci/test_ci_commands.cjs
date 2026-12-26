@@ -65,6 +65,30 @@ test("skipped label snapshot starts a new XPU run, not an old rerun", async () =
   assert.equal(fixture.calls.filter((call) => call.method === "rerun").length, 0);
 });
 
+test("full rerun re-runs existing non-skipped pull_request XPU run to update PR checks", async () => {
+  const fixture = harness({ runs: [run({ id: 100, conclusion: "failure" })] });
+  await handleCommand(fixture);
+  assert.equal(fixture.calls.filter((call) => call.method === "dispatch").length, 0);
+  const reruns = fixture.calls.filter((call) => call.method === "rerun");
+  assert.equal(reruns.length, 1);
+  assert.equal(reruns[0].run_id, 100);
+});
+
+test("full rerun prefers non-skipped pull_request XPU run over newer workflow_dispatch", async () => {
+  const fixture = harness({ runs: [
+    run({ id: 100, conclusion: "failure" }),
+    run({
+      id: 101, event: "workflow_dispatch", conclusion: "success",
+      display_title: "PR Test (XPU) #532 @ current",
+    }),
+  ] });
+  await handleCommand(fixture);
+  assert.equal(fixture.calls.filter((call) => call.method === "dispatch").length, 0);
+  const reruns = fixture.calls.filter((call) => call.method === "rerun");
+  assert.equal(reruns.length, 1);
+  assert.equal(reruns[0].run_id, 100);
+});
+
 for (const permission of ["read", "triage"]) {
   test(`rejects ${permission} permission`, async () => {
     const fixture = harness({ permission });
@@ -240,4 +264,13 @@ test("host benchmark processing checks out the same PR merge ref as the containe
   assert.match(checkout, /ref: refs\/pull\/\$\{\{ needs\.resolve-pr\.outputs\.number \}\}\/merge/);
   assert.match(checkout, /persist-credentials: false/);
   assert.match(workflow, /PR_MERGE_REF: refs\/pull\/\$\{\{ needs\.resolve-pr\.outputs\.number \}\}\/merge/);
+});
+
+test("artifact uploads in pr-test-xpu.yml are non-blocking", () => {
+  const workflow = readFileSync(`${__dirname}/../../.github/workflows/pr-test-xpu.yml`, "utf8");
+  for (const name of ["Upload baseline update artifact (fork PRs)", "Upload build log"]) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const step = workflow.match(new RegExp(`      - name: ${escaped}\\n([\\s\\S]*?)(?=\\n      - name:|$)`))[1];
+    assert.match(step, /continue-on-error: true/);
+  }
 });

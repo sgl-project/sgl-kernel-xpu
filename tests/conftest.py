@@ -83,15 +83,40 @@ def reset_torch_defaults():
     torch.set_default_device(orig_default_device)
 
 
-# This fixture ensures XPU memory is released after every test, even when the
-# test raises an exception before its own torch.xpu.empty_cache() call.
-# Without this, an OOM in one test leaves the cache full and causes all
-# subsequent tests to fail with UR_RESULT_ERROR_OUT_OF_RESOURCES.
-@pytest.fixture(autouse=True)
-def clear_xpu_cache():
-    if torch.xpu.is_available():
+_XPU_CACHE_FLUSH_RATIO = float(
+    os.environ.get("SGL_KERNEL_XPU_CACHE_FLUSH_RATIO", "0.5")
+)
+_XPU_FLUSH_THRESHOLD = (
+    int(torch.xpu.get_device_properties(0).total_memory * _XPU_CACHE_FLUSH_RATIO)
+    if torch.xpu.is_available()
+    else 0
+)
+
+
+@pytest.hookimpl(tryfirst=True, hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    rep = outcome.get_result()
+    # Flush immediately on any setup/call/teardown failure so an OOM cannot
+    # cascade into UR_RESULT_ERROR_OUT_OF_RESOURCES for subsequent tests.
+    if rep.failed and torch.xpu.is_available():
         torch.xpu.synchronize()
         torch.xpu.empty_cache()
+
+
+# Release XPU cached memory when reserved memory crosses the high-water mark,
+# instead of flushing on every passing case. Failure flushes are handled in
+# pytest_runtest_makereport across setup, call, and teardown phases.
+@pytest.fixture(autouse=True)
+def clear_xpu_cache():
+    yield
+    if torch.xpu.is_available() and torch.xpu.memory_reserved() >= _XPU_FLUSH_THRESHOLD:
+        torch.xpu.synchronize()
+        torch.xpu.empty_cache()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def clear_xpu_cache_module():
     yield
     if torch.xpu.is_available():
         torch.xpu.synchronize()

@@ -24,14 +24,17 @@ def _ref_torch_impl(
     assert score.dim() == 2
     if row_starts is None:
         return torch.topk(score[:, :seq_len], topk, dim=-1, sorted=False).indices
-    else:
-        ks = row_starts.cpu().tolist()
-        ke = (row_starts + seq_len).tolist()
-        scores = []
-        for i, (start, end) in enumerate(zip(ks, ke)):
-            scores.append(score[i, start:end].unsqueeze(0))
-        score = torch.cat(scores, dim=0)
-        return torch.topk(score, topk, dim=-1, sorted=False).indices
+    bs = score.shape[0]
+    # Chunked vectorized gather bounds temporary int64 index memory (<256 MB).
+    chunk = max(1, (32 * 1024 * 1024) // max(seq_len, 1))
+    col_offsets = torch.arange(seq_len, device=score.device, dtype=torch.long)
+    out = torch.empty((bs, topk), dtype=torch.long, device=score.device)
+    for start in range(0, bs, chunk):
+        end = min(start + chunk, bs)
+        col_idx = row_starts[start:end].to(torch.long).unsqueeze(1) + col_offsets
+        sliced = torch.gather(score[start:end], 1, col_idx)
+        out[start:end] = torch.topk(sliced, topk, dim=-1, sorted=False).indices
+    return out
 
 
 def _ref_torch_transform_decode_impl(
@@ -80,13 +83,21 @@ def assert_equal(
     row_starts: Optional[torch.Tensor] = None,
     max_permit_error: int = 0,
 ):
-    indices_our_cpu = indices_our.cpu().tolist()
-    indices_ref_cpu = indices_ref.cpu().tolist()
+    # Fast device-side check: skip host transfers and Python set diffs for exact rows.
+    row_mismatch = (indices_our != indices_ref).any(dim=-1)
+    if not row_mismatch.any():
+        return
+
+    mismatch_rows = (
+        torch.nonzero(row_mismatch, as_tuple=False).squeeze(-1).cpu().tolist()
+    )
+    indices_our_cpu = indices_our[row_mismatch].cpu().tolist()
+    indices_ref_cpu = indices_ref[row_mismatch].cpu().tolist()
 
     wrong_values = 0
-    for i in range(bs):
-        indices_ref_set_i = set(indices_ref_cpu[i])
-        indices_our_set_i = set(indices_our_cpu[i])
+    for idx_in_sub, i in enumerate(mismatch_rows):
+        indices_ref_set_i = set(indices_ref_cpu[idx_in_sub])
+        indices_our_set_i = set(indices_our_cpu[idx_in_sub])
         more = indices_our_set_i - indices_ref_set_i
         less = indices_ref_set_i - indices_our_set_i
         offset = topk_indices_offset[i].item() if topk_indices_offset is not None else 0
@@ -109,8 +120,6 @@ def assert_equal(
 def _setup_fast_topk_v2(bs: int, seq_len: int, has_row_starts: bool):
     torch.manual_seed(42)
 
-    stream = torch.xpu.Stream()
-    torch.xpu.set_stream(stream)
     score = torch.randn(
         bs,
         seq_len + (2048 if has_row_starts else 0),
@@ -129,9 +138,6 @@ def _setup_fast_topk_v2(bs: int, seq_len: int, has_row_starts: bool):
 
 def _setup_fast_topk_transform_fused(bs: int, seq_len: int, mode: str):
     torch.manual_seed(42)
-
-    stream = torch.xpu.Stream()
-    torch.xpu.set_stream(stream)
 
     # NOTE: for decode, cumulative seqlens_q is just 0..=bs
     # NOTE: since page table is arange, they equal topk indices
@@ -167,8 +173,6 @@ def _setup_fast_topk_transform_ragged(bs: int, seq_len: int, has_row_starts: boo
     # Used in prefill only
     torch.manual_seed(42)
 
-    stream = torch.xpu.Stream()
-    torch.xpu.set_stream(stream)
     # bs: # of q tokens
     score = torch.randn(
         bs,

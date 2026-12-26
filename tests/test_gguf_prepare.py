@@ -33,6 +33,26 @@ def test_prepare_matches_block_layout(fmt, n, k):
         np.testing.assert_array_equal(got.view(np.uint8), want.view(np.uint8))
 
 
+# raw has no alignment requirement: the kernels read it byte by byte. raw sits
+# between canary bytes, or ends its buffer, so a read outside it changes a plane;
+# the second width spans more than one work-group of 256 work-items.
+@pytest.mark.parametrize("tail", [64, 0])
+@pytest.mark.parametrize("offset", [1, 2, 3, 5, 34])
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_prepare_reads_raw_at_any_byte_offset(fmt, wide, offset, tail):
+    n, k = (1, 4128 if fmt == "q8_0" else 8448) if wide else (3, 768)
+    raw = random_raw(fmt, n, k, seed=offset)
+    buffer = torch.full((offset + raw.size + tail,), 0xA5, dtype=torch.uint8)
+    buffer[offset : offset + raw.size] = torch.from_numpy(raw).flatten()
+    moved = buffer.to("xpu")[offset : offset + raw.size].view(raw.shape)
+    planes = op(fmt, "prepare")(moved).planes
+    for actual, want in zip(planes, reference_planes(fmt, raw)):
+        np.testing.assert_array_equal(
+            actual.cpu().numpy().view(np.uint8), want.view(np.uint8)
+        )
+
+
 @pytest.mark.parametrize("fmt", FORMATS)
 def test_prepare_keeps_the_gguf_size(fmt):
     raw = random_raw(fmt, 4, 1024, seed=7)

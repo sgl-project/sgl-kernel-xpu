@@ -38,15 +38,22 @@ class GGUFQ80PrepareKernel;
 class GGUFQ6KPrepareKernel;
 class GGUFQ5KPrepareKernel;
 
-// The planes are gguf::kPlaneAlignment-aligned and the Q8_0/Q4_K/Q5_K kernels
-// write them at offsets that are multiples of the store width, so each of their
-// plane stores is one aligned store of up to 16 bytes (the Q6_K kernel keeps byte
-// stores, which are faster there). raw has no alignment requirement (and Q8_0 and
-// Q6_K blocks are not 16-byte multiples), so it is read byte by byte.
+// The planes are gguf::kPlaneAlignment-aligned and the kernels write them at
+// offsets that are multiples of the store width, so each plane store is one
+// aligned store of up to 16 bytes.
 using Bytes16 = sycl::vec<uint8_t, 16>;
+static_assert(gguf::kPlaneAlignment % alignof(Bytes16) == 0, "the plane stores need 16-byte aligned planes");
+
+// raw has no alignment requirement, and Q8_0 (34-byte) and Q6_K (210-byte) blocks
+// are not 4-byte multiples, so every read of raw is kept a byte load: a volatile
+// read cannot be merged with its neighbours into a 2- or 4-byte load, which would
+// be misaligned whenever raw or the block is, and then slow.
+inline uint8_t raw_byte(const volatile uint8_t* src) {
+  return *src;
+}
 
 inline uint16_t load_u16(const uint8_t* src) {
-  return static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8);
+  return static_cast<uint16_t>(raw_byte(src)) | (static_cast<uint16_t>(raw_byte(src + 1)) << 8);
 }
 
 // The nibbles at `shift` of 32 raw bytes, packed two adjacent values per byte
@@ -55,7 +62,7 @@ inline Bytes16 pack_low_nibbles(const uint8_t* src, int shift) {
   Bytes16 packed;
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
-    packed[i] = ((src[2 * i] >> shift) & 0x0f) | (((src[2 * i + 1] >> shift) & 0x0f) << 4);
+    packed[i] = ((raw_byte(src + 2 * i) >> shift) & 0x0f) | (((raw_byte(src + 2 * i + 1) >> shift) & 0x0f) << 4);
   }
   return packed;
 }
@@ -87,29 +94,33 @@ void launch_q4_k_prepare(
   });
 }
 
+// Q8_0: two work-items per block, one per 16 codes; the first also copies the
+// scale.
 void launch_q8_0_prepare(
     sycl::queue& queue, const uint8_t* raw, int8_t* weights, uint16_t* scales, int64_t rows, int64_t blocks_per_row) {
-  const int64_t block_count = rows * blocks_per_row;
+  const int64_t half_count = rows * blocks_per_row * 2;
   constexpr int64_t kLocalSize = 256;
-  const int64_t global_size = div_up(block_count, kLocalSize) * kLocalSize;
+  const int64_t global_size = div_up(half_count, kLocalSize) * kLocalSize;
 
   queue.submit([&](sycl::handler& cgh) {
     cgh.parallel_for<GGUFQ80PrepareKernel>(
         sycl::nd_range<1>(sycl::range<1>(global_size), sycl::range<1>(kLocalSize)), [=](sycl::nd_item<1> item) {
-          const int64_t block_idx = item.get_global_linear_id();
-          if (block_idx >= block_count) {
+          const int64_t half_idx = item.get_global_linear_id();
+          if (half_idx >= half_count) {
             return;
           }
+          const int64_t block_idx = half_idx / 2;
+          const int half = half_idx % 2;
           const uint8_t* src = raw + block_idx * kQ80BytesPerBlock;
-          scales[block_idx] = load_u16(src);
-          Bytes16 codes[2];
-#pragma unroll
-          for (int i = 0; i < kQ80ValuesPerBlock; ++i) {
-            codes[i / 16][i % 16] = src[i + 2];
+          if (half == 0) {
+            scales[block_idx] = load_u16(src);
           }
-          Bytes16* dst = reinterpret_cast<Bytes16*>(weights + block_idx * kQ80ValuesPerBlock);
-          dst[0] = codes[0];
-          dst[1] = codes[1];
+          Bytes16 codes;
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            codes[i] = raw_byte(src + 2 + half * 16 + i);
+          }
+          *reinterpret_cast<Bytes16*>(weights + block_idx * kQ80ValuesPerBlock + half * 16) = codes;
         });
   });
 }
@@ -149,7 +160,7 @@ void launch_q5_k_prepare(
             uint16_t bits = 0;
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
-              bits |= static_cast<uint16_t>((qh[2 * i + p] >> group) & 1) << i;
+              bits |= static_cast<uint16_t>((raw_byte(qh + 2 * i + p) >> group) & 1) << i;
             }
             high[row_block * 16 + p * 8 + group] = bits;
           }
@@ -193,25 +204,24 @@ void launch_q6_k_prepare(
           const uint8_t* qh = block + 128 + half * 32;
           const int shift_low = 4 * (j >> 1);
           const int shift_high = 2 * j;
-          uint8_t* ldst = low + row_block * (kQ6KValuesPerBlock / 2) + group * 16;
-#pragma unroll
-          for (int i = 0; i < 16; ++i) {
-            ldst[i] = ((ql[2 * i] >> shift_low) & 0x0f) | (((ql[2 * i + 1] >> shift_low) & 0x0f) << 4);
-          }
+          *reinterpret_cast<Bytes16*>(low + row_block * (kQ6KValuesPerBlock / 2) + group * 16) =
+              pack_low_nibbles(ql, shift_low);
 #pragma unroll
           for (int p = 0; p < 2; ++p) {
             uint32_t bits = 0;
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
-              bits |= static_cast<uint32_t>((qh[2 * i + p] >> shift_high) & 3) << (2 * i);
+              bits |= static_cast<uint32_t>((raw_byte(qh + 2 * i + p) >> shift_high) & 3) << (2 * i);
             }
             high[row_block * 16 + p * 8 + group] = bits;
           }
-          const int8_t* sc = reinterpret_cast<const int8_t*>(block + 192);
-          scales[row_block * kQ6KScaleGroupsPerBlock + 2 * group] = sc[2 * group];
-          scales[row_block * kQ6KScaleGroupsPerBlock + 2 * group + 1] = sc[2 * group + 1];
+          // The group's two int8 scales as one 2-byte store, aligned since the plane
+          // is and the offset is even; load_u16 reads the first byte into the low
+          // byte, so the little-endian store keeps the raw byte order.
+          *reinterpret_cast<uint16_t*>(scales + row_block * kQ6KScaleGroupsPerBlock + 2 * group) =
+              load_u16(block + 192 + 2 * group);
           if (group == 0) {
-            d[row_block] = static_cast<uint16_t>(block[208]) | (static_cast<uint16_t>(block[209]) << 8);
+            d[row_block] = load_u16(block + 208);
           }
         });
   });

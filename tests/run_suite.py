@@ -110,6 +110,7 @@ suites = {
         TestFile("test_gate_up_lora_b_fwd.py"),
         TestFile("test_chunked_sgmv_lora_shrink_fwd.py"),
         TestFile("test_chunked_sgmv_lora_expand_fwd.py"),
+        TestFile("test_fused_moe_lora_fwd.py"),
         TestFile("test_qsa_sparse_attention.py"),
         TestFile("test_qsa_mqa.py"),
         TestFile("test_qsa_prepare.py"),

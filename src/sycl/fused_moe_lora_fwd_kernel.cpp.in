@@ -1,0 +1,67 @@
+/***************************************************************************************************
+ * Copyright (C) 2026 Intel Corporation, All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+// Auto-generated from fused_moe_lora_fwd_kernel.cpp.in by FusedMoeLoraFwd.cmake.
+// Template parameters: ELEM_TAG=@ELEM_TAG@, TILE_TAG=@TILE_TAG@
+// SYCL_INTEL_TARGET is left as the build sets it (20 on BMG, 35 on CRI), so CuTe picks each
+// architecture's 2D block shapes.
+
+#include <c10/xpu/XPUStream.h>
+
+#include <sycl/sycl.hpp>
+
+#include "sycl/kernels/lora/device/fused_moe_lora_fwd_dispatch.hpp"
+#include "sycl/kernels/lora/device/fused_moe_lora_fwd_runner.hpp"
+
+namespace fused_moe_lora_fwd_impl {
+
+__attribute__((visibility("default"))) void launch_fused_moe_lora_fwd_@ELEM_TAG@_@TILE_TAG@(
+    torch::Tensor& output,
+    const torch::Tensor& hidden_states,
+    const std::vector<torch::Tensor>& lora_a,
+    const std::vector<torch::Tensor>& lora_b,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& sorted_token_ids,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& num_tokens_post_padded,
+    const torch::Tensor& lora_ids,
+    const torch::Tensor& adapter_enabled,
+    const int64_t max_lora_rank,
+    const int64_t top_k,
+    const bool mul_routed_weight,
+    const int64_t offset,
+    const int64_t num_subslices,
+    sycl::queue& queue) {
+  runFusedMoeLoraFwd<@ELEM_TORCH_TYPE@, @TILE_TYPE@>(
+      output, hidden_states, lora_a, lora_b, topk_weights, sorted_token_ids, expert_ids, num_tokens_post_padded,
+      lora_ids, adapter_enabled, max_lora_rank, top_k, mul_routed_weight, offset, num_subslices, queue);
+}
+
+}  // namespace fused_moe_lora_fwd_impl

@@ -1779,6 +1779,23 @@ void chunked_sgmv_lora_expand_fwd(
     const std::optional<torch::Tensor>& base_output   // [num_tokens, N_total] optional residual
 );
 
+void fused_moe_lora_fwd(
+    torch::Tensor& output,                        // (>= M, top_k, W), updated in place
+    const torch::Tensor& hidden_states,           // (M, K) gate_up | (M * top_k, K) down
+    const std::vector<torch::Tensor>& lora_a,     // num_slices x (max_loras, E, max_rank, K)
+    const std::vector<torch::Tensor>& lora_b,     // num_slices x (max_loras, E, N, max_rank)
+    const torch::Tensor& topk_weights,            // (M, top_k) float32
+    const torch::Tensor& sorted_token_ids,        // (max_loras, EM) int32
+    const torch::Tensor& expert_ids,              // (max_loras, >= EM / block_size_m) int32
+    const torch::Tensor& num_tokens_post_padded,  // (max_loras,) int32
+    const torch::Tensor& lora_ids,                // (num_lora_ids,) int32
+    const torch::Tensor& adapter_enabled,         // (>= max_loras,) int32 / int64
+    int64_t max_lora_rank,
+    int64_t top_k,
+    int64_t block_size_m,
+    bool mul_routed_weight,
+    int64_t offset);
+
 /*
  * From GDN (Gated DeltaNet) attention
  */

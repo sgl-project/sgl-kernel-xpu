@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional
 
 import torch
 
@@ -660,3 +660,120 @@ def chunked_sgmv_lora_expand_fwd(
     )
 
     return output
+
+
+def fused_moe_lora(
+    output: torch.Tensor,
+    qcurr_hidden_states: torch.Tensor,
+    lora_a_stacked: List[torch.Tensor],
+    lora_b_stacked: List[torch.Tensor],
+    topk_weights: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    max_lora_rank: int,
+    top_k_num: int,
+    lora_ids: torch.Tensor,
+    adapter_enabled: torch.Tensor,
+    shrink_block_size_m: int = 64,
+    shrink_block_size_n: int = 64,
+    shrink_block_size_k: int = 64,
+    shrink_group_size_m: int = 8,
+    shrink_num_warps: int = 4,
+    shrink_num_stages: int = 2,
+    shrink_split_k: int = 1,
+    expand_block_size_m: int = 64,
+    expand_block_size_n: int = 64,
+    expand_block_size_k: int = 64,
+    expand_group_size_m: int = 8,
+    expand_num_warps: int = 4,
+    expand_num_stages: int = 2,
+    expand_split_k: int = 1,
+    mul_routed_weight: bool = False,
+    offset: int = 0,
+) -> None:
+    r"""Per-expert MoE LoRA forward: add the LoRA delta into an MoE intermediate buffer in place.
+
+    Drop-in replacement for sglang's Triton ``fused_moe_lora``
+    (``sglang/kernels/ops/lora/moe/fused_moe_lora_kernel.py``): the same positional signature,
+    the same inputs and the same in-place result, computed by one fused XPU kernel (gather,
+    shrink, expand and the add in one launch).
+
+    For every route ``p = t * top_k + k`` that ``sorted_token_ids[l]`` lists (adapter ``l``,
+    expert ``e = expert_ids[l, p_block]``) and every slice ``s``::
+
+        h = A_s[l, e] @ x                      # x = qcurr_hidden_states[p // top_k] (gate_up)
+                                               #   or qcurr_hidden_states[p] (down)
+        d = B_s[l, e] @ h  (* topk_weights[t, k] if mul_routed_weight)
+        output[t, k, offset + s*N : offset + (s+1)*N] += d
+
+    with fp32 accumulation; ``h`` and ``d`` are rounded to the output dtype where the Triton
+    kernel rounds them. LoRA scaling is expected to be folded into ``B`` (as sglang's memory
+    pool does) and weights beyond an adapter's rank to be zero.
+
+    Skipped (``output`` untouched): ``lora_ids == -1``, ``adapter_enabled[l] == 0``,
+    ``expert_ids == -1``, padding entries (``>= M * top_k``) and blocks at or past
+    ``num_tokens_post_padded[l]``.
+
+    Parameters
+    ----------
+    output : torch.Tensor
+        ``(>= M, top_k, W)`` float16 / bfloat16, unit last stride. Updated in place.
+    qcurr_hidden_states : torch.Tensor
+        ``(M, K)`` (one row per token, gate_up launch) or ``(M * top_k, K)`` (one row per
+        route, down launch), same dtype as ``output``.
+    lora_a_stacked : list of torch.Tensor
+        1 or 2 slices of ``(max_loras, num_experts, max_lora_rank, K)``. Strided views are
+        accepted (unit last stride); an expert stride of 0 (``expand``-ed shared-outer weights)
+        is supported.
+    lora_b_stacked : list of torch.Tensor
+        Same number of slices, ``(max_loras, num_experts, N, max_lora_rank)``.
+    topk_weights : torch.Tensor
+        ``(M, top_k)`` router weights on XPU, float32 (any strides). Read only when
+        ``mul_routed_weight``.
+    sorted_token_ids, expert_ids, num_tokens_post_padded : torch.Tensor
+        int32 LoRA alignment tensors (``moe_lora_align_block_size`` layout), shapes
+        ``(max_loras, EM)``, ``(max_loras, EM // 64)`` and ``(max_loras,)``, with ``max_loras``
+        at most the adapter dim of the weights. Their values are trusted as produced by
+        ``moe_lora_align_block_size`` (expert ids in ``[-1, num_experts)``, route ids
+        ``>= 0`` with ``M * top_k`` or more marking padding); they are not read back to the host.
+    max_lora_rank : int
+        Rank of the weight buffers (at most 128).
+    top_k_num : int
+        Experts per token (``topk_weights.shape[1]``).
+    lora_ids : torch.Tensor
+        int32 adapter ids to process, ``-1`` entries are skipped.
+    adapter_enabled : torch.Tensor
+        int32 or int64 with at least ``max_loras`` entries, nonzero for adapters with MoE LoRA
+        weights.
+    shrink_block_size_m, expand_block_size_m : int
+        The alignment block size of ``sorted_token_ids`` / ``expert_ids``; must be 64.
+    shrink_block_size_n ... expand_split_k : int
+        Triton tuning knobs, accepted for signature compatibility and ignored.
+    mul_routed_weight : bool
+        Multiply the delta by ``topk_weights`` (down launch).
+    offset : int
+        First output column of slice 0.
+    """
+    if shrink_block_size_m != expand_block_size_m:
+        raise ValueError(
+            "fused_moe_lora: shrink_block_size_m and expand_block_size_m must both equal the "
+            f"alignment block size, got {shrink_block_size_m} and {expand_block_size_m}"
+        )
+    torch.ops.sgl_kernel.fused_moe_lora_fwd(
+        output,
+        qcurr_hidden_states,
+        list(lora_a_stacked),
+        list(lora_b_stacked),
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        lora_ids,
+        adapter_enabled,
+        max_lora_rank,
+        top_k_num,
+        shrink_block_size_m,
+        mul_routed_weight,
+        offset,
+    )

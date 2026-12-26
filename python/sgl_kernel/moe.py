@@ -1053,6 +1053,10 @@ def prepare_moe_weights(
     if w1.dtype == torch.float8_e4m3fn:
         _canonicalize_xe2_mxfp8_zero_scales(w1, w1_scale)
         _canonicalize_xe2_mxfp8_zero_scales(w2, w2_scale)
+        with torch.no_grad():
+            for s in (w1_scale, w2_scale):
+                if s is not None and not _is_valid_w8a16_scale_layout(s):
+                    s.data = s.contiguous()
     _ensure_xe2_col_major_weight(w1, deinterleave_gpt_oss=is_bf16_gpt_oss)
     _ensure_xe2_col_major_weight(w2, deinterleave_gpt_oss=False)
 
@@ -1616,19 +1620,6 @@ def fused_experts(
             "w1_scale and w2_scale must use the same scalar, channel, MXFP8, or block layout, "
             f"got {w1_kind} vs {w2_kind}"
         )
-        assert (
-            w1.shape[1] >= 64
-            and w1.shape[2] > 0
-            and w2.shape[1] >= 64
-            and w2.shape[2] > 0
-            and w1.shape[1] % 16 == 0
-            and w1.shape[2] % 32 == 0
-            and w2.shape[1] % 16 == 0
-            and w2.shape[2] % 32 == 0
-        ), (
-            "FP8 W8A16 MoE requires N >= 64 divisible by 16 and K divisible by 32, "
-            f"got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
-        )
         assert hidden_states.dtype == torch.bfloat16, "hidden_states must be bfloat16"
         if not _is_valid_w8a16_scale_layout(w1_scale):
             w1_scale = w1_scale.contiguous()
@@ -1676,19 +1667,6 @@ def fused_experts(
             "Unquantized MoE requires bfloat16 hidden_states, w1, and w2, got "
             f"hidden_states={hidden_states.dtype}, w1={w1.dtype}, w2={w2.dtype}"
         )
-        assert (
-            w1.shape[1] > 0 and w1.shape[2] > 0 and w2.shape[1] > 0 and w2.shape[2] > 0
-        ), f"MoE weights must have positive N and K, got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
-        if xe2_arch:
-            assert (
-                w1.shape[1] % 8 == 0
-                and w1.shape[2] % 8 == 0
-                and w2.shape[1] % 8 == 0
-                and w2.shape[2] % 8 == 0
-            ), (
-                "Xe2 BF16 MoE requires N and K divisible by 8 (16-byte alignment), "
-                f"got w1={tuple(w1.shape)}, w2={tuple(w2.shape)}"
-            )
     if b1 is not None:
         assert (
             b1.dtype == torch.bfloat16 or b1.dtype == torch.float32

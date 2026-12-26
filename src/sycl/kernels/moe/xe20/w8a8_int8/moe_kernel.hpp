@@ -311,9 +311,8 @@ class W8A8Int8Kernel {
     auto wg_tile_n = get<1>(wg_tile);
 
     int group_id = item.get_group_linear_id();
-    int N_pad = ceil_div(N, wg_tile_n) * wg_tile_n;
-    int n_tiles = N_pad / wg_tile_n;
-    int group_m_id = (group_id * wg_tile_n) / N_pad;
+    int n_tiles = ceil_div(N, wg_tile_n);
+    int group_m_id = group_id / n_tiles;
     int group_range = item.get_group_range(1);
     int32_t thr_id = static_cast<int32_t>(item.get_local_linear_id());
     const int scale_elem_bytes = params.w_scale_is_bf16 ? 2 : 4;
@@ -381,7 +380,7 @@ class W8A8Int8Kernel {
           item.barrier(sycl::access::fence_space::local_space);
           group_id = group_range + slm_mem[0];
         }
-        group_m_id = (group_id * wg_tile_n) / N_pad;
+        group_m_id = group_id / n_tiles;
       }
       pre_rows = cumsum_rows_for_experts;
       pre_tiles = cumsum_tiles_for_experts;

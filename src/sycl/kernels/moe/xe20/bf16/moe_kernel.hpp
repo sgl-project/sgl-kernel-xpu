@@ -191,16 +191,10 @@ class MoEGEMM {
     auto wg_tile_n = get<1>(wg_tile);
 
     int group_id = item.get_group_linear_id();
-    int N_pad;
 
     constexpr bool is_fused_gated = FuseAct && (ActType != ActivationType::RELU2);
-    if constexpr (is_fused_gated) {
-      N_pad = ceil_div(N / 2, wg_tile_n) * wg_tile_n;
-    } else {
-      N_pad = ceil_div(N, wg_tile_n) * wg_tile_n;
-    }
-    int n_tiles = N_pad / wg_tile_n;
-    int group_m_id = (group_id * wg_tile_n) / N_pad;
+    int n_tiles = is_fused_gated ? ceil_div(N / 2, wg_tile_n) : ceil_div(N, wg_tile_n);
+    int group_m_id = group_id / n_tiles;
     int group_range = item.get_group_range(1);
     int32_t thr_id = int32_t(item.get_local_linear_id());
 
@@ -276,7 +270,7 @@ class MoEGEMM {
         }
         item.barrier(sycl::access::fence_space::local_space);
         group_id = group_range + slm_mem[0];
-        group_m_id = (group_id * wg_tile_n) / N_pad;
+        group_m_id = group_id / n_tiles;
       }
       pre_rows = cumsum_rows_for_experts;
       pre_tiles = cumsum_tiles_for_experts;

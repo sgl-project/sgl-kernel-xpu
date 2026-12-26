@@ -4,10 +4,11 @@ The references are pure torch and mirror sglang's
 ``kernels/jit/csrc/deepseek_v4/store.cuh`` byte for byte:
 
 * V4  (584 B/token): 448 e4m3 + 64 bf16 data, 7 ue8m0 scales (+1 pad byte),
-  one scale per 64 values, ``scale = 2^ceil(log2(max(amax, 1e-4) / 448))``.
-* V41 (528 B/token): 512 e4m3 data, 16 ue8m0 scales, one per 32 values,
-  ``scale = 2^ceil(log2(max(amax / 448, 1e-4)))``
-  (sglang ``torch_quant.quantize_k_cache_v41``).
+  one scale per 64 values.
+* V41 (528 B/token): 512 e4m3 data, 16 ue8m0 scales, one per 32 values
+  (sglang ``dsv41_kv_quant_reference.quantize_k_cache_v41``).
+
+Both use ``scale = 2^ceil(log2(max(amax, 1e-4) / 448))``.
 """
 
 from __future__ import annotations
@@ -35,15 +36,11 @@ def _page_bytes(layout: str, page_size: int) -> int:
     return -(-(page_size * (data + scale)) // data) * data
 
 
-def _quant_tiles(x: torch.Tensor, tile: int, floor_before_div: bool):
+def _quant_tiles(x: torch.Tensor, tile: int):
     """[n, d] fp32 -> (e4m3 bytes [n, d], ue8m0 bytes [n, d // tile])."""
     blocks = x.unflatten(-1, (-1, tile))
     amax = blocks.abs().amax(dim=-1)
-    scale = (
-        _ceil_pow2(amax.clamp_min(1e-4) / 448.0)
-        if floor_before_div
-        else _ceil_pow2((amax / 448.0).clamp_min(1e-4))
-    )
+    scale = _ceil_pow2(amax.clamp_min(1e-4) / 448.0)
     data = (blocks / scale.unsqueeze(-1)).to(torch.float8_e4m3fn).view(torch.uint8)
     return data.flatten(-2), scale.to(torch.float8_e8m0fnu).view(torch.uint8)
 
@@ -60,12 +57,12 @@ def _reference_store(
     x, idx = x[valid], indices[valid].long()
     page, slot = idx // page_size, idx % page_size
     if layout == "v4":
-        data, scale = _quant_tiles(x[:, :448], 64, floor_before_div=True)
+        data, scale = _quant_tiles(x[:, :448], 64)
         rope = x[:, 448:].to(torch.bfloat16).view(torch.uint8).reshape(-1, 128)
         data = torch.cat([data, rope], dim=-1)
         data_bytes, scale_bytes = 576, 8
     else:
-        data, scale = _quant_tiles(x, 32, floor_before_div=False)
+        data, scale = _quant_tiles(x, 32)
         data_bytes, scale_bytes = 512, 16
     cols = torch.arange(data_bytes, device=x.device)
     cache[page.unsqueeze(1), (slot * data_bytes).unsqueeze(1) + cols] = data

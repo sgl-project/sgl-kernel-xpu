@@ -66,11 +66,10 @@ inline float lane_amax(const float (&v)[kElemsPerLane]) {
 }
 
 // Store lane `lane`'s 32 values of token `slot` into a V41 page: ue8m0 scale
-// 2^ceil(log2(max(amax / 448, 1e-4))) and e4m3(x / scale) data.
+// 2^ceil(log2(max(amax, 1e-4) / 448)) and e4m3(x / scale) data.
 inline void
 store_lane_v41(uint8_t* page_ptr, int64_t page_size, int64_t slot, uint32_t lane, const float (&v)[kElemsPerLane]) {
-  // 114 is the biased exponent of 2^-13, the first power of two above 1e-4.
-  const int32_t e = sycl::max(castToUE8M0DivFp8E4M3Max(lane_amax(v)), 114);
+  const int32_t e = castToUE8M0DivFp8E4M3Max(sycl::fmax(lane_amax(v), 1e-4f));
   store_e4m3_x32(page_ptr + slot * kV41DataBytes + lane * kElemsPerLane, v, invScaleUE8M0(static_cast<uint8_t>(e)));
   page_ptr[page_size * kV41DataBytes + slot * kV41ScaleBytes + lane] = static_cast<uint8_t>(e);
 }

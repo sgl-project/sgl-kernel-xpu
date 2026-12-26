@@ -7,8 +7,8 @@
 // `kernels/jit/csrc/deepseek_v4/store.cuh` (`FusedStoreCacheFlashMLAKernel::run`).
 // Layouts are described in FlashMLAKVCache.h:
 //   V4   scale = ue8m0_ceil(max(amax, 1e-4) / 448) per 64 NoPE values, RoPE kept bf16.
-//   V41  scale = 2^ceil(log2(max(amax / 448, 1e-4))) per 32 values, all 512 dims fp8
-//        (sglang `torch_quant.quantize_k_cache_v41`).
+//   V41  scale = 2^ceil(log2(max(amax, 1e-4) / 448)) per 32 values, all 512 dims fp8
+//        (sglang `dsv41_kv_quant_reference.quantize_k_cache_v41`).
 //
 // One 16-lane sub-group stores one token; lane `l` owns elements [32 l, 32 l + 32).
 // For V41 that is exactly one scale tile, for V4 two lanes share a 64-wide tile and

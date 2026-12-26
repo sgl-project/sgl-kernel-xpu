@@ -83,7 +83,11 @@ def assert_equal(
     row_starts: Optional[torch.Tensor] = None,
     max_permit_error: int = 0,
 ):
-    # Fast device-side check: skip host transfers and Python set diffs for exact rows.
+    # Fast device-side check: require exact shape match to prevent broadcasting,
+    # then skip host transfers and Python set diffs for exact rows.
+    assert (
+        indices_our.shape == indices_ref.shape
+    ), f"Shape mismatch: {indices_our.shape} vs {indices_ref.shape}"
     row_mismatch = (indices_our != indices_ref).any(dim=-1)
     if not row_mismatch.any():
         return

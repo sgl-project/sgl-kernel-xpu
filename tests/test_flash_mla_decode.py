@@ -1,39 +1,22 @@
-import gc
 import math
 import os
 import sys
 
 import pytest
 import torch
-import torch.nn.functional as F
+import utils
 from sgl_kernel import flash_mla_decode, flash_mla_decode_get_workspace_size
 from torch import Tensor
 
 LONG_TESTS = os.getenv("LONG_TESTS") == "1"
 device = torch.device("xpu")
+ref_device = utils.get_reference_device()
 
 if not torch.xpu.is_available():
     pytest.skip(
         reason="Cutlass MLA Requires xpu device only.",
         allow_module_level=True,
     )
-
-
-def clear_memory():
-    """Clear GPU memory between tests to avoid OOM errors."""
-    gc.collect()
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
-        torch.xpu.empty_cache()
-        torch.xpu.synchronize()
-
-
-@pytest.fixture(autouse=True)
-def reset_torch_defaults():
-    """Reset torch defaults before and after each test to ensure isolation."""
-
-    yield  # Run the test
-
-    clear_memory()
 
 
 def ref_mla(
@@ -119,27 +102,33 @@ def test_flash_mla_decode(
     pack_factor = 128 // block_size
     block_num = ((block_num + pack_factor - 1) // pack_factor) * pack_factor
 
-    q_cpu = torch.randn(bs, h_q, d, dtype=dtype, device="cpu") * 100
-    block_table_cpu = torch.randint(
-        0, bs * block_num, (bs, block_num), dtype=torch.int32, device="cpu"
+    q_ref = torch.randn(bs, h_q, d, dtype=dtype, device=ref_device) * 100
+    block_table_ref = torch.randint(
+        0, bs * block_num, (bs, block_num), dtype=torch.int32, device=ref_device
     )
-    kv_cache_cpu = torch.randn(
-        block_table_cpu.numel(), block_size, d, dtype=dtype, device="cpu"
+    kv_cache_ref = torch.randn(
+        block_table_ref.numel(), block_size, d, dtype=dtype, device=ref_device
     )
 
-    # --- Reference: run on CPU ---
-    out_ref = torch.zeros(bs, h_q, dv, dtype=dtype, device="cpu")
+    # --- Reference ---
+    out_ref = torch.zeros(bs, h_q, dv, dtype=dtype, device=ref_device)
     lse_ref = (
-        torch.zeros(bs, h_q, dtype=torch.float32, device="cpu") if return_lse else None
+        torch.zeros(bs, h_q, dtype=torch.float32, device=ref_device)
+        if return_lse
+        else None
     )
-    ref_mla(out_ref, q_cpu, kv_cache_cpu, scale, block_table_cpu, seq_lens_cpu, lse_ref)
+    ref_mla(out_ref, q_ref, kv_cache_ref, scale, block_table_ref, seq_lens_cpu, lse_ref)
 
     # --- Kernel under test: run on XPU ---
-    q_xpu = q_cpu.to(device=device)
-    kv_cache_xpu = kv_cache_cpu.to(device=device)
-    block_table_xpu = block_table_cpu.to(device=device)
+    q_xpu = q_ref if ref_device == device else q_ref.to(device=device)
+    kv_cache_xpu = (
+        kv_cache_ref if ref_device == device else kv_cache_ref.to(device=device)
+    )
+    block_table_xpu = (
+        block_table_ref if ref_device == device else block_table_ref.to(device=device)
+    )
     seq_lens_xpu = seq_lens_cpu.to(device=device)
-    del q_cpu, kv_cache_cpu, block_table_cpu, seq_lens_cpu
+    del q_ref, kv_cache_ref, block_table_ref, seq_lens_cpu
 
     workspace_size = flash_mla_decode_get_workspace_size(
         block_num * block_size, bs, h_q, block_size, num_kv_splits=num_kv_splits
@@ -162,15 +151,21 @@ def test_flash_mla_decode(
         return_lse=return_lse,
     )
     out, lse = ret if return_lse else (ret, None)
-    torch.xpu.synchronize()
     atol, rtol = (1e-2, 1e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
-    torch.testing.assert_close(out_ref.float(), out.cpu().float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(
+        out_ref.to(device=device, dtype=torch.float32),
+        out.float(),
+        atol=atol,
+        rtol=rtol,
+    )
 
     if return_lse:
         assert lse.shape == (bs, h_q)
         assert lse.dtype == torch.float32
         lse_atol, lse_rtol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (5e-3, 5e-3)
-        torch.testing.assert_close(lse_ref, lse.cpu(), atol=lse_atol, rtol=lse_rtol)
+        torch.testing.assert_close(
+            lse_ref.to(device=device), lse, atol=lse_atol, rtol=lse_rtol
+        )
 
     del ret, out, lse, out_ref, lse_ref, q_nope, q_pe, kv_cache_xpu, block_table_xpu
     del workspace, seq_lens_xpu
@@ -189,8 +184,10 @@ def ref_mla_multi_token(
 ):
     """Causal reference: token t sees KV [0, seq_lens - s_q + t]; lse is log2-domain."""
     bs, s_q, num_heads, head_dim = query.shape
-    out = torch.empty(bs, s_q, num_heads, dv, dtype=torch.float32)
-    lse = torch.empty(bs, s_q, num_heads, dtype=torch.float32)
+    dev = query.device
+    out = torch.empty(bs, s_q, num_heads, dv, dtype=torch.float32, device=dev)
+    lse = torch.empty(bs, s_q, num_heads, dtype=torch.float32, device=dev)
+    q_pos = torch.arange(s_q, device=dev).view(s_q, 1, 1)
     for i in range(bs):
         seq_len = int(seq_lens[i])
         kv = kv_cache[block_tables[i]].view(-1, head_dim)[:seq_len].float()
@@ -198,8 +195,7 @@ def ref_mla_multi_token(
 
         # (s_q, num_heads, head_dim) x (seq_len, head_dim) -> (s_q, num_heads, seq_len)
         scores = torch.einsum("shd,kd->shk", query[i].float(), kv) * scale
-        q_pos = torch.arange(s_q).view(s_q, 1, 1)
-        k_pos = torch.arange(seq_len).view(1, 1, seq_len)
+        k_pos = torch.arange(seq_len, device=dev).view(1, 1, seq_len)
         scores = scores.masked_fill(k_pos > (seq_len - s_q) + q_pos, float("-inf"))
 
         out[i] = scores.softmax(dim=-1) @ v
@@ -221,9 +217,13 @@ def _make_decode_inputs(bs, s_q, h_q, d, mean_seq_len, varlen, block_size, dtype
     pack_factor = 128 // block_size
     block_num = ((block_num + pack_factor - 1) // pack_factor) * pack_factor
 
-    q = torch.randn(bs, s_q, h_q, d, dtype=dtype) * 100
-    block_table = torch.randint(0, bs * block_num, (bs, block_num), dtype=torch.int32)
-    kv_cache = torch.randn(block_table.numel(), block_size, d, dtype=dtype)
+    q = torch.randn(bs, s_q, h_q, d, dtype=dtype, device=ref_device) * 100
+    block_table = torch.randint(
+        0, bs * block_num, (bs, block_num), dtype=torch.int32, device=ref_device
+    )
+    kv_cache = torch.randn(
+        block_table.numel(), block_size, d, dtype=dtype, device=ref_device
+    )
     return q, kv_cache, block_table, seq_lens, block_num
 
 
@@ -270,29 +270,35 @@ def _check_multi_token_decode(
         workspace = make_workspace(workspace_size)
         assert workspace.numel() == workspace_size
 
-    q_xpu = q.to(device)
+    q_xpu = q if ref_device == device else q.to(device)
+    kv_cache_xpu = kv_cache if ref_device == device else kv_cache.to(device)
+    block_table_xpu = block_table if ref_device == device else block_table.to(device)
     out, lse = flash_mla_decode(
         q_xpu[..., :dv].contiguous(),
         q_xpu[..., dv:].contiguous(),
-        kv_cache.to(device),
+        kv_cache_xpu,
         seq_lens.to(device),
-        block_table.to(device),
+        block_table_xpu,
         workspace,
         scale,
         num_kv_splits,
         return_lse=True,
     )
-    torch.xpu.synchronize()
 
     assert out.shape == (bs, s_q, num_heads, dv)
     assert lse.shape == (bs, s_q, num_heads)
     assert lse.dtype == torch.float32
     atol, rtol = (1e-2, 1e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
-    torch.testing.assert_close(out_ref, out.cpu().float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(
+        out_ref.to(device=device), out.float(), atol=atol, rtol=rtol
+    )
     lse_atol, lse_rtol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (5e-3, 5e-3)
-    torch.testing.assert_close(lse_ref, lse.cpu(), atol=lse_atol, rtol=lse_rtol)
+    torch.testing.assert_close(
+        lse_ref.to(device=device), lse, atol=lse_atol, rtol=lse_rtol
+    )
 
-    del out, lse, out_ref, lse_ref, q, q_xpu, kv_cache, block_table, workspace
+    del out, lse, out_ref, lse_ref, q, q_xpu, kv_cache, kv_cache_xpu
+    del block_table, block_table_xpu, workspace
 
 
 @pytest.mark.arch("xe20", "xe35")

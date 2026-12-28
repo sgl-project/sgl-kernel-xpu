@@ -111,7 +111,9 @@ class TestCiRebuild(unittest.TestCase):
             action, _ = ci_rebuild.classify_build_action(None, build_dir)
             self.assertEqual(action, ci_rebuild.CLEAN_BUILD)
 
-    def test_sync_python_package_preserves_so_and_removes_stale_py(self) -> None:
+    def test_sync_python_package_preserves_so_headers_and_removes_stale_py(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "src_pkg"
@@ -125,12 +127,24 @@ class TestCiRebuild(unittest.TestCase):
             (src / "__pycache__").mkdir()
             (src / "__pycache__" / "junk.pyc").write_bytes(b"pyc")
 
-            # Installed destination: precompiled .so files + stale .py + __pycache__
+            # Installed destination: precompiled .so files + CMake-installed
+            # include/ headers + stale .py + __pycache__
             (dst / "_xe20").mkdir(parents=True)
+            (dst / "include" / "sgl_kernel" / "jit_kernel").mkdir(parents=True)
+            (dst / "include" / "sgl_kernel" / "stage").mkdir(parents=True)
             (dst / "stale_dir").mkdir(parents=True)
             (dst / "__pycache__").mkdir(parents=True)
             (dst / "libsgl_arch_probe.so").write_bytes(b"ELF_PROBE")
             (dst / "_xe20" / "common_ops.abi3.so").write_bytes(b"ELF_COMMON")
+            (dst / "include" / "sgl_kernel" / "jit_kernel" / "utils.hpp").write_text(
+                "// jit header\n", encoding="utf-8"
+            )
+            (dst / "include" / "sgl_kernel" / "stage" / "decode.hpp").write_text(
+                "// stage header\n", encoding="utf-8"
+            )
+            (dst / "include" / "sgl_kernel" / "aligned_vec.h").write_text(
+                "// aligned vec\n", encoding="utf-8"
+            )
             (dst / "__init__.py").write_text("v = 1\n", encoding="utf-8")
             (dst / "removed_mod.py").write_text("old\n", encoding="utf-8")
             (dst / "stale_dir" / "gone.py").write_text("gone\n", encoding="utf-8")
@@ -142,6 +156,25 @@ class TestCiRebuild(unittest.TestCase):
             self.assertEqual((dst / "libsgl_arch_probe.so").read_bytes(), b"ELF_PROBE")
             self.assertEqual(
                 (dst / "_xe20" / "common_ops.abi3.so").read_bytes(), b"ELF_COMMON"
+            )
+            # CMake-installed headers preserved
+            self.assertEqual(
+                (dst / "include" / "sgl_kernel" / "jit_kernel" / "utils.hpp").read_text(
+                    encoding="utf-8"
+                ),
+                "// jit header\n",
+            )
+            self.assertEqual(
+                (dst / "include" / "sgl_kernel" / "stage" / "decode.hpp").read_text(
+                    encoding="utf-8"
+                ),
+                "// stage header\n",
+            )
+            self.assertEqual(
+                (dst / "include" / "sgl_kernel" / "aligned_vec.h").read_text(
+                    encoding="utf-8"
+                ),
+                "// aligned vec\n",
             )
             # Updated/new Python files copied
             self.assertEqual(

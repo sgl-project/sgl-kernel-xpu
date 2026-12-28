@@ -10,7 +10,8 @@ checked-out PR merge commit (`--new-head`) and picks the minimal sound action:
 - INCREMENTAL_BUILD: keep the image's `build/` tree and let Ninja recompile
                      only changed `src/` / `include/` translation units.
 - SYNC_PYTHON:       skip C++ compilation completely and sync `python/sgl_kernel`
-                     into site-packages while preserving precompiled `.so` files.
+                     into site-packages while preserving precompiled `.so` files
+                     and CMake-installed `include/` headers.
 - NO_OP:             no C++, build, or Python package files changed; reuse the
                      image's installed `sgl_kernel` as-is.
 """
@@ -147,18 +148,28 @@ def is_compiled_binary(path: Path) -> bool:
     return ".so" in path.suffixes
 
 
+def _is_in_preserved_dir(path: Path, dst_pkg_dir: Path) -> bool:
+    rel_parts = path.relative_to(dst_pkg_dir).parts
+    return bool(rel_parts) and rel_parts[0] == "include"
+
+
 def sync_python_package(src_pkg_dir: Path, dst_pkg_dir: Path) -> None:
-    """Sync python/sgl_kernel into site-packages/sgl_kernel while keeping *.so files."""
+    """Sync python/sgl_kernel into site-packages/sgl_kernel while keeping *.so and include/."""
     if not src_pkg_dir.is_dir():
         raise FileNotFoundError(f"Source package dir not found: {src_pkg_dir}")
     if not dst_pkg_dir.is_dir():
         raise FileNotFoundError(f"Installed package dir not found: {dst_pkg_dir}")
 
-    # 1. Remove stale Python files and __pycache__, preserving compiled .so binaries.
+    # 1. Remove stale Python files and __pycache__, preserving CMake-installed
+    #    compiled .so binaries and the installed include/ header tree.
     for root, dirs, files in os.walk(dst_pkg_dir, topdown=False):
         root_path = Path(root)
+        if _is_in_preserved_dir(root_path, dst_pkg_dir):
+            continue
         for d in dirs:
             d_path = root_path / d
+            if _is_in_preserved_dir(d_path, dst_pkg_dir):
+                continue
             if d == "__pycache__":
                 shutil.rmtree(d_path)
             elif d_path.is_dir() and not any(d_path.iterdir()):

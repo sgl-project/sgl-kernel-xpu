@@ -83,6 +83,9 @@ if(SGL_BUILD_MEMORY_MONITOR)
   message(STATUS "Build memory monitor enabled (per-file limit=${SGL_BUILD_MEM_FILE_LIMIT_GIB}GiB fatal=${SGL_BUILD_MEM_FILE_LIMIT_FATAL}, guard avail=${SGL_BUILD_MEM_GUARD_AVAIL_GIB}GiB, guard used=${SGL_BUILD_MEM_GUARD_USED_PCT}%)")
 endif()
 
+# Prepended to the icpx call for each SYCL object, e.g. -DSGL_SYCL_COMPILER_LAUNCHER=ccache.
+set(SGL_SYCL_COMPILER_LAUNCHER "" CACHE STRING "Launcher for SYCL object compiles (e.g. ccache)")
+
 include(FetchContent)
 
 # SYCL support in cutlass

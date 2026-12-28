@@ -66,11 +66,39 @@ jobs:
 
       - name: Run container
         run: |
+          # Host-persistent ccache so unchanged SYCL objects are reused across PR runs.
+          # CCACHE_DEPEND: icpx's integration header lives in a random /tmp path, so hash the -MD deps instead.
+          mkdir -p "${HOME}/.cache/sgl-kernel-xpu-ccache"
           docker run -dt \
             --device /dev/dri/ \
             --name ci_sglkernel_xpu \
             -e HF_TOKEN=$(cat ~/huggingface_token.txt) \
+            -v "${HOME}/.cache/sgl-kernel-xpu-ccache:/root/.ccache" \
+            -e CCACHE_DIR=/root/.ccache \
+            -e CCACHE_MAXSIZE=40G \
+            -e CCACHE_BASEDIR=/root/sglang/sgl-kernel-xpu \
+            -e CCACHE_DEPEND=1 \
             intel/sgl-kernel-xpu-dev:latest
+
+      - name: Set up ccache
+        # Best effort: on any failure the build below just runs without ccache.
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          CCACHE_VERSION: "4.10.2"
+          CCACHE_SHA256: 80cab87bd510eca796467aee8e663c398239e0df1c4800a0b5dff11dca0b4f18
+        run: |
+          docker exec -e CCACHE_VERSION -e CCACHE_SHA256 ci_sglkernel_xpu /bin/bash -c '\
+            set -exo pipefail && \
+            command -v ccache || { \
+              cd /tmp && \
+              curl -fsSL --retry 3 -o ccache.tar.xz "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-linux-x86_64.tar.xz" && \
+              echo "${CCACHE_SHA256}  ccache.tar.xz" | sha256sum -c - && \
+              tar -xJf ccache.tar.xz && \
+              install -m 0755 "ccache-${CCACHE_VERSION}-linux-x86_64/ccache" /usr/local/bin/ccache; \
+            } && \
+            ccache --version | head -1 \
+          '
 
       - name: Rebuild sgl-kernel from latest main + PR
         timeout-minutes: 60
@@ -96,7 +124,15 @@ jobs:
               # nightly image and the wheel that ships to tests contains
               # the pre-PR kernel code.
               rm -rf build && \
+              if command -v ccache; then \
+                # Key the cache on the toolchain: icpx, ocloc/IGC (AOT) and the -fsycl-host-compiler.
+                export CCACHE_NAMESPACE="$( (icpx --version; ocloc --version; "${CXX:-c++}" --version) | sha256sum | cut -c1-16)" && \
+                export CMAKE_ARGS="${CMAKE_ARGS:-} -DSGL_SYCL_COMPILER_LAUNCHER=ccache" && \
+                # Per-job stats log: the shared CCACHE_DIR counters mix concurrent jobs on one host.
+                export CCACHE_STATSLOG=/tmp/ccache-stats.log; \
+              fi && \
               uv pip install -v --no-build-isolation --reinstall-package sglang-kernel-xpu . && \
+              { ! command -v ccache || ccache --show-log-stats -v || ccache -s; } && \
               python -c "import sgl_kernel; print(sgl_kernel.__file__)" \
             '
 

@@ -27,6 +27,7 @@ set(SYCL_host_compiler "@SYCL_HOST_COMPILER@") # path
 set(generated_file_path "@generated_file_path@") # path
 set(generated_file_internal "@generated_file@") # path
 set(SYCL_executable "@SYCL_EXECUTABLE@") # path
+set(SYCL_compiler_launcher @SGL_SYCL_COMPILER_LAUNCHER@) # list, e.g. ccache
 set(SYCL_compile_flags @SYCL_COMPILE_FLAGS@) # list
 set(SYCL_include_dirs [==[@SYCL_include_dirs@]==]) # list
 set(SYCL_system_include_dirs [==[@SYCL_system_include_dirs@]==]) # list
@@ -148,18 +149,16 @@ if(WIN32)
 else()
   set(SYCL_dependency_file_args -MD -MF "${SYCL_generated_dependency_file}")
 endif()
+set(SYCL_compile_command ${SYCL_compiler_launcher} "${SYCL_executable}")
 if("@SGL_BUILD_MEMORY_MONITOR@" STREQUAL "ON")
-  set(SYCL_compile_command
+  list(PREPEND SYCL_compile_command
     "@Python3_EXECUTABLE@"
     "@PROJECT_SOURCE_DIR@/tools/memory/compiler_launcher.py"
     --db "@SGL_BUILD_MEM_RECORDS@"
     --file-limit-gib "@SGL_BUILD_MEM_FILE_LIMIT_GIB@"
     --guard-avail-gib "@SGL_BUILD_MEM_GUARD_AVAIL_GIB@"
     --guard-used-pct "@SGL_BUILD_MEM_GUARD_USED_PCT@"
-    "${SYCL_executable}"
   )
-else()
-  set(SYCL_compile_command "${SYCL_executable}")
 endif()
 
 SYCL_execute_process(

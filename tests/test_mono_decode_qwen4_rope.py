@@ -23,9 +23,23 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-pytest.importorskip("sglang.kernels.plugin_kernels.xpu.spec")
-forward_context = pytest.importorskip("sglang.srt.model_executor.forward_context")
-from sgl_kernel.monokernel.qwen4 import ops, runtime  # noqa: E402
+try:
+    import sglang.kernels.plugin_kernels.xpu.spec  # noqa: F401
+    from sglang.srt.model_executor import forward_context
+except ImportError:
+    forward_context = None
+    ops = None
+    runtime = None
+    _HAS_SGLANG = False
+else:
+    from sgl_kernel.monokernel.qwen4 import ops, runtime
+
+    _HAS_SGLANG = True
+
+pytestmark = pytest.mark.skipif(
+    not _HAS_SGLANG,
+    reason="requires sglang (sglang.kernels.plugin_kernels.xpu.spec and forward_context)",
+)
 
 ROWS = 16
 HALF_DIM = 8

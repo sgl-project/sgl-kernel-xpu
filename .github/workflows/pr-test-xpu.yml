@@ -125,13 +125,14 @@ jobs:
               # the pre-PR kernel code.
               rm -rf build && \
               if command -v ccache; then \
-                # Key the cache on the toolchain: AOT code comes from ocloc/IGC, not just icpx.
-                export CCACHE_NAMESPACE="$( (icpx --version | head -1; ocloc --version) | sha256sum | cut -c1-16)" && \
+                # Key the cache on the toolchain: icpx, ocloc/IGC (AOT) and the -fsycl-host-compiler.
+                export CCACHE_NAMESPACE="$( (icpx --version; ocloc --version; "${CXX:-c++}" --version) | sha256sum | cut -c1-16)" && \
                 export CMAKE_ARGS="${CMAKE_ARGS:-} -DSGL_SYCL_COMPILER_LAUNCHER=ccache" && \
-                ccache -z; \
+                # Per-job stats log: the shared CCACHE_DIR counters mix concurrent jobs on one host.
+                export CCACHE_STATSLOG=/tmp/ccache-stats.log; \
               fi && \
               uv pip install -v --no-build-isolation --reinstall-package sglang-kernel-xpu . && \
-              { ! command -v ccache || ccache -s; } && \
+              { ! command -v ccache || ccache --show-log-stats -v || ccache -s; } && \
               python -c "import sgl_kernel; print(sgl_kernel.__file__)" \
             '
 

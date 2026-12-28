@@ -24,17 +24,17 @@ import pytest
 import torch
 
 try:
-    from sgl_kernel.monokernel.qwen4 import ops, runtime
-
     import sglang.kernels.plugin_kernels.xpu.spec  # noqa: F401
     from sglang.srt.model_executor import forward_context
-
-    _HAS_SGLANG = True
 except ImportError:
     forward_context = None
     ops = None
     runtime = None
     _HAS_SGLANG = False
+else:
+    from sgl_kernel.monokernel.qwen4 import ops, runtime
+
+    _HAS_SGLANG = True
 
 pytestmark = pytest.mark.skipif(
     not _HAS_SGLANG,

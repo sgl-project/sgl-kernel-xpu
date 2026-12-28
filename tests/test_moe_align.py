@@ -155,6 +155,31 @@ def test_moe_align_block_size_compare_implementations(
     )
 
 
+def test_moe_align_block_size_rejects_non_contiguous():
+    topk_ids = torch.argsort(torch.rand(4, 16, device="xpu"), dim=1)[:, :2]
+    assert not topk_ids.is_contiguous()
+    block_size = 32
+    num_experts = 17
+    max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
+    sorted_ids = torch.empty((max_num_tokens_padded,), dtype=torch.int32, device="xpu")
+    expert_ids = torch.zeros(
+        (max_num_tokens_padded // block_size,), dtype=torch.int32, device="xpu"
+    )
+    num_tokens_post_pad = torch.empty((1,), dtype=torch.int32, device="xpu")
+    cumsum_buffer = torch.empty((num_experts + 1,), dtype=torch.int32, device="xpu")
+    with pytest.raises(RuntimeError, match="contiguous"):
+        moe_align_block_size(
+            topk_ids,
+            num_experts,
+            block_size,
+            sorted_ids,
+            expert_ids,
+            num_tokens_post_pad,
+            cumsum_buffer,
+            True,
+        )
+
+
 @pytest.mark.parametrize("m", [1, 33, 64, 222])
 @pytest.mark.parametrize("topk", [2, 6])
 @pytest.mark.parametrize("k", [128, 511, 1024])

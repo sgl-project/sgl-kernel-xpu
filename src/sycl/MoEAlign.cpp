@@ -320,6 +320,7 @@ SGL_KERNEL_EXPORT void moe_align_block_size(
     torch::Tensor num_tokens_post_pad,
     torch::Tensor cumsum_buffer,
     bool pad_sorted_token_ids) {
+  TORCH_CHECK(topk_ids.is_contiguous(), "moe_align_block_size: topk_ids must be contiguous");
   int threads = 1024;
   threads = ((threads + sub_group_size - 1) / sub_group_size) * sub_group_size;
 

@@ -12,9 +12,25 @@ ref_device = utils.get_reference_device()
 
 
 def _num_trials(batch_size: int) -> int:
-    # Scale trials so every batch_size draws >= 1,000 independent samples
-    # (bs=1 -> 1000, bs=99 -> 50, bs=989 -> 20 -> 19,780 samples).
-    return max(20, min(1000, 5000 // batch_size))
+    # Keep full 1,000 trials for bs <= 128; for bs=989 use 100 trials (~98.9k samples).
+    return 1000 if batch_size <= 128 else 100
+
+
+def _assert_no_bad_samples(
+    bad_sample: torch.Tensor, normalized_prob: torch.Tensor, vocab_size: int
+) -> None:
+    if (bad_sample >= 0).any().item():
+        bad_rows = torch.nonzero(bad_sample >= 0, as_tuple=False).squeeze(-1)
+        row = bad_rows[0].item()
+        sample = bad_sample[row].item()
+        prob = (
+            normalized_prob[row, sample].item()
+            if 0 <= sample < vocab_size
+            else float("nan")
+        )
+        raise AssertionError(
+            f"Invalid sample at row={row}: sample={sample} (vocab_size={vocab_size}), prob={prob}"
+        )
 
 
 def torch_top_k_top_p_joint_mask(
@@ -57,7 +73,7 @@ def test_top_k_top_p_joint_sampling_from_probs(batch_size, vocab_size, p):
     top_k_tensor = torch.full((batch_size,), k, device=f"{device}:0")
 
     row_idx = torch.arange(batch_size, device=f"{device}:0")
-    all_valid = torch.tensor(True, device=f"{device}:0")
+    bad_sample = torch.full((batch_size,), -1, dtype=torch.int64, device=f"{device}:0")
     num_trails = _num_trials(batch_size)
     for _ in range(num_trails):
         samples = sgl_kernel.top_k_top_p_sampling_from_probs(
@@ -68,8 +84,11 @@ def test_top_k_top_p_joint_sampling_from_probs(batch_size, vocab_size, p):
         )
         in_range = (samples >= 0) & (samples < vocab_size)
         safe_samples = samples.clamp(0, vocab_size - 1)
-        all_valid &= in_range.all() & (mask[row_idx, safe_samples] == 1).all()
-    assert all_valid.item()
+        valid = in_range & (mask[row_idx, safe_samples] == 1)
+        bad_sample = torch.where(
+            ~valid & (bad_sample < 0), samples.to(torch.int64), bad_sample
+        )
+    _assert_no_bad_samples(bad_sample, normalized_prob, vocab_size)
 
 
 @pytest.mark.parametrize("batch_size", [1, 16, 128])
@@ -98,7 +117,7 @@ def test_top_k_top_p_joint_sampling_from_probs_array(
     )
 
     row_idx = torch.arange(batch_size, device=f"{device}:0")
-    all_valid = torch.tensor(True, device=f"{device}:0")
+    bad_sample = torch.full((batch_size,), -1, dtype=torch.int64, device=f"{device}:0")
     num_trails = _num_trials(batch_size)
     for _ in range(num_trails):
         samples = sgl_kernel.top_k_top_p_sampling_from_probs(
@@ -109,8 +128,11 @@ def test_top_k_top_p_joint_sampling_from_probs_array(
         )
         in_range = (samples >= 0) & (samples < vocab_size)
         safe_samples = samples.clamp(0, vocab_size - 1)
-        all_valid &= in_range.all() & (mask[row_idx, safe_samples] == 1).all()
-    assert all_valid.item()
+        valid = in_range & (mask[row_idx, safe_samples] == 1)
+        bad_sample = torch.where(
+            ~valid & (bad_sample < 0), samples.to(torch.int64), bad_sample
+        )
+    _assert_no_bad_samples(bad_sample, normalized_prob, vocab_size)
 
 
 def torch_top_p_renorm_probs(normalized_prob, p):
@@ -315,15 +337,20 @@ def test_min_p_sampling(batch_size, vocab_size, p, dtype):
     mask = torch_min_p_sampling(batch_size, vocab_size, p, normalized_prob.float())
 
     row_idx = torch.arange(batch_size, device=f"{device}:0")
-    all_valid = torch.tensor(True, device=f"{device}:0")
+    bad_sample = torch.full((batch_size,), -1, dtype=torch.int64, device=f"{device}:0")
     num_trails = _num_trials(batch_size)
     for _ in range(num_trails):
         samples = sgl_kernel.min_p_sampling_from_probs(
             normalized_prob,
             p,
         )
-        all_valid &= (mask[row_idx, samples] == 1).all()
-    assert all_valid.item()
+        in_range = (samples >= 0) & (samples < vocab_size)
+        safe_samples = samples.clamp(0, vocab_size - 1)
+        valid = in_range & (mask[row_idx, safe_samples] == 1)
+        bad_sample = torch.where(
+            ~valid & (bad_sample < 0), samples.to(torch.int64), bad_sample
+        )
+    _assert_no_bad_samples(bad_sample, normalized_prob, vocab_size)
 
 
 @pytest.mark.parametrize("batch_size", [1, 16, 128])
@@ -344,15 +371,20 @@ def test_min_p_sampling_array(batch_size, vocab_size, p_range, dtype):
     )
 
     row_idx = torch.arange(batch_size, device=f"{device}:0")
-    all_valid = torch.tensor(True, device=f"{device}:0")
+    bad_sample = torch.full((batch_size,), -1, dtype=torch.int64, device=f"{device}:0")
     num_trails = _num_trials(batch_size)
     for _ in range(num_trails):
         samples = sgl_kernel.min_p_sampling_from_probs(
             normalized_prob,
             min_p_arr,
         )
-        all_valid &= (mask[row_idx, samples] == 1).all()
-    assert all_valid.item()
+        in_range = (samples >= 0) & (samples < vocab_size)
+        safe_samples = samples.clamp(0, vocab_size - 1)
+        valid = in_range & (mask[row_idx, safe_samples] == 1)
+        bad_sample = torch.where(
+            ~valid & (bad_sample < 0), samples.to(torch.int64), bad_sample
+        )
+    _assert_no_bad_samples(bad_sample, normalized_prob, vocab_size)
 
 
 if __name__ == "__main__":

@@ -223,6 +223,28 @@ def test_fast_topk_v2(bs: int, k: int, seq_len: int, has_row_starts: bool) -> No
     )
 
 
+@torch.inference_mode()
+def test_fast_topk_v2_non_default_stream() -> None:
+    stream = torch.xpu.Stream()
+    with torch.xpu.stream(stream):
+        bs, k, seq_len = 8, 2048, 4096
+        score, lengths, row_starts = _setup_fast_topk_v2(bs, seq_len, True)
+        indices_ref = _ref_torch_impl(score, seq_len, k, row_starts=row_starts)
+        indices_our = fast_topk_v2(score, lengths, k, row_starts=row_starts)
+        indices_ref = torch.sort(indices_ref, dim=-1).values
+        indices_our = torch.sort(indices_our, dim=-1).values
+        assert_equal(
+            score,
+            indices_ref,
+            indices_our,
+            bs,
+            k,
+            seq_len,
+            row_starts=row_starts,
+            max_permit_error=5,
+        )
+
+
 @pytest.mark.parametrize("bs", [1, 4])
 @pytest.mark.parametrize("seq_len", [0, 1, 511, 512, 513, 1024, 4096, 16384])
 @pytest.mark.parametrize("has_row_starts", [True, False])

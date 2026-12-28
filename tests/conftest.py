@@ -100,19 +100,24 @@ def pytest_runtest_makereport(item, call):
     # Flush immediately on any setup/call/teardown failure so an OOM cannot
     # cascade into UR_RESULT_ERROR_OUT_OF_RESOURCES for subsequent tests.
     if rep.failed and torch.xpu.is_available():
-        torch.xpu.synchronize()
-        torch.xpu.empty_cache()
+        try:
+            torch.xpu.synchronize()
+            torch.xpu.empty_cache()
+        except Exception as e:
+            rep.sections.append(("xpu-flush", f"cache flush failed: {e}"))
 
 
-# Release XPU cached memory when reserved memory crosses the high-water mark,
-# instead of flushing on every passing case. Failure flushes are handled in
-# pytest_runtest_makereport across setup, call, and teardown phases.
+# Synchronize after each test so async kernel faults are attributed to the
+# failing test rather than the next one, while only calling empty_cache() when
+# reserved memory crosses the high-water mark (failure flushes are handled in
+# pytest_runtest_makereport across setup, call, and teardown phases).
 @pytest.fixture(autouse=True)
 def clear_xpu_cache():
     yield
-    if torch.xpu.is_available() and torch.xpu.memory_reserved() >= _XPU_FLUSH_THRESHOLD:
+    if torch.xpu.is_available():
         torch.xpu.synchronize()
-        torch.xpu.empty_cache()
+        if torch.xpu.memory_reserved() >= _XPU_FLUSH_THRESHOLD:
+            torch.xpu.empty_cache()
 
 
 @pytest.fixture(scope="module", autouse=True)

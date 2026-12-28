@@ -89,6 +89,18 @@ test("full rerun prefers non-skipped pull_request XPU run over newer workflow_di
   assert.equal(reruns[0].run_id, 100);
 });
 
+test("full rerun prefers older non-skipped pull_request XPU run over newer skipped run", async () => {
+  const fixture = harness({ runs: [
+    run({ id: 100, conclusion: "failure" }),
+    run({ id: 101, conclusion: "skipped" }),
+  ] });
+  await handleCommand(fixture);
+  assert.equal(fixture.calls.filter((call) => call.method === "dispatch").length, 0);
+  const reruns = fixture.calls.filter((call) => call.method === "rerun");
+  assert.equal(reruns.length, 1);
+  assert.equal(reruns[0].run_id, 100);
+});
+
 for (const permission of ["read", "triage"]) {
   test(`rejects ${permission} permission`, async () => {
     const fixture = harness({ permission });
@@ -270,7 +282,8 @@ test("artifact uploads in pr-test-xpu.yml are non-blocking", () => {
   const workflow = readFileSync(`${__dirname}/../../.github/workflows/pr-test-xpu.yml`, "utf8");
   for (const name of ["Upload baseline update artifact (fork PRs)", "Upload build log"]) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const step = workflow.match(new RegExp(`      - name: ${escaped}\\n([\\s\\S]*?)(?=\\n      - name:|$)`))[1];
-    assert.match(step, /continue-on-error: true/);
+    const match = workflow.match(new RegExp(`      - name: ${escaped}\\n([\\s\\S]*?)(?=\\n      - name:|$)`));
+    assert.ok(match, `step not found: ${name}`);
+    assert.match(match[1], /continue-on-error: true/);
   }
 });

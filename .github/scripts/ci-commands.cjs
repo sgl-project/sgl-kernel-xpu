@@ -69,8 +69,10 @@ module.exports = async function handleCommand({ github, context, core }) {
       // Re-run an existing non-skipped pull_request run so GitHub updates the PR check
       // status in place; fall back to workflow_dispatch when no eligible PR run exists
       // (e.g., the PR run was skipped before `run-ci` was added).
-      const latestPr = candidates.find((run) => run.event === "pull_request");
-      if (latestPr && latestPr.conclusion !== "skipped") {
+      const latestPr = candidates.find(
+        (run) => run.event === "pull_request" && run.conclusion !== "skipped",
+      );
+      if (latestPr) {
         await github.rest.actions.reRunWorkflow({ ...repo, run_id: latestPr.id });
         messages.push(`${workflow}: requested full rerun: ${latestPr.html_url}`);
       } else {

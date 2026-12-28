@@ -157,7 +157,7 @@ struct GdnFusedChunkConv1dKernel {
     return (p.token_indx != nullptr) ? static_cast<int64_t>(p.token_indx[t]) : t;
   }
 
-  [[sycl::reqd_sub_group_size(conv1d::kSubGroupSize)]] void operator()(sycl::nd_item<3> item) const {
+  [[sycl::reqd_sub_group_size(sgl::conv1d::kSubGroupSize)]] void operator()(sycl::nd_item<3> item) const {
     const int64_t tile_id = static_cast<int64_t>(item.get_group(0));
     const int64_t feat_chunk_id = static_cast<int64_t>(item.get_group(1));
     const int64_t kh = static_cast<int64_t>(item.get_group(2));
@@ -227,7 +227,7 @@ struct GdnFusedChunkConv1dKernel {
             bv = static_cast<float>(ba_row[base + vl]);
             av = static_cast<float>(ba_row[base + p.v_per_k + vl]);
           }
-          p.b_out[out_idx] = conv1d::fast_sigmoid(bv);
+          p.b_out[out_idx] = sgl::conv1d::fast_sigmoid(bv);
           p.a_out[out_idx] = av;
         }
       } else if (lid < tile_tokens + pad_tokens) {
@@ -270,10 +270,10 @@ struct GdnFusedChunkConv1dKernel {
     const auto* cs_slot = cs_ptr + states_id * p.cs_stride_0;
 
     // Preload weights and bias (compile-time pruned so kFastK4 == true allocates zero scalar weight arrays).
-    bVec wt4[kFastK4 ? conv1d::kFastWidth : 1];
+    bVec wt4[kFastK4 ? sgl::conv1d::kFastWidth : 1];
     float wt_s[kFastK4 ? 1 : 4][kFastK4 ? 1 : kVecSize];
     if constexpr (kFastK4) {
-      conv1d::load_weights_k4<scalar_t, kVecSize>(w_ptr, conv_ch, wt4);
+      sgl::conv1d::load_weights_k4<scalar_t, kVecSize>(w_ptr, conv_ch, wt4);
     } else {
       for (int w = 0; w < p.width; ++w) {
 #pragma unroll
@@ -282,13 +282,13 @@ struct GdnFusedChunkConv1dKernel {
         }
       }
     }
-    const fVec b_val = conv1d::load_bias_f32<scalar_t, kVecSize>(bias_ptr, conv_ch);
+    const fVec b_val = sgl::conv1d::load_bias_f32<scalar_t, kVecSize>(bias_ptr, conv_ch);
 
     // Initialize sliding window history h[0..hist_len-1].
-    const int hist_len = kFastK4 ? conv1d::kFastHist : (p.width - 1);
-    bVec h[conv1d::kFastHist];
+    const int hist_len = kFastK4 ? sgl::conv1d::kFastHist : (p.width - 1);
+    bVec h[sgl::conv1d::kFastHist];
 #pragma unroll
-    for (int w = 0; w < conv1d::kFastHist; ++w) {
+    for (int w = 0; w < sgl::conv1d::kFastHist; ++w) {
       h[w] = bVec::zero();
     }
     for (int w = 0; w < hist_len; ++w) {
@@ -324,13 +324,13 @@ struct GdnFusedChunkConv1dKernel {
 
       fVec acc;
       if constexpr (kFastK4) {
-        acc = conv1d::conv1d_step_k4<scalar_t, kVecSize>(h, cur, wt4, b_val, /*silu=*/true);
+        acc = sgl::conv1d::conv1d_step_k4<scalar_t, kVecSize>(h, cur, wt4, b_val, /*silu=*/true);
       } else {
 #pragma unroll
         for (int e = 0; e < kVecSize; ++e) {
           scalar_t hs[3] = {h[0][e], h[1][e], h[2][e]};
           float wts[4] = {wt_s[0][e], wt_s[1][e], wt_s[2][e], wt_s[3][e]};
-          acc[e] = conv1d::conv1d_step_scalar(hs, cur[e], wts, b_val[e], p.width, /*silu=*/true);
+          acc[e] = sgl::conv1d::conv1d_step_scalar(hs, cur[e], wts, b_val[e], p.width, /*silu=*/true);
           h[0][e] = hs[0];
           h[1][e] = hs[1];
           h[2][e] = hs[2];
@@ -345,7 +345,7 @@ struct GdnFusedChunkConv1dKernel {
           lane_sq += acc[e] * acc[e];
         }
         float sum_sq = lane_sq;
-        reduce::subgroup_reduce_xor<reduce::SumOp>(sg, sum_sq, norm_xor_width);
+        sgl::subgroup_reduce_xor<sgl::SumOp>(sg, sum_sq, norm_xor_width);
         const float inv = sycl::rsqrt(sum_sq + l2norm_eps) * (is_q ? q_scale : 1.0f);
         acc = acc * fVec::fill(inv);
         if (is_q) {
@@ -411,7 +411,7 @@ struct GdnScatterConvStatesKernel {
   int64_t pad_slot_id;
   bool cs_d_aligned;
 
-  [[sycl::reqd_sub_group_size(conv1d::kSubGroupSize)]] void operator()(sycl::nd_item<2> item) const {
+  [[sycl::reqd_sub_group_size(sgl::conv1d::kSubGroupSize)]] void operator()(sycl::nd_item<2> item) const {
     const int64_t b = static_cast<int64_t>(item.get_group(0));
     const int64_t ch =
         (static_cast<int64_t>(item.get_group(1)) * kWorkGroupSize + static_cast<int64_t>(item.get_local_id(1))) *
@@ -490,7 +490,7 @@ struct GdnFusedNativeConv1dKernel {
     return (p.token_indx != nullptr) ? static_cast<int64_t>(p.token_indx[t]) : t;
   }
 
-  [[sycl::reqd_sub_group_size(conv1d::kSubGroupSize)]] void operator()(sycl::nd_item<3> item) const {
+  [[sycl::reqd_sub_group_size(sgl::conv1d::kSubGroupSize)]] void operator()(sycl::nd_item<3> item) const {
     const int64_t batch_id = static_cast<int64_t>(item.get_group(0));
     const int64_t kh = static_cast<int64_t>(item.get_group(1));
     const int64_t local_idx =
@@ -567,10 +567,10 @@ struct GdnFusedNativeConv1dKernel {
     auto* v_out = reinterpret_cast<scalar_t*>(p.v_out);
     auto* z_out = reinterpret_cast<scalar_t*>(p.z_out);
 
-    bVec wt4[kFastK4 ? conv1d::kFastWidth : 1];
+    bVec wt4[kFastK4 ? sgl::conv1d::kFastWidth : 1];
     float wt_s[kFastK4 ? 1 : 4][kFastK4 ? 1 : kVecSize];
     if constexpr (kFastK4) {
-      conv1d::load_weights_k4<scalar_t, kVecSize>(w_ptr, conv_ch, wt4);
+      sgl::conv1d::load_weights_k4<scalar_t, kVecSize>(w_ptr, conv_ch, wt4);
     } else {
       for (int w = 0; w < p.width; ++w) {
 #pragma unroll
@@ -579,12 +579,12 @@ struct GdnFusedNativeConv1dKernel {
         }
       }
     }
-    const fVec b_val = conv1d::load_bias_f32<scalar_t, kVecSize>(bias_ptr, conv_ch);
+    const fVec b_val = sgl::conv1d::load_bias_f32<scalar_t, kVecSize>(bias_ptr, conv_ch);
 
-    const int hist_len = kFastK4 ? conv1d::kFastHist : (p.width - 1);
-    bVec h[conv1d::kFastHist];
+    const int hist_len = kFastK4 ? sgl::conv1d::kFastHist : (p.width - 1);
+    bVec h[sgl::conv1d::kFastHist];
 #pragma unroll
-    for (int w = 0; w < conv1d::kFastHist; ++w) {
+    for (int w = 0; w < sgl::conv1d::kFastHist; ++w) {
       h[w] = bVec::zero();
     }
     const bool has_init =
@@ -608,13 +608,13 @@ struct GdnFusedNativeConv1dKernel {
 
       fVec acc;
       if constexpr (kFastK4) {
-        acc = conv1d::conv1d_step_k4<scalar_t, kVecSize>(h, cur, wt4, b_val, /*silu=*/true);
+        acc = sgl::conv1d::conv1d_step_k4<scalar_t, kVecSize>(h, cur, wt4, b_val, /*silu=*/true);
       } else {
 #pragma unroll
         for (int e = 0; e < kVecSize; ++e) {
           scalar_t hs[3] = {h[0][e], h[1][e], h[2][e]};
           float wts[4] = {wt_s[0][e], wt_s[1][e], wt_s[2][e], wt_s[3][e]};
-          acc[e] = conv1d::conv1d_step_scalar(hs, cur[e], wts, b_val[e], p.width, /*silu=*/true);
+          acc[e] = sgl::conv1d::conv1d_step_scalar(hs, cur[e], wts, b_val[e], p.width, /*silu=*/true);
           h[0][e] = hs[0];
           h[1][e] = hs[1];
           h[2][e] = hs[2];
@@ -737,7 +737,7 @@ inline void fused_chunk_causal_conv1d(
     p.conv_states_tmp = conv_states_tmp.data_ptr();
   }
 
-  const bool use_fast_k4 = (width == conv1d::kFastWidth);
+  const bool use_fast_k4 = (width == sgl::conv1d::kFastWidth);
   SGL_DISPATCH_BOOL(use_fast_k4, kFastK4, [&]() {
     SYCL_DISPATCH_FLOATING_TYPES_V1(mixed_qkvz.scalar_type(), "gdn_fused_chunk_causal_conv1d", [&]() {
       using Ker = GdnFusedChunkConv1dKernel<scalar_t, kFastK4>;
@@ -847,7 +847,7 @@ inline void fused_native_causal_conv1d(
 
   CHECK_DTYPES(mixed_qkvz, at::kHalf, at::kBFloat16);
   TORCH_CHECK(p.width >= 2 && p.width <= 4, "gdn fused_native_causal_conv1d supports width in {2, 3, 4}");
-  const bool use_fast_k4 = (p.width == conv1d::kFastWidth);
+  const bool use_fast_k4 = (p.width == sgl::conv1d::kFastWidth);
   SGL_DISPATCH_BOOL(use_fast_k4, kFastK4, [&]() {
     SYCL_DISPATCH_FLOATING_TYPES_V1(mixed_qkvz.scalar_type(), "gdn_fused_native_causal_conv1d", [&]() {
       using Ker = GdnFusedNativeConv1dKernel<scalar_t, kFastK4>;

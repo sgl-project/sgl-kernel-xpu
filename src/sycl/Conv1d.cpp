@@ -57,15 +57,15 @@ limitations under the License.
 
 namespace {
 
-using conv1d::conv1d_step_k4;
-using conv1d::conv1d_step_scalar;
-using conv1d::fast_silu;
-using conv1d::FastSiLU;
-using conv1d::kFastHist;
-using conv1d::kFastWidth;
-using conv1d::kSubGroupSize;
-using conv1d::load_bias_f32;
-using conv1d::load_weights_k4;
+using sgl::conv1d::conv1d_step_k4;
+using sgl::conv1d::conv1d_step_scalar;
+using sgl::conv1d::fast_silu;
+using sgl::conv1d::FastSiLU;
+using sgl::conv1d::kFastHist;
+using sgl::conv1d::kFastWidth;
+using sgl::conv1d::kSubGroupSize;
+using sgl::conv1d::load_bias_f32;
+using sgl::conv1d::load_weights_k4;
 
 constexpr int kVerifyMaxCacheSteps = 128;
 
@@ -438,7 +438,7 @@ struct CausalConv1dFwdFallbackKernel {
         acc = sycl::fma(h2, wt2, acc);
         acc = sycl::fma(x_t, wt3, acc);
         if (p.silu_activation) {
-          acc = conv1d::fast_silu(acc);
+          acc = fast_silu(acc);
         }
         *x_cur = static_cast<scalar_t>(acc);
         h0 = h1;

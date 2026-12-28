@@ -20,7 +20,7 @@ limitations under the License.
 
 #include "sgl_kernel/aligned_vec.h"
 
-namespace conv1d {
+namespace sgl::conv1d {
 
 constexpr int kSubGroupSize = 32;
 constexpr int kFastWidth = 4;
@@ -107,4 +107,4 @@ inline float conv1d_step_scalar(T (&h)[3], T cur, const float (&wt)[4], float b_
   return acc;
 }
 
-}  // namespace conv1d
+}  // namespace sgl::conv1d

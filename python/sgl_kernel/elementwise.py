@@ -1028,6 +1028,12 @@ def fused_k_norm_rope_flashmla(
         byte page stride). Other layouts, e.g. ``"v41_new"`` (each token's 16
         scales right after its 512 e4m3 bytes), are rejected; see
         ``flash_mla_features().v41_new_cache``.
+    Notes
+    -----
+    Each quantization tile amax must be finite and non-negative. Individual
+    quantized values may be negative. NaN and infinity are not handled by this
+    operation; behavior for non-finite values is undefined.
+
     """
     layout = str(getattr(layout, "value", layout)).lower()
     torch.ops.sgl_kernel.fused_k_norm_rope_flashmla(
@@ -1141,6 +1147,12 @@ def fused_store_cache_flashmla(
     layout : str or KVLayout
         ``"v4"`` (584 B/token: 448 e4m3 + 64 bf16, 7 ue8m0 scales per 64 values) or
         ``"v41"`` (528 B/token: 512 e4m3, 16 ue8m0 scales per 32 values).
+    Notes
+    -----
+    Each quantization tile amax must be finite and non-negative. Individual
+    quantized values may be negative. NaN and infinity are not handled by this
+    operation; behavior for non-finite values is undefined.
+
     """
     layout = str(getattr(layout, "value", layout)).lower()
     torch.ops.sgl_kernel.fused_store_cache_flashmla.default(

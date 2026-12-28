@@ -67,6 +67,9 @@ inline float lane_amax(const float (&v)[kElemsPerLane]) {
 
 // Store lane `lane`'s 32 values of token `slot` into a V41 page: ue8m0 scale
 // 2^ceil(log2(max(amax, 1e-4) / 448)) and e4m3(x / scale) data.
+// The quantization tile amax is required to be finite and non-negative;
+// individual data values may be negative. NaN and Inf are not handled.
+
 inline void
 store_lane_v41(uint8_t* page_ptr, int64_t page_size, int64_t slot, uint32_t lane, const float (&v)[kElemsPerLane]) {
   const int32_t e = castToUE8M0DivFp8E4M3Max(sycl::fmax(lane_amax(v), 1e-4f));

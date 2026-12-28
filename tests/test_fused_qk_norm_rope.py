@@ -1911,6 +1911,39 @@ def test_fused_k_norm_rope_flashmla_v41(batch_size, page_size, dtype, position_d
     torch.testing.assert_close(test_vals, ref_vals, rtol=0.13, atol=1e-6)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_fused_k_norm_rope_flashmla_v41_zero_tile_scale(dtype):
+    """A zero tile must use the 1e-4 floor, not the post-/448 floor."""
+    page_size = 64
+    kv = torch.zeros(1, 512, dtype=dtype, device=device)
+    kv_weight = torch.ones(512, dtype=dtype, device=device)
+    angles = torch.zeros(1, 32, dtype=torch.float32, device=device)
+    freqs_real = torch.view_as_real(
+        torch.polar(torch.ones_like(angles), angles)
+    ).flatten(-2)
+
+    kvcache = torch.full(
+        (1, _v41_page_bytes(page_size)), 0xA5, dtype=torch.uint8, device=device
+    )
+    sgl_kernel.fused_k_norm_rope_flashmla(
+        kv,
+        kv_weight,
+        freqs_real,
+        torch.zeros(1, dtype=torch.int64, device=device),
+        torch.zeros(1, dtype=torch.int32, device=device),
+        kvcache,
+        1e-6,
+        page_size,
+        "v41",
+    )
+
+    scale_start = page_size * 512
+    assert torch.equal(
+        kvcache[0, scale_start : scale_start + 16],
+        torch.full((16,), 105, dtype=torch.uint8, device=device),
+    )
+
+
 def test_fused_k_norm_rope_flashmla_v41_skips_slots_past_cache():
     """out_loc entries past the last page are skipped, like negative ones."""
     page_size, npages = 64, 2

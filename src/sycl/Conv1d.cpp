@@ -403,7 +403,6 @@ struct CausalConv1dFwdFallbackKernel {
     }
 
     const int width = p.width;
-    const int hist_len = width - 1;
     const bool has_init =
         (p.cs_ptr != nullptr) && (p.has_initial_state_ptr != nullptr) && p.has_initial_state_ptr[batch_id];
 
@@ -411,12 +410,58 @@ struct CausalConv1dFwdFallbackKernel {
     const auto* w_ptr = reinterpret_cast<const scalar_t*>(p.w_ptr) + ch * width;
     const auto* bias_ptr = reinterpret_cast<const scalar_t*>(p.bias_ptr);
     auto* cs_ptr = reinterpret_cast<scalar_t*>(p.cs_ptr);
+    const float b_val = (bias_ptr != nullptr) ? static_cast<float>(bias_ptr[ch]) : 0.0f;
+    auto* x_base = x_ptr + (varlen ? (seq_start * p.x_l_stride) : (batch_id * p.x_batch_stride)) + ch * p.x_c_stride;
+    const int64_t x_step = p.x_l_stride;
 
+    if (width == kFastWidth) {
+      const float wt0 = static_cast<float>(w_ptr[0]);
+      const float wt1 = static_cast<float>(w_ptr[1]);
+      const float wt2 = static_cast<float>(w_ptr[2]);
+      const float wt3 = static_cast<float>(w_ptr[3]);
+
+      float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+      if (has_init) {
+        const auto* cs_base = cs_ptr + cache_idx * p.cs_batch_stride + ch * p.cs_c_stride;
+        h0 = static_cast<float>(cs_base[0]);
+        h1 = static_cast<float>(cs_base[p.cs_l_stride]);
+        h2 = static_cast<float>(cs_base[2 * p.cs_l_stride]);
+      }
+
+      auto* x_cur = x_base;
+      float x_t = static_cast<float>(*x_cur);
+      for (int64_t t = 0; t < cur_seqlen; ++t) {
+        auto* x_next_ptr = x_cur + x_step;
+        const float x_next = (t + 1 < cur_seqlen) ? static_cast<float>(*x_next_ptr) : 0.0f;
+        float acc = sycl::fma(h0, wt0, b_val);
+        acc = sycl::fma(h1, wt1, acc);
+        acc = sycl::fma(h2, wt2, acc);
+        acc = sycl::fma(x_t, wt3, acc);
+        if (p.silu_activation) {
+          acc = conv1d::fast_silu(acc);
+        }
+        *x_cur = static_cast<scalar_t>(acc);
+        h0 = h1;
+        h1 = h2;
+        h2 = x_t;
+        x_t = x_next;
+        x_cur = x_next_ptr;
+      }
+
+      if (cs_ptr != nullptr) {
+        auto* cs_base = cs_ptr + cache_idx * p.cs_batch_stride + ch * p.cs_c_stride;
+        cs_base[0] = static_cast<scalar_t>(h0);
+        cs_base[p.cs_l_stride] = static_cast<scalar_t>(h1);
+        cs_base[2 * p.cs_l_stride] = static_cast<scalar_t>(h2);
+      }
+      return;
+    }
+
+    const int hist_len = width - 1;
     float wt[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int w = 0; w < width; ++w) {
       wt[w] = static_cast<float>(w_ptr[w]);
     }
-    const float b_val = (bias_ptr != nullptr) ? static_cast<float>(bias_ptr[ch]) : 0.0f;
 
     scalar_t h[3] = {static_cast<scalar_t>(0.0f), static_cast<scalar_t>(0.0f), static_cast<scalar_t>(0.0f)};
     if (has_init) {
@@ -426,10 +471,9 @@ struct CausalConv1dFwdFallbackKernel {
       }
     }
 
-    auto* x_base = x_ptr + (varlen ? (seq_start * p.x_l_stride) : (batch_id * p.x_batch_stride)) + ch * p.x_c_stride;
     for (int64_t t = 0; t < cur_seqlen; ++t) {
-      const float acc = conv1d_step_scalar(h, x_base[t * p.x_l_stride], wt, b_val, width, p.silu_activation);
-      x_base[t * p.x_l_stride] = static_cast<scalar_t>(acc);
+      const float acc = conv1d_step_scalar(h, x_base[t * x_step], wt, b_val, width, p.silu_activation);
+      x_base[t * x_step] = static_cast<scalar_t>(acc);
     }
 
     if (cs_ptr != nullptr) {
@@ -953,9 +997,11 @@ SGL_KERNEL_EXPORT void causal_conv1d_fwd(
     bool silu_activation,
     int64_t pad_slot_id) {
   c10::DeviceGuard device_guard(x.device());
+  CHECK_DEVICE(x);
   const auto input_type = x.scalar_type();
   CHECK_DTYPES(x, at::kHalf, at::kBFloat16);
   CHECK_INPUT(2, input_type, weight);
+  TORCH_CHECK(weight.device() == x.device(), "weight must be on the same device as x");
 
   const bool is_varlen = query_start_loc.has_value();
   CHECK_DIM(is_varlen ? 2 : 3, x);
@@ -969,25 +1015,34 @@ SGL_KERNEL_EXPORT void causal_conv1d_fwd(
   if (bias_.has_value()) {
     const auto& bias = *bias_;
     CHECK_LAST_DIM_CONTIGUOUS_INPUT(1, input_type, bias);
+    TORCH_CHECK(bias.device() == x.device(), "bias must be on the same device as x");
     CHECK_SHAPE(bias, dim);
   }
   if (has_initial_state.has_value()) {
     const auto& his = *has_initial_state;
+    CHECK_DEVICE(his);
+    TORCH_CHECK(his.device() == x.device(), "has_initial_state must be on the same device as x");
     CHECK_DTYPE(at::kBool, his);
     CHECK_SHAPE(his, batch_size);
   }
   if (is_varlen) {
     const auto& qsl = *query_start_loc;
+    CHECK_DEVICE(qsl);
+    TORCH_CHECK(qsl.device() == x.device(), "query_start_loc must be on the same device as x");
     CHECK_DTYPE(at::kInt, qsl);
     TORCH_CHECK(qsl.dim() == 1 && qsl.size(0) >= 1, "query_start_loc must be 1D");
   }
   if (cache_indices.has_value()) {
     const auto& ci = *cache_indices;
+    CHECK_DEVICE(ci);
+    TORCH_CHECK(ci.device() == x.device(), "cache_indices must be on the same device as x");
     CHECK_DTYPE(at::kInt, ci);
     CHECK_SHAPE(ci, batch_size);
   }
   if (conv_states.has_value()) {
     const auto& cs = *conv_states;
+    CHECK_DEVICE(cs);
+    TORCH_CHECK(cs.device() == x.device(), "conv_states must be on the same device as x");
     CHECK_DTYPE(input_type, cs);
   }
   if (batch_size <= 0 || dim <= 0 || seqlen <= 0) {
@@ -1131,11 +1186,15 @@ SGL_KERNEL_EXPORT void causal_conv1d_update(
     const std::optional<at::Tensor>& conv_state_indices_,
     int64_t pad_slot_id) {
   c10::DeviceGuard device_guard(x.device());
+  CHECK_DEVICE(x);
+  CHECK_DEVICE(conv_state);
+  TORCH_CHECK(conv_state.device() == x.device(), "conv_state must be on the same device as x");
   CHECK_DIM(3, x);
   const auto input_type = x.scalar_type();
   CHECK_DTYPES(x, at::kHalf, at::kBFloat16);
   CHECK_DTYPE(input_type, conv_state);
   CHECK_INPUT(2, input_type, weight);
+  TORCH_CHECK(weight.device() == x.device(), "weight must be on the same device as x");
 
   const int64_t batch_size = x.size(0);
   const int64_t dim = x.size(1);
@@ -1286,11 +1345,15 @@ SGL_KERNEL_EXPORT at::Tensor causal_conv1d_update_verify(
     const std::optional<at::Tensor>& retrieve_parent_token,
     int64_t pad_slot_id) {
   c10::DeviceGuard device_guard(x.device());
+  CHECK_DEVICE(x);
+  CHECK_DEVICE(conv_state);
+  TORCH_CHECK(conv_state.device() == x.device(), "conv_state must be on the same device as x");
   const auto input_type = x.scalar_type();
   CHECK_DTYPES(x, at::kHalf, at::kBFloat16);
   CHECK_DIM(3, x);
   CHECK_DTYPE(input_type, conv_state);
   CHECK_INPUT(2, input_type, weight);
+  TORCH_CHECK(weight.device() == x.device(), "weight must be on the same device as x");
 
   const int64_t batch_size = x.size(0);
   const int64_t dim = x.size(1);

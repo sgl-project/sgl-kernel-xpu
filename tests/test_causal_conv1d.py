@@ -152,17 +152,21 @@ def causal_conv1d_ref(
     if activation not in [None, "silu", "swish"]:
         raise NotImplementedError("activation must be None, silu, or swish")
     dtype_in = x.dtype
-    x = x.to(weight.dtype)
-    seqlen = x.shape[-1]
+    x_f32 = x.float()
+    w_f32 = weight.float().unsqueeze(1)
+    b_f32 = bias.float() if bias is not None else None
+    seqlen = x_f32.shape[-1]
     dim, width = weight.shape
     if initial_states is None:
-        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=width - 1, groups=dim)
+        out = F.conv1d(x_f32, w_f32, b_f32, padding=width - 1, groups=dim)
+        x_hist = x
     else:
-        x = torch.cat([initial_states, x], dim=-1)
-        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=0, groups=dim)
+        x_cat = torch.cat([initial_states, x], dim=-1)
+        out = F.conv1d(x_cat.float(), w_f32, b_f32, padding=0, groups=dim)
+        x_hist = x_cat
     out = out[..., :seqlen]
     if return_final_states:
-        final_states = F.pad(x, (width - 1 - x.shape[-1], 0)).to(
+        final_states = F.pad(x_hist, (width - 1 - x_hist.shape[-1], 0)).to(
             dtype_in
         )  # (batch, dim, width - 1)
         if final_states_out is not None:

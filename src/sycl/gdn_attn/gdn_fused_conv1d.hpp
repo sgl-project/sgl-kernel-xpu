@@ -514,7 +514,7 @@ struct GdnFusedNativeConv1dKernel {
       int64_t init_col = static_cast<int64_t>(p.num_accepted_tokens[batch_id]) - 1;
       if (init_col < 0) init_col = 0;
       init_slot = static_cast<int64_t>(p.cache_indices[batch_id * p.ssi_stride_0 + init_col]);
-      write_slot = static_cast<int64_t>(p.cache_indices[batch_id * p.ssi_stride_0 + (p.num_spec_tokens - 1)]);
+      write_slot = p.pad_slot_id;
     } else {
       init_slot = static_cast<int64_t>(p.cache_indices[batch_id]);
       write_slot = init_slot;
@@ -629,9 +629,19 @@ struct GdnFusedNativeConv1dKernel {
         acc.template cast<scalar_t>().store(v_out + l_tok * p.z_dim + z_dst_off);
         bVec::load(mixed_qkvz + g_tok * p.qkvz_dim + z_src_off).store(z_out + g_tok * p.z_dim + z_dst_off);
       }
+
+      if (is_spec) {
+        const int64_t save_slot = static_cast<int64_t>(p.cache_indices[batch_id * p.ssi_stride_0 + t]);
+        if (save_slot != p.pad_slot_id) {
+          auto* dst_slot = cs_ptr + save_slot * p.cs_stride_0;
+          for (int w = 0; w < hist_len; ++w) {
+            store_cs_vec<scalar_t, kVecSize>(dst_slot, w, conv_ch, p.cs_w_stride, p.cs_d_stride, p.cs_d_aligned, h[w]);
+          }
+        }
+      }
     }
 
-    if (write_slot != p.pad_slot_id) {
+    if (!is_spec && write_slot != p.pad_slot_id) {
       auto* dst_slot = cs_ptr + write_slot * p.cs_stride_0;
       for (int w = 0; w < hist_len; ++w) {
         store_cs_vec<scalar_t, kVecSize>(dst_slot, w, conv_ch, p.cs_w_stride, p.cs_d_stride, p.cs_d_aligned, h[w]);
@@ -836,6 +846,7 @@ inline void fused_native_causal_conv1d(
   p.num_accepted_tokens = is_spec ? num_accepted_tokens->data_ptr<int>() : nullptr;
 
   CHECK_DTYPES(mixed_qkvz, at::kHalf, at::kBFloat16);
+  TORCH_CHECK(p.width >= 2 && p.width <= 4, "gdn fused_native_causal_conv1d supports width in {2, 3, 4}");
   const bool use_fast_k4 = (p.width == conv1d::kFastWidth);
   SGL_DISPATCH_BOOL(use_fast_k4, kFastK4, [&]() {
     SYCL_DISPATCH_FLOATING_TYPES_V1(mixed_qkvz.scalar_type(), "gdn_fused_native_causal_conv1d", [&]() {

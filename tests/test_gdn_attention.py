@@ -539,6 +539,188 @@ def test_gdn_attention_head_slice_equivalence(mode, batch_size, seqlen, dtype):
     torch.testing.assert_close(ssm_cand, ssm_full[:, v_lo:v_hi], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("conv_layout", ["BLD", "BDL"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_gdn_attention_spec_partial_acceptance_conv_checkpoint(conv_layout, dtype):
+    """Speculative decode must checkpoint conv_state at every prefix column
+    t in [0, num_spec_tokens), so a subsequent round with partial acceptance
+    (num_accepted_tokens < num_spec_tokens) rolls back to the exact conv
+    history after the accepted prefix rather than reading stale state."""
+    device = torch.device("xpu")
+    batch_size = 2
+    num_spec = 3
+    total_spec_tokens = batch_size * num_spec
+    nk, nv, hk, hv, w = NUM_K_HEADS, NUM_V_HEADS, HEAD_K_DIM, HEAD_V_DIM, CONV_WIDTH
+    kv_ratio = nv // nk
+    qkv_dim = nk * (2 * hk + hv * kv_ratio)
+    qkvz_dim = nk * (2 * hk + 2 * hv * kv_ratio)
+    ba_dim = nk * (2 * kv_ratio)
+    cache_bs = 16
+
+    g = torch.Generator(device=device).manual_seed(123)
+    rnd = lambda *s: torch.randn(*s, dtype=dtype, device=device, generator=g)
+
+    conv_w = rnd(qkv_dim, w)
+    conv_b = rnd(qkv_dim)
+    A_log = torch.randn(nv, dtype=torch.float32, device=device, generator=g)
+    dt_bias = rnd(nv)
+
+    if conv_layout == "BLD":
+        conv_state = rnd(cache_bs, w - 1, qkv_dim)
+    else:
+        conv_state = rnd(cache_bs, qkv_dim, w - 1).transpose(1, 2)
+    ssm_state = rnd(cache_bs, nv, hv, hk)
+
+    qkvz_r1 = rnd(total_spec_tokens, qkvz_dim)
+    ba_r1 = rnd(total_spec_tokens, ba_dim)
+    qkvz_r2 = rnd(total_spec_tokens, qkvz_dim)
+    ba_r2 = rnd(total_spec_tokens, ba_dim)
+
+    # Round 1: initial states live in slots 0 (batch 0) and 3 (batch 1).
+    # Speculative checkpoints go to columns [0, 1, 2] and [3, 4, 5].
+    spec_qsl = torch.tensor(
+        [0, num_spec, 2 * num_spec], dtype=torch.int32, device=device
+    )
+    spec_tok_idx = torch.arange(total_spec_tokens, dtype=torch.int32, device=device)
+    spec_state_idx = torch.tensor(
+        [[0, 1, 2], [3, 4, 5]], dtype=torch.int32, device=device
+    )
+    accepted_r1 = torch.tensor([1, 1], dtype=torch.int32, device=device)
+
+    conv_before_r1 = conv_state.clone()
+    ssm_before_r1 = ssm_state.clone()
+
+    out_r1 = torch.zeros(total_spec_tokens, nv, hv, dtype=dtype, device=device)
+    z_r1 = torch.empty_like(out_r1)
+    torch.ops.sgl_kernel.gdn_attention(
+        out_r1,
+        z_r1,
+        qkvz_r1,
+        ba_r1,
+        nk,
+        nv,
+        hk,
+        hv,
+        conv_state,
+        ssm_state,
+        conv_w,
+        conv_b,
+        "silu",
+        A_log,
+        dt_bias,
+        0,
+        0,
+        batch_size,
+        None,
+        None,
+        None,
+        None,
+        spec_qsl,
+        spec_tok_idx,
+        spec_state_idx,
+        accepted_r1,
+        total_spec_tokens,
+        TP_SIZE,
+        False,
+    )
+    torch.xpu.synchronize()
+
+    # Every checkpoint column (including non-final columns 0, 1 and 3, 4) must be updated.
+    for slot in [0, 1, 2, 3, 4, 5]:
+        assert not torch.equal(
+            conv_state[slot], conv_before_r1[slot]
+        ), f"conv_state slot {slot} was not checkpointed during speculative decode"
+
+    # Round 2: partial acceptance — batch 0 accepts 1 token (col 0 -> slot 0),
+    # batch 1 accepts 2 tokens (col 1 -> slot 4).
+    accepted_r2 = torch.tensor([1, 2], dtype=torch.int32, device=device)
+    out_r2 = torch.zeros(total_spec_tokens, nv, hv, dtype=dtype, device=device)
+    z_r2 = torch.empty_like(out_r2)
+    torch.ops.sgl_kernel.gdn_attention(
+        out_r2,
+        z_r2,
+        qkvz_r2,
+        ba_r2,
+        nk,
+        nv,
+        hk,
+        hv,
+        conv_state,
+        ssm_state,
+        conv_w,
+        conv_b,
+        "silu",
+        A_log,
+        dt_bias,
+        0,
+        0,
+        batch_size,
+        None,
+        None,
+        None,
+        None,
+        spec_qsl,
+        spec_tok_idx,
+        spec_state_idx,
+        accepted_r2,
+        total_spec_tokens,
+        TP_SIZE,
+        False,
+    )
+    torch.xpu.synchronize()
+
+    # Independent reference: replay only the accepted prefix from Round 1
+    # followed by Round 2 tokens via reference_gdn_attention.
+    ref_qkvz = torch.cat(
+        [
+            qkvz_r1[0:1],
+            qkvz_r2[0:num_spec],
+            qkvz_r1[num_spec : num_spec + 2],
+            qkvz_r2[num_spec : 2 * num_spec],
+        ],
+        dim=0,
+    )
+    ref_ba = torch.cat(
+        [
+            ba_r1[0:1],
+            ba_r2[0:num_spec],
+            ba_r1[num_spec : num_spec + 2],
+            ba_r2[num_spec : 2 * num_spec],
+        ],
+        dim=0,
+    )
+    ref_qsl = torch.tensor(
+        [0, 1 + num_spec, 1 + num_spec + 2 + num_spec], dtype=torch.int32, device=device
+    )
+    ref_has_init = torch.ones(batch_size, dtype=torch.bool, device=device)
+    ref_state_idx = torch.tensor([0, 3], dtype=torch.int32, device=device)
+    ref_out, ref_z, _ = reference_gdn_attention(
+        ref_qkvz,
+        ref_ba,
+        conv_before_r1,
+        ssm_before_r1,
+        conv_w,
+        conv_b,
+        A_log,
+        dt_bias,
+        ref_qsl,
+        ref_has_init,
+        ref_state_idx,
+        nk,
+        nv,
+        hk,
+        hv,
+    )
+    ref_r2_out = torch.cat(
+        [ref_out[1 : 1 + num_spec], ref_out[1 + num_spec + 2 :]], dim=0
+    )
+    ref_r2_z = torch.cat([ref_z[1 : 1 + num_spec], ref_z[1 + num_spec + 2 :]], dim=0)
+
+    rtol, atol = (3e-2, 5e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
+    torch.testing.assert_close(out_r2.float(), ref_r2_out, rtol=rtol, atol=atol)
+    torch.testing.assert_close(z_r2.float(), ref_r2_z, rtol=rtol, atol=atol)
+
+
 if __name__ == "__main__":
     import sys
 

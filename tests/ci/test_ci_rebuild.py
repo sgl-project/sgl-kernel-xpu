@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_PATH = (
     Path(__file__).resolve().parents[2] / ".github" / "scripts" / "ci_rebuild.py"
@@ -190,6 +192,75 @@ class TestCiRebuild(unittest.TestCase):
             self.assertFalse((dst / "removed_mod.py").exists())
             self.assertFalse((dst / "stale_dir").exists())
             self.assertFalse((dst / "__pycache__").exists())
+
+    def test_incremental_build_touches_changed_inputs_before_install_and_keeps_build(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            build_dir = self._make_build_dir(repo, complete=True)
+            (repo / "src" / "sycl").mkdir(parents=True)
+            (repo / "include").mkdir(parents=True)
+
+            changed_cpp = repo / "src" / "sycl" / "op.cpp"
+            changed_hdr = repo / "include" / "op.h"
+            unchanged_cpp = repo / "src" / "sycl" / "other.cpp"
+            cached_obj = build_dir / "op.o"
+
+            changed_cpp.write_text("// cpp\n", encoding="utf-8")
+            changed_hdr.write_text("// hdr\n", encoding="utf-8")
+            unchanged_cpp.write_text("// other\n", encoding="utf-8")
+            cached_obj.write_bytes(b"ELF")
+
+            # Simulate image-baked build/ where prebuilt objects are newer than
+            # checked-out sources before timestamp invalidation.
+            old_src_ts = 1_700_000_000
+            obj_ts = 1_700_000_100
+            os.utime(changed_cpp, (old_src_ts, old_src_ts))
+            os.utime(changed_hdr, (old_src_ts, old_src_ts))
+            os.utime(unchanged_cpp, (old_src_ts, old_src_ts))
+            os.utime(cached_obj, (obj_ts, obj_ts))
+
+            observed: dict[str, object] = {}
+
+            def fake_install(repo_dir: Path) -> None:
+                observed["repo_dir"] = repo_dir
+                observed["build_preserved"] = (
+                    (build_dir / "build.ninja").is_file()
+                    and (build_dir / "CMakeCache.txt").is_file()
+                    and cached_obj.is_file()
+                )
+                observed["cpp_mtime"] = changed_cpp.stat().st_mtime
+                observed["hdr_mtime"] = changed_hdr.stat().st_mtime
+                observed["unchanged_mtime"] = unchanged_cpp.stat().st_mtime
+                observed["obj_mtime"] = cached_obj.stat().st_mtime
+
+            changed_paths = [
+                "src/sycl/op.cpp",
+                "include/op.h",
+                "src/sycl/deleted.cpp",
+                "python/sgl_kernel/op.py",
+            ]
+            with (
+                mock.patch.object(
+                    ci_rebuild, "get_changed_paths", return_value=changed_paths
+                ),
+                mock.patch.object(
+                    ci_rebuild, "run_uv_install", side_effect=fake_install
+                ) as mock_install,
+                mock.patch.object(ci_rebuild, "verify_import") as mock_verify,
+            ):
+                rc = ci_rebuild.main(
+                    ["--repo-dir", str(repo), "--old-head", "aaa", "--new-head", "bbb"]
+                )
+
+            self.assertEqual(rc, 0)
+            mock_install.assert_called_once_with(repo.resolve())
+            mock_verify.assert_called_once_with()
+            self.assertTrue(observed["build_preserved"])
+            self.assertGreater(observed["cpp_mtime"], observed["obj_mtime"])
+            self.assertGreater(observed["hdr_mtime"], observed["obj_mtime"])
+            self.assertEqual(observed["unchanged_mtime"], old_src_ts)
 
 
 if __name__ == "__main__":

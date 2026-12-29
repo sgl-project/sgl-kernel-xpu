@@ -892,5 +892,28 @@ def test_causal_conv1d_rejects_float32():
         causal_conv1d_update_xpu(x[:, :, :1], cs, w)
 
 
+def test_causal_conv1d_fwd_rejects_invalid_conv_states_shape():
+    x = torch.randn(1, 64, 8, device=device, dtype=torch.bfloat16)
+    w = torch.randn(64, 4, device=device, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        causal_conv1d_fn_xpu(
+            x.clone(),
+            w,
+            conv_states=torch.randn(64, 3, device=device, dtype=torch.bfloat16),
+        )
+    with pytest.raises(RuntimeError):
+        causal_conv1d_fn_xpu(
+            x.clone(),
+            w,
+            conv_states=torch.randn(1, 32, 3, device=device, dtype=torch.bfloat16),
+        )
+    with pytest.raises(RuntimeError):
+        causal_conv1d_fn_xpu(
+            x.clone(),
+            w,
+            conv_states=torch.randn(1, 64, 2, device=device, dtype=torch.bfloat16),
+        )
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

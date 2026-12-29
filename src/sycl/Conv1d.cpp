@@ -1044,6 +1044,8 @@ SGL_KERNEL_EXPORT void causal_conv1d_fwd(
     CHECK_DEVICE(cs);
     TORCH_CHECK(cs.device() == x.device(), "conv_states must be on the same device as x");
     CHECK_DTYPE(input_type, cs);
+    CHECK_DIM(3, cs);
+    CHECK_SHAPE(cs, cs.size(0), dim, width - 1);
   }
   if (batch_size <= 0 || dim <= 0 || seqlen <= 0) {
     return;
@@ -1077,7 +1079,7 @@ SGL_KERNEL_EXPORT void causal_conv1d_fwd(
   }
 
   auto queue = at::xpu::getCurrentXPUStream().queue();
-  SGL_KERNEL_PERF_SCOPE_EXT(
+  SGL_KERNEL_PERF_SCOPE(
       "causal_conv1d_fwd",
       queue,
       2.0 * static_cast<double>(x.numel()) * x.element_size() +
@@ -1251,7 +1253,7 @@ SGL_KERNEL_EXPORT void causal_conv1d_update(
   p.cs_l_stride = conv_state.stride(2);
 
   auto queue = at::xpu::getCurrentXPUStream().queue();
-  SGL_KERNEL_PERF_SCOPE_EXT(
+  SGL_KERNEL_PERF_SCOPE(
       "causal_conv1d_update",
       queue,
       2.0 * static_cast<double>(batch_size) * dim * width * x.element_size(),
@@ -1351,6 +1353,7 @@ SGL_KERNEL_EXPORT at::Tensor causal_conv1d_update_verify(
   const auto input_type = x.scalar_type();
   CHECK_DTYPES(x, at::kHalf, at::kBFloat16);
   CHECK_DIM(3, x);
+  CHECK_DIM(3, conv_state);
   CHECK_DTYPE(input_type, conv_state);
   CHECK_INPUT(2, input_type, weight);
   TORCH_CHECK(weight.device() == x.device(), "weight must be on the same device as x");
@@ -1361,6 +1364,7 @@ SGL_KERNEL_EXPORT at::Tensor causal_conv1d_update_verify(
   const int64_t width = weight.size(1);
 
   CHECK_SHAPE(weight, dim, width);
+  CHECK_SHAPE(conv_state, conv_state.size(0), dim, conv_state.size(2));
   TORCH_CHECK(width >= 2 && width <= 4, "causal_conv1d_update_verify only supports width between 2 and 4");
   TORCH_CHECK(conv_state.size(2) >= width - 1, "conv_state's window length must be >= width - 1");
   TORCH_CHECK(
@@ -1415,7 +1419,7 @@ SGL_KERNEL_EXPORT at::Tensor causal_conv1d_update_verify(
   }
 
   auto queue = at::xpu::getCurrentXPUStream().queue();
-  SGL_KERNEL_PERF_SCOPE_EXT(
+  SGL_KERNEL_PERF_SCOPE(
       "causal_conv1d_update_verify",
       queue,
       static_cast<double>(batch_size) * cache_steps * dim * (width + 1) * x.element_size(),

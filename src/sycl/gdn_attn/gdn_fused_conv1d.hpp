@@ -683,6 +683,8 @@ inline void fused_chunk_causal_conv1d(
   }
 
   CHECK_DTYPES(mixed_qkvz, at::kHalf, at::kBFloat16);
+  // Fused L2-norm uses SG=32 XOR reductions sized for hk in {32, 64, 128};
+  // other head_k_dim values fail fast instead of falling back to standalone l2norm.
   TORCH_CHECK(hk == 32 || hk == 64 || hk == 128, "gdn fused_chunk_causal_conv1d supports head_k_dim in {32, 64, 128}");
   TORCH_CHECK(width >= 2 && width <= 4, "gdn fused_chunk_causal_conv1d supports width in {2, 3, 4}");
 

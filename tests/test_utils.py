@@ -276,14 +276,13 @@ def run_unittest_files(files: List[TestFile], timeout_per_file: float):
             for f in files
             if f.estimated_time > FAST_TEST_THRESHOLD or getattr(f, "isolated", False)
         ]
+        batches = [
+            fast_files[i : i + FAST_TEST_BATCH_SIZE]
+            for i in range(0, len(fast_files), FAST_TEST_BATCH_SIZE)
+        ]
     else:
-        fast_files = []
+        batches = []
         solo_files = list(files)
-
-    batches = [
-        fast_files[i : i + FAST_TEST_BATCH_SIZE]
-        for i in range(0, len(fast_files), FAST_TEST_BATCH_SIZE)
-    ]
 
     for b_idx, batch in enumerate(batches):
         if len(batch) == 1:

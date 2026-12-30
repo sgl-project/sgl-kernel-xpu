@@ -142,8 +142,7 @@ using namespace cute;
   SGL_KQ5_GRF(2, "shr", 10, M, AFF) SGL_KQ5_GRF(3, "shr", 11, M, AFF)
 // Q6_K: bits 2(i%8)..+1 of the low (i < 8) or high half of the channel's word.
 // Fragment values i < 8 are the tile's first 16-value group, in the B fragment
-// order of cute's VV reorder; the static_asserts in Decoder::reorder do not pin
-// that order, test_grouped_mm_matches_reference fails if it changes.
+// order of cute's VV reorder; Decoder::reorder static_asserts that order.
 #define SGL_KQ6_GRF(R, HALF, SHOP, SH, M, SC, G, S0, S1) SGL_KQ_HIGH(R, HALF, SHOP, SH, "0x30", M) SC(R, G, S0, S1)
 #define SGL_KQ6_ATOM0(M, SC)                  \
   SGL_KQ6_GRF(0, 0, "shl", 4, M, SC, 0, 0, 1) \
@@ -422,6 +421,18 @@ struct Decoder {
     using SL = decltype(sl0);
     constexpr int values = size(SL{}) / size<0>(SL{});
     static_assert(values == 32, "the GGUF K-quant decode expects 32 B values per work-item");
+    if constexpr (kQ6) {
+      // SGL_KQ6_ATOM* scale fragment values 0 .. 15 (i < 8 of both channels) by
+      // the tile's first 16-value group: in every lane they must hold K 0 .. 15
+      // of the tile (mode 1 of the B fragment's (N, K) coordinates).
+      using TV = decltype(dst.tv_layout());
+      for_each(make_int_sequence<intel::_SGSize::value>{}, [](auto lane) {
+        for_each(make_int_sequence<values>{}, [lane](auto v) {
+          constexpr int k = decltype(get<1>(TV{}(lane, v)))::value;
+          static_assert(k / 16 == decltype(v)::value / 16, "Q6_K fragment values 0 .. 15 must be the tile's K 0 .. 15");
+        });
+      });
+    }
     auto rlayout = coalesce(composition(right_inverse(dl0), sl0));
     auto vrlayout = composition(
         composition(Layout<Shape<intel::_SGSize, Int<values>>, Stride<_0, _1>>{}, rlayout),

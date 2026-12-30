@@ -25,10 +25,17 @@ logical shape [N, K] of the weight. The prepared planes are read by
   on the device) splits input [total_m, K] (FP16/BF16) into each expert's rows,
   in expert order, and the output [total_m, N] row of an input row is that row @
   W_e.T, decoding the weight to the input's dtype and accumulating in FP32. The
-  counts are read on the device: their running sum is clamped to total_m, and
-  output rows past the sum are not written (the returned tensor is allocated
-  with torch.empty, so they hold unspecified values). N must be a multiple of 8,
-  and of 32 with several experts.
+  counts are read on the device, and each is clamped independently against the
+  remaining rows: a negative count is 0, and a sum above total_m truncates the
+  later experts (the expert that crosses total_m keeps the rows left, the ones
+  after it get none). Output rows past the sum of the clamped counts are not
+  written (the returned tensor is allocated with torch.empty, so they hold
+  unspecified values). N must be a multiple of 8, and of 32 with several
+  experts. With FP16 input, the K-quants also round each group's scale and
+  minimum to FP16, so the GGUF block scales must keep them finite: |d|, |dmin| <
+  65504 / 63 for Q4_K and Q5_K, |d| < 65504 / 128 for Q6_K (real GGUF weights
+  are orders of magnitude below). Past that bound the output can hold inf or NaN
+  where the exact result is finite.
 
 Every plane must be 64-byte aligned. The prepare functions allocate the planes
 with torch.empty, which gives such tensors; a view at an offset into one may not
@@ -38,8 +45,9 @@ The ops reject a tensor they write that aliases another tensor of the call;
 planes that are only read may overlap. Keeping a prepared plane unchanged while
 an op reads it (for example, not preparing into it again) is the caller's job.
 
-The ops check all their preconditions themselves and are the contract; they can
-be called directly through torch.ops.sgl_kernel. The Python wrappers check only
+The ops check all their preconditions themselves, except the values in the
+planes (the FP16 scale bound above), and are the contract; they can be called
+directly through torch.ops.sgl_kernel. The Python wrappers check only
 raw_qweight before sizing the planes from it, and the PreparedWeight fields,
 which the ops do not see.
 """

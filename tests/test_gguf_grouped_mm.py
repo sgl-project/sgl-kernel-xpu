@@ -1,6 +1,9 @@
+import numpy as np
 import pytest
 import torch
 from gguf_utils import (
+    BLOCK_BYTES,
+    BLOCK_VALUES,
     FORMATS,
     assert_matmul_close,
     at_byte_offset,
@@ -117,6 +120,47 @@ def test_grouped_mm_clamps_rows_per_expert(fmt):
         grouped_op(fmt)(out, x, *planes, device_rows(counts))
         check_experts(out, x, fmt, raw, effective, n)
         assert bool((out[sum(effective) :] == 7.0).all())
+
+
+def near_bound_raw(fmt, n, k, seed):
+    """K-quant blocks whose group scales and minimums sit just inside the FP16
+    bound of gguf.py (largest d, dmin and scale codes), with codes kept to the
+    two that leave the weight finite in FP16, one of them scaled by 0."""
+    rng = np.random.default_rng(seed)
+    blocks = k // BLOCK_VALUES[fmt]
+    raw = np.zeros((n, blocks, BLOCK_BYTES[fmt]), dtype=np.uint8)
+    nibbles = rng.choice(np.array([0x00, 0x01, 0x10, 0x11], dtype=np.uint8), raw.shape)
+    if fmt == "q6_k":
+        # q = nibble + 32 (high bits 2): q - 32 is 0 or 1, times d * -128.
+        raw[..., :128] = nibbles[..., :128]
+        raw[..., 128:192] = 0xAA
+        raw[..., 192:208] = np.int8(-128).view(np.uint8)
+        d = np.float16(511)  # 511 * 128 = 65408 < 65504
+        raw[..., 208:210] = np.array([d]).view(np.uint8)
+    else:
+        # All 6-bit scale and minimum codes 63; q = nibble (no high bits) is 0
+        # or 1, so the weight is 0 * scale - min or scale - min.
+        d = np.float16(1039)  # 1039 * 63 = 65457 < 65504
+        raw[..., 0:4] = np.array([d, d]).view(np.uint8)
+        raw[..., 4:16] = 0xFF
+        start = 48 if fmt == "q5_k" else 16
+        raw[..., start:] = nibbles[..., start:]
+    return raw.reshape(n, -1)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("fmt", ["q4_k", "q5_k", "q6_k"])
+@pytest.mark.parametrize("rows", [[5], [40, 30]])  # an M = 8 tile and larger ones
+def test_grouped_mm_scales_near_fp16_bound(fmt, dtype, rows):
+    """Group scales and minimums just inside the FP16 bound: the FP16 decode must
+    stay finite, also for the code scaled by 0."""
+    experts, n, k = len(rows), 64, 512
+    raw = near_bound_raw(fmt, experts * n, k, seed=len(rows))
+    # Weights up to 65472 in magnitude; small inputs keep the output in FP16.
+    x = inputs(sum(rows), k, dtype, seed=2) * 2.0**-10
+    actual = op(fmt, "grouped_mm")(x, prepare(fmt, raw), device_rows(rows))
+    assert bool(actual.isfinite().all())
+    check_experts(actual, x, fmt, raw, rows, n)
 
 
 # (experts, N, K, rows at capture, rows at replay): the launch policy is chosen on

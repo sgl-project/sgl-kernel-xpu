@@ -14,6 +14,8 @@
 #include "SYCLHelpers.h"
 #include "Utils.h"
 #include "VecUtils.h"
+#include "comm/AccumulateType.h"
+#include "comm/Numerics.h"
 #include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
 
@@ -248,7 +250,7 @@ inline int32_t compute_row_wg_size(int64_t batch, int64_t plane, int vec_size) {
   // per-item passes <= kMaxNormCachedIters; additionally allow one 512->256 step when iters <= 4
   // so wide-hidden medium batches (e.g. 128x10240/16384) double WG occupancy via ITERS=0 reload
   // without halving 256->128 on 512/1024x8192.
-  int out_wg = at::native::xpu::NormConfig::occupancy_limited_workgroup(
+  int out_wg = at::native::xpu::occupancy_limited_workgroup(
       wg, clamped_plane, vec_size, clamped_batch, total_resource, kMaxNormCachedIters);
   if (out_wg == 512 && (total_resource / out_wg) < (clamped_batch >> 1)) {
     const int64_t iters =
@@ -299,13 +301,7 @@ void submit_rmsnorm(
     }                                                \
   } while (0)
 
-  DISPATCH_ALIGNED_VEC_SIZE(kMaxVec, vec_size, [&] {
-    if constexpr (VEC_SIZE == 2) {
-      TORCH_INTERNAL_ASSERT(false, "Unsupported vector size: ", VEC_SIZE);
-    } else {
-      DISPATCH_RMSNORM_ITERS(VEC_SIZE);
-    }
-  });
+  DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2(kMaxVec, vec_size, [&] { DISPATCH_RMSNORM_ITERS(VEC_SIZE); });
 
 #undef DISPATCH_RMSNORM_ITERS
 #undef SUBMIT_RMSNORM_CASE

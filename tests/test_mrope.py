@@ -172,5 +172,28 @@ def test_multimodal_rotary_embedding_rejects_mismatched_cache():
         )
 
 
+def test_mrope_rejects_float64():
+    """multimodal_rotary_embedding only supports fp16/bf16/fp32 (fp64 is intentionally unsupported)."""
+    num_tokens, head_size, rotary_dim = 4, 64, 64
+    query = torch.randn(num_tokens, 2 * head_size, dtype=torch.float64, device="xpu")
+    key = torch.randn(num_tokens, 2 * head_size, dtype=torch.float64, device="xpu")
+    cos_sin_cache = torch.randn(16, rotary_dim, dtype=torch.float64, device="xpu")
+    positions = torch.zeros((3, num_tokens), dtype=torch.int64, device="xpu")
+    with pytest.raises(RuntimeError, match="Double"):
+        multimodal_rotary_embedding(
+            query,
+            key,
+            cos_sin_cache,
+            positions,
+            [16, 8, 8],
+            head_size,
+            rotary_dim,
+            False,
+            False,
+            True,
+            None,
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

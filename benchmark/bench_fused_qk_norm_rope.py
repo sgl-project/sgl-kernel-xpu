@@ -1234,6 +1234,126 @@ def run_flashmla_k_benchmarks(dtype_name: str = "bf16", configs=FLASHMLA_K_CONFI
         print("\t".join(str(row[column]) for column in fieldnames))
 
 
+COMPRESS_STORE_CONFIGS = [
+    # (num_tokens, head_dim, is_decode, use_fp4, use_bf16_store, label)
+    (4096, 512, True, False, False, "decode_fp8_hd512_bs4096"),
+    (16384, 512, True, False, False, "decode_fp8_hd512_bs16384"),
+    (4096, 512, True, False, True, "decode_bf16_hd512_bs4096"),
+    (16384, 512, True, False, True, "decode_bf16_hd512_bs16384"),
+    (16384, 128, True, False, False, "decode_idx_fp8_hd128_bs16384"),
+    (16384, 128, True, True, False, "decode_idx_fp4_hd128_bs16384"),
+    (16384, 512, False, False, False, "prefill_fp8_hd512_bs16384"),
+    (16384, 128, False, False, False, "prefill_idx_fp8_hd128_bs16384"),
+    (16384, 128, False, True, False, "prefill_idx_fp4_hd128_bs16384"),
+]
+
+
+def run_compress_norm_rope_store_benchmarks(dtype_name: str = "bf16"):
+    print("\n=== DeepSeek-V4 compress_norm_rope_store benchmark ===")
+    dtype = DTYPE_MAP[dtype_name]
+    itemsize = torch.tensor([], dtype=dtype).element_size()
+    device = torch.device("xpu")
+    compress_ratio = 4
+    page_size = 64
+    rope_dim = 64
+    rows = []
+
+    for (
+        num_tokens,
+        head_dim,
+        is_decode,
+        use_fp4,
+        use_bf16_store,
+        label,
+    ) in COMPRESS_STORE_CONFIGS:
+        kv = torch.randn(num_tokens, head_dim, device=device, dtype=dtype).contiguous()
+        norm_weight = torch.randn(head_dim, device=device, dtype=dtype).contiguous()
+        max_pos = num_tokens * compress_ratio + 16
+        freqs_real = torch.randn(
+            max_pos, rope_dim, device=device, dtype=torch.float32
+        ).contiguous()
+        num_pages = max(1, (num_tokens + page_size - 1) // page_size)
+
+        if head_dim == 128:
+            page_bytes = (68 if use_fp4 else 132) * page_size
+            slot_bytes = 68 if use_fp4 else 132
+        elif use_bf16_store:
+            page_bytes = 512 * 2 * page_size
+            slot_bytes = 512 * 2
+        else:
+            page_bytes = math.ceil((576 + 8) * page_size / 576) * 576
+            slot_bytes = 584
+        kvcache = torch.zeros(num_pages, page_bytes, device=device, dtype=torch.uint8)
+
+        if is_decode:
+            req_pool = torch.arange(num_tokens, device=device, dtype=torch.int64)
+            seq_lens = (
+                torch.arange(1, num_tokens + 1, device=device, dtype=torch.int64)
+                * compress_ratio
+            )
+            plan = sgl_kernel.plan_compress_decode_legacy(
+                req_pool, seq_lens, compress_ratio
+            )
+            out_loc = torch.arange(num_tokens, device=device, dtype=torch.int32)
+        else:
+            total_extend = num_tokens * compress_ratio
+            pin_buf = torch.empty(total_extend * 24, dtype=torch.uint8, pin_memory=True)
+            plan, _ = sgl_kernel.plan_compress_prefill_legacy(
+                torch.tensor([0], device=device, dtype=torch.int64),
+                torch.tensor([total_extend], dtype=torch.int64),
+                torch.tensor([total_extend], dtype=torch.int64),
+                pin_buf,
+                total_extend,
+                compress_ratio,
+                False,
+            )
+            kv = torch.randn(
+                plan.shape[0], head_dim, device=device, dtype=dtype
+            ).contiguous()
+            out_loc = (
+                torch.arange(total_extend, device=device, dtype=torch.int32)
+                // compress_ratio
+            )
+
+        def fn():
+            sgl_kernel.compress_norm_rope_store(
+                kv,
+                plan,
+                norm_weight=norm_weight,
+                norm_eps=1e-6,
+                freq_cis=freqs_real,
+                out_loc=out_loc,
+                kvcache=kvcache,
+                is_decode=is_decode,
+                compress_ratio=compress_ratio,
+                page_size=page_size,
+                use_fp4=use_fp4,
+                use_bf16_store=use_bf16_store,
+            )
+
+        quantiles = [0.5, 0.2, 0.8]
+        latency_ms, _, _ = triton.testing.do_bench(fn, quantiles=quantiles)
+        latency_us = latency_ms * 1000.0
+        bytes_moved = num_tokens * (head_dim * itemsize + slot_bytes)
+        rows.append(
+            {
+                "shape_label": label,
+                "dtype": dtype_name,
+                "num_tokens": num_tokens,
+                "head_dim": head_dim,
+                "is_decode": is_decode,
+                "bytes_moved": bytes_moved,
+                "latency_us": round(latency_us, 3),
+                "gbps": round(bytes_moved / (latency_us * 1e-6) / 1e9, 2),
+            }
+        )
+
+    fieldnames = list(rows[0].keys())
+    print("\t".join(fieldnames))
+    for row in rows:
+        print("\t".join(str(row[column]) for column in fieldnames))
+
+
 def _parse_head_config(value):
     nq, nk, nv, hd = (int(v) for v in value.split(","))
     return nq, nk, nv, hd
@@ -1312,6 +1432,7 @@ if __name__ == "__main__":
     dtype_name = args.dsv4_dtype
     run_qnorm_rope_benchmarks(dtype_name)
     run_flashmla_k_benchmarks(dtype_name, k_configs)
+    run_compress_norm_rope_store_benchmarks(dtype_name)
 
     # Ensure results dir exists and write per-chunk CSV
     os.makedirs("benchmark/results", exist_ok=True)

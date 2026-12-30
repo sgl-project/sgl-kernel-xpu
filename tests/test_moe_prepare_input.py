@@ -172,33 +172,55 @@ def test_prepare_moe_input_small_rejects_capacity_overflow(num_tokens, top_k, er
         )
 
 
-@pytest.mark.parametrize("num_tokens", [1, 2, 5, 16, 64, 128, 224, 1024])
-@pytest.mark.parametrize("num_experts", [1, 4, 8, 32, 40, 64, 128, 256, 1025, 2560])
-@pytest.mark.parametrize("top_k", [1, 2, 4, 6, 8])
-@pytest.mark.parametrize("hidden_dims", [16, 32, 64, 128, 1024, 1536, 2048])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("use_factors", [True, False])
+def _build_prepare_input_moe_cases():
+    cases = []
+    for (
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_dims,
+        dtype,
+        use_factors,
+    ) in itertools.product(
+        [1, 2, 5, 16, 64, 128, 224, 1024],
+        [1, 4, 8, 32, 40, 64, 128, 256, 1025, 2560],
+        [1, 2, 4, 6, 8],
+        [16, 32, 64, 128, 1024, 1536, 2048],
+        [torch.float32, torch.bfloat16, torch.float16],
+        [True, False],
+    ):
+        if num_experts < top_k:
+            continue
+        if num_experts > 256 and not (
+            top_k == 8
+            and hidden_dims == 2048
+            and dtype == torch.bfloat16
+            and use_factors
+        ):
+            # More experts than one work-group's size limit; one config per token count.
+            continue
+        if not use_factors:
+            # Keep a single representative config for the null-factors path.
+            keep_null_factors_case = (
+                num_tokens == 16
+                and num_experts == 8
+                and top_k == 4
+                and hidden_dims == 128
+                and dtype == torch.float32
+            )
+            if not keep_null_factors_case:
+                continue
+        cases.append((num_tokens, num_experts, top_k, hidden_dims, dtype, use_factors))
+    return cases
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k,hidden_dims,dtype,use_factors",
+    _build_prepare_input_moe_cases(),
+)
 def test_prepare_input_moe(
     num_tokens, num_experts, top_k, hidden_dims, dtype, use_factors
 ):
-    if num_experts < top_k:
-        pytest.skip("invalid combination")
-    if num_experts > 256 and not (
-        top_k == 8 and hidden_dims == 2048 and dtype == torch.bfloat16 and use_factors
-    ):
-        # More experts than one work-group's size limit; one config per token count.
-        pytest.skip("reduce parameter space for large expert counts")
-    if not use_factors:
-        # Keep a single representative config for the null-factors path.
-        keep_null_factors_case = (
-            num_tokens == 16
-            and num_experts == 8
-            and top_k == 4
-            and hidden_dims == 128
-            and dtype == torch.float32
-        )
-        if not keep_null_factors_case:
-            pytest.skip("reduce parameter space for null-factors coverage")
     torch.manual_seed(41)
 
     # Generate unique token

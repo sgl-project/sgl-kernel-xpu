@@ -23,7 +23,6 @@ https://github.com/AliceChenyy/sglang/blob/7cc3aa4819525d9d95f048786eb21853b08cb
 
 """
 
-import gc
 import math
 import os
 import sys
@@ -147,19 +146,6 @@ ALL_LAYOUTS = [DSV4_LAYOUT, DSA_LAYOUT]
 assert (DSV4_LAYOUT.d_qk, DSV4_LAYOUT.head_bytes) == (512, 584), DSV4_LAYOUT
 assert (DSA_LAYOUT.d_qk, DSA_LAYOUT.head_bytes) == (576, 656), DSA_LAYOUT
 assert (DSA_LAYOUT.rope_byte_offset, DSA_LAYOUT.num_tiles) == (528, 4), DSA_LAYOUT
-
-
-def clear_memory():
-    gc.collect()
-    if torch.xpu.is_available():
-        torch.xpu.empty_cache()
-        torch.xpu.synchronize()
-
-
-@pytest.fixture(autouse=True)
-def reset_torch_defaults():
-    yield
-    clear_memory()
 
 
 # ===========================================================================

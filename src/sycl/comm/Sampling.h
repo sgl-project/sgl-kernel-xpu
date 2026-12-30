@@ -71,50 +71,42 @@ inline void deterministic_inclusive_sum(
     }
   }
 
-  if constexpr (NUM_WARPS == 1) {
-#pragma unroll
-    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      out_data[j] = thread_exclusive_prefix_sum + thread_data[j];
-    }
-    return;
-  } else {
-    if (tx % WARP_SIZE == 0) {
-      smem_prefix_sum[tx / WARP_SIZE] = warp_sum;
-    }
-    sycl::group_barrier(item.get_group());
+  if (tx % WARP_SIZE == 0) {
+    smem_prefix_sum[tx / WARP_SIZE] = warp_sum;
+  }
+  sycl::group_barrier(item.get_group());
 
-    if (tx < WARP_SIZE) {
-      float warp_exclusive_prefix_sum = (tx < NUM_WARPS) ? smem_prefix_sum[tx] : 0.0f;
+  if (tx < WARP_SIZE) {
+    float warp_exclusive_prefix_sum = (tx < NUM_WARPS) ? smem_prefix_sum[tx] : 0.0f;
 #pragma unroll
-      for (uint32_t offset = 1; offset < WARP_SIZE; offset *= 2) {
-        const float tmp = sycl::shift_group_right(sg, warp_exclusive_prefix_sum, offset);
-        if ((tx + 1) % (offset * 2) == 0) {
-          warp_exclusive_prefix_sum += tmp;
-        }
-      }
-      if (tx % WARP_SIZE == WARP_SIZE - 1) {
-        warp_exclusive_prefix_sum = 0.0f;
-      }
-#pragma unroll
-      for (uint32_t offset = WARP_SIZE / 2; offset >= 1; offset /= 2) {
-        const float tmp = sycl::permute_group_by_xor(sg, warp_exclusive_prefix_sum, offset);
-        if ((tx + 1) % (offset * 2) == 0) {
-          warp_exclusive_prefix_sum += tmp;
-        } else if ((tx + 1) % (offset * 2) == offset) {
-          warp_exclusive_prefix_sum = tmp;
-        }
-      }
-      if (tx < NUM_WARPS) {
-        smem_prefix_sum[tx] = warp_exclusive_prefix_sum;
+    for (uint32_t offset = 1; offset < WARP_SIZE; offset *= 2) {
+      const float tmp = sycl::shift_group_right(sg, warp_exclusive_prefix_sum, offset);
+      if ((tx + 1) % (offset * 2) == 0) {
+        warp_exclusive_prefix_sum += tmp;
       }
     }
-    sycl::group_barrier(item.get_group());
+    if (tx % WARP_SIZE == WARP_SIZE - 1) {
+      warp_exclusive_prefix_sum = 0.0f;
+    }
+#pragma unroll
+    for (uint32_t offset = WARP_SIZE / 2; offset >= 1; offset /= 2) {
+      const float tmp = sycl::permute_group_by_xor(sg, warp_exclusive_prefix_sum, offset);
+      if ((tx + 1) % (offset * 2) == 0) {
+        warp_exclusive_prefix_sum += tmp;
+      } else if ((tx + 1) % (offset * 2) == offset) {
+        warp_exclusive_prefix_sum = tmp;
+      }
+    }
+    if (tx < NUM_WARPS) {
+      smem_prefix_sum[tx] = warp_exclusive_prefix_sum;
+    }
+  }
+  sycl::group_barrier(item.get_group());
 
-    const float warp_prefix = smem_prefix_sum[tx / WARP_SIZE];
+  const float warp_prefix = smem_prefix_sum[tx / WARP_SIZE];
 #pragma unroll
-    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      out_data[j] = warp_prefix + thread_exclusive_prefix_sum + thread_data[j];
-    }
+  for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+    out_data[j] = warp_prefix + thread_exclusive_prefix_sum + thread_data[j];
   }
 }
 

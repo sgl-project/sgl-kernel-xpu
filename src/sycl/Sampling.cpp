@@ -906,6 +906,8 @@ SGL_KERNEL_EXPORT void top_k_top_p_sampling_from_probs(
   const int64_t batch_size = output.size(0);
   const int64_t vocab_size = probs.size(1);
 
+  // Not bounds-checked (would need a device sync per call, violating OP-1):
+  // caller must ensure maybe_indices values lie within [0, probs.size(0)).
   const int64_t* indices_ptr = nullptr;
   if (maybe_indices.has_value()) {
     CHECK_INPUT((*maybe_indices));
@@ -935,7 +937,8 @@ SGL_KERNEL_EXPORT void top_k_top_p_sampling_from_probs(
     TORCH_CHECK(top_p_val > 0.0 && top_p_val <= 1.0, "top_p_val must be within (0, 1]");
   }
 
-  if (batch_size == 0 || vocab_size == 0) return;
+  if (batch_size == 0) return;
+  TORCH_CHECK(vocab_size > 0, "vocab_size must be positive");
 
   c10::DeviceGuard guard(probs.device());
   auto generator = at::get_generator_or_default<at::XPUGeneratorImpl>(gen, at::xpu::detail::getDefaultXPUGenerator());
@@ -995,6 +998,8 @@ SGL_KERNEL_EXPORT void min_p_sampling_from_probs(
   const int64_t batch_size = output.size(0);
   const int64_t vocab_size = probs.size(1);
 
+  // Not bounds-checked (would need a device sync per call, violating OP-1):
+  // caller must ensure maybe_indices values lie within [0, probs.size(0)).
   const int64_t* indices_ptr = nullptr;
   if (maybe_indices.has_value()) {
     const at::Tensor& indices = maybe_indices.value();
@@ -1017,7 +1022,8 @@ SGL_KERNEL_EXPORT void min_p_sampling_from_probs(
     TORCH_CHECK(min_p_val >= 0.0 && min_p_val <= 1.0, "min_p_val must be within [0, 1]");
   }
 
-  if (batch_size == 0 || vocab_size == 0) return;
+  if (batch_size == 0) return;
+  TORCH_CHECK(vocab_size > 0, "vocab_size must be positive");
 
   c10::DeviceGuard guard(probs.device());
   auto generator = at::get_generator_or_default<at::XPUGeneratorImpl>(gen, at::xpu::detail::getDefaultXPUGenerator());

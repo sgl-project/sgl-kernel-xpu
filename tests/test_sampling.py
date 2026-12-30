@@ -387,5 +387,66 @@ def test_min_p_sampling_array(batch_size, vocab_size, p_range, dtype):
     _assert_no_bad_samples(bad_sample, normalized_prob, vocab_size)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("batch_size", [1, 16])
+@pytest.mark.parametrize("vocab_size", [111, 1021, 1024, 32000])
+@pytest.mark.parametrize("use_array", [False, True])
+def test_top_k_renorm_probs_reduced_precision(dtype, batch_size, vocab_size, use_array):
+    """Directly exercise FP16/BF16 TopKRenormProbsWG specializations (vec8 & scalar fallback)."""
+    torch.manual_seed(42)
+    pre_norm = torch.rand(
+        batch_size, vocab_size, device=f"{device}:0", dtype=torch.float32
+    )
+    probs_lowp = (pre_norm / pre_norm.sum(dim=-1, keepdim=True)).to(dtype)
+
+    if use_array:
+        k_arg = torch.randint(
+            5,
+            min(64, vocab_size),
+            (batch_size,),
+            dtype=torch.int64,
+            device=f"{device}:0",
+        )
+        maybe_top_k_arr = k_arg
+        top_k_val = 0
+    else:
+        k_arg = min(32, vocab_size)
+        maybe_top_k_arr = None
+        top_k_val = k_arg
+
+    ref = torch_top_k_renorm_probs(probs_lowp.float(), k_arg).to(dtype)
+    out = torch.empty_like(probs_lowp)
+    torch.ops.sgl_kernel.top_k_renorm_probs.default(
+        probs_lowp, out, maybe_top_k_arr, top_k_val
+    )
+
+    rtol, atol = (1e-2, 1e-2) if dtype == torch.bfloat16 else (5e-3, 5e-3)
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+
+def test_sampling_empty_vocab_rejected_and_empty_batch_allowed():
+    dev = f"{device}:0"
+    empty_vocab_probs = torch.empty((2, 0), dtype=torch.float32, device=dev)
+    out = torch.empty((2,), dtype=torch.int32, device=dev)
+    top_k_arr = torch.tensor([1, 1], dtype=torch.int32, device=dev)
+    with pytest.raises(RuntimeError, match="vocab_size must be positive"):
+        torch.ops.sgl_kernel.top_k_top_p_sampling_from_probs.default(
+            empty_vocab_probs, out, None, top_k_arr, 1, None, 0.5, True, None
+        )
+    with pytest.raises(RuntimeError, match="vocab_size must be positive"):
+        torch.ops.sgl_kernel.min_p_sampling_from_probs.default(
+            empty_vocab_probs, out, None, None, 0.1, True, None
+        )
+
+    empty_batch_probs = torch.empty((0, 16), dtype=torch.float32, device=dev)
+    empty_out = torch.empty((0,), dtype=torch.int32, device=dev)
+    torch.ops.sgl_kernel.top_k_top_p_sampling_from_probs.default(
+        empty_batch_probs, empty_out, None, None, 1, None, 0.5, True, None
+    )
+    torch.ops.sgl_kernel.min_p_sampling_from_probs.default(
+        empty_batch_probs, empty_out, None, None, 0.1, True, None
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

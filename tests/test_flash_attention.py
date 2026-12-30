@@ -2762,6 +2762,78 @@ def test_flash_attn_with_kvcache_out_buffer():
     ), "out-buffer result differs from reference"
 
 
+def _with_gaps(x, axis):
+    """x as a view that skips every other index of ``axis``, plus its backing."""
+    shape = list(x.shape)
+    shape[axis] *= 2
+    backing = torch.full(shape, 5.0, dtype=x.dtype, device=device)
+    view = backing[(slice(None),) * axis + (slice(None, None, 2),)]
+    view.copy_(x)
+    return view, backing
+
+
+@pytest.mark.skipif(is_cri_device(), reason="covers the Xe2 decode kernels")
+@pytest.mark.parametrize("path", ["varlen", "paged", "paged_split"])
+@pytest.mark.parametrize("nheads,nheads_kv,d", [(8, 8, 64), (8, 2, 64), (8, 1, 128)])
+@pytest.mark.parametrize("name", ["q", "k", "v", "out"])
+@pytest.mark.parametrize("axis", ["row", "head"])
+def test_flash_attn_decode_strided(path, nheads, nheads_kv, d, name, axis):
+    """Single-token decode honours the row and head strides of q, k, v and out."""
+    from sgl_kernel.flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+
+    if path == "varlen" and name == "out":
+        pytest.skip("flash_attn_varlen_func allocates its output")
+    torch.manual_seed(0)
+    batch, page_size, pages = 3, 64, 4
+    seqlen_k = page_size * pages
+    dtype = torch.bfloat16
+    q = torch.randn(batch, nheads, d, device=device, dtype=dtype)
+    k = torch.randn(batch * seqlen_k, nheads_kv, d, device=device, dtype=dtype)
+    v = torch.randn_like(k)
+
+    group = nheads // nheads_kv
+    k_ref, v_ref = (
+        x.cpu().double().view(batch, seqlen_k, nheads_kv, d).repeat_interleave(group, 2)
+        for x in (k, v)
+    )
+    scores = torch.einsum("bhd,bkhd->bhk", q.cpu().double(), k_ref) / math.sqrt(d)
+    want = torch.einsum("bhk,bkhd->bhd", scores.softmax(-1), v_ref)
+
+    tensors = {"q": q, "k": k, "v": v, "out": torch.zeros_like(q)}
+    if path != "varlen":
+        for key in ("k", "v"):
+            tensors[key] = tensors[key].view(-1, page_size, nheads_kv, d)
+    dim = tensors[name].ndim - (3 if axis == "row" else 2)
+    tensors[name], backing = _with_gaps(tensors[name], dim)
+    q, k, v, out = tensors.values()
+
+    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    if path == "varlen":
+        got = flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q, cu_seqlens_q * seqlen_k, 1, seqlen_k
+        )
+    else:
+        flash_attn_with_kvcache(
+            q,
+            k,
+            v,
+            cache_seqlens=torch.full(
+                (batch,), seqlen_k, dtype=torch.int32, device=device
+            ),
+            page_table=torch.arange(
+                batch * pages, dtype=torch.int32, device=device
+            ).view(batch, pages),
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=1,
+            num_splits=3 if path == "paged_split" else 1,
+            out=out,
+        )
+        got = out
+    torch.testing.assert_close(got.cpu().double(), want, rtol=0, atol=1e-2)
+    skipped = backing[(slice(None),) * dim + (slice(1, None, 2),)]
+    assert (skipped == 5.0).all()
+
+
 @pytest.mark.skipif(
     device.type != "xpu", reason="relative attention requires an XPU device"
 )

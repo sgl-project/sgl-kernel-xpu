@@ -530,8 +530,16 @@ struct SplitDecodeKernelRunner {
 
     num_kv_splits = params.num_kv_splits;
 
-    stride_Q =
-        cutlass::make_cute_packed_stride(StrideQ{}, cute::make_shape(seq_len_qo, head_size_qk, num_heads_q, batch));
+    constexpr int64_t kMaxStride = std::numeric_limits<int>::max();
+    TORCH_CHECK(
+        params.q_row_stride <= kMaxStride && params.q_head_stride <= kMaxStride && params.o_row_stride <= kMaxStride &&
+            params.o_head_stride <= kMaxStride,
+        "Q/O stride exceeds int32 max (",
+        kMaxStride,
+        ")");
+    int const q_row_stride = static_cast<int>(params.q_row_stride);
+    int const o_row_stride = static_cast<int>(params.o_row_stride);
+    stride_Q = StrideQ{q_row_stride, _1{}, static_cast<int>(params.q_head_stride), q_row_stride * seq_len_qo};
     if (params.k_stride_seq > 0) {
       // Use actual strides from KV cache tensors (supports non-contiguous
       // layouts such as MLA combined KV cache)
@@ -569,8 +577,7 @@ struct SplitDecodeKernelRunner {
       stride_V =
           cutlass::make_cute_packed_stride(StrideV{}, cute::make_shape(head_size_vo, seq_len_kv, num_heads_kv, batch));
     }
-    stride_O =
-        cutlass::make_cute_packed_stride(StrideO{}, cute::make_shape(seq_len_qo, head_size_vo, num_heads_q, batch));
+    stride_O = StrideO{o_row_stride, _1{}, static_cast<int>(params.o_head_stride), o_row_stride * seq_len_qo};
     stride_Oaccum = cutlass::make_cute_packed_stride(
         StrideO{}, cute::make_shape(seq_len_qo, head_size_vo, num_heads_q * num_kv_splits, batch));
 
@@ -816,16 +823,8 @@ struct DecodeConfig {
         is_same_v<Scheduler, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>,
         cutlass::fmha::kernel::
             XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, Scheduler>,
-        cutlass::fmha::kernel::XeFMHAFwdKernel<
-            ProblemShapeType,
-            CollectiveMainloop,
-            CollectiveEpilogue,
-            Scheduler,
-            Step<_1, _0, _2, _3>,
-            Step<_2, _0, _1, _3>,
-            Step<_0, _2, _1, _3>,
-            Step<_1, _0, _2, _3>,
-            PackGQA>>;
+        cutlass::fmha::kernel::
+            XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, Scheduler, PackGQA>>;
 
     DecodeRunner<FMHADecodeKernel, isVarLen> kernel;
 

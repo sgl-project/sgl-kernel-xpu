@@ -1,33 +1,21 @@
-import gc
 import math
 import sys
 
 import pytest
 import torch
 import torch.nn.functional as F
+import utils
 from sgl_kernel import flash_mla_prefill, flash_mla_prefill_get_workspace_size
 from torch import Tensor
 
 device = torch.device("xpu")
+ref_device = utils.get_reference_device()
 
 if not torch.xpu.is_available():
     pytest.skip(
         reason="MLA Prefill requires XPU device.",
         allow_module_level=True,
     )
-
-
-def clear_memory():
-    gc.collect()
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
-        torch.xpu.empty_cache()
-        torch.xpu.synchronize()
-
-
-@pytest.fixture(autouse=True)
-def reset_torch_defaults():
-    yield
-    clear_memory()
 
 
 def ref_mla_prefill_varlen(
@@ -42,6 +30,7 @@ def ref_mla_prefill_varlen(
     lse: Tensor = None,  # (total_q, H) fp32, log2-domain log-sum-exp
 ) -> Tensor:
     """Pure-PyTorch reference for varlen MLA prefill with causal mask."""
+    ref_dev = q_nope.device
     batch_size = seq_lens_k.shape[0]
     H = q_nope.shape[1]
     D_latent = q_nope.shape[2]
@@ -49,7 +38,7 @@ def ref_mla_prefill_varlen(
     D_ckv = D_latent + D_rope
     total_q = q_nope.shape[0]
 
-    out = torch.zeros(total_q, H, D_latent, dtype=q_nope.dtype)
+    out = torch.zeros(total_q, H, D_latent, dtype=q_nope.dtype, device=ref_dev)
 
     for b in range(batch_size):
         q_start = cu_seqlens_q[b].item()
@@ -78,19 +67,18 @@ def ref_mla_prefill_varlen(
         if causal:
             # Causal mask: k_idx <= (seqlen_k - seqlen_q) + q_idx
             causal_offset = seqlen_k - seqlen_q
-            q_idx = torch.arange(seqlen_q).unsqueeze(1)
-            k_idx = torch.arange(seqlen_k).unsqueeze(0)
-            attn_mask = torch.zeros(seqlen_q, seqlen_k, dtype=torch.float32)
-            attn_mask.masked_fill_(k_idx > (causal_offset + q_idx), float("-inf"))
+            q_idx = torch.arange(seqlen_q, device=ref_dev).unsqueeze(1)
+            k_idx = torch.arange(seqlen_k, device=ref_dev).unsqueeze(0)
+            causal_mask = k_idx <= (causal_offset + q_idx)
         else:
-            attn_mask = None
+            causal_mask = None
 
         o = F.scaled_dot_product_attention(
             q_full,  # (H, seqlen_q, D_ckv)
             k_full.unsqueeze(0),  # (1, seqlen_k, D_ckv) — broadcast over heads
             v_full.unsqueeze(0),  # (1, seqlen_k, D_latent)
             scale=scale,
-            attn_mask=attn_mask,
+            attn_mask=causal_mask,
         )
 
         out[q_start:q_end] = o.permute(1, 0, 2)
@@ -104,8 +92,8 @@ def ref_mla_prefill_varlen(
                 scores = (
                     q_full[h0:h1].float() @ k_full.float().transpose(0, 1)
                 ) * scale
-                if attn_mask is not None:
-                    scores = scores + attn_mask
+                if causal_mask is not None:
+                    scores = scores.masked_fill(~causal_mask, float("-inf"))
                 # (h, seqlen_q) -> (seqlen_q, h)
                 lse[q_start:q_end, h0:h1] = (
                     torch.logsumexp(scores, dim=-1) / math.log(2)
@@ -213,34 +201,46 @@ def test_mla_prefill(return_lse, dtype, block_size, num_heads, seqlens_q, seqlen
     pack_factor = 128 // block_size
     block_num = ((block_num + pack_factor - 1) // pack_factor) * pack_factor
 
-    q_nope_cpu = torch.randn(total_q, num_heads, D_latent, dtype=dtype)
-    q_pe_cpu = torch.randn(total_q, num_heads, D_rope, dtype=dtype)
-    block_table_cpu = torch.randint(
-        0, bs * block_num, (bs, block_num), dtype=torch.int32
+    q_nope_ref = torch.randn(
+        total_q, num_heads, D_latent, dtype=dtype, device=ref_device
     )
-    kv_cache_cpu = torch.randn(
-        block_table_cpu.max().item() + 1, block_size, D_ckv, dtype=dtype
+    q_pe_ref = torch.randn(total_q, num_heads, D_rope, dtype=dtype, device=ref_device)
+    block_table_ref = torch.randint(
+        0, bs * block_num, (bs, block_num), dtype=torch.int32, device=ref_device
+    )
+    kv_cache_ref = torch.randn(
+        block_table_ref.max().item() + 1,
+        block_size,
+        D_ckv,
+        dtype=dtype,
+        device=ref_device,
     )
 
     lse_ref = (
-        torch.zeros(total_q, num_heads, dtype=torch.float32) if return_lse else None
+        torch.zeros(total_q, num_heads, dtype=torch.float32, device=ref_device)
+        if return_lse
+        else None
     )
     out_ref = ref_mla_prefill_varlen(
-        q_nope_cpu,
-        q_pe_cpu,
-        kv_cache_cpu,
+        q_nope_ref,
+        q_pe_ref,
+        kv_cache_ref,
         scale,
-        block_table_cpu,
+        block_table_ref,
         cu_seqlens_q,
         seq_lens_k,
         causal=True,
         lse=lse_ref,
     )
 
-    q_nope_xpu = q_nope_cpu.to(device).contiguous()
-    q_pe_xpu = q_pe_cpu.to(device).contiguous()
-    kv_cache_xpu = kv_cache_cpu.to(device)
-    block_table_xpu = block_table_cpu.to(device)
+    q_nope_xpu = (
+        q_nope_ref if ref_device == device else q_nope_ref.to(device).contiguous()
+    )
+    q_pe_xpu = q_pe_ref if ref_device == device else q_pe_ref.to(device).contiguous()
+    kv_cache_xpu = kv_cache_ref if ref_device == device else kv_cache_ref.to(device)
+    block_table_xpu = (
+        block_table_ref if ref_device == device else block_table_ref.to(device)
+    )
     cu_seqlens_q_xpu = cu_seqlens_q.to(device)
     seq_lens_k_xpu = seq_lens_k.to(device)
 
@@ -265,13 +265,17 @@ def test_mla_prefill(return_lse, dtype, block_size, num_heads, seqlens_q, seqlen
     torch.xpu.synchronize()
 
     atol, rtol = (1e-2, 1e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
-    torch.testing.assert_close(out_ref.float(), out.cpu().float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(
+        out_ref.float(), out.to(ref_device).float(), atol=atol, rtol=rtol
+    )
 
     if return_lse:
         assert lse.shape == (total_q, num_heads)
         assert lse.dtype == torch.float32
         lse_atol, lse_rtol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (5e-3, 5e-3)
-        torch.testing.assert_close(lse_ref, lse.cpu(), atol=lse_atol, rtol=lse_rtol)
+        torch.testing.assert_close(
+            lse_ref, lse.to(ref_device), atol=lse_atol, rtol=lse_rtol
+        )
 
 
 if __name__ == "__main__":

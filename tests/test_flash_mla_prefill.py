@@ -73,15 +73,21 @@ def ref_mla_prefill_varlen(
         else:
             causal_mask = None
 
+        # Compute reference attention in fp32 so the XPU reference matches CPU
+        # precision and preserves full margin for bf16/fp16 kernel checks.
+        q_full_f32 = q_full.float()
+        k_full_f32 = k_full.float()
+        v_full_f32 = v_full.float()
+
         o = F.scaled_dot_product_attention(
-            q_full,  # (H, seqlen_q, D_ckv)
-            k_full.unsqueeze(0),  # (1, seqlen_k, D_ckv) — broadcast over heads
-            v_full.unsqueeze(0),  # (1, seqlen_k, D_latent)
+            q_full_f32,  # (H, seqlen_q, D_ckv)
+            k_full_f32.unsqueeze(0),  # (1, seqlen_k, D_ckv) — broadcast over heads
+            v_full_f32.unsqueeze(0),  # (1, seqlen_k, D_latent)
             scale=scale,
             attn_mask=causal_mask,
         )
 
-        out[q_start:q_end] = o.permute(1, 0, 2)
+        out[q_start:q_end] = o.to(q_nope.dtype).permute(1, 0, 2)
 
         if lse is not None:
             # The kernel emits log2(sum_j exp2(score_j)) = logsumexp / ln(2).
@@ -89,9 +95,7 @@ def ref_mla_prefill_varlen(
             H_CHUNK = 32
             for h0 in range(0, H, H_CHUNK):
                 h1 = min(h0 + H_CHUNK, H)
-                scores = (
-                    q_full[h0:h1].float() @ k_full.float().transpose(0, 1)
-                ) * scale
+                scores = (q_full_f32[h0:h1] @ k_full_f32.transpose(0, 1)) * scale
                 if causal_mask is not None:
                     scores = scores.masked_fill(~causal_mask, float("-inf"))
                 # (h, seqlen_q) -> (seqlen_q, h)
@@ -276,6 +280,66 @@ def test_mla_prefill(return_lse, dtype, block_size, num_heads, seqlens_q, seqlen
         torch.testing.assert_close(
             lse_ref, lse.to(ref_device), atol=lse_atol, rtol=lse_rtol
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_mla_prefill_ref_matches_cpu(dtype):
+    """Sanity-check that ref_mla_prefill_varlen on ref_device agrees with CPU."""
+    if ref_device.type == "cpu":
+        pytest.skip("ref_device is already CPU")
+
+    torch.random.manual_seed(42)
+    D_latent, D_rope = 512, 64
+    D_ckv = D_latent + D_rope
+    scale = (128 + D_rope) ** (-0.5)
+    num_heads, block_size = 16, 16
+    seqlens_q, seqlens_k = [17, 32], [128, 64]
+    bs = len(seqlens_q)
+    total_q = sum(seqlens_q)
+    cu_seqlens_q = torch.tensor([0, 17, 49], dtype=torch.int32)
+    seq_lens_k = torch.tensor(seqlens_k, dtype=torch.int32)
+    block_num = (max(seqlens_k) + block_size - 1) // block_size
+
+    q_nope_cpu = torch.randn(total_q, num_heads, D_latent, dtype=dtype)
+    q_pe_cpu = torch.randn(total_q, num_heads, D_rope, dtype=dtype)
+    block_table_cpu = torch.randint(
+        0, bs * block_num, (bs, block_num), dtype=torch.int32
+    )
+    kv_cache_cpu = torch.randn(
+        block_table_cpu.max().item() + 1, block_size, D_ckv, dtype=dtype
+    )
+
+    lse_cpu = torch.zeros(total_q, num_heads, dtype=torch.float32)
+    out_cpu = ref_mla_prefill_varlen(
+        q_nope_cpu,
+        q_pe_cpu,
+        kv_cache_cpu,
+        scale,
+        block_table_cpu,
+        cu_seqlens_q,
+        seq_lens_k,
+        causal=True,
+        lse=lse_cpu,
+    )
+
+    lse_dev = torch.zeros(total_q, num_heads, dtype=torch.float32, device=ref_device)
+    out_dev = ref_mla_prefill_varlen(
+        q_nope_cpu.to(ref_device),
+        q_pe_cpu.to(ref_device),
+        kv_cache_cpu.to(ref_device),
+        scale,
+        block_table_cpu.to(ref_device),
+        cu_seqlens_q,
+        seq_lens_k,
+        causal=True,
+        lse=lse_dev,
+    )
+
+    atol, rtol = (1e-2, 1e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
+    torch.testing.assert_close(
+        out_dev.cpu().float(), out_cpu.float(), atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(lse_dev.cpu(), lse_cpu, atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":

@@ -257,6 +257,15 @@ def _run_batch(
             f, f"{batch_label} fallback {j}/{len(batch) - 1}", timeout_per_file
         ):
             return False
+
+    reason = "timed out" if ret_code is None else f"returncode={ret_code}"
+    file_list = ", ".join(f.name for f in batch)
+    print(
+        f"::warning::Batch ({batch_label}) failed ({reason}) but all files "
+        f"passed in per-file isolation; possible cross-file state leak "
+        f"(consider marking the offending file isolated=True): {file_list}",
+        flush=True,
+    )
     return True
 
 

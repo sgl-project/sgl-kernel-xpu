@@ -375,8 +375,9 @@ struct DecodeRunner {
         "softcap combined with relative attention bias is not supported on XPU");
     constexpr int64_t kIntMax = 2147483647LL;
     TORCH_CHECK(
-        q_row_stride <= kIntMax && k_row_stride <= kIntMax && v_row_stride <= kIntMax && q_head_stride <= kIntMax &&
-            k_head_stride <= kIntMax && v_head_stride <= kIntMax && o_row_stride <= kIntMax && o_head_stride <= kIntMax,
+        q_row_stride <= kIntMax && k_row_stride <= kIntMax && v_row_stride <= kIntMax &&
+            q_head_stride * num_heads_q <= kIntMax && k_head_stride <= kIntMax && v_head_stride <= kIntMax &&
+            o_row_stride <= kIntMax && o_head_stride * num_heads_q <= kIntMax,
         "Q/K/V/O stride exceeds int32 max (",
         kIntMax,
         ")");
@@ -530,16 +531,22 @@ struct SplitDecodeKernelRunner {
 
     num_kv_splits = params.num_kv_splits;
 
+    // The batch dimension is 1 for varlen, so its stride is never used there.
+    const int64_t q_batch_stride = isVarLen ? 0 : params.q_row_stride * static_cast<int64_t>(seq_len_qo);
+    const int64_t o_batch_stride = isVarLen ? 0 : params.o_row_stride * static_cast<int64_t>(seq_len_qo);
     constexpr int64_t kMaxStride = std::numeric_limits<int>::max();
     TORCH_CHECK(
-        params.q_row_stride <= kMaxStride && params.q_head_stride <= kMaxStride && params.o_row_stride <= kMaxStride &&
-            params.o_head_stride <= kMaxStride,
+        params.q_row_stride <= kMaxStride && params.q_head_stride * num_heads_q <= kMaxStride &&
+            q_batch_stride <= kMaxStride && params.o_row_stride <= kMaxStride &&
+            params.o_head_stride * num_heads_q <= kMaxStride && o_batch_stride <= kMaxStride,
         "Q/O stride exceeds int32 max (",
         kMaxStride,
         ")");
-    int const q_row_stride = static_cast<int>(params.q_row_stride);
-    int const o_row_stride = static_cast<int>(params.o_row_stride);
-    stride_Q = StrideQ{q_row_stride, _1{}, static_cast<int>(params.q_head_stride), q_row_stride * seq_len_qo};
+    stride_Q = StrideQ{
+        static_cast<int>(params.q_row_stride),
+        _1{},
+        static_cast<int>(params.q_head_stride),
+        static_cast<int>(q_batch_stride)};
     if (params.k_stride_seq > 0) {
       // Use actual strides from KV cache tensors (supports non-contiguous
       // layouts such as MLA combined KV cache)
@@ -577,7 +584,11 @@ struct SplitDecodeKernelRunner {
       stride_V =
           cutlass::make_cute_packed_stride(StrideV{}, cute::make_shape(head_size_vo, seq_len_kv, num_heads_kv, batch));
     }
-    stride_O = StrideO{o_row_stride, _1{}, static_cast<int>(params.o_head_stride), o_row_stride * seq_len_qo};
+    stride_O = StrideO{
+        static_cast<int>(params.o_row_stride),
+        _1{},
+        static_cast<int>(params.o_head_stride),
+        static_cast<int>(o_batch_stride)};
     stride_Oaccum = cutlass::make_cute_packed_stride(
         StrideO{}, cute::make_shape(seq_len_qo, head_size_vo, num_heads_q * num_kv_splits, batch));
 

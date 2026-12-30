@@ -412,23 +412,23 @@ class XeFMHAFwdKernel {
         }
       }
 
-      [[maybe_unused]] int offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
-      int offset_k_cache = 0, offset_v_cache = 0;
+      [[maybe_unused]] int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
+      int64_t offset_k_cache = 0, offset_v_cache = 0;
       if constexpr (is_var_len) {
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
         [[maybe_unused]] auto kv_cumulative = s.seq_len_kv.cumulative_length;
-        offset_q = get<0>(p.dQ) * qo_cumulative[idx_b];
+        offset_q = static_cast<int64_t>(get<0>(p.dQ)) * qo_cumulative[idx_b];
         // offset_k = s.num_heads_kv * s.head_size_qk * kv_cumulative[idx_b];
         // offset_v = s.num_heads_kv * s.head_size_vo * kv_cumulative[idx_b];
-        offset_o = get<0>(p.dO) * qo_cumulative[idx_b];
+        offset_o = static_cast<int64_t>(get<0>(p.dO)) * qo_cumulative[idx_b];
         if (s.seq_len_kv_cache.cumulative_length) {
           auto kv_cumulative_cache = s.seq_len_kv_cache.cumulative_length;
           // Non-paged KV stores all batches in one contiguous ragged buffer, so each
           // batch starts at its cumulative KV offset. Paged KV uses the page table for
           // absolute addressing, so no base offset is applied here.
           if constexpr (!CollectiveMainloop::PagedKV) {
-            offset_k_cache = get<0>(p.dK_cache) * kv_cumulative_cache[idx_b];
-            offset_v_cache = get<1>(p.dV_cache) * kv_cumulative_cache[idx_b];
+            offset_k_cache = static_cast<int64_t>(get<0>(p.dK_cache)) * kv_cumulative_cache[idx_b];
+            offset_v_cache = static_cast<int64_t>(get<1>(p.dV_cache)) * kv_cumulative_cache[idx_b];
           }
         }
       }
@@ -1350,8 +1350,8 @@ class XeFMHAFwdSplitKVKernel {
       const int k_blocks = cute::ceil_div(seq_len, get<1>(TileShapeQK{}));
       const int windowed_k_blocks = k_blocks - k_block0;
 
-      [[maybe_unused]] int offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
-      int offset_exp_sums = 0, offset_max_logits = 0;
+      [[maybe_unused]] int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
+      int64_t offset_exp_sums = 0, offset_max_logits = 0;
       // Query-token index in the (num_heads_q, total_q) softmax_lse output. For
       // decode seq_len_qo == 1, so each (batch) maps to a single token.
       int lse_q_base = 0;
@@ -1361,10 +1361,10 @@ class XeFMHAFwdSplitKVKernel {
       if constexpr (is_var_len) {
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
 
-        offset_q = get<0>(p.dQ) * qo_cumulative[idx_b];
-        offset_o = s.num_heads_q * s.head_size_vo * num_kv_splits * qo_cumulative[idx_b];
-        offset_exp_sums = s.num_heads_q * num_kv_splits * qo_cumulative[idx_b];
-        offset_max_logits = s.num_heads_q * num_kv_splits * qo_cumulative[idx_b];
+        offset_q = static_cast<int64_t>(get<0>(p.dQ)) * qo_cumulative[idx_b];
+        offset_o = static_cast<int64_t>(s.num_heads_q) * s.head_size_vo * num_kv_splits * qo_cumulative[idx_b];
+        offset_exp_sums = static_cast<int64_t>(s.num_heads_q) * num_kv_splits * qo_cumulative[idx_b];
+        offset_max_logits = static_cast<int64_t>(s.num_heads_q) * num_kv_splits * qo_cumulative[idx_b];
         if constexpr (LSE) {
           lse_q_base = qo_cumulative[idx_b];
         }

@@ -2781,8 +2781,6 @@ def test_flash_attn_decode_strided(path, nheads, nheads_kv, d, name, axis):
     """Single-token decode honours the row and head strides of q, k, v and out."""
     from sgl_kernel.flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 
-    if path == "varlen" and name == "out":
-        pytest.skip("flash_attn_varlen_func allocates its output")
     torch.manual_seed(0)
     batch, page_size, pages = 3, 64, 4
     seqlen_k = page_size * pages
@@ -2809,8 +2807,8 @@ def test_flash_attn_decode_strided(path, nheads, nheads_kv, d, name, axis):
 
     cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
     if path == "varlen":
-        got = flash_attn_varlen_func(
-            q, k, v, cu_seqlens_q, cu_seqlens_q * seqlen_k, 1, seqlen_k
+        flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q, cu_seqlens_q * seqlen_k, 1, seqlen_k, out=out
         )
     else:
         flash_attn_with_kvcache(
@@ -2828,10 +2826,53 @@ def test_flash_attn_decode_strided(path, nheads, nheads_kv, d, name, axis):
             num_splits=3 if path == "paged_split" else 1,
             out=out,
         )
-        got = out
-    torch.testing.assert_close(got.cpu().double(), want, rtol=0, atol=1e-2)
+    torch.testing.assert_close(out.cpu().double(), want, rtol=0, atol=1e-2)
     skipped = backing[(slice(None),) * dim + (slice(1, None, 2),)]
     assert (skipped == 5.0).all()
+
+
+@pytest.mark.skipif(is_cri_device(), reason="covers the Xe2 decode kernels")
+@pytest.mark.parametrize("num_splits", [1, 3])
+@pytest.mark.parametrize("name", ["q", "out"])
+def test_flash_attn_decode_offset_past_int32(num_splits, name):
+    """The third row of q or out starts 2**31 elements into its buffer."""
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+
+    batch, nheads, d, page_size, pages = 3, 8, 64, 64, 4
+    row_stride = 2**30
+    if torch.xpu.mem_get_info()[0] < 6 * 2**30:
+        pytest.skip("needs 6 GiB of free device memory")
+    torch.manual_seed(0)
+    q = torch.randn(batch, nheads, d, device=device, dtype=torch.bfloat16)
+    k = torch.randn(
+        batch * pages, page_size, nheads, d, device=device, dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    kwargs = dict(
+        cache_seqlens=torch.full(
+            (batch,), page_size * pages, dtype=torch.int32, device=device
+        ),
+        page_table=torch.arange(batch * pages, dtype=torch.int32, device=device).view(
+            batch, pages
+        ),
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=1,
+        num_splits=num_splits,
+    )
+    want = flash_attn_with_kvcache(q, k, v, **kwargs)
+
+    backing = torch.empty(
+        2 * row_stride + nheads * d, device=device, dtype=torch.bfloat16
+    )
+    far = backing.as_strided((batch, nheads, d), (row_stride, d, 1))
+    far.copy_(q)
+    if name == "q":
+        got = flash_attn_with_kvcache(far, k, v, **kwargs)
+    else:
+        flash_attn_with_kvcache(q, k, v, out=far, **kwargs)
+        got = far
+    torch.testing.assert_close(got.clone(), want, rtol=0, atol=1e-3)
 
 
 @pytest.mark.skipif(

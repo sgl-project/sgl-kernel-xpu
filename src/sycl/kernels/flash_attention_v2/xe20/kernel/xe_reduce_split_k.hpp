@@ -221,8 +221,8 @@ class ReduceSplitK {
       int num_blocks_per_split = cute::ceil_div(windowed_k_blocks, num_kv_splits);
       bool is_single_split = (num_kv_splits > 1) && (windowed_k_blocks < 2);
 
-      int offset_o = 0, offset_o_accum = 0;
-      int offset_exp_sums = 0, offset_max_logits = 0;
+      int64_t offset_o = 0, offset_o_accum = 0;
+      int64_t offset_exp_sums = 0, offset_max_logits = 0;
       // Query-token index in the (num_heads_q, total_q) softmax_lse output.
       int lse_q_base = 0;
       if constexpr (LSE) {
@@ -232,11 +232,11 @@ class ReduceSplitK {
       if constexpr (is_var_len) {
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
 
-        offset_o_accum = s.num_heads_q * s.head_size_vo * num_kv_splits * qo_cumulative[idx_b];
-        offset_exp_sums = s.num_heads_q * num_kv_splits * qo_cumulative[idx_b];
-        offset_max_logits = s.num_heads_q * num_kv_splits * qo_cumulative[idx_b];
+        offset_o_accum = static_cast<int64_t>(s.num_heads_q) * s.head_size_vo * num_kv_splits * qo_cumulative[idx_b];
+        offset_exp_sums = static_cast<int64_t>(s.num_heads_q) * num_kv_splits * qo_cumulative[idx_b];
+        offset_max_logits = static_cast<int64_t>(s.num_heads_q) * num_kv_splits * qo_cumulative[idx_b];
 
-        offset_o = get<0>(p.dO) * qo_cumulative[idx_b];
+        offset_o = static_cast<int64_t>(get<0>(p.dO)) * qo_cumulative[idx_b];
         if constexpr (LSE) {
           lse_q_base = qo_cumulative[idx_b];
         }

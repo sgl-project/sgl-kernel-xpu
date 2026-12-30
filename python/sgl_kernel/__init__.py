@@ -150,6 +150,7 @@ from sgl_kernel.gemm import (
     sgl_per_token_group_quant_fp8,
     sgl_per_token_group_quant_int8,
     sgl_per_token_quant_fp8,
+    sgl_per_token_quant_int8,
 )
 from sgl_kernel.gguf import (
     PreparedWeight,

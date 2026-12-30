@@ -595,14 +595,19 @@ def test_attn_prologue_extend_updates_cache_and_track(dtype, dq, dkv):
 
 
 def test_attn_prologue_rejects_float64():
-    from sgl_kernel.inkling_attn_prologue import inkling_attn_prologue_decode
+    from sgl_kernel.inkling_attn_prologue import (
+        inkling_attn_prologue_decode,
+        inkling_attn_prologue_extend,
+        inkling_attn_prologue_verify,
+    )
 
-    T, dq, dkv, W = 2, 128, 128, 4
+    B, draft, dq, dkv, W = 2, 2, 128, 128, 4
+    T = B * draft
     _, q, q_off, k_off, v_off = packed_q_view(T, dq, dkv, torch.float64)
     k_cache = torch.randn((4, W - 1, dkv), dtype=torch.float64, device="xpu")
     v_cache = torch.randn((4, W - 1, dkv), dtype=torch.float64, device="xpu")
-    cache_indices = torch.arange(T, dtype=torch.int32, device="xpu")
-    cache_mask = torch.ones((T,), dtype=torch.bool, device="xpu")
+    cache_indices = torch.arange(B, dtype=torch.int32, device="xpu")
+    cache_mask = torch.ones((B,), dtype=torch.bool, device="xpu")
     k_weight = torch.randn((dkv, W), dtype=torch.float64, device="xpu")
     v_weight = torch.randn((dkv, W), dtype=torch.float64, device="xpu")
     q_gamma = torch.ones((128,), dtype=torch.float64, device="xpu")
@@ -616,10 +621,71 @@ def test_attn_prologue_rejects_float64():
             q,
             k_cache,
             v_cache,
+            torch.arange(T, dtype=torch.int32, device="xpu"),
+            torch.ones((T,), dtype=torch.bool, device="xpu"),
+            k_weight,
+            v_weight,
+            q_gamma,
+            k_gamma,
+            1.0e-5,
+            loc,
+            k_buf,
+            v_buf,
+            q_off,
+            k_off,
+            v_off,
+            dq,
+            dkv,
+        )
+
+    k_inter = torch.empty((B, draft, W - 1, dkv), dtype=torch.float64, device="xpu")
+    v_inter = torch.empty_like(k_inter)
+    with pytest.raises(RuntimeError):
+        inkling_attn_prologue_verify(
+            q,
+            k_cache,
+            v_cache,
             cache_indices,
             cache_mask,
             k_weight,
             v_weight,
+            k_inter,
+            v_inter,
+            q_gamma,
+            k_gamma,
+            1.0e-5,
+            loc,
+            k_buf,
+            v_buf,
+            q_off,
+            k_off,
+            v_off,
+            dq,
+            dkv,
+            draft,
+        )
+
+    has_initial_state = torch.ones((B,), dtype=torch.bool, device="xpu")
+    cu = torch.arange(B + 1, dtype=torch.int64, device="xpu") * draft
+    si = torch.arange(T, dtype=torch.int32, device="xpu") // draft
+    track_rows = torch.zeros((B,), dtype=torch.int64, device="xpu")
+    track_mask = torch.zeros((B,), dtype=torch.bool, device="xpu")
+    track_dst = torch.zeros((B,), dtype=torch.int64, device="xpu")
+    with pytest.raises(RuntimeError):
+        inkling_attn_prologue_extend(
+            q,
+            k_cache,
+            v_cache,
+            cache_indices,
+            cache_mask,
+            has_initial_state,
+            cu,
+            si,
+            k_weight,
+            v_weight,
+            track_rows,
+            track_mask,
+            track_dst,
             q_gamma,
             k_gamma,
             1.0e-5,

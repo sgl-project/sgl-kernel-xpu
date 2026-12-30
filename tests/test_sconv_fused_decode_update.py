@@ -128,3 +128,17 @@ def test_fused_decode_update_no_residual_preserves_inf(dtype):
     out = actual.detach().cpu()
     assert not torch.isnan(out).any()
     assert torch.isposinf(out).all()
+
+
+def test_fused_decode_update_rejects_float64():
+    from sgl_kernel.inkling_sconv import fused_causal_conv1d_update_decode
+
+    B, D, W = 2, 8, 4
+    x = torch.randn((B, D), dtype=torch.float64, device="xpu")
+    weight = torch.randn((D, W), dtype=torch.float64, device="xpu")
+    cache = torch.randn((B, W - 1, D), dtype=torch.float64, device="xpu")
+    cache_indices = torch.arange(B, dtype=torch.int32, device="xpu")
+    cache_mask = torch.ones(B, dtype=torch.bool, device="xpu")
+
+    with pytest.raises(RuntimeError):
+        fused_causal_conv1d_update_decode(x, weight, cache, cache_indices, cache_mask)

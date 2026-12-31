@@ -51,7 +51,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     -Wformat-security
     -Werror=format-security)
   # Opt-in regression gate. Requires the SYSTEM include dirs (CMakeLists.txt,
-  # src/BuildOnLinux.cmake) so only first-party diagnostics are fatal.
+  # src/cmake/BuildOnLinux.cmake) so only first-party diagnostics are fatal.
   option(SGL_WERROR "Treat compiler warnings in first-party sources as errors" OFF)
   if(SGL_WERROR)
     list(APPEND SGL_SDL_WARNING_FLAGS -Werror)
@@ -175,7 +175,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 
   set(TORCH_XPU_OPS_FLAGS ${SYCL_HOST_FLAGS})
 
-  # -- Link hardening, applied per target in src/BuildOnLinux.cmake.
+  # -- Link hardening, applied per target in src/cmake/BuildOnLinux.cmake.
   # -z,now is required on top of -z,relro for *full* RELRO; -z,relro alone leaves
   # the lazily-bound GOT writable. No -pie: every target here is a shared library.
   set(SGL_SDL_LINK_FLAGS

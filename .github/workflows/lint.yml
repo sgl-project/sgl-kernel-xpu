@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v4
@@ -23,6 +25,12 @@ jobs:
 
       - name: Linting
         run: pre-commit run --all-files --show-diff-on-failure
+
+      - name: Op coding rule scanner
+        run: python3 .claude/skills/op-coding-rules/scan_op_rules.py --diff origin/main
+
+      - name: Stride overflow scanner
+        run: python3 .claude/skills/stride-overflow-safety/scan_stride_overflow.py --diff origin/main
 
       - uses: actions/setup-node@v4
         with:

@@ -489,47 +489,32 @@ def cutlass_fp4_group_mm(
     return c.to(dtype=out_dtype)
 
 
-_MOE_WS_HEADROOM = 1
+# Signal to callers (e.g. sglang's xpu_scratchpad_patch) that MoE wrappers keep
+# no process-global device scratch buffers and are natively XPU Graph safe (OP-6).
+_XPU_GRAPH_SAFE = True
+
+_SCRATCH_ALIGN_BYTES = 64
+_SCRATCH_SMALL_BUCKET_BYTES = 64 << 10  # 64 KiB up to 1 MiB
+_SCRATCH_LARGE_BUCKET_BYTES = 2 << 20  # 2 MiB above 1 MiB
+
+
+def _align_up(n: int, align: int) -> int:
+    return (n + align - 1) & ~(align - 1)
+
+
+def _round_up_scratch_elems(numel: int, elem_bytes: int) -> int:
+    nbytes = numel * elem_bytes
+    bucket = (
+        _SCRATCH_SMALL_BUCKET_BYTES
+        if nbytes <= (1 << 20)
+        else _SCRATCH_LARGE_BUCKET_BYTES
+    )
+    return _align_up(nbytes, bucket) // elem_bytes
+
+
 _MOE_SMALL_PREPARE_MAX_ROUTES = 64
 _MOE_SMALL_PREPARE_MAX_TOPK = 16
 _MOE_SMALL_PREPARE_MAX_ELEMENTS = 163840
-_moe_ws_cache: Dict[Tuple[str, torch.device], torch.Tensor] = {}
-_moe_ws_view_cache: Dict[
-    Tuple[str, torch.device], Tuple[torch.Tensor, tuple, torch.Tensor]
-] = {}
-
-
-def _get_moe_ws(
-    name: str,
-    shape: tuple,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> torch.Tensor:
-    """Return a tensor of `shape`/`dtype` on `device`, backed by a flat 1-D
-    process-wide scratch buffer cached grow-only inside sgl-kernel-xpu.
-    Reusing stable buffers across calls and MoE layers avoids the XPU caching
-    allocator accumulating differently-shaped cached blocks."""
-    numel = 1
-    for d in shape:
-        numel *= d
-    key = (name, device)
-    cur = _moe_ws_cache.get(key)
-    if cur is None or cur.numel() < numel or cur.dtype != dtype:
-        # Grow the buffer with headroom so reallocations are rare.
-        # No explicit sync is needed: PyTorch's caching allocator inserts a
-        # stream-ordered deallocation event when the old tensor is dropped, so
-        # its memory cannot be reused until all in-flight kernels referencing
-        # it have completed.
-        new_numel = max(numel, int(numel * _MOE_WS_HEADROOM))
-        cur = torch.empty(new_numel, dtype=dtype, device=device)
-        _moe_ws_cache[key] = cur
-    cached_view = _moe_ws_view_cache.get(key)
-    shape = tuple(shape)
-    if cached_view is None or cached_view[0] is not cur or cached_view[1] != shape:
-        view = cur.narrow(0, 0, numel).view(shape)
-        _moe_ws_view_cache[key] = (cur, shape, view)
-        return view
-    return cached_view[2]
 
 
 def _should_use_small_moe_prepare(
@@ -1775,32 +1760,154 @@ def fused_experts(
 
     M = num_tokens
     TopK = topk_ids.shape[1]
+    num_routed = M * TopK
+    act_dtype = hidden_states.dtype
+    dev = hidden_states.device
 
     if no_combine:
         assert not inplace
         out_hidden_states = torch.empty(
             (num_tokens, OutK),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
+            device=dev,
+            dtype=act_dtype,
         )
     elif inplace:
         out_hidden_states = hidden_states
     else:
         out_hidden_states = torch.empty_like(hidden_states)
 
-    expert_offsets = _get_moe_ws(
-        "expert_offsets", (E,), torch.int32, hidden_states.device
+    use_w8 = use_fp8_weight or use_int8_w8a8
+    use_small_prepare = (
+        _should_use_small_moe_prepare(M, TopK, hidden_dims, E) and use_w8
     )
-    use_small_prepare = _should_use_small_moe_prepare(M, TopK, hidden_dims, E) and (
-        use_fp8_weight or use_int8_w8a8
+    activation_type, activation, gemm1_limit = _resolve_moe_activation_type(
+        activation=activation,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_limit=gemm1_limit,
+        swiglu_limit=swiglu_limit,
     )
-    c_map = _get_moe_ws("c_map", (topk_ids.numel(),), torch.int32, hidden_states.device)
-    input_A_shuffle = _get_moe_ws(
-        "input_A_shuffle",
-        (num_tokens * TopK, K),
-        hidden_states.dtype,
-        hidden_states.device,
+
+    if use_w8:
+        c1_cols = N if activation_type == 3 else 2 * N
+        need_c2 = activation_type != 2
+        use_unfused_act = True
+    else:
+        # Gated activations (silu/gelu/swiglu) split w1's output into gate+up, so
+        # w1.shape[1] == 2*N; non-gated relu2 has w1.shape[1] == N. Compare against
+        # the recovered (unpacked) N — w2.shape[2] is the packed I/2 under MXFP4,
+        # which would mis-detect the gated case as non-gated (gate_factor=1).
+        gate_factor = 2 if (2 * N == w1.shape[1]) else 1
+        if use_mxfp4_xe3:
+            # moe_grouped_mm_nt_xe35_mxfp4_w4a16's AOT instantiation matrix is
+            # pruned to activation_type in {0 silu, 4 swiglu_deepseek_v4} and
+            # WithBias=false (see src/GroupGemmMxfp4W4A16Xe35.cmake); fail fast
+            # with a clear message instead of letting the op's own TORCH_CHECK
+            # fire deeper in the call stack.
+            assert activation_type in (0, 4), (
+                "moe_grouped_mm_nt_xe35_mxfp4_w4a16 only supports activation_type "
+                f"0 (silu) or 4 (swiglu_deepseek_v4); got {activation_type} "
+                f"(activation={activation!r})"
+            )
+            assert (
+                b1 is None and b2 is None
+            ), "moe_grouped_mm_nt_xe35_mxfp4_w4a16 does not support bias (b1/b2 must be None)"
+        # Heuristic for choosing fused vs unfused activation. The K*N threshold
+        # mirrors the small-weight cutoff in the C++ grouped-GEMM dispatchers
+        # (MOE_GROUPED_GEMM_SMALL_WEIGHT_THRESHOLD in src/sycl/Utils.h). Keep
+        # the two in sync if either side is re-tuned.
+        _MOE_GROUPED_GEMM_SMALL_WEIGHT_THRESHOLD = 4096 * 4096
+        avg_m = num_routed // E
+        big_weight = K * N > _MOE_GROUPED_GEMM_SMALL_WEIGHT_THRESHOLD
+        use_unfused_act = (
+            use_4bit_w4a16
+            or activation_type in (4, 5)
+            or (not (is_bf16_gpt_oss and xe2_arch) and avg_m <= 128 and big_weight)
+        )
+        c1_cols = (gate_factor * N) if use_unfused_act else N
+        need_c2 = use_unfused_act and (activation_type != 2)
+
+    # Two stateless bucket-rounded scratch tensors per call (OP-6):
+    # one `int32` metadata buffer and one `act_dtype` activation buffer.
+    num_ids = topk_ids.numel()
+    meta_e_n = _align_up(E, 16)
+    meta_ids_n = _align_up(num_ids, 16)
+    if use_small_prepare:
+        meta_total = meta_e_n + meta_ids_n
+        meta = torch.empty(
+            (_round_up_scratch_elems(meta_total, 4),), dtype=torch.int32, device=dev
+        )
+        expert_offsets = meta[:E]
+        c_map = meta[meta_e_n : meta_e_n + num_ids]
+        topk_ids_int = topk_ids
+    else:
+        meta_ps_n = _align_up(E * 3, 16)
+        need_topk_i32 = topk_ids.dtype == torch.long
+        meta_total = (
+            meta_e_n
+            + meta_ids_n * 2
+            + meta_ps_n * 2
+            + (meta_ids_n if need_topk_i32 else 0)
+        )
+        meta = torch.empty(
+            (_round_up_scratch_elems(meta_total, 4),), dtype=torch.int32, device=dev
+        )
+        o0 = meta_e_n
+        o1 = o0 + meta_ids_n
+        o2 = o1 + meta_ids_n
+        o3 = o2 + meta_ps_n
+        o4 = o3 + meta_ps_n
+        expert_offsets = meta[:E]
+        c_map = meta[o0 : o0 + num_ids]
+        a_map = meta[o1 : o1 + num_ids]
+        problem_sizes1 = meta[o2 : o2 + E * 3].view(E, 3)
+        problem_sizes2 = meta[o3 : o3 + E * 3].view(E, 3)
+        if need_topk_i32:
+            topk_ids_int = meta[o4 : o4 + num_ids].view(topk_ids.shape)
+            topk_ids_int.copy_(topk_ids)
+        else:
+            topk_ids_int = topk_ids
+
+    act_elem_bytes = act_dtype.itemsize
+    act_align = max(1, _SCRATCH_ALIGN_BYTES // act_elem_bytes)
+    a_n = num_routed * K
+    c1_raw = num_routed * c1_cols
+    c2_raw = num_routed * N if need_c2 else 0
+    c3_raw = num_routed * OutK
+
+    # Static (shape-only, never switches per batch size) choice between:
+    #   - 2-slot ping-pong: Slot0=(A, c2), Slot1=(c1, c3) — smaller when I is large
+    #   - 3-slot:           Slot0=(A, c3), Slot1=c1, Slot2=c2 — smaller when H > 3*I
+    pingpong_s0 = _align_up(max(a_n, c2_raw), act_align)
+    pingpong_s1 = _align_up(max(c1_raw, c3_raw), act_align)
+    io_n = _align_up(max(a_n, c3_raw), act_align)
+    c1_n = _align_up(c1_raw, act_align)
+    c2_n = _align_up(c2_raw, act_align)
+    use_pingpong = need_c2 and (pingpong_s0 + pingpong_s1 < io_n + c1_n + c2_n)
+
+    total_act = (pingpong_s0 + pingpong_s1) if use_pingpong else (io_n + c1_n + c2_n)
+    act_buf = torch.empty(
+        (_round_up_scratch_elems(total_act, act_elem_bytes),),
+        dtype=act_dtype,
+        device=dev,
     )
+    input_A_shuffle = act_buf[:a_n].view(num_routed, K)
+    if use_pingpong:
+        intermediate_cache1 = act_buf[pingpong_s0 : pingpong_s0 + c1_raw].view(
+            num_routed, c1_cols
+        )
+        c2_buf = act_buf[:c2_raw].view(num_routed, N)
+        intermediate_cache3 = act_buf[pingpong_s0 : pingpong_s0 + c3_raw].view(
+            num_routed, OutK
+        )
+    else:
+        intermediate_cache1 = act_buf[io_n : io_n + c1_raw].view(num_routed, c1_cols)
+        intermediate_cache3 = act_buf[:c3_raw].view(num_routed, OutK)
+        c2_buf = (
+            act_buf[io_n + c1_n : io_n + c1_n + c2_raw].view(num_routed, N)
+            if need_c2
+            else intermediate_cache1
+        )
+
     if use_small_prepare:
         # TODO: Support strided topk_ids in the prepare kernels and remove this copy.
         topk_ids_small = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
@@ -1808,22 +1915,6 @@ def fused_experts(
             hidden_states, topk_ids_small, expert_offsets, c_map, input_A_shuffle
         )
     else:
-        if topk_ids.dtype == torch.long:
-            topk_ids_int = _get_moe_ws(
-                "topk_ids_int", topk_ids.shape, torch.int32, hidden_states.device
-            )
-            topk_ids_int.copy_(topk_ids)
-        else:
-            topk_ids_int = topk_ids
-        problem_sizes1 = _get_moe_ws(
-            "problem_sizes1", (E, 3), torch.int32, hidden_states.device
-        )
-        problem_sizes2 = _get_moe_ws(
-            "problem_sizes2", (E, 3), torch.int32, hidden_states.device
-        )
-        a_map = _get_moe_ws(
-            "a_map", (topk_ids.numel(),), torch.int32, hidden_states.device
-        )
         torch.ops.sgl_kernel.prepare_moe_input.default(
             topk_ids_int,
             expert_offsets,
@@ -1846,28 +1937,7 @@ def fused_experts(
             input_A_shuffle, w1_g_idx_perm, expert_offsets, E
         )
 
-    intermediate_cache3 = _get_moe_ws(
-        "intermediate_cache3",
-        (M * TopK, OutK),
-        hidden_states.dtype,
-        hidden_states.device,
-    )
-
-    if use_fp8_weight or use_int8_w8a8:
-        activation_type, _, _ = _resolve_moe_activation_type(
-            activation=activation,
-            gemm1_alpha=gemm1_alpha,
-            gemm1_limit=gemm1_limit,
-            swiglu_limit=swiglu_limit,
-        )
-
-        gemm1_output_width = N if activation_type == 3 else 2 * N
-        intermediate_cache1 = _get_moe_ws(
-            "intermediate_cache1",
-            (M * TopK, gemm1_output_width),
-            hidden_states.dtype,
-            hidden_states.device,
-        )
+    if use_w8:
         if use_int8_w8a8:
             q_act1, s_act1 = _quantize_moe_int8_activations(
                 input_A_shuffle, a1_scale, w1_scale, expert_offsets
@@ -1893,30 +1963,14 @@ def fused_experts(
                 E,
             )
 
-        if activation_type == 2:
-            intermediate_cache2 = _apply_unfused_moe_activation(
-                intermediate_cache1,
-                activation_type,
-                gemm1_alpha,
-                gemm1_limit,
-                swiglu_limit,
-                intermediate_cache1,
-            )
-        else:
-            intermediate_cache2 = _get_moe_ws(
-                "intermediate_cache2",
-                (M * TopK, N),
-                hidden_states.dtype,
-                hidden_states.device,
-            )
-            intermediate_cache2 = _apply_unfused_moe_activation(
-                intermediate_cache1,
-                activation_type,
-                gemm1_alpha,
-                gemm1_limit,
-                swiglu_limit,
-                intermediate_cache2,
-            )
+        intermediate_cache2 = _apply_unfused_moe_activation(
+            intermediate_cache1,
+            activation_type,
+            gemm1_alpha,
+            gemm1_limit,
+            swiglu_limit,
+            c2_buf,
+        )
 
         if use_int8_w8a8:
             q_act2, s_act2 = _quantize_moe_int8_activations(
@@ -1951,50 +2005,6 @@ def fused_experts(
         )
         return out_hidden_states
 
-    activation_type, activation, gemm1_limit = _resolve_moe_activation_type(
-        activation=activation,
-        gemm1_alpha=gemm1_alpha,
-        gemm1_limit=gemm1_limit,
-        swiglu_limit=swiglu_limit,
-    )
-
-    # Gated activations (silu/gelu/swiglu) split w1's output into gate+up, so
-    # w1.shape[1] == 2*N; non-gated relu2 has w1.shape[1] == N. Compare against
-    # the recovered (unpacked) N — w2.shape[2] is the packed I/2 under MXFP4,
-    # which would mis-detect the gated case as non-gated (gate_factor=1).
-    gate_factor = 2 if (2 * N == w1.shape[1]) else 1
-
-    if use_mxfp4_xe3:
-        # moe_grouped_mm_nt_xe35_mxfp4_w4a16's AOT instantiation matrix is
-        # pruned to activation_type in {0 silu, 4 swiglu_deepseek_v4} and
-        # WithBias=false (see src/GroupGemmMxfp4W4A16Xe35.cmake); fail fast
-        # with a clear message instead of letting the op's own TORCH_CHECK
-        # fire deeper in the call stack.
-        assert activation_type in (0, 4), (
-            "moe_grouped_mm_nt_xe35_mxfp4_w4a16 only supports activation_type "
-            f"0 (silu) or 4 (swiglu_deepseek_v4); got {activation_type} "
-            f"(activation={activation!r})"
-        )
-        assert (
-            b1 is None and b2 is None
-        ), "moe_grouped_mm_nt_xe35_mxfp4_w4a16 does not support bias (b1/b2 must be None)"
-
-    # Heuristic for choosing fused vs unfused activation. The K*N threshold
-    # mirrors the small-weight cutoff in the C++ grouped-GEMM dispatchers
-    # (MOE_GROUPED_GEMM_SMALL_WEIGHT_THRESHOLD in src/sycl/Utils.h). Keep
-    # the two in sync if either side is re-tuned.
-    _MOE_GROUPED_GEMM_SMALL_WEIGHT_THRESHOLD = 4096 * 4096
-    avg_m = (M * TopK) // E
-    big_weight = K * N > _MOE_GROUPED_GEMM_SMALL_WEIGHT_THRESHOLD
-    # The 4-bit W4A16 grouped GEMM uses a two-GEMM path. Keep GEMM1 independent
-    # and apply the gated activation with its dedicated elementwise kernel.
-    # When GPT-OSS weights have been block-split into [gate, up] halves, always
-    # use the fused kernel so interleaved bias and block-split weights stay aligned.
-    use_unfused_act = (
-        use_4bit_w4a16
-        or activation_type in (4, 5)
-        or (not (is_bf16_gpt_oss and xe2_arch) and avg_m <= 128 and big_weight)
-    )
     # Plain bf16 grouped GEMM: dispatch to the Xe3 (CRI) op when running on
     # Xe3, otherwise the Xe2 (BMG) op. use_fp8_weight and
     # use_int4_w4a16 are asserted unsupported on Xe3 above; use_mxfp4_w4a16
@@ -2006,12 +2016,6 @@ def fused_experts(
         else torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20
     )
     if use_unfused_act:
-        intermediate_cache1 = _get_moe_ws(
-            "intermediate_cache1_unfused",
-            (M * TopK, gate_factor * N),
-            hidden_states.dtype,
-            hidden_states.device,
-        )
         # GEMM1: B = w1 (gate+up).
         if use_mxfp4_xe3:
             torch.ops.sgl_kernel.moe_grouped_mm_nt_xe35_mxfp4_w4a16(
@@ -2054,30 +2058,14 @@ def fused_experts(
                 gemm1_alpha=float(gemm1_alpha) if gemm1_alpha is not None else 1.702,
                 gemm1_limit=float(gemm1_limit) if gemm1_limit is not None else 7.0,
             )
-        if activation_type == 2:
-            intermediate_cache2 = _apply_unfused_moe_activation(
-                intermediate_cache1,
-                activation_type,
-                gemm1_alpha,
-                gemm1_limit,
-                swiglu_limit,
-                intermediate_cache1,
-            )
-        else:
-            intermediate_cache2 = _get_moe_ws(
-                "intermediate_cache2",
-                (M * TopK, N),
-                hidden_states.dtype,
-                hidden_states.device,
-            )
-            intermediate_cache2 = _apply_unfused_moe_activation(
-                intermediate_cache1,
-                activation_type,
-                gemm1_alpha,
-                gemm1_limit,
-                swiglu_limit,
-                intermediate_cache2,
-            )
+        intermediate_cache2 = _apply_unfused_moe_activation(
+            intermediate_cache1,
+            activation_type,
+            gemm1_alpha,
+            gemm1_limit,
+            swiglu_limit,
+            c2_buf,
+        )
         if w2_g_idx_perm is not None:
             # GPTQ desc_act/g_idx: reorder each expert's activation slice to
             # match the K-dim sort applied to w2 at weight-load time.
@@ -2126,12 +2114,6 @@ def fused_experts(
                 gemm1_limit=float(gemm1_limit) if gemm1_limit is not None else 7.0,
             )
     else:
-        intermediate_cache1 = _get_moe_ws(
-            "intermediate_cache1_fused",
-            (M * TopK, N),
-            hidden_states.dtype,
-            hidden_states.device,
-        )
         # GEMM1 (fused act): B = w1 (gate+up). The 4-bit W4A16 paths always use the
         # separate GEMM1 -> activation -> GEMM2 sequence above, so this branch is
         # only for the non-4-bit grouped-GEMM path.

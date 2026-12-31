@@ -9,7 +9,7 @@
 # that option tag in sgemm_lora_b_fwd_types.hpp, and extend the dispatch in
 # sgemm_lora_b_fwd_dispatch.hpp / SGEMMLoraBFwd.cpp.
 
-set(SGEMM_LORA_B_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/sgemm_lora_b_fwd_kernel.cpp.in")
+set(SGEMM_LORA_B_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/lora/sgemm_lora_b_fwd_kernel.cpp.in")
 set(SGEMM_LORA_B_FWD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/sgemm_lora_b_fwd")
 set(SGEMM_LORA_B_FWD_INST_SRCS)
 file(MAKE_DIRECTORY ${SGEMM_LORA_B_FWD_GEN_DIR})

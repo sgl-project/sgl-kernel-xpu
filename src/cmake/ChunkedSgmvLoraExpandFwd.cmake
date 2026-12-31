@@ -9,7 +9,7 @@
 # chunked_sgmv_lora_expand_fwd_types.hpp, and extend the dispatch in
 # chunked_sgmv_lora_expand_fwd_dispatch.hpp / ChunkedSgmvLoraExpandFwd.cpp.
 
-set(CHUNKED_SGMV_LORA_EXPAND_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/chunked_sgmv_lora_expand_fwd_kernel.cpp.in")
+set(CHUNKED_SGMV_LORA_EXPAND_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/lora/chunked_sgmv_lora_expand_fwd_kernel.cpp.in")
 set(CHUNKED_SGMV_LORA_EXPAND_FWD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/chunked_sgmv_lora_expand_fwd")
 set(CHUNKED_SGMV_LORA_EXPAND_FWD_INST_SRCS)
 file(MAKE_DIRECTORY ${CHUNKED_SGMV_LORA_EXPAND_FWD_GEN_DIR})

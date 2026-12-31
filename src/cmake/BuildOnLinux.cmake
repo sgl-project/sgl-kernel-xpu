@@ -287,25 +287,25 @@ if(USE_FMHA AND USE_SYCL_JIT)
   endif()
   target_link_libraries(sgl-ops-sycl-flash_attention PRIVATE sgl_jit)
 endif()
-# The bf16 grouped GEMM dispatch in GroupGemmXe20.cpp calls the runtime-JIT engine.
-if(USE_MOE AND USE_SYCL_JIT AND TARGET sgl-ops-sycl-GroupGemmXe20)
-  target_link_libraries(sgl-ops-sycl-GroupGemmXe20 PRIVATE sgl_jit)
+# The bf16 grouped GEMM dispatch in moe/xe20/GroupGemm.cpp calls the runtime-JIT engine.
+if(USE_MOE AND USE_SYCL_JIT AND TARGET sgl-ops-sycl-GroupGemm)
+  target_link_libraries(sgl-ops-sycl-GroupGemm PRIVATE sgl_jit)
 endif()
-# The W4A16 grouped GEMM dispatch in GroupGemmW4A16Xe20.cpp calls the JIT engine.
-if(USE_MOE AND USE_SYCL_JIT AND TARGET sgl-ops-sycl-GroupGemmW4A16Xe20)
-  target_link_libraries(sgl-ops-sycl-GroupGemmW4A16Xe20 PRIVATE sgl_jit)
+# The W4A16 grouped GEMM dispatch in moe/xe20/GroupGemmW4A16.cpp calls the JIT engine.
+if(USE_MOE AND USE_SYCL_JIT AND TARGET sgl-ops-sycl-GroupGemmW4A16)
+  target_link_libraries(sgl-ops-sycl-GroupGemmW4A16 PRIVATE sgl_jit)
 endif()
 # The FP8 W8A16 grouped GEMM dispatcher follows the same JIT path.
-if(USE_MOE AND USE_SYCL_JIT AND TARGET sgl-ops-sycl-GroupGemmW8A16Xe20)
-  target_link_libraries(sgl-ops-sycl-GroupGemmW8A16Xe20 PRIVATE sgl_jit)
+if(USE_MOE AND USE_SYCL_JIT AND TARGET sgl-ops-sycl-GroupGemmW8A16)
+  target_link_libraries(sgl-ops-sycl-GroupGemmW8A16 PRIVATE sgl_jit)
 endif()
 # In AOT builds, keep the bundled FP8 instances as an explicit dependency of
 # their dispatcher so --as-needed does not drop them from the runtime graph.
 if(USE_MOE AND NOT USE_SYCL_JIT
-  AND TARGET sgl-ops-sycl-GroupGemmW8A16Xe20
+  AND TARGET sgl-ops-sycl-GroupGemmW8A16
   AND TARGET sgl-ops-sycl-GroupGemmW8A16Xe20_inst)
   target_link_libraries(
-   sgl-ops-sycl-GroupGemmW8A16Xe20
+   sgl-ops-sycl-GroupGemmW8A16
    PUBLIC sgl-ops-sycl-GroupGemmW8A16Xe20_inst)
 endif()
 # The Qwen3.5 decode ops call the layer launchers (each launcher source is its

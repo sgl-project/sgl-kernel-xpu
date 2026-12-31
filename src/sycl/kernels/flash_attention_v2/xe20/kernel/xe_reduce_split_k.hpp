@@ -221,8 +221,8 @@ class ReduceSplitK {
       int num_blocks_per_split = cute::ceil_div(windowed_k_blocks, num_kv_splits);
       bool is_single_split = (num_kv_splits > 1) && (windowed_k_blocks < 2);
 
-      int offset_o = 0, offset_o_accum = 0;
-      int offset_exp_sums = 0, offset_max_logits = 0;
+      int64_t offset_o = 0, offset_o_accum = 0;
+      int64_t offset_exp_sums = 0, offset_max_logits = 0;
       // Query-token index in the (num_heads_q, total_q) softmax_lse output.
       int lse_q_base = 0;
       if constexpr (LSE) {
@@ -232,11 +232,11 @@ class ReduceSplitK {
       if constexpr (is_var_len) {
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
 
-        offset_o_accum = s.num_heads_q * s.head_size_vo * num_kv_splits * qo_cumulative[idx_b];
-        offset_exp_sums = s.num_heads_q * num_kv_splits * qo_cumulative[idx_b];
-        offset_max_logits = s.num_heads_q * num_kv_splits * qo_cumulative[idx_b];
+        offset_o_accum = static_cast<int64_t>(s.num_heads_q) * s.head_size_vo * num_kv_splits * qo_cumulative[idx_b];
+        offset_exp_sums = static_cast<int64_t>(s.num_heads_q) * num_kv_splits * qo_cumulative[idx_b];
+        offset_max_logits = static_cast<int64_t>(s.num_heads_q) * num_kv_splits * qo_cumulative[idx_b];
 
-        offset_o = s.num_heads_q * s.head_size_vo * qo_cumulative[idx_b];
+        offset_o = static_cast<int64_t>(get<0>(p.dO)) * qo_cumulative[idx_b];
         if constexpr (LSE) {
           lse_q_base = qo_cumulative[idx_b];
         }
@@ -254,14 +254,13 @@ class ReduceSplitK {
       auto ptrMax_logits = const_cast<ElementLSE*>(p.max_logits + offset_max_logits);
       auto ptrO = p.O + offset_o;
 
-      auto stride_o = is_var_len ? cutlass::make_cute_packed_stride(StrideO{}, shape_O) : p.dO;
       auto stride_o_accum = is_var_len ? cutlass::make_cute_packed_stride(StrideO{}, shape_Oaccum) : p.dOaccum;
       auto stride_exp_sums = is_var_len ? cutlass::make_cute_packed_stride(StrideO{}, shape_exp_sums) : p.dExp_sums;
       auto stride_max_logits =
           is_var_len ? cutlass::make_cute_packed_stride(StrideO{}, shape_max_logits) : p.dMax_logits;
 
       Tensor Oaccum = make_tensor(make_gmem_ptr(dcOaccum), make_layout(shape_Oaccum, stride_o_accum));
-      Tensor O = make_tensor(make_gmem_ptr(ptrO), make_layout(shape_O, stride_o));
+      Tensor O = make_tensor(make_gmem_ptr(ptrO), make_layout(shape_O, p.dO));
 
       Tensor exp_sums = make_tensor(make_gmem_ptr(ptrExp_sums), make_layout(shape_exp_sums, stride_exp_sums));
       Tensor max_logits = make_tensor(make_gmem_ptr(ptrMax_logits), make_layout(shape_max_logits, stride_max_logits));

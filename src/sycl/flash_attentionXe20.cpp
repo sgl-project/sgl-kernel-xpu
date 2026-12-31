@@ -105,6 +105,21 @@ int* get_seqused_ptr(
   return seqused->data_ptr<int>();
 }
 
+// Block 2D loads and stores take a 24-bit row pitch in bytes and do not report a larger one.
+void check_decode_strides(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& out) {
+  constexpr int64_t kMaxPitch = 0xFFFFFF;
+  for (const auto& x : {k, v}) {
+    TORCH_CHECK(x.stride(-3) * x.element_size() <= kMaxPitch, "K/V row stride must be below 16 MiB");
+    TORCH_CHECK(
+        x.stride(-2) * x.size(-2) <= std::numeric_limits<int>::max(), "K/V head stride * num_heads exceeds int32 max");
+  }
+  // The query heads that share a KV head are the rows of one Q/O block.
+  if (q.size(-2) == k.size(-2)) return;
+  for (const auto& x : {q, out}) {
+    TORCH_CHECK(x.stride(-2) * x.element_size() <= kMaxPitch, "Q/out head stride must be below 16 MiB");
+  }
+}
+
 }  // namespace
 
 namespace decode {
@@ -215,6 +230,7 @@ void mha_fwd_nopage(
   params.o_ptr = out.data_ptr();
   params.o_row_stride = out.stride(-3);
   params.o_head_stride = out.stride(-2);
+  check_decode_strides(q, k, v, out);
 
   // Per-batch skip mask for the chunkprefill two-launch path (may be null).
   params.skip_batch_mask_ptr = skip_batch_mask_opt.has_value() ? skip_batch_mask_opt->data_ptr() : nullptr;
@@ -610,6 +626,7 @@ void mha_fwd(
   params.o_ptr = out.data_ptr();
   params.o_row_stride = out.stride(-3);
   params.o_head_stride = out.stride(-2);
+  check_decode_strides(q, k, v, out);
   at::Tensor sheared_rel_bias;
   if (rel_bias_.has_value()) {
     const at::Tensor& rel_bias = rel_bias_.value();

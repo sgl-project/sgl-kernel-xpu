@@ -62,10 +62,6 @@ template <
     class CollectiveMainloop_,
     class CollectiveEpilogue_,
     class TileScheduler_,
-    class VarLenQLayoutStep_,
-    class VarLenKLayoutStep_,
-    class VarLenVLayoutStep_,
-    class VarLenOLayoutStep_ = VarLenQLayoutStep_,
     // PackGQA: fold the head_group_q query heads that share a KV head into the
     // M (q) tile, so a single work-group computes the whole GQA group for one
     // decode step. Only enabled by the decode runner for the plain attention
@@ -83,17 +79,8 @@ class XeFMHAFwdKernel {
   static constexpr bool is_var_len = cutlass::fmha::collective::is_variable_length_v<typename ProblemShape::SeqLenType>;
 
   template <int ScoreMode>
-  using WithStaticScoreMode = XeFMHAFwdKernel<
-      ProblemShape_,
-      CollectiveMainloop_,
-      CollectiveEpilogue_,
-      TileScheduler_,
-      VarLenQLayoutStep_,
-      VarLenKLayoutStep_,
-      VarLenVLayoutStep_,
-      VarLenOLayoutStep_,
-      PackGQA_,
-      ScoreMode>;
+  using WithStaticScoreMode =
+      XeFMHAFwdKernel<ProblemShape_, CollectiveMainloop_, CollectiveEpilogue_, TileScheduler_, PackGQA_, ScoreMode>;
 
   // Mainloop derived types
   using CollectiveMainloop = CollectiveMainloop_;
@@ -425,23 +412,23 @@ class XeFMHAFwdKernel {
         }
       }
 
-      [[maybe_unused]] int offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
-      int offset_k_cache = 0, offset_v_cache = 0;
+      [[maybe_unused]] int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
+      int64_t offset_k_cache = 0, offset_v_cache = 0;
       if constexpr (is_var_len) {
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
         [[maybe_unused]] auto kv_cumulative = s.seq_len_kv.cumulative_length;
-        offset_q = get<0>(p.dQ) * qo_cumulative[idx_b];
+        offset_q = static_cast<int64_t>(get<0>(p.dQ)) * qo_cumulative[idx_b];
         // offset_k = s.num_heads_kv * s.head_size_qk * kv_cumulative[idx_b];
         // offset_v = s.num_heads_kv * s.head_size_vo * kv_cumulative[idx_b];
-        offset_o = get<0>(p.dO) * qo_cumulative[idx_b];
+        offset_o = static_cast<int64_t>(get<0>(p.dO)) * qo_cumulative[idx_b];
         if (s.seq_len_kv_cache.cumulative_length) {
           auto kv_cumulative_cache = s.seq_len_kv_cache.cumulative_length;
           // Non-paged KV stores all batches in one contiguous ragged buffer, so each
           // batch starts at its cumulative KV offset. Paged KV uses the page table for
           // absolute addressing, so no base offset is applied here.
           if constexpr (!CollectiveMainloop::PagedKV) {
-            offset_k_cache = get<0>(p.dK_cache) * kv_cumulative_cache[idx_b];
-            offset_v_cache = get<1>(p.dV_cache) * kv_cumulative_cache[idx_b];
+            offset_k_cache = static_cast<int64_t>(get<0>(p.dK_cache)) * kv_cumulative_cache[idx_b];
+            offset_v_cache = static_cast<int64_t>(get<1>(p.dV_cache)) * kv_cumulative_cache[idx_b];
           }
         }
       }
@@ -464,36 +451,18 @@ class XeFMHAFwdKernel {
       auto dcK_cache = const_cast<ElementK*>(p.K_cache + offset_k_cache);
       auto dcV_cache = const_cast<ElementV*>(p.V_cache + offset_v_cache);
       auto dcO = const_cast<ElementO*>(p.O + offset_o);
-      // Under standard NHD layout for GQA, non-contiguous stride layouts are currently disabled for PackedGQA_ = 1.
-      // When PackedGQA is enabled, the head dimension packs multiple query heads sharing the same KV group,
-      // causing standard stride calculations to mismatch the underlying memory layout.
-      // Supporting strided layouts for PackedGQA would require introducing a dedicated `head_stride`.
-      auto layout_q = [&] {
-        if constexpr (is_var_len && (PackGQA_)) {
-          return make_ordered_layout(shape_Q, VarLenQLayoutStep_{});
+      // PackGQA rows are the query heads of one KV head, so they are one head stride apart.
+      auto packed_or = [&](auto stride) {
+        if constexpr (PackGQA_) {
+          return decltype(stride){get<2>(stride), _1{}, get<2>(stride) * head_group_q, get<3>(stride)};
+        } else {
+          return stride;
         }
-        return make_layout(shape_Q, p.dQ);
-      }();
-      auto layout_k = [&] {
-        if constexpr (is_var_len && (PackGQA_)) {
-          return make_ordered_layout(shape_K, VarLenKLayoutStep_{});
-        }
-        return make_layout(shape_K, p.dK);
-      }();
-      auto layout_v = [&] {
-        if constexpr (is_var_len && (PackGQA_)) {
-          return make_ordered_layout(shape_V, VarLenVLayoutStep_{});
-        }
-        return make_layout(shape_V, p.dV);
-      }();
-
-      // NHD layout for GQA
-      auto layout_o = [&] {
-        if constexpr (is_var_len && (PackGQA_)) {
-          return make_ordered_layout(shape_O, VarLenOLayoutStep_{});
-        }
-        return make_layout(shape_O, p.dO);
-      }();
+      };
+      auto layout_q = make_layout(shape_Q, packed_or(p.dQ));
+      auto layout_k = make_layout(shape_K, p.dK);
+      auto layout_v = make_layout(shape_V, p.dV);
+      auto layout_o = make_layout(shape_O, packed_or(p.dO));
 
       Tensor Q = make_tensor(make_gmem_ptr(dcQ), layout_q);
       Tensor K_cache = make_tensor(make_gmem_ptr(dcK_cache), layout_k);
@@ -1381,8 +1350,8 @@ class XeFMHAFwdSplitKVKernel {
       const int k_blocks = cute::ceil_div(seq_len, get<1>(TileShapeQK{}));
       const int windowed_k_blocks = k_blocks - k_block0;
 
-      [[maybe_unused]] int offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
-      int offset_exp_sums = 0, offset_max_logits = 0;
+      [[maybe_unused]] int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
+      int64_t offset_exp_sums = 0, offset_max_logits = 0;
       // Query-token index in the (num_heads_q, total_q) softmax_lse output. For
       // decode seq_len_qo == 1, so each (batch) maps to a single token.
       int lse_q_base = 0;
@@ -1392,10 +1361,10 @@ class XeFMHAFwdSplitKVKernel {
       if constexpr (is_var_len) {
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
 
-        offset_q = s.num_heads_q * s.head_size_qk * qo_cumulative[idx_b];
-        offset_o = s.num_heads_q * s.head_size_vo * num_kv_splits * qo_cumulative[idx_b];
-        offset_exp_sums = s.num_heads_q * num_kv_splits * qo_cumulative[idx_b];
-        offset_max_logits = s.num_heads_q * num_kv_splits * qo_cumulative[idx_b];
+        offset_q = static_cast<int64_t>(get<0>(p.dQ)) * qo_cumulative[idx_b];
+        offset_o = static_cast<int64_t>(s.num_heads_q) * s.head_size_vo * num_kv_splits * qo_cumulative[idx_b];
+        offset_exp_sums = static_cast<int64_t>(s.num_heads_q) * num_kv_splits * qo_cumulative[idx_b];
+        offset_max_logits = static_cast<int64_t>(s.num_heads_q) * num_kv_splits * qo_cumulative[idx_b];
         if constexpr (LSE) {
           lse_q_base = qo_cumulative[idx_b];
         }
@@ -1451,12 +1420,10 @@ class XeFMHAFwdSplitKVKernel {
       auto ptrExp_sums = p.exp_sums + offset_exp_sums;
       auto ptrMax_logits = p.max_logits + offset_max_logits;
 
-      auto layout_q = make_ordered_layout(shape_Q, Step<_1, _0, _2, _3>{});
-      auto layout_k = make_ordered_layout(shape_K, Step<_2, _0, _1, _3>{});
-      auto layout_v = make_ordered_layout(shape_V, Step<_0, _2, _1, _3>{});
-
-      // auto layout_k = make_layout(shape_K, make_stride(get<0>(p.dK), _1{}, get<2>(p.dK), get<3>(p.dK)));
-      // auto layout_v = make_layout(shape_V, make_stride(_1{}, get<1>(p.dV), get<2>(p.dV), get<3>(p.dV)));
+      // Rows are the query heads of one KV head, so they are one head stride apart.
+      auto layout_q = make_layout(shape_Q, StrideQ{get<2>(p.dQ), _1{}, get<2>(p.dQ) * head_group_q, get<3>(p.dQ)});
+      auto layout_k = make_layout(shape_K, p.dK);
+      auto layout_v = make_layout(shape_V, p.dV);
 
       auto layout_o = make_ordered_layout(shape_O, Step<_1, _0, _2, _3, _4>{});
       auto layout_exp_sums = make_ordered_layout(shape_exp_sums, Step<_1, _0, _2, _3>{});

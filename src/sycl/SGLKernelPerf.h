@@ -147,6 +147,11 @@ struct KernelPerfScope {
 #define SGL_PERF_CAT(a, b) SGL_PERF_CAT_(a, b)
 #define SGL_KERNEL_PERF_SCOPE(op, queue, bytes, flops) \
   ::sglkernel::KernelPerfScope SGL_PERF_CAT(sgl_perf_scope_, __LINE__)((op), (queue), (bytes), (flops))
+// Evaluates queue/bytes/flops only when profiling is enabled; zero cost otherwise.
+#define SGL_PERF_SCOPE(op, queue_expr, bytes_expr, flops_expr) \
+  auto& SGL_PERF_CAT(sgl_perf_q_, __LINE__) = (queue_expr);    \
+  SGL_KERNEL_PERF_SCOPE(                                       \
+      (op), SGL_PERF_CAT(sgl_perf_q_, __LINE__), static_cast<double>(bytes_expr), static_cast<double>(flops_expr))
 #define SGL_KERNEL_PERF_BEGIN(handle, op, queue) ::sglkernel::KernelPerfTimer handle((op), (queue))
 #define SGL_KERNEL_PERF_END(handle, bytes, flops) (handle).finish((bytes), (flops))
 
@@ -157,6 +162,7 @@ struct KernelPerfScope {
 // evaluates each cast then discards the result; the compiler drops the whole
 // thing.
 #define SGL_KERNEL_PERF_SCOPE(op, queue, bytes, flops) ((void)(op), (void)&(queue), (void)(bytes), (void)(flops))
+#define SGL_PERF_SCOPE(op, queue_expr, bytes_expr, flops_expr) ((void)0)
 #define SGL_KERNEL_PERF_BEGIN(handle, op, queue) ((void)0)
 #define SGL_KERNEL_PERF_END(handle, bytes, flops) ((void)0)
 

@@ -17,7 +17,10 @@ function harness(overrides = {}) {
       repos: { getCollaboratorPermissionLevel: async () => ({
         data: { permission: overrides.permission || "write" },
       }) },
-      pulls: { get: async () => ({ data: pr }) },
+      pulls: {
+        get: async () => ({ data: pr }),
+        listFiles: "listFiles",
+      },
       issues: { createComment: record("comment") },
       actions: {
         listWorkflowRuns: "list",
@@ -26,8 +29,13 @@ function harness(overrides = {}) {
         reRunWorkflowFailedJobs: record("failed"),
       },
     },
-    paginate: async (_, args) => (overrides.runs || []).filter((run) =>
-      run.workflow === args.workflow_id && run.event === args.event),
+    paginate: async (method, args) => {
+      if (method === "listFiles") {
+        return overrides.files || [];
+      }
+      return (overrides.runs || []).filter((run) =>
+        run.workflow === args.workflow_id && run.event === args.event);
+    },
   };
   const context = {
     repo: { owner: "sgl-project", repo: "sgl-kernel-xpu" },
@@ -146,12 +154,48 @@ test("does not interpret arguments or injected text as commands", async () => {
 });
 
 test("dispatch resolver publishes the current PR head", async () => {
-  const fixture = harness();
+  const fixture = harness({ files: [{ filename: "src/sycl/MoETopKGate.cpp" }] });
   const outputs = {};
   fixture.context.payload.inputs = { pr_number: "532", head_sha: "current" };
   fixture.core.setOutput = (key, value) => { outputs[key] = value; };
   await handleCommand.resolvePr(fixture);
-  assert.deepEqual(outputs, { number: "532", sha: "current" });
+  assert.deepEqual(outputs, { number: "532", sha: "current", needs_cpp_build: "true" });
+});
+
+test("dispatch resolver skips C++ build for Python/test/doc-only PRs", async () => {
+  const fixture = harness({
+    files: [
+      { filename: "python/sgl_kernel/attention.py" },
+      { filename: "tests/test_flash_attention.py" },
+      { filename: "README.md" },
+    ],
+  });
+  const outputs = {};
+  fixture.context.payload.inputs = { pr_number: "532", head_sha: "current" };
+  fixture.core.setOutput = (key, value) => { outputs[key] = value; };
+  await handleCommand.resolvePr(fixture);
+  assert.equal(outputs.needs_cpp_build, "false");
+});
+
+test("dispatch resolver enables C++ build on renamed C++ file or truncated file list", async () => {
+  const renamed = harness({
+    files: [{ filename: "doc/moved.txt", previous_filename: "include/old.h" }],
+  });
+  const outputs1 = {};
+  renamed.context.payload.inputs = { pr_number: "532", head_sha: "current" };
+  renamed.core.setOutput = (key, value) => { outputs1[key] = value; };
+  await handleCommand.resolvePr(renamed);
+  assert.equal(outputs1.needs_cpp_build, "true");
+
+  const truncated = harness({
+    pr: { changed_files: 5000 },
+    files: [{ filename: "tests/test_a.py" }],
+  });
+  const outputs2 = {};
+  truncated.context.payload.inputs = { pr_number: "532", head_sha: "current" };
+  truncated.core.setOutput = (key, value) => { outputs2[key] = value; };
+  await handleCommand.resolvePr(truncated);
+  assert.equal(outputs2.needs_cpp_build, "true");
 });
 
 test("dispatch resolver rejects a head changed after the command", async () => {

@@ -25,6 +25,20 @@ def is_cri_device() -> bool:
     return is_xe3_arch()
 
 
+def _is_supported_attention_case(
+    head_dim, paged, dtype=torch.bfloat16, full_fp8=False
+) -> bool:
+    if is_cri_device():
+        supported_dims = (64, 128, 256) if paged else (64, 72, 96, 128)
+        if head_dim not in supported_dims or dtype == torch.float16:
+            return False
+        if dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and not full_fp8:
+            return False
+    elif full_fp8:
+        return False
+    return True
+
+
 def skip_unsupported_attention_case(
     head_dim, paged, dtype=torch.bfloat16, full_fp8=False
 ):
@@ -696,21 +710,45 @@ def generate_qkv(
         )
 
 
+def _kvcache_dtype_dim_cases():
+    dtypes = [torch.bfloat16, torch.float16] + (
+        [torch.float8_e4m3fn] if not DISABLE_FP8 else []
+    )
+    softcaps = [0.0] + ([15.0] if not DISABLE_SOFTCAP else [])
+    cases = []
+    for dtype, d, softcap, use_sinks in itertools.product(
+        dtypes, [64, 80, 128, 256, 512], softcaps, [True, False]
+    ):
+        if not _is_supported_attention_case(d, True, dtype):
+            continue
+        if is_cri_device() and softcap > 0:
+            continue
+        if use_sinks and d != 64:
+            continue
+        if softcap > 0.0 and (d not in (128, 256) or dtype == torch.float8_e4m3fn):
+            continue
+        cases.append((dtype, d, softcap, use_sinks))
+    return cases
+
+
+def _kvcache_page_seqlen_cases():
+    return [
+        (page_size, seqlen_q, seqlen_k)
+        for page_size in [64, 128]
+        for seqlen_q, seqlen_k in KVCACHE_SEQLEN_CONFIGS
+        if seqlen_k % page_size == 0
+    ]
+
+
 @pytest.mark.skipif(
     not is_fa3_supported(),
     reason="flash_attn at sgl-kernel is only supported on sm90 and above",
 )
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float16]
-    + ([torch.float8_e4m3fn] if not DISABLE_FP8 else []),
-)
+@pytest.mark.parametrize("dtype,d,softcap,use_sinks", _kvcache_dtype_dim_cases())
 @pytest.mark.parametrize("batch_size", KVCACHE_BATCH_SIZES)
 @pytest.mark.parametrize("nheads_q,nheads_kv", KVCACHE_HEAD_CONFIGS)
 @pytest.mark.parametrize("new_kv", [False])
 @pytest.mark.parametrize("causal,local", [(False, True), (False, False), (True, False)])
-@pytest.mark.parametrize("softcap", [0.0] + ([15.0] if not DISABLE_SOFTCAP else []))
-@pytest.mark.parametrize("use_sinks", [True, False])
 @pytest.mark.parametrize("seqlen_new_eq_seqlen_q", [True])
 @pytest.mark.parametrize("has_rotary_seqlens", [False])
 @pytest.mark.parametrize(
@@ -724,12 +762,10 @@ def generate_qkv(
         else [0.0]
     ),
 )
-@pytest.mark.parametrize("page_size", [64, 128])
 @pytest.mark.parametrize("has_leftpad", [False])
 @pytest.mark.parametrize("has_batch_idx", [False])
 @pytest.mark.parametrize("varlen_q", [True])
-@pytest.mark.parametrize("d", [64, 80, 128, 256, 512])
-@pytest.mark.parametrize("seqlen_q,seqlen_k", KVCACHE_SEQLEN_CONFIGS)
+@pytest.mark.parametrize("page_size,seqlen_q,seqlen_k", _kvcache_page_seqlen_cases())
 def test_flash_attn_kvcache(
     seqlen_q,
     seqlen_k,
@@ -1279,21 +1315,58 @@ if EXTENDED_KVCACHE_TESTS:
         )
 
 
+def _decode_kvcache_config_cases():
+    dtypes = [torch.bfloat16, torch.float16] + (
+        [torch.float8_e4m3fn] if not DISABLE_FP8 else []
+    )
+    softcaps = [0.0] + ([15.0] if not DISABLE_SOFTCAP else [])
+    cases = []
+    for (
+        dtype,
+        (nheads_q, nheads_kv),
+        softcap,
+        use_sinks,
+        page_size,
+        d,
+        batch_size,
+    ) in itertools.product(
+        dtypes,
+        [(16, 16), (16, 4), (16, 1), (8, 1)],
+        softcaps,
+        [True, False],
+        [64, 128],
+        [64, 80, 128, 256, 512],
+        [1, 4],
+    ):
+        if not _is_supported_attention_case(d, True, dtype):
+            continue
+        if is_cri_device() and softcap > 0:
+            continue
+        if (nheads_q, nheads_kv) == (8, 1) and (
+            batch_size != 1 or d != 512 or page_size != 64
+        ):
+            continue
+        if use_sinks and d != 64:
+            continue
+        if softcap > 0.0 and (d not in (128, 256) or dtype == torch.float8_e4m3fn):
+            continue
+        cases.append(
+            (dtype, nheads_q, nheads_kv, softcap, use_sinks, page_size, d, batch_size)
+        )
+    return cases
+
+
 @pytest.mark.skipif(
     not is_fa3_supported(),
     reason="flash_attn at sgl-kernel is only supported on sm90 and above",
 )
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float16]
-    + ([torch.float8_e4m3fn] if not DISABLE_FP8 else []),
+    "dtype,nheads_q,nheads_kv,softcap,use_sinks,page_size,d,batch_size",
+    _decode_kvcache_config_cases(),
 )
-@pytest.mark.parametrize("nheads_q,nheads_kv", [(16, 16), (16, 4), (16, 1), (8, 1)])
 @pytest.mark.parametrize("new_kv", [False])
 @pytest.mark.parametrize("causal", [False])
 @pytest.mark.parametrize("local", [True, False])
-@pytest.mark.parametrize("softcap", [0.0] + ([15.0] if not DISABLE_SOFTCAP else []))
-@pytest.mark.parametrize("use_sinks", [True, False])
 @pytest.mark.parametrize("seqlen_new_eq_seqlen_q", [True])
 @pytest.mark.parametrize("has_rotary_seqlens", [False])
 @pytest.mark.parametrize(
@@ -1307,13 +1380,10 @@ if EXTENDED_KVCACHE_TESTS:
         else [0.0]
     ),
 )
-@pytest.mark.parametrize("page_size", [64, 128])
 @pytest.mark.parametrize("has_leftpad", [False])
 @pytest.mark.parametrize("has_batch_idx", [False])
 @pytest.mark.parametrize("varlen_q", [True])
-@pytest.mark.parametrize("d", [64, 80, 128, 256, 512])
 @pytest.mark.parametrize("seqlen_q", [1])
-@pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize(
     "seqlen_k",
     [
@@ -2102,22 +2172,42 @@ def _generate_block_kvcache(
     return k_cache, v_cache, page_table, k_cache_paged, v_cache_paged, num_blocks
 
 
+def _varlen_dtype_dim_cases():
+    dtypes = [torch.bfloat16, torch.float16] + (
+        [torch.float8_e4m3fn] if not DISABLE_FP8 else []
+    )
+    softcaps = [0.0] + ([15.0] if not DISABLE_SOFTCAP else [])
+    cases = []
+    for dtype, d, softcap in itertools.product(
+        dtypes, [72, 80, 96, 128, 192, 256, 512], softcaps
+    ):
+        if not _is_supported_attention_case(d, False, dtype):
+            continue
+        if is_cri_device() and softcap > 0:
+            continue
+        if softcap > 0.0 and (d not in (128, 256) or dtype == torch.float8_e4m3fn):
+            continue
+        cases.append((dtype, d, softcap))
+    return cases
+
+
 @pytest.mark.skipif(
     not is_fa3_supported(),
     reason="flash_attn at sgl-kernel is only supported on sm90 and above",
 )
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float16]
-    + ([torch.float8_e4m3fn] if not DISABLE_FP8 else []),
-)
+@pytest.mark.parametrize("dtype,d,softcap", _varlen_dtype_dim_cases())
 @pytest.mark.parametrize("nheads_q,nheads_kv", [(16, 16), (16, 4), (16, 1)])
 @pytest.mark.parametrize("has_qv", [False])
 @pytest.mark.parametrize("deterministic", [False])
-@pytest.mark.parametrize("softcap", [0.0] + ([15.0] if not DISABLE_SOFTCAP else []))
-@pytest.mark.parametrize("causal,local", [(False, True), (False, False), (True, False)])
+@pytest.mark.parametrize(
+    "causal,local",
+    [
+        (causal, local)
+        for causal, local in [(False, True), (False, False), (True, False)]
+        if not (is_cri_device() and causal)
+    ],
+)
 @pytest.mark.parametrize("add_unused_qkv", [False])
-@pytest.mark.parametrize("d", [72, 80, 96, 128, 192, 256, 512])
 @pytest.mark.parametrize(
     "seqlen_q,seqlen_k",
     [
@@ -3876,10 +3966,25 @@ def test_flash_attn_varlen_seqused_negative_is_empty(which):
 
 
 @pytest.mark.skipif(device.type != "xpu", reason="XPU not available")
-@pytest.mark.parametrize("causal,local", [(False, False), (False, True), (True, False)])
-@pytest.mark.parametrize("use_sinks", [False, True])
-@pytest.mark.parametrize("head_dim", [64, 128, 256])
-@pytest.mark.parametrize("seqlen_q", [1, 128])
+@pytest.mark.parametrize(
+    "causal,local,seqlen_q",
+    [
+        (causal, local, seqlen_q)
+        for (causal, local), seqlen_q in itertools.product(
+            [(False, False), (False, True), (True, False)], [1, 128]
+        )
+        if not (local and seqlen_q == 1)
+    ],
+)
+@pytest.mark.parametrize(
+    "head_dim,use_sinks",
+    [
+        (head_dim, use_sinks)
+        for head_dim, use_sinks in itertools.product([64, 128, 256], [False, True])
+        if _is_supported_attention_case(head_dim, True)
+        and not (use_sinks and head_dim != 64)
+    ],
+)
 @pytest.mark.parametrize("page_size", [64, 128])
 def test_flash_attention_paged_smoke(
     causal, local, use_sinks, head_dim, seqlen_q, page_size

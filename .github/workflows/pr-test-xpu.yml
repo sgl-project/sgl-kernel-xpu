@@ -34,6 +34,7 @@ jobs:
     outputs:
       number: ${{ steps.pr.outputs.number }}
       sha: ${{ steps.pr.outputs.sha }}
+      needs_cpp_build: ${{ steps.pr.outputs.needs_cpp_build }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -114,16 +115,11 @@ jobs:
             /bin/bash -c '\
               set -exo pipefail && \
               cd /root/sglang/sgl-kernel-xpu && \
+              OLD_HEAD="$(git rev-parse HEAD)" && \
               git remote set-url origin https://github.com/sgl-project/sgl-kernel-xpu.git && \
               git fetch --depth=2 origin "${PR_MERGE_REF}" && \
               git checkout FETCH_HEAD && \
               test "$(git rev-parse HEAD^2)" = "${EXPECTED_HEAD_SHA}" && \
-              # Nuke the image-baked build/ tree so Ninja recompiles against
-              # the freshly checked-out source. Without this, C++/SYCL PRs
-              # get silently linked against the prebuilt .o files from the
-              # nightly image and the wheel that ships to tests contains
-              # the pre-PR kernel code.
-              rm -rf build && \
               if command -v ccache; then \
                 # Key the cache on the toolchain: icpx, ocloc/IGC (AOT) and the -fsycl-host-compiler.
                 export CCACHE_NAMESPACE="$( (icpx --version; ocloc --version; "${CXX:-c++}" --version) | sha256sum | cut -c1-16)" && \
@@ -131,9 +127,8 @@ jobs:
                 # Per-job stats log: the shared CCACHE_DIR counters mix concurrent jobs on one host.
                 export CCACHE_STATSLOG=/tmp/ccache-stats.log; \
               fi && \
-              uv pip install -v --no-build-isolation --reinstall-package sglang-kernel-xpu . && \
-              { ! command -v ccache || ccache --show-log-stats -v || ccache -s; } && \
-              python -c "import sgl_kernel; print(sgl_kernel.__file__)" \
+              python3 .github/scripts/ci_rebuild.py --old-head "${OLD_HEAD}" --new-head HEAD && \
+              { ! command -v ccache || [ ! -f "${CCACHE_STATSLOG:-}" ] || ccache --show-log-stats -v; } \
             '
 
       - name: Install Dependency
@@ -297,7 +292,8 @@ jobs:
 
   build-cri:
     # Build-only gate for CRI (Xe3P). CRI is pre-silicon: nothing runs, nothing is packaged.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-ci')
+    needs: resolve-pr
+    if: needs.resolve-pr.outputs.needs_cpp_build == 'true'
     permissions:
       contents: read
     runs-on: emr-sglang-build
@@ -317,6 +313,15 @@ jobs:
 
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ needs.resolve-pr.outputs.number }}/merge
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Validate PR head
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.resolve-pr.outputs.sha }}
+        run: test "$(git rev-parse HEAD^2)" = "${EXPECTED_HEAD_SHA}"
 
       - name: Start container
         run: docker run -dt --name "${CONTAINER}" -v "${GITHUB_WORKSPACE}:/src" -w /src -e COMPUTE_RUNTIME_VERSION -e IGC_VERSION -e GMM_VERSION -e TORCH_VERSION -e UV_VERSION "${DLE_IMAGE}"
@@ -328,10 +333,20 @@ jobs:
           docker exec -i "${CONTAINER}" bash -s <<'EOF'
           set -euxo pipefail
           export DEBIAN_FRONTEND=noninteractive
-          apt-get update
+          # Nothing below comes from the oneAPI apt repo (the image already ships
+          # oneAPI), so if its index is malformed, drop that repo and retry rather
+          # than failing the job.
+          apt_update() {
+            apt-get update && return 0
+            echo "::warning::apt-get update failed; retrying without the Intel oneAPI apt repo"
+            grep -rlZ "apt.repos.intel.com/oneapi" /etc/apt/sources.list.d/ | xargs -0 -r rm -f || true
+            rm -f /var/lib/apt/lists/apt.repos.intel.com_oneapi_*
+            apt-get update
+          }
+          apt_update
           apt-get install -y curl ca-certificates software-properties-common
           add-apt-repository -y ppa:kobuk-team/intel-graphics
-          apt-get update
+          apt_update
           apt-get install -y libze1 intel-metrics-discovery clinfo intel-gsc
           apt-get install -y intel-media-va-driver-non-free libmfx-gen1 libvpl2 libvpl-tools libva-glx2 va-driver-all vainfo
           apt-get install -y libze-dev

@@ -15,13 +15,28 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <sycl/sycl.hpp>
 #include <tuple>
 
 #include "SGLKernelPerf.h"
 #include "Utils.h"
+#include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
+
+/* [NB]: Inkling short-convolution (sconv) kernel family.
+ *
+ * Supported floating-point dtypes: FP32, FP16, BF16 (FP32 accumulation).
+ * - SconvForwardBlockKernel<scalar_t, W> (W in {3, 4}):
+ *     x [T, D] -> 2D grid (D, ceil(T / 4)), parallel on (d, token_block),
+ *     serial on j in [0, 4) and tap iw in [0, W).
+ * - FusedDecodeUpdateW4PackedKernel<scalar_t, Vec> (FP16/BF16, W == 4, Vec in {4, 8}):
+ *     x [T, D] -> view [T, D/Vec, Vec], parallel on (t, d_block), serial on cache_pos in [0, 3).
+ * - UpdateSconvCache / GatherScatter / DraftExtend / SaveWindows Packed kernels:
+ *     16-byte aligned_vec<scalar_t, kPackElems> row copies along contiguous D with scalar tail,
+ *     runtime W1 to avoid multi-way static width instantiation bloat.
+ */
 
 namespace {
 
@@ -30,11 +45,9 @@ constexpr int kThreads = 256;
 constexpr int kMetaThreads = 128;
 constexpr int kForwardBlockT = 4;
 constexpr int kUpdateCopyBytes = 16;
-constexpr int kUpdateCopyWords = kUpdateCopyBytes / static_cast<int>(sizeof(uint32_t));
 constexpr int kFusedW4FastVec = 4;
 constexpr int kFusedW4WideVec = 8;
 constexpr int kPackedCopyMaxWindow = 16;
-constexpr int kWindowPacksPerLane = 1;
 
 template <typename scalar_t>
 inline float to_float_device(scalar_t value) {
@@ -44,47 +57,6 @@ inline float to_float_device(scalar_t value) {
 template <typename scalar_t>
 inline scalar_t from_float_device(float value) {
   return static_cast<scalar_t>(value);
-}
-
-template <typename scalar_t>
-inline scalar_t from_raw16_device(uint16_t value) {
-  static_assert(sizeof(scalar_t) == sizeof(uint16_t));
-  return sycl::bit_cast<scalar_t>(value);
-}
-
-template <typename scalar_t>
-inline uint16_t to_raw16_device(scalar_t value) {
-  static_assert(sizeof(scalar_t) == sizeof(uint16_t));
-  return sycl::bit_cast<uint16_t>(value);
-}
-
-template <typename scalar_t>
-inline uint64_t load_pack4_device(scalar_t const* ptr) {
-  return *reinterpret_cast<uint64_t const*>(ptr);
-}
-
-template <typename scalar_t>
-inline void store_pack4_device(scalar_t* ptr, uint64_t value) {
-  *reinterpret_cast<uint64_t*>(ptr) = value;
-}
-
-template <typename scalar_t>
-inline scalar_t element_from_pack4_device(uint64_t raw, int lane) {
-  return from_raw16_device<scalar_t>(static_cast<uint16_t>(raw >> (16 * lane)));
-}
-
-template <typename scalar_t, int Vec>
-inline uint64_t pack4_from_floats_device(float const (&values)[Vec], int base) {
-  uint64_t raw = 0;
-#pragma unroll
-  for (int v = 0; v < kFusedW4FastVec; ++v) {
-    raw |= static_cast<uint64_t>(to_raw16_device(from_float_device<scalar_t>(values[base + v]))) << (16 * v);
-  }
-  return raw;
-}
-
-inline int64_t div_up_i64(int64_t x, int64_t y) {
-  return (x + y - 1) / y;
 }
 
 template <typename scalar_t>
@@ -128,8 +100,9 @@ struct SconvForwardKernel {
       return;
     }
 
-    const int64_t t = linear / p.D;
-    const int64_t d = linear - t * p.D;
+    int64_t t = 0;
+    int64_t d = 0;
+    divmod_idx(linear, p.D, total <= std::numeric_limits<uint32_t>::max(), t, d);
     const int32_t seq = p.si[t];
     const int64_t bos = p.cu[seq];
     const int64_t slot = p.safe_idx[seq];
@@ -169,13 +142,13 @@ void launch_sconv_forward(sycl::queue& q, SconvForwardParams<scalar_t> const& pa
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
+  const int64_t global = div_up(total, static_cast<int64_t>(kThreads)) * kThreads;
   SconvForwardKernel<scalar_t> kernel{params};
   q.parallel_for<SconvForwardKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
 }
 
-template <typename scalar_t, int W, bool UseSilu, bool UseResidual, bool IsDecode>
+template <typename scalar_t, int W, bool UseSilu, bool UseResidual>
 struct SconvForwardBlockKernel {
   SconvForwardParams<scalar_t> p;
 
@@ -203,25 +176,33 @@ struct SconvForwardBlockKernel {
 
       const int32_t seq = p.si[t];
       const int64_t bos = p.cu[seq];
-      const int64_t slot = p.safe_idx[seq];
-      const float mask = (IsDecode || p.cache_mask[seq * p.cache_mask_stride_seq]) ? 1.0f : 0.0f;
 
       float acc = 0.0f;
+      if (t - (W - 1) >= bos) {
 #pragma unroll
-      for (int iw = 0; iw < W; ++iw) {
-        const int64_t shifted = t - iw;
-        float tap = 0.0f;
-        if (shifted >= bos && shifted < p.T) {
-          tap = to_float_device(p.x[shifted * p.x_stride_t + d * p.x_stride_d]);
-        } else {
-          const int64_t prefix_pos = shifted - bos + (W - 1);
-          if (shifted < bos && prefix_pos >= 0 && prefix_pos < W - 1) {
-            tap =
-                mask * to_float_device(
-                           p.cache[slot * p.cache_stride_slot + prefix_pos * p.cache_stride_w + d * p.cache_stride_d]);
-          }
+        for (int iw = 0; iw < W; ++iw) {
+          const float tap = to_float_device(p.x[(t - iw) * p.x_stride_t + d * p.x_stride_d]);
+          acc += tap * weights[iw];
         }
-        acc += tap * weights[iw];
+      } else {
+        const int64_t slot = p.safe_idx[seq];
+        const float mask = (p.is_decode || p.cache_mask[seq * p.cache_mask_stride_seq]) ? 1.0f : 0.0f;
+#pragma unroll
+        for (int iw = 0; iw < W; ++iw) {
+          const int64_t shifted = t - iw;
+          float tap = 0.0f;
+          if (shifted >= bos) {
+            tap = to_float_device(p.x[shifted * p.x_stride_t + d * p.x_stride_d]);
+          } else {
+            const int64_t prefix_pos = shifted - bos + (W - 1);
+            if (prefix_pos >= 0) {
+              tap = mask *
+                    to_float_device(
+                        p.cache[slot * p.cache_stride_slot + prefix_pos * p.cache_stride_w + d * p.cache_stride_d]);
+            }
+          }
+          acc += tap * weights[iw];
+        }
       }
 
       if constexpr (UseSilu) {
@@ -235,53 +216,28 @@ struct SconvForwardBlockKernel {
   }
 };
 
-template <typename scalar_t, int W, bool UseSilu, bool UseResidual, bool IsDecode>
+template <typename scalar_t, int W>
 void launch_sconv_forward_block(sycl::queue& q, SconvForwardParams<scalar_t> const& params) {
   if (params.T == 0 || params.D == 0) {
     return;
   }
-  const int64_t channel_global = div_up_i64(params.D, kThreads) * kThreads;
-  const int64_t token_blocks = div_up_i64(params.T, kForwardBlockT);
-  SconvForwardBlockKernel<scalar_t, W, UseSilu, UseResidual, IsDecode> kernel{params};
-  q.parallel_for<SconvForwardBlockKernel<scalar_t, W, UseSilu, UseResidual, IsDecode>>(
-      sycl::nd_range<2>(sycl::range<2>(channel_global, token_blocks), sycl::range<2>(kThreads, 1)), kernel);
-}
-
-template <typename scalar_t, int W, bool UseSilu, bool UseResidual>
-void launch_sconv_forward_block_decode_selected(sycl::queue& q, SconvForwardParams<scalar_t> const& params) {
-  if (params.is_decode) {
-    launch_sconv_forward_block<scalar_t, W, UseSilu, UseResidual, true>(q, params);
-  } else {
-    launch_sconv_forward_block<scalar_t, W, UseSilu, UseResidual, false>(q, params);
-  }
-}
-
-template <typename scalar_t, int W, bool UseSilu>
-void launch_sconv_forward_block_residual_selected(sycl::queue& q, SconvForwardParams<scalar_t> const& params) {
-  if (params.use_residual) {
-    launch_sconv_forward_block_decode_selected<scalar_t, W, UseSilu, true>(q, params);
-  } else {
-    launch_sconv_forward_block_decode_selected<scalar_t, W, UseSilu, false>(q, params);
-  }
-}
-
-template <typename scalar_t, int W>
-void launch_sconv_forward_block_activation_selected(sycl::queue& q, SconvForwardParams<scalar_t> const& params) {
-  if (params.use_silu) {
-    launch_sconv_forward_block_residual_selected<scalar_t, W, true>(q, params);
-  } else {
-    launch_sconv_forward_block_residual_selected<scalar_t, W, false>(q, params);
-  }
+  const int64_t channel_global = div_up(params.D, static_cast<int64_t>(kThreads)) * kThreads;
+  const int64_t token_blocks = div_up(params.T, static_cast<int64_t>(kForwardBlockT));
+  SGL_DISPATCH_BOOL2(params.use_silu, UseSilu, params.use_residual, UseResidual, [&]() {
+    SconvForwardBlockKernel<scalar_t, W, UseSilu, UseResidual> kernel{params};
+    q.parallel_for<SconvForwardBlockKernel<scalar_t, W, UseSilu, UseResidual>>(
+        sycl::nd_range<2>(sycl::range<2>(channel_global, token_blocks), sycl::range<2>(kThreads, 1)), kernel);
+  });
 }
 
 template <typename scalar_t>
 bool try_launch_sconv_forward_block(sycl::queue& q, SconvForwardParams<scalar_t> const& params) {
   if (params.W == 3) {
-    launch_sconv_forward_block_activation_selected<scalar_t, 3>(q, params);
+    launch_sconv_forward_block<scalar_t, 3>(q, params);
     return true;
   }
   if (params.W == 4) {
-    launch_sconv_forward_block_activation_selected<scalar_t, 4>(q, params);
+    launch_sconv_forward_block<scalar_t, 4>(q, params);
     return true;
   }
   return false;
@@ -347,43 +303,32 @@ void launch_update_sconv_cache_scalar(sycl::queue& q, UpdateSconvCacheParams<sca
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
+  const int64_t global = div_up(total, static_cast<int64_t>(kThreads)) * kThreads;
   UpdateSconvCacheKernel<scalar_t> kernel{params};
   q.parallel_for<UpdateSconvCacheKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
 }
 
-template <typename scalar_t, int StaticW1>
+template <typename scalar_t>
 struct UpdateSconvCachePackedKernel {
+  static constexpr int kPackElems = kUpdateCopyBytes / static_cast<int>(sizeof(scalar_t));
+  using Vec = aligned_vec<scalar_t, kPackElems>;
+
   UpdateSconvCacheParams<scalar_t> p;
   int64_t lanes_per_batch;
   int64_t vec_count;
-  int64_t pack_elems;
-
-  void copy_zero_pack(scalar_t* row_base, int64_t pack_idx) const {
-    using pack_t = sycl::vec<uint32_t, kUpdateCopyWords>;
-    pack_t zero(0u);
-    zero.store(static_cast<std::size_t>(pack_idx), reinterpret_cast<uint32_t*>(row_base));
-  }
-
-  void copy_pack(scalar_t const* src_row_base, scalar_t* dst_row_base, int64_t pack_idx) const {
-    using pack_t = sycl::vec<uint32_t, kUpdateCopyWords>;
-    pack_t value;
-    value.load(static_cast<std::size_t>(pack_idx), reinterpret_cast<uint32_t const*>(src_row_base));
-    value.store(static_cast<std::size_t>(pack_idx), reinterpret_cast<uint32_t*>(dst_row_base));
-  }
 
   void operator()(sycl::nd_item<1> item) const {
-    constexpr bool kStaticWidth = StaticW1 > 0;
-    const int64_t width_minus_one = kStaticWidth ? StaticW1 : p.W1;
+    const int64_t width_minus_one = p.W1;
     const int64_t linear = static_cast<int64_t>(item.get_global_linear_id());
     const int64_t total = p.B * lanes_per_batch;
     if (linear >= total) {
       return;
     }
 
-    const int64_t b = linear / lanes_per_batch;
-    const int64_t lane = linear - b * lanes_per_batch;
+    int64_t b = 0;
+    int64_t lane = 0;
+    divmod_idx(linear, lanes_per_batch, total <= std::numeric_limits<uint32_t>::max(), b, lane);
     const int32_t slot = p.cache_indices[b];
     const int32_t start = p.query_start_loc[b];
     const int32_t end = p.query_start_loc[b + 1];
@@ -393,7 +338,7 @@ struct UpdateSconvCachePackedKernel {
     }
 
     const bool is_vec_lane = lane < vec_count;
-    const int64_t channel = is_vec_lane ? lane * pack_elems : vec_count * pack_elems + (lane - vec_count);
+    const int64_t channel = is_vec_lane ? lane * kPackElems : vec_count * kPackElems + (lane - vec_count);
     const int64_t cache_base = static_cast<int64_t>(slot) * p.cache_stride_slot;
     const bool has_state = p.has_initial_state[b];
 
@@ -403,20 +348,20 @@ struct UpdateSconvCachePackedKernel {
         const int64_t x_idx = static_cast<int64_t>(end) - width_minus_one + w;
         scalar_t const* src_row = p.x + x_idx * p.x_stride_t;
         if (is_vec_lane) {
-          copy_pack(src_row, dst_row, lane);
+          Vec::load(src_row + channel).store(dst_row + channel);
         } else {
           dst_row[channel] = src_row[channel];
         }
       } else if (has_state) {
         scalar_t const* src_row = p.cache + cache_base + (w + qlen) * p.cache_stride_w;
         if (is_vec_lane) {
-          copy_pack(src_row, dst_row, lane);
+          Vec::load(src_row + channel).store(dst_row + channel);
         } else {
           dst_row[channel] = src_row[channel];
         }
       } else {
         if (is_vec_lane) {
-          copy_zero_pack(dst_row, lane);
+          Vec::zero().store(dst_row + channel);
         } else {
           dst_row[channel] = from_float_device<scalar_t>(0.0f);
         }
@@ -425,8 +370,8 @@ struct UpdateSconvCachePackedKernel {
   }
 };
 
-template <typename scalar_t, int StaticW1>
-bool launch_update_sconv_cache_packed_static(sycl::queue& q, UpdateSconvCacheParams<scalar_t> const& params) {
+template <typename scalar_t>
+bool launch_update_sconv_cache_packed(sycl::queue& q, UpdateSconvCacheParams<scalar_t> const& params) {
   if (params.B == 0 || params.D == 0 || params.W1 == 0) {
     return true;
   }
@@ -434,11 +379,10 @@ bool launch_update_sconv_cache_packed_static(sycl::queue& q, UpdateSconvCachePar
     return false;
   }
 
-  const int64_t pack_elems = kUpdateCopyBytes / static_cast<int64_t>(sizeof(scalar_t));
+  constexpr int64_t pack_elems = kUpdateCopyBytes / static_cast<int64_t>(sizeof(scalar_t));
   const bool aligned = params.x_stride_t % pack_elems == 0 && params.cache_stride_slot % pack_elems == 0 &&
-                       params.cache_stride_w % pack_elems == 0 &&
-                       reinterpret_cast<std::uintptr_t>(params.x) % kUpdateCopyBytes == 0 &&
-                       reinterpret_cast<std::uintptr_t>(params.cache) % kUpdateCopyBytes == 0;
+                       params.cache_stride_w % pack_elems == 0 && is_ptr_aligned(params.x, kUpdateCopyBytes) &&
+                       is_ptr_aligned(params.cache, kUpdateCopyBytes);
   const int64_t vec_count = aligned ? params.D / pack_elems : 0;
   const int64_t scalar_tail = params.D - vec_count * pack_elems;
   const int64_t lanes_per_batch = vec_count + scalar_tail;
@@ -447,31 +391,11 @@ bool launch_update_sconv_cache_packed_static(sycl::queue& q, UpdateSconvCachePar
   }
 
   const int64_t total_lanes = params.B * lanes_per_batch;
-  const int64_t global = div_up_i64(total_lanes, kThreads) * kThreads;
-  UpdateSconvCachePackedKernel<scalar_t, StaticW1> kernel{params, lanes_per_batch, vec_count, pack_elems};
-  q.parallel_for<UpdateSconvCachePackedKernel<scalar_t, StaticW1>>(
+  const int64_t global = div_up(total_lanes, static_cast<int64_t>(kThreads)) * kThreads;
+  UpdateSconvCachePackedKernel<scalar_t> kernel{params, lanes_per_batch, vec_count};
+  q.parallel_for<UpdateSconvCachePackedKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
   return true;
-}
-
-template <typename scalar_t>
-bool launch_update_sconv_cache_packed(sycl::queue& q, UpdateSconvCacheParams<scalar_t> const& params) {
-  switch (params.W1) {
-    case 1:
-      return launch_update_sconv_cache_packed_static<scalar_t, 1>(q, params);
-    case 2:
-      return launch_update_sconv_cache_packed_static<scalar_t, 2>(q, params);
-    case 3:
-      return launch_update_sconv_cache_packed_static<scalar_t, 3>(q, params);
-    case 5:
-      return launch_update_sconv_cache_packed_static<scalar_t, 5>(q, params);
-    case 7:
-      return launch_update_sconv_cache_packed_static<scalar_t, 7>(q, params);
-    case 8:
-      return launch_update_sconv_cache_packed_static<scalar_t, 8>(q, params);
-    default:
-      return launch_update_sconv_cache_packed_static<scalar_t, 0>(q, params);
-  }
 }
 
 template <typename scalar_t>
@@ -578,13 +502,13 @@ void launch_fused_decode_update(sycl::queue& q, FusedDecodeUpdateParams<scalar_t
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
+  const int64_t global = div_up(total, static_cast<int64_t>(kThreads)) * kThreads;
   FusedDecodeUpdateKernel<scalar_t> kernel{params};
   q.parallel_for<FusedDecodeUpdateKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
 }
 
-template <typename scalar_t, int Vec, bool UseSilu, bool UseResidual, bool DoTrack>
+template <typename scalar_t, int Vec, bool UseSilu, bool DoTrack>
 struct FusedDecodeUpdateW4PackedKernel {
   FusedDecodeUpdateParams<scalar_t> p;
 
@@ -598,66 +522,68 @@ struct FusedDecodeUpdateW4PackedKernel {
       return;
     }
 
-    const int64_t t = linear / channel_blocks;
-    const int64_t d0 = (linear - t * channel_blocks) * Vec;
+    int64_t t = 0;
+    int64_t block = 0;
+    divmod_idx(linear, channel_blocks, total <= std::numeric_limits<uint32_t>::max(), t, block);
+    const int64_t d0 = block * Vec;
     const int32_t ci = p.cache_indices[t];
     const bool valid = ci != kPadSlotId;
     const int64_t slot = valid ? static_cast<int64_t>(ci) : 0;
     const bool mask = p.cache_mask[t];
     const int64_t cache_base = slot * p.cache_stride_slot + d0;
 
-    uint64_t x_pack[kPackCount];
+    using Vec4 = aligned_vec<scalar_t, kFusedW4FastVec>;
+    Vec4 x_pack[kPackCount];
     float acc[Vec];
     scalar_t x_value[Vec];
 #pragma unroll
     for (int pack = 0; pack < kPackCount; ++pack) {
-      x_pack[pack] = load_pack4_device(p.x + t * p.x_stride_t + d0 + pack * kFusedW4FastVec);
+      x_pack[pack] = Vec4::load(p.x + t * p.x_stride_t + d0 + pack * kFusedW4FastVec);
     }
 #pragma unroll
     for (int v = 0; v < Vec; ++v) {
-      x_value[v] = element_from_pack4_device<scalar_t>(x_pack[v / kFusedW4FastVec], v % kFusedW4FastVec);
+      x_value[v] = x_pack[v / kFusedW4FastVec][v % kFusedW4FastVec];
       acc[v] = 0.0f;
     }
 
-    uint64_t weight_pack[Vec];
+    Vec4 weight_pack[Vec];
 #pragma unroll
     for (int v = 0; v < Vec; ++v) {
-      weight_pack[v] = load_pack4_device(p.weight + (d0 + v) * p.weight_stride_d);
+      weight_pack[v] = Vec4::load(p.weight + (d0 + v) * p.weight_stride_d);
     }
 
 #pragma unroll
     for (int cache_pos = 0; cache_pos < 3; ++cache_pos) {
-      uint64_t history_pack[kPackCount];
+      Vec4 history_pack[kPackCount];
 #pragma unroll
       for (int pack = 0; pack < kPackCount; ++pack) {
         history_pack[pack] =
-            mask ? load_pack4_device(p.cache + cache_base + cache_pos * p.cache_stride_w + pack * kFusedW4FastVec) : 0;
+            mask ? Vec4::load(p.cache + cache_base + cache_pos * p.cache_stride_w + pack * kFusedW4FastVec)
+                 : Vec4::zero();
       }
 #pragma unroll
       for (int v = 0; v < Vec; ++v) {
-        const scalar_t h = element_from_pack4_device<scalar_t>(history_pack[v / kFusedW4FastVec], v % kFusedW4FastVec);
-        const scalar_t w = element_from_pack4_device<scalar_t>(weight_pack[v], cache_pos);
+        const scalar_t h = history_pack[v / kFusedW4FastVec][v % kFusedW4FastVec];
+        const scalar_t w = weight_pack[v][cache_pos];
         acc[v] += to_float_device(h) * to_float_device(w);
       }
     }
 
 #pragma unroll
     for (int v = 0; v < Vec; ++v) {
-      const scalar_t w = element_from_pack4_device<scalar_t>(weight_pack[v], 3);
+      const scalar_t w = weight_pack[v][3];
       acc[v] += to_float_device(x_value[v]) * to_float_device(w);
       if constexpr (UseSilu) {
         acc[v] = acc[v] / (1.0f + sycl::native::exp(-acc[v]));
       }
-      if constexpr (UseResidual) {
+      if (p.use_residual) {
         acc[v] += to_float_device(x_value[v]);
       }
     }
 
 #pragma unroll
     for (int pack = 0; pack < kPackCount; ++pack) {
-      store_pack4_device(
-          p.y + t * p.y_stride_t + d0 + pack * kFusedW4FastVec,
-          pack4_from_floats_device<scalar_t, Vec>(acc, pack * kFusedW4FastVec));
+      Vec4::cast_from(&acc[pack * kFusedW4FastVec]).store(p.y + t * p.y_stride_t + d0 + pack * kFusedW4FastVec);
     }
 
     if (!valid) {
@@ -677,16 +603,15 @@ struct FusedDecodeUpdateW4PackedKernel {
     for (int cache_pos = 0; cache_pos < 3; ++cache_pos) {
 #pragma unroll
       for (int pack = 0; pack < kPackCount; ++pack) {
-        const uint64_t next_pack =
+        const Vec4 next_pack =
             cache_pos < 2
-                ? (mask ? load_pack4_device(
-                              p.cache + cache_base + (cache_pos + 1) * p.cache_stride_w + pack * kFusedW4FastVec)
-                        : 0)
+                ? (mask ? Vec4::load(p.cache + cache_base + (cache_pos + 1) * p.cache_stride_w + pack * kFusedW4FastVec)
+                        : Vec4::zero())
                 : x_pack[pack];
-        store_pack4_device(p.cache + cache_base + cache_pos * p.cache_stride_w + pack * kFusedW4FastVec, next_pack);
+        next_pack.store(p.cache + cache_base + cache_pos * p.cache_stride_w + pack * kFusedW4FastVec);
         if constexpr (DoTrack) {
           if (do_track) {
-            store_pack4_device(p.cache + track_base + cache_pos * p.cache_stride_w + pack * kFusedW4FastVec, next_pack);
+            next_pack.store(p.cache + track_base + cache_pos * p.cache_stride_w + pack * kFusedW4FastVec);
           }
         }
       }
@@ -694,46 +619,18 @@ struct FusedDecodeUpdateW4PackedKernel {
   }
 };
 
-template <typename scalar_t, int Vec, bool UseSilu, bool UseResidual, bool DoTrack>
+template <typename scalar_t, int Vec>
 void launch_fused_decode_update_w4_packed(sycl::queue& q, FusedDecodeUpdateParams<scalar_t> const& params) {
   const int64_t total = params.T * (params.D / Vec);
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
-  FusedDecodeUpdateW4PackedKernel<scalar_t, Vec, UseSilu, UseResidual, DoTrack> kernel{params};
-  q.parallel_for<FusedDecodeUpdateW4PackedKernel<scalar_t, Vec, UseSilu, UseResidual, DoTrack>>(
-      sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
-}
-
-template <typename scalar_t, int Vec, bool UseSilu, bool UseResidual>
-void launch_fused_decode_update_w4_packed_track_selected(
-    sycl::queue& q, FusedDecodeUpdateParams<scalar_t> const& params) {
-  if (params.do_track) {
-    launch_fused_decode_update_w4_packed<scalar_t, Vec, UseSilu, UseResidual, true>(q, params);
-  } else {
-    launch_fused_decode_update_w4_packed<scalar_t, Vec, UseSilu, UseResidual, false>(q, params);
-  }
-}
-
-template <typename scalar_t, int Vec, bool UseSilu>
-void launch_fused_decode_update_w4_packed_residual_selected(
-    sycl::queue& q, FusedDecodeUpdateParams<scalar_t> const& params) {
-  if (params.use_residual) {
-    launch_fused_decode_update_w4_packed_track_selected<scalar_t, Vec, UseSilu, true>(q, params);
-  } else {
-    launch_fused_decode_update_w4_packed_track_selected<scalar_t, Vec, UseSilu, false>(q, params);
-  }
-}
-
-template <typename scalar_t, int Vec>
-void launch_fused_decode_update_w4_packed_activation_selected(
-    sycl::queue& q, FusedDecodeUpdateParams<scalar_t> const& params) {
-  if (params.use_silu) {
-    launch_fused_decode_update_w4_packed_residual_selected<scalar_t, Vec, true>(q, params);
-  } else {
-    launch_fused_decode_update_w4_packed_residual_selected<scalar_t, Vec, false>(q, params);
-  }
+  const int64_t global = div_up(total, static_cast<int64_t>(kThreads)) * kThreads;
+  SGL_DISPATCH_BOOL2(params.use_silu, UseSilu, params.do_track, DoTrack, [&]() {
+    FusedDecodeUpdateW4PackedKernel<scalar_t, Vec, UseSilu, DoTrack> kernel{params};
+    q.parallel_for<FusedDecodeUpdateW4PackedKernel<scalar_t, Vec, UseSilu, DoTrack>>(
+        sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
+  });
 }
 
 template <typename scalar_t>
@@ -754,18 +651,16 @@ bool try_launch_fused_decode_update_w4_packed(sycl::queue& q, FusedDecodeUpdateP
         params.cache_stride_slot % kFusedW4FastVec != 0 || params.cache_stride_w % kFusedW4FastVec != 0) {
       return false;
     }
-    if (reinterpret_cast<std::uintptr_t>(params.x) % sizeof(uint64_t) != 0 ||
-        reinterpret_cast<std::uintptr_t>(params.cache) % sizeof(uint64_t) != 0 ||
-        reinterpret_cast<std::uintptr_t>(params.weight) % sizeof(uint64_t) != 0 ||
-        reinterpret_cast<std::uintptr_t>(params.y) % sizeof(uint64_t) != 0) {
+    if (!is_ptr_aligned(params.x, sizeof(uint64_t)) || !is_ptr_aligned(params.cache, sizeof(uint64_t)) ||
+        !is_ptr_aligned(params.weight, sizeof(uint64_t)) || !is_ptr_aligned(params.y, sizeof(uint64_t))) {
       return false;
     }
     if (params.D <= 512 && params.D % kFusedW4WideVec == 0) {
-      launch_fused_decode_update_w4_packed_activation_selected<scalar_t, kFusedW4WideVec>(q, params);
+      launch_fused_decode_update_w4_packed<scalar_t, kFusedW4WideVec>(q, params);
       return true;
     }
     if (params.D % kFusedW4FastVec == 0) {
-      launch_fused_decode_update_w4_packed_activation_selected<scalar_t, kFusedW4FastVec>(q, params);
+      launch_fused_decode_update_w4_packed<scalar_t, kFusedW4FastVec>(q, params);
       return true;
     }
   }
@@ -826,37 +721,32 @@ void launch_gather_scatter_scalar(sycl::queue& q, GatherScatterParams<scalar_t> 
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
+  const int64_t global = div_up(total, static_cast<int64_t>(kThreads)) * kThreads;
   GatherScatterKernel<scalar_t> kernel{params};
   q.parallel_for<GatherScatterKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
 }
 
-template <typename scalar_t, int StaticW1>
+template <typename scalar_t>
 struct GatherScatterPackedKernel {
+  static constexpr int kPackElems = kUpdateCopyBytes / static_cast<int>(sizeof(scalar_t));
+  using Vec = aligned_vec<scalar_t, kPackElems>;
+
   GatherScatterParams<scalar_t> p;
   int64_t lanes_per_batch;
   int64_t vec_count;
-  int64_t pack_elems;
-
-  void copy_pack(scalar_t const* src_row, scalar_t* dst_row, int64_t pack_idx) const {
-    using pack_t = sycl::vec<uint32_t, kUpdateCopyWords>;
-    pack_t value;
-    value.load(static_cast<std::size_t>(pack_idx), reinterpret_cast<uint32_t const*>(src_row));
-    value.store(static_cast<std::size_t>(pack_idx), reinterpret_cast<uint32_t*>(dst_row));
-  }
 
   void operator()(sycl::nd_item<1> item) const {
-    constexpr bool kStaticWidth = StaticW1 > 0;
-    const int64_t width = kStaticWidth ? StaticW1 : p.W1;
+    const int64_t width = p.W1;
     const int64_t linear = static_cast<int64_t>(item.get_global_linear_id());
     const int64_t total = p.B * lanes_per_batch;
     if (linear >= total) {
       return;
     }
 
-    const int64_t b = linear / lanes_per_batch;
-    const int64_t lane = linear - b * lanes_per_batch;
+    int64_t b = 0;
+    int64_t lane = 0;
+    divmod_idx(linear, lanes_per_batch, total <= std::numeric_limits<uint32_t>::max(), b, lane);
     if (!p.mask[b]) {
       return;
     }
@@ -866,7 +756,7 @@ struct GatherScatterPackedKernel {
     }
 
     const bool is_vec_lane = lane < vec_count;
-    const int64_t channel = is_vec_lane ? lane * pack_elems : vec_count * pack_elems + (lane - vec_count);
+    const int64_t channel = is_vec_lane ? lane * kPackElems : vec_count * kPackElems + (lane - vec_count);
     const int64_t cache_base = dst_slot * p.cache_stride_slot;
     const int64_t track_base = b * p.track_stride_b;
     for (int64_t w = 0; w < width; ++w) {
@@ -874,7 +764,7 @@ struct GatherScatterPackedKernel {
       scalar_t const* src_row = p.hidden + src_t * p.hidden_stride_t;
       scalar_t* dst_row = p.cache + cache_base + w * p.cache_stride_w;
       if (is_vec_lane) {
-        copy_pack(src_row, dst_row, lane);
+        Vec::load(src_row + channel).store(dst_row + channel);
       } else {
         dst_row[channel] = src_row[channel];
       }
@@ -882,8 +772,8 @@ struct GatherScatterPackedKernel {
   }
 };
 
-template <typename scalar_t, int StaticW1>
-bool launch_gather_scatter_packed_static(sycl::queue& q, GatherScatterParams<scalar_t> const& params) {
+template <typename scalar_t>
+bool launch_gather_scatter_packed(sycl::queue& q, GatherScatterParams<scalar_t> const& params) {
   if (params.B == 0 || params.W1 == 0 || params.D == 0) {
     return true;
   }
@@ -891,11 +781,10 @@ bool launch_gather_scatter_packed_static(sycl::queue& q, GatherScatterParams<sca
     return false;
   }
 
-  const int64_t pack_elems = kUpdateCopyBytes / static_cast<int64_t>(sizeof(scalar_t));
+  constexpr int64_t pack_elems = kUpdateCopyBytes / static_cast<int64_t>(sizeof(scalar_t));
   const bool aligned = params.hidden_stride_t % pack_elems == 0 && params.cache_stride_slot % pack_elems == 0 &&
-                       params.cache_stride_w % pack_elems == 0 &&
-                       reinterpret_cast<std::uintptr_t>(params.hidden) % kUpdateCopyBytes == 0 &&
-                       reinterpret_cast<std::uintptr_t>(params.cache) % kUpdateCopyBytes == 0;
+                       params.cache_stride_w % pack_elems == 0 && is_ptr_aligned(params.hidden, kUpdateCopyBytes) &&
+                       is_ptr_aligned(params.cache, kUpdateCopyBytes);
   const int64_t vec_count = aligned ? params.D / pack_elems : 0;
   const int64_t scalar_tail = params.D - vec_count * pack_elems;
   const int64_t lanes_per_batch = vec_count + scalar_tail;
@@ -904,31 +793,11 @@ bool launch_gather_scatter_packed_static(sycl::queue& q, GatherScatterParams<sca
   }
 
   const int64_t total_lanes = params.B * lanes_per_batch;
-  const int64_t global = div_up_i64(total_lanes, kThreads) * kThreads;
-  GatherScatterPackedKernel<scalar_t, StaticW1> kernel{params, lanes_per_batch, vec_count, pack_elems};
-  q.parallel_for<GatherScatterPackedKernel<scalar_t, StaticW1>>(
+  const int64_t global = div_up(total_lanes, static_cast<int64_t>(kThreads)) * kThreads;
+  GatherScatterPackedKernel<scalar_t> kernel{params, lanes_per_batch, vec_count};
+  q.parallel_for<GatherScatterPackedKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
   return true;
-}
-
-template <typename scalar_t>
-bool launch_gather_scatter_packed(sycl::queue& q, GatherScatterParams<scalar_t> const& params) {
-  switch (params.W1) {
-    case 1:
-      return launch_gather_scatter_packed_static<scalar_t, 1>(q, params);
-    case 2:
-      return launch_gather_scatter_packed_static<scalar_t, 2>(q, params);
-    case 3:
-      return launch_gather_scatter_packed_static<scalar_t, 3>(q, params);
-    case 5:
-      return launch_gather_scatter_packed_static<scalar_t, 5>(q, params);
-    case 7:
-      return launch_gather_scatter_packed_static<scalar_t, 7>(q, params);
-    case 8:
-      return launch_gather_scatter_packed_static<scalar_t, 8>(q, params);
-    default:
-      return launch_gather_scatter_packed_static<scalar_t, 0>(q, params);
-  }
 }
 
 template <typename scalar_t>
@@ -1008,30 +877,20 @@ void launch_draft_extend_scalar(sycl::queue& q, DraftExtendParams<scalar_t> cons
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
+  const int64_t global = div_up(total, static_cast<int64_t>(kThreads)) * kThreads;
   DraftExtendKernel<scalar_t> kernel{params};
   q.parallel_for<DraftExtendKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
 }
 
-template <typename scalar_t, int StaticW1, bool DoTrack>
+template <typename scalar_t>
 struct DraftExtendPackedKernel {
+  static constexpr int kPackElems = kUpdateCopyBytes / static_cast<int>(sizeof(scalar_t));
+  using Vec = aligned_vec<scalar_t, kPackElems>;
+
   DraftExtendParams<scalar_t> p;
   int64_t lanes_per_batch;
   int64_t vec_count;
-  int64_t pack_elems;
-
-  using pack_t = sycl::vec<uint32_t, kUpdateCopyWords>;
-
-  pack_t load_pack(scalar_t const* row_base, int64_t pack_idx) const {
-    pack_t value;
-    value.load(static_cast<std::size_t>(pack_idx), reinterpret_cast<uint32_t const*>(row_base));
-    return value;
-  }
-
-  void store_pack(scalar_t* row_base, int64_t pack_idx, pack_t value) const {
-    value.store(static_cast<std::size_t>(pack_idx), reinterpret_cast<uint32_t*>(row_base));
-  }
 
   scalar_t load_virtual_scalar(
       scalar_t const (&init)[kPackedCopyMaxWindow],
@@ -1045,29 +904,29 @@ struct DraftExtendPackedKernel {
     return hidden_base[(pos - width) * p.hidden_stride_t + channel];
   }
 
-  pack_t load_virtual_pack(
-      pack_t const (&init)[kPackedCopyMaxWindow],
+  Vec load_virtual_vec(
+      Vec const (&init)[kPackedCopyMaxWindow],
       scalar_t const* hidden_base,
       int64_t pos,
-      int64_t pack_idx,
+      int64_t channel,
       int64_t width) const {
     if (pos < width) {
       return init[pos];
     }
-    return load_pack(hidden_base + (pos - width) * p.hidden_stride_t, pack_idx);
+    return Vec::load(hidden_base + (pos - width) * p.hidden_stride_t + channel);
   }
 
   void operator()(sycl::nd_item<1> item) const {
-    constexpr bool kStaticWidth = StaticW1 > 0;
-    const int64_t width = kStaticWidth ? StaticW1 : p.W1;
+    const int64_t width = p.W1;
     const int64_t linear = static_cast<int64_t>(item.get_global_linear_id());
     const int64_t total = p.B * lanes_per_batch;
     if (linear >= total) {
       return;
     }
 
-    const int64_t b = linear / lanes_per_batch;
-    const int64_t lane = linear - b * lanes_per_batch;
+    int64_t b = 0;
+    int64_t lane = 0;
+    divmod_idx(linear, lanes_per_batch, total <= std::numeric_limits<uint32_t>::max(), b, lane);
     const int32_t slot = p.cache_indices[b];
     const int32_t accepted = p.num_accepted[b];
     if (slot == kPadSlotId || accepted < 0) {
@@ -1075,46 +934,41 @@ struct DraftExtendPackedKernel {
     }
 
     const bool is_vec_lane = lane < vec_count;
-    const int64_t channel = is_vec_lane ? lane * pack_elems : vec_count * pack_elems + (lane - vec_count);
+    const int64_t channel = is_vec_lane ? lane * kPackElems : vec_count * kPackElems + (lane - vec_count);
     const int64_t cache_base = static_cast<int64_t>(slot) * p.cache_stride_slot;
     scalar_t const* hidden_base = p.hidden + b * p.hidden_stride_b;
 
     bool do_track_write = false;
     int64_t track_at = 0;
     int64_t track_slot = 0;
-    if constexpr (DoTrack) {
-      do_track_write = p.crossed[b];
-      if (do_track_write) {
-        track_at = p.track_step[b];
-        track_slot = p.track_indices[b];
-        do_track_write = track_slot != kPadSlotId;
-      }
+    if (p.do_track && p.crossed[b]) {
+      track_at = p.track_step[b];
+      track_slot = p.track_indices[b];
+      do_track_write = track_slot != kPadSlotId;
     }
 
     const bool need_init = accepted < width || (do_track_write && track_at < width);
     if (is_vec_lane) {
-      pack_t init[kPackedCopyMaxWindow];
+      Vec init[kPackedCopyMaxWindow];
       if (need_init) {
         for (int64_t w = 0; w < width; ++w) {
           scalar_t const* row = p.cache + cache_base + w * p.cache_stride_w;
-          init[w] = load_pack(row, lane);
+          init[w] = Vec::load(row + channel);
         }
       }
 
-      if constexpr (DoTrack) {
-        if (do_track_write) {
-          const int64_t dst_base = track_slot * p.cache_stride_slot;
-          for (int64_t w = 0; w < width; ++w) {
-            scalar_t* dst_row = p.cache + dst_base + w * p.cache_stride_w;
-            store_pack(dst_row, lane, load_virtual_pack(init, hidden_base, track_at + w, lane, width));
-          }
+      if (do_track_write) {
+        const int64_t dst_base = track_slot * p.cache_stride_slot;
+        for (int64_t w = 0; w < width; ++w) {
+          scalar_t* dst_row = p.cache + dst_base + w * p.cache_stride_w;
+          load_virtual_vec(init, hidden_base, track_at + w, channel, width).store(dst_row + channel);
         }
       }
 
       for (int64_t w = 0; w < width; ++w) {
         scalar_t* dst_row = p.cache + cache_base + w * p.cache_stride_w;
-        store_pack(
-            dst_row, lane, load_virtual_pack(init, hidden_base, static_cast<int64_t>(accepted) + w, lane, width));
+        load_virtual_vec(init, hidden_base, static_cast<int64_t>(accepted) + w, channel, width)
+            .store(dst_row + channel);
       }
     } else {
       scalar_t init[kPackedCopyMaxWindow];
@@ -1124,13 +978,11 @@ struct DraftExtendPackedKernel {
         }
       }
 
-      if constexpr (DoTrack) {
-        if (do_track_write) {
-          const int64_t dst_base = track_slot * p.cache_stride_slot;
-          for (int64_t w = 0; w < width; ++w) {
-            p.cache[dst_base + w * p.cache_stride_w + channel] =
-                load_virtual_scalar(init, hidden_base, track_at + w, channel, width);
-          }
+      if (do_track_write) {
+        const int64_t dst_base = track_slot * p.cache_stride_slot;
+        for (int64_t w = 0; w < width; ++w) {
+          p.cache[dst_base + w * p.cache_stride_w + channel] =
+              load_virtual_scalar(init, hidden_base, track_at + w, channel, width);
         }
       }
 
@@ -1142,8 +994,8 @@ struct DraftExtendPackedKernel {
   }
 };
 
-template <typename scalar_t, int StaticW1, bool DoTrack>
-bool launch_draft_extend_packed_static(sycl::queue& q, DraftExtendParams<scalar_t> const& params) {
+template <typename scalar_t>
+bool launch_draft_extend_packed(sycl::queue& q, DraftExtendParams<scalar_t> const& params) {
   if (params.B == 0 || params.W1 == 0 || params.D == 0) {
     return true;
   }
@@ -1154,11 +1006,11 @@ bool launch_draft_extend_packed_static(sycl::queue& q, DraftExtendParams<scalar_
     return false;
   }
 
-  const int64_t pack_elems = kUpdateCopyBytes / static_cast<int64_t>(sizeof(scalar_t));
+  constexpr int64_t pack_elems = kUpdateCopyBytes / static_cast<int64_t>(sizeof(scalar_t));
   const bool aligned = params.hidden_stride_b % pack_elems == 0 && params.hidden_stride_t % pack_elems == 0 &&
                        params.cache_stride_slot % pack_elems == 0 && params.cache_stride_w % pack_elems == 0 &&
-                       reinterpret_cast<std::uintptr_t>(params.hidden) % kUpdateCopyBytes == 0 &&
-                       reinterpret_cast<std::uintptr_t>(params.cache) % kUpdateCopyBytes == 0;
+                       is_ptr_aligned(params.hidden, kUpdateCopyBytes) &&
+                       is_ptr_aligned(params.cache, kUpdateCopyBytes);
   const int64_t vec_count = aligned ? params.D / pack_elems : 0;
   const int64_t scalar_tail = params.D - vec_count * pack_elems;
   const int64_t lanes_per_batch = vec_count + scalar_tail;
@@ -1167,39 +1019,11 @@ bool launch_draft_extend_packed_static(sycl::queue& q, DraftExtendParams<scalar_
   }
 
   const int64_t total_lanes = params.B * lanes_per_batch;
-  const int64_t global = div_up_i64(total_lanes, kThreads) * kThreads;
-  DraftExtendPackedKernel<scalar_t, StaticW1, DoTrack> kernel{params, lanes_per_batch, vec_count, pack_elems};
-  q.parallel_for<DraftExtendPackedKernel<scalar_t, StaticW1, DoTrack>>(
+  const int64_t global = div_up(total_lanes, static_cast<int64_t>(kThreads)) * kThreads;
+  DraftExtendPackedKernel<scalar_t> kernel{params, lanes_per_batch, vec_count};
+  q.parallel_for<DraftExtendPackedKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
   return true;
-}
-
-template <typename scalar_t, int StaticW1>
-bool launch_draft_extend_packed_track_selected(sycl::queue& q, DraftExtendParams<scalar_t> const& params) {
-  if (params.do_track) {
-    return launch_draft_extend_packed_static<scalar_t, StaticW1, true>(q, params);
-  }
-  return launch_draft_extend_packed_static<scalar_t, StaticW1, false>(q, params);
-}
-
-template <typename scalar_t>
-bool launch_draft_extend_packed(sycl::queue& q, DraftExtendParams<scalar_t> const& params) {
-  switch (params.W1) {
-    case 1:
-      return launch_draft_extend_packed_track_selected<scalar_t, 1>(q, params);
-    case 2:
-      return launch_draft_extend_packed_track_selected<scalar_t, 2>(q, params);
-    case 3:
-      return launch_draft_extend_packed_track_selected<scalar_t, 3>(q, params);
-    case 5:
-      return launch_draft_extend_packed_track_selected<scalar_t, 5>(q, params);
-    case 7:
-      return launch_draft_extend_packed_track_selected<scalar_t, 7>(q, params);
-    case 8:
-      return launch_draft_extend_packed_track_selected<scalar_t, 8>(q, params);
-    default:
-      return launch_draft_extend_packed_track_selected<scalar_t, 0>(q, params);
-  }
 }
 
 template <typename scalar_t>
@@ -1242,7 +1066,7 @@ struct DecodeMetadataKernel {
 
 void launch_decode_metadata(sycl::queue& q, DecodeMetadataParams const& params) {
   const int64_t total = params.B + 1;
-  const int64_t global = div_up_i64(total, kMetaThreads) * kMetaThreads;
+  const int64_t global = div_up(total, static_cast<int64_t>(kMetaThreads)) * kMetaThreads;
   DecodeMetadataKernel kernel{params};
   q.parallel_for<DecodeMetadataKernel>(sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kMetaThreads)), kernel);
 }
@@ -1386,7 +1210,7 @@ void launch_track_indices(sycl::queue& q, TrackIndicesParams const& params) {
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
+  const int64_t global = div_up(total, static_cast<int64_t>(kThreads)) * kThreads;
   TrackIndicesKernel kernel{params};
   q.parallel_for<TrackIndicesKernel>(sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
 }
@@ -1452,29 +1276,20 @@ void launch_save_windows_scalar(sycl::queue& q, SaveWindowsParams<scalar_t> cons
   if (total == 0) {
     return;
   }
-  const int64_t global = div_up_i64(total, kThreads) * kThreads;
+  const int64_t global = div_up(total, static_cast<int64_t>(kThreads)) * kThreads;
   SaveWindowsKernel<scalar_t> kernel{params};
   q.parallel_for<SaveWindowsKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
 }
 
-template <typename scalar_t, int StaticW1>
+template <typename scalar_t>
 struct SaveWindowsPackedKernel {
+  static constexpr int kPackElems = kUpdateCopyBytes / static_cast<int>(sizeof(scalar_t));
+  using Vec = aligned_vec<scalar_t, kPackElems>;
+
   SaveWindowsParams<scalar_t> p;
   int64_t lanes_per_row;
   int64_t vec_count;
-  int64_t pack_elems;
-
-  using pack_t = sycl::vec<uint32_t, kUpdateCopyWords>;
-
-  void copy_pack(scalar_t const* src_row, scalar_t* dst_row, int64_t pack_idx) const {
-#pragma unroll
-    for (int i = 0; i < kWindowPacksPerLane; ++i) {
-      pack_t value;
-      value.load(static_cast<std::size_t>(pack_idx + i), reinterpret_cast<uint32_t const*>(src_row));
-      value.store(static_cast<std::size_t>(pack_idx + i), reinterpret_cast<uint32_t*>(dst_row));
-    }
-  }
 
   scalar_t const* source_row(int64_t b, int64_t slot, int64_t position, int64_t width) const {
     if (position < width) {
@@ -1488,8 +1303,7 @@ struct SaveWindowsPackedKernel {
   }
 
   void operator()(sycl::nd_item<1> item) const {
-    constexpr bool kStaticWidth = StaticW1 > 0;
-    const int64_t width = kStaticWidth ? StaticW1 : p.W1;
+    const int64_t width = p.W1;
     const int64_t linear = static_cast<int64_t>(item.get_global_linear_id());
     const int64_t rows_per_batch = p.draft_tokens * width;
     const int64_t total = p.B * rows_per_batch * lanes_per_row;
@@ -1497,32 +1311,35 @@ struct SaveWindowsPackedKernel {
       return;
     }
 
-    const int64_t row_lane = linear / lanes_per_row;
-    const int64_t lane = linear - row_lane * lanes_per_row;
-    const int64_t b = row_lane / rows_per_batch;
-    const int64_t local_row = row_lane - b * rows_per_batch;
-    const int64_t t = local_row / width;
-    const int64_t w = local_row - t * width;
+    const bool fits_u32 = total <= std::numeric_limits<uint32_t>::max();
+    int64_t row_lane = 0;
+    int64_t lane = 0;
+    divmod_idx(linear, lanes_per_row, fits_u32, row_lane, lane);
+    int64_t b = 0;
+    int64_t local_row = 0;
+    divmod_idx(row_lane, rows_per_batch, fits_u32, b, local_row);
+    int64_t t = 0;
+    int64_t w = 0;
+    divmod_idx(local_row, width, fits_u32, t, w);
     const int32_t slot = p.cache_indices[b];
     if (slot == kPadSlotId) {
       return;
     }
 
     const bool is_vec_lane = lane < vec_count;
-    const int64_t lane_elems = pack_elems * kWindowPacksPerLane;
-    const int64_t channel = is_vec_lane ? lane * lane_elems : vec_count * lane_elems + (lane - vec_count);
+    const int64_t channel = is_vec_lane ? lane * kPackElems : vec_count * kPackElems + (lane - vec_count);
     scalar_t const* src_row = source_row(b, slot, t + 1 + w, width);
     scalar_t* dst_row = destination_row(b, t, w);
     if (is_vec_lane) {
-      copy_pack(src_row, dst_row, lane * kWindowPacksPerLane);
+      Vec::load(src_row + channel).store(dst_row + channel);
     } else {
       dst_row[channel] = src_row[channel];
     }
   }
 };
 
-template <typename scalar_t, int StaticW1>
-bool launch_save_windows_packed_static(sycl::queue& q, SaveWindowsParams<scalar_t> const& params) {
+template <typename scalar_t>
+bool launch_save_windows_packed(sycl::queue& q, SaveWindowsParams<scalar_t> const& params) {
   if (params.B == 0 || params.draft_tokens == 0 || params.W1 == 0 || params.D == 0) {
     return true;
   }
@@ -1530,49 +1347,25 @@ bool launch_save_windows_packed_static(sycl::queue& q, SaveWindowsParams<scalar_
     return false;
   }
 
-  const int64_t pack_elems = kUpdateCopyBytes / static_cast<int64_t>(sizeof(scalar_t));
-  const int64_t lane_elems = pack_elems * kWindowPacksPerLane;
+  constexpr int64_t pack_elems = kUpdateCopyBytes / static_cast<int64_t>(sizeof(scalar_t));
   const bool aligned = params.cache_stride_slot % pack_elems == 0 && params.cache_stride_w % pack_elems == 0 &&
                        params.hidden_stride_b % pack_elems == 0 && params.hidden_stride_t % pack_elems == 0 &&
                        params.out_stride_b % pack_elems == 0 && params.out_stride_t % pack_elems == 0 &&
-                       params.out_stride_w % pack_elems == 0 &&
-                       reinterpret_cast<std::uintptr_t>(params.cache) % kUpdateCopyBytes == 0 &&
-                       reinterpret_cast<std::uintptr_t>(params.hidden) % kUpdateCopyBytes == 0 &&
-                       reinterpret_cast<std::uintptr_t>(params.out) % kUpdateCopyBytes == 0;
-  const int64_t vec_count = aligned ? params.D / lane_elems : 0;
-  const int64_t scalar_tail = params.D - vec_count * lane_elems;
+                       params.out_stride_w % pack_elems == 0 && is_ptr_aligned(params.cache, kUpdateCopyBytes) &&
+                       is_ptr_aligned(params.hidden, kUpdateCopyBytes) && is_ptr_aligned(params.out, kUpdateCopyBytes);
+  const int64_t vec_count = aligned ? params.D / pack_elems : 0;
+  const int64_t scalar_tail = params.D - vec_count * pack_elems;
   const int64_t lanes_per_row = vec_count + scalar_tail;
   if (lanes_per_row == 0) {
     return true;
   }
 
-  const int64_t width = StaticW1 > 0 ? StaticW1 : params.W1;
-  const int64_t total_lanes = params.B * params.draft_tokens * width * lanes_per_row;
-  const int64_t global = div_up_i64(total_lanes, kThreads) * kThreads;
-  SaveWindowsPackedKernel<scalar_t, StaticW1> kernel{params, lanes_per_row, vec_count, pack_elems};
-  q.parallel_for<SaveWindowsPackedKernel<scalar_t, StaticW1>>(
+  const int64_t total_lanes = params.B * params.draft_tokens * params.W1 * lanes_per_row;
+  const int64_t global = div_up(total_lanes, static_cast<int64_t>(kThreads)) * kThreads;
+  SaveWindowsPackedKernel<scalar_t> kernel{params, lanes_per_row, vec_count};
+  q.parallel_for<SaveWindowsPackedKernel<scalar_t>>(
       sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kThreads)), kernel);
   return true;
-}
-
-template <typename scalar_t>
-bool launch_save_windows_packed(sycl::queue& q, SaveWindowsParams<scalar_t> const& params) {
-  switch (params.W1) {
-    case 1:
-      return launch_save_windows_packed_static<scalar_t, 1>(q, params);
-    case 2:
-      return launch_save_windows_packed_static<scalar_t, 2>(q, params);
-    case 3:
-      return launch_save_windows_packed_static<scalar_t, 3>(q, params);
-    case 5:
-      return launch_save_windows_packed_static<scalar_t, 5>(q, params);
-    case 7:
-      return launch_save_windows_packed_static<scalar_t, 7>(q, params);
-    case 8:
-      return launch_save_windows_packed_static<scalar_t, 8>(q, params);
-    default:
-      return launch_save_windows_packed_static<scalar_t, 0>(q, params);
-  }
 }
 
 template <typename scalar_t>
@@ -1651,6 +1444,7 @@ SGL_KERNEL_EXPORT at::Tensor inkling_sconv_forward(
     bool use_residual,
     bool is_decode) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, x);
+  const c10::DeviceGuard device_guard(x.device());
   check_xpu_tensor(weight, "weight");
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, x.scalar_type(), sconv_cache);
   check_xpu_tensor(cache_mask, "cache_mask");
@@ -1668,7 +1462,7 @@ SGL_KERNEL_EXPORT at::Tensor inkling_sconv_forward(
   TORCH_CHECK(si.numel() == x.size(0), "si must have one entry per token");
   const WeightLayout weight_layout = resolve_weight_layout(weight, x.size(1), sconv_cache.size(1) + 1, false);
 
-  at::Tensor y = at::empty_strided({x.size(0), x.size(1)}, {x.size(1), 1}, x.options());
+  at::Tensor y = at::empty({x.size(0), x.size(1)}, x.options());
   auto queue = c10::xpu::getCurrentXPUStream().queue();
   const auto input_type = x.scalar_type();
 
@@ -1685,7 +1479,7 @@ SGL_KERNEL_EXPORT at::Tensor inkling_sconv_forward(
   SGL_KERNEL_PERF_SCOPE("inkling_sconv_forward", queue, bytes, flops);
 #endif
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input_type, "inkling_sconv_forward", [&]() -> at::Tensor {
+  AT_DISPATCH_FLOATING_TYPES_V2(input_type, "inkling_sconv_forward", [&]() -> at::Tensor {
     SconvForwardParams<scalar_t> params{
         x.data_ptr<scalar_t>(),
         sconv_cache.data_ptr<scalar_t>(),
@@ -1728,6 +1522,7 @@ SGL_KERNEL_EXPORT void inkling_update_sconv_cache(
     const at::Tensor& has_initial_state,
     const at::Tensor& query_start_loc) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, x);
+  const c10::DeviceGuard device_guard(x.device());
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, x.scalar_type(), sconv_cache);
   check_xpu_tensor(cache_indices, "cache_indices");
   check_xpu_tensor(has_initial_state, "has_initial_state");
@@ -1741,7 +1536,7 @@ SGL_KERNEL_EXPORT void inkling_update_sconv_cache(
 
   auto queue = c10::xpu::getCurrentXPUStream().queue();
   const auto input_type = x.scalar_type();
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input_type, "inkling_update_sconv_cache", [&]() {
+  AT_DISPATCH_FLOATING_TYPES_V2(input_type, "inkling_update_sconv_cache", [&]() {
     UpdateSconvCacheParams<scalar_t> params{
         x.data_ptr<scalar_t>(),
         sconv_cache.data_ptr<scalar_t>(),
@@ -1771,6 +1566,7 @@ SGL_KERNEL_EXPORT at::Tensor inkling_fused_decode_update_sconv(
     const std::optional<at::Tensor>& track_mask,
     const std::optional<at::Tensor>& track_indices) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, x);
+  const c10::DeviceGuard device_guard(x.device());
   check_xpu_tensor(weight, "weight");
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, x.scalar_type(), sconv_cache);
   check_xpu_tensor(cache_indices, "cache_indices");
@@ -1794,42 +1590,41 @@ SGL_KERNEL_EXPORT at::Tensor inkling_fused_decode_update_sconv(
     TORCH_CHECK(track_indices.value().numel() >= x.size(0), "track_indices must have at least T entries");
   }
 
-  at::Tensor y = at::empty_strided({x.size(0), x.size(1)}, {x.size(1), 1}, x.options());
+  at::Tensor y = at::empty({x.size(0), x.size(1)}, x.options());
   auto queue = c10::xpu::getCurrentXPUStream().queue();
   const auto input_type = x.scalar_type();
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::kHalf, at::kBFloat16, input_type, "inkling_fused_decode_update_sconv", [&]() -> at::Tensor {
-        FusedDecodeUpdateParams<scalar_t> params{
-            x.data_ptr<scalar_t>(),
-            sconv_cache.data_ptr<scalar_t>(),
-            cache_indices.data_ptr<int32_t>(),
-            cache_mask.data_ptr<bool>(),
-            weight.data_ptr<scalar_t>(),
-            y.data_ptr<scalar_t>(),
-            do_track ? track_mask.value().data_ptr<bool>() : nullptr,
-            do_track ? track_indices.value().data_ptr<int64_t>() : nullptr,
-            x.size(0),
-            x.size(1),
-            weight_layout.W,
-            x.stride(0),
-            x.stride(1),
-            sconv_cache.stride(0),
-            sconv_cache.stride(1),
-            sconv_cache.stride(2),
-            weight_layout.stride_d,
-            weight_layout.stride_w,
-            y.stride(0),
-            y.stride(1),
-            do_track ? track_indices.value().stride(0) : 0,
-            silu_activation,
-            use_residual,
-            do_track,
-            weight_layout.current_first};
-        if (!try_launch_fused_decode_update_w4_packed<scalar_t>(queue, params)) {
-          launch_fused_decode_update<scalar_t>(queue, params);
-        }
-        return y;
-      });
+  AT_DISPATCH_FLOATING_TYPES_V2(input_type, "inkling_fused_decode_update_sconv", [&]() -> at::Tensor {
+    FusedDecodeUpdateParams<scalar_t> params{
+        x.data_ptr<scalar_t>(),
+        sconv_cache.data_ptr<scalar_t>(),
+        cache_indices.data_ptr<int32_t>(),
+        cache_mask.data_ptr<bool>(),
+        weight.data_ptr<scalar_t>(),
+        y.data_ptr<scalar_t>(),
+        do_track ? track_mask.value().data_ptr<bool>() : nullptr,
+        do_track ? track_indices.value().data_ptr<int64_t>() : nullptr,
+        x.size(0),
+        x.size(1),
+        weight_layout.W,
+        x.stride(0),
+        x.stride(1),
+        sconv_cache.stride(0),
+        sconv_cache.stride(1),
+        sconv_cache.stride(2),
+        weight_layout.stride_d,
+        weight_layout.stride_w,
+        y.stride(0),
+        y.stride(1),
+        do_track ? track_indices.value().stride(0) : 0,
+        silu_activation,
+        use_residual,
+        do_track,
+        weight_layout.current_first};
+    if (!try_launch_fused_decode_update_w4_packed<scalar_t>(queue, params)) {
+      launch_fused_decode_update<scalar_t>(queue, params);
+    }
+    return y;
+  });
   return y;
 }
 
@@ -1840,6 +1635,7 @@ SGL_KERNEL_EXPORT void inkling_gather_scatter_sconv_cache(
     const at::Tensor& mask,
     const at::Tensor& dst_indices) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(2, hidden_states);
+  const c10::DeviceGuard device_guard(hidden_states.device());
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, hidden_states.scalar_type(), sconv_cache);
   check_xpu_tensor(track_conv_indices, "track_conv_indices");
   check_xpu_tensor(mask, "mask");
@@ -1855,7 +1651,7 @@ SGL_KERNEL_EXPORT void inkling_gather_scatter_sconv_cache(
 
   auto queue = c10::xpu::getCurrentXPUStream().queue();
   const auto input_type = hidden_states.scalar_type();
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input_type, "inkling_gather_scatter_sconv_cache", [&]() {
+  AT_DISPATCH_FLOATING_TYPES_V2(input_type, "inkling_gather_scatter_sconv_cache", [&]() {
     GatherScatterParams<scalar_t> params{
         hidden_states.data_ptr<scalar_t>(),
         sconv_cache.data_ptr<scalar_t>(),
@@ -1888,6 +1684,7 @@ SGL_KERNEL_EXPORT void inkling_draft_extend_sconv_cache(
     const std::optional<at::Tensor>& track_step,
     const std::optional<at::Tensor>& mamba_track_indices) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(hidden_states);
+  const c10::DeviceGuard device_guard(hidden_states.device());
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, hidden_states.scalar_type(), sconv_cache);
   check_xpu_tensor(cache_indices, "cache_indices");
   check_xpu_tensor(num_accepted_tokens, "num_accepted_tokens");
@@ -1929,7 +1726,7 @@ SGL_KERNEL_EXPORT void inkling_draft_extend_sconv_cache(
 
   auto queue = c10::xpu::getCurrentXPUStream().queue();
   const auto input_type = hidden_states.scalar_type();
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, input_type, "inkling_draft_extend_sconv_cache", [&]() {
+  AT_DISPATCH_FLOATING_TYPES_V2(input_type, "inkling_draft_extend_sconv_cache", [&]() {
     DraftExtendParams<scalar_t> params{
         hidden_states.data_ptr<scalar_t>(),
         sconv_cache.data_ptr<scalar_t>(),
@@ -1963,6 +1760,7 @@ inkling_fused_decode_sconv_metadata(
     const std::optional<at::Tensor>& cu_out,
     const std::optional<at::Tensor>& si_out) {
   check_xpu_tensor(cache_indices, "cache_indices");
+  const c10::DeviceGuard device_guard(cache_indices.device());
   TORCH_CHECK(cache_indices.scalar_type() == at::ScalarType::Int, "cache_indices must be int32");
   TORCH_CHECK(cache_indices.numel() >= B, "cache_indices must have at least B entries");
   at::Tensor query_start_loc = allocate_or_validate_metadata_output(
@@ -2005,6 +1803,7 @@ inkling_fused_extend_sconv_metadata(
     const std::optional<at::Tensor>& cu_out,
     const std::optional<at::Tensor>& si_out) {
   check_xpu_tensor(cache_indices, "cache_indices");
+  const c10::DeviceGuard device_guard(cache_indices.device());
   TORCH_CHECK(cache_indices.scalar_type() == at::ScalarType::Int, "cache_indices must be int32");
   TORCH_CHECK(cache_indices.numel() >= B, "cache_indices must have at least B entries");
   TORCH_CHECK(his_mode >= kHisZeros && his_mode <= kHisOnes, "unsupported his_mode");
@@ -2063,6 +1862,7 @@ SGL_KERNEL_EXPORT at::Tensor inkling_track_conv_indices(
     int64_t chunk_size,
     int64_t total_tokens) {
   check_xpu_tensor(query_start_loc, "query_start_loc");
+  const c10::DeviceGuard device_guard(query_start_loc.device());
   check_xpu_tensor(mamba_track_seqlens, "mamba_track_seqlens");
   check_xpu_tensor(extend_prefix_lens, "extend_prefix_lens");
   TORCH_CHECK(query_start_loc.scalar_type() == at::ScalarType::Int, "query_start_loc must be int32");
@@ -2096,6 +1896,7 @@ SGL_KERNEL_EXPORT void inkling_save_intermediate_conv_windows(
     int64_t batch_size,
     int64_t draft_token_num) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(3, sconv_cache);
+  const c10::DeviceGuard device_guard(sconv_cache.device());
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(hidden_states);
   check_xpu_tensor(cache_indices, "cache_indices");
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(4, sconv_cache.scalar_type(), intermediate_out);
@@ -2127,27 +1928,26 @@ SGL_KERNEL_EXPORT void inkling_save_intermediate_conv_windows(
 
   auto queue = c10::xpu::getCurrentXPUStream().queue();
   const auto input_type = sconv_cache.scalar_type();
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::kHalf, at::kBFloat16, input_type, "inkling_save_intermediate_conv_windows", [&]() {
-        SaveWindowsParams<scalar_t> params{
-            sconv_cache.data_ptr<scalar_t>(),
-            hidden_states.data_ptr<scalar_t>(),
-            cache_indices.data_ptr<int32_t>(),
-            intermediate_out.data_ptr<scalar_t>(),
-            batch_size,
-            draft_token_num,
-            sconv_cache.size(1),
-            D,
-            sconv_cache.stride(0),
-            sconv_cache.stride(1),
-            sconv_cache.stride(2),
-            hidden_stride_b,
-            hidden_stride_t,
-            hidden_stride_d,
-            intermediate_out.stride(0),
-            intermediate_out.stride(1),
-            intermediate_out.stride(2),
-            intermediate_out.stride(3)};
-        launch_save_windows<scalar_t>(queue, params);
-      });
+  AT_DISPATCH_FLOATING_TYPES_V2(input_type, "inkling_save_intermediate_conv_windows", [&]() {
+    SaveWindowsParams<scalar_t> params{
+        sconv_cache.data_ptr<scalar_t>(),
+        hidden_states.data_ptr<scalar_t>(),
+        cache_indices.data_ptr<int32_t>(),
+        intermediate_out.data_ptr<scalar_t>(),
+        batch_size,
+        draft_token_num,
+        sconv_cache.size(1),
+        D,
+        sconv_cache.stride(0),
+        sconv_cache.stride(1),
+        sconv_cache.stride(2),
+        hidden_stride_b,
+        hidden_stride_t,
+        hidden_stride_d,
+        intermediate_out.stride(0),
+        intermediate_out.stride(1),
+        intermediate_out.stride(2),
+        intermediate_out.stride(3)};
+    launch_save_windows<scalar_t>(queue, params);
+  });
 }

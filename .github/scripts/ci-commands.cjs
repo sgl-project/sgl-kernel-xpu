@@ -93,6 +93,22 @@ module.exports = async function handleCommand({ github, context, core }) {
   await reply(messages.join("\n\n"));
 };
 
+const CPP_BUILD_PATTERNS = [
+  /^src\//,
+  /^include\//,
+  /^cmake\//,
+  /(^|\/)CMakeLists\.txt$/,
+  /^pyproject\.toml$/,
+  /^tools\/memory\//,
+  /^\.github\/workflows\/pr-test-xpu\.yml$/,
+  /^Dockerfile\.xpu_kernel$/,
+];
+
+function fileNeedsCppBuild(file) {
+  return CPP_BUILD_PATTERNS.some((re) => re.test(file.filename) ||
+    (file.previous_filename && re.test(file.previous_filename)));
+}
+
 module.exports.resolvePr = async function resolvePr({ github, context, core }) {
   const inputs = context.payload.inputs || {};
   const number = context.payload.pull_request?.number || inputs.pr_number;
@@ -110,6 +126,20 @@ module.exports.resolvePr = async function resolvePr({ github, context, core }) {
   if (expected !== pr.head.sha) {
     throw new Error("The PR head changed. Request CI again for the current head.");
   }
+  let needsCppBuild = true;
+  if (github.rest.pulls.listFiles) {
+    try {
+      const files = await github.paginate(github.rest.pulls.listFiles, {
+        ...context.repo, pull_number: pr.number, per_page: 100,
+      });
+      if (!pr.changed_files || files.length >= pr.changed_files) {
+        needsCppBuild = files.some(fileNeedsCppBuild);
+      }
+    } catch (err) {
+      core.info(`Could not list PR files (${err.message}); defaulting needs_cpp_build=true.`);
+    }
+  }
   core.setOutput("number", String(pr.number));
   core.setOutput("sha", pr.head.sha);
+  core.setOutput("needs_cpp_build", String(needsCppBuild));
 };

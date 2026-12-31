@@ -287,7 +287,7 @@ def test_fused_qk_rope_yarn(num_tokens, head_dim, is_neox, dtype):
 
 @pytest.mark.parametrize("num_tokens", [64])
 @pytest.mark.parametrize("head_dim", [128])
-@pytest.mark.parametrize("rotary_dim", [32, 64])
+@pytest.mark.parametrize("rotary_dim", [8, 32, 64])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_fused_qk_rope_partial_rotary(num_tokens, head_dim, rotary_dim, dtype):
     """Test with partial rotary dimensions (rotary_dim < head_dim)."""
@@ -522,6 +522,38 @@ def test_fused_qk_rope_fp8_yarn(num_tokens, head_dim, is_neox):
         rtol=0.1,
         atol=0.1,
     )
+
+
+def test_fused_qk_rope_rejects_odd_rotary_lanes():
+    """NeoX rotary_dim=24 with head_dim=256 has 3 rotary lanes (odd) and must be rejected."""
+    num_tokens = 4
+    num_heads_q, num_heads_k, num_heads_v = 4, 2, 2
+    head_dim = 256
+    total_heads = num_heads_q + num_heads_k + num_heads_v
+    qkv = torch.randn(
+        num_tokens, total_heads * head_dim, dtype=torch.bfloat16, device=device
+    )
+    q_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device)
+    k_weight = torch.randn(head_dim, dtype=torch.bfloat16, device=device)
+    position_ids = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="2 \\* numElemsPerThread"):
+        sgl_kernel.fused_qk_rope(
+            qkv,
+            num_heads_q,
+            num_heads_k,
+            num_heads_v,
+            head_dim,
+            q_weight,
+            k_weight,
+            10000.0,
+            True,
+            position_ids,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            24,
+        )
 
 
 if __name__ == "__main__":

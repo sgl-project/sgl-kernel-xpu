@@ -28,5 +28,7 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Test CI commands
-        run: node --test tests/ci/test_ci_commands.cjs
+      - name: Test CI scripts
+        run: |
+          node --test tests/ci/test_ci_commands.cjs
+          python -m unittest -v tests/ci/test_ci_rebuild.py

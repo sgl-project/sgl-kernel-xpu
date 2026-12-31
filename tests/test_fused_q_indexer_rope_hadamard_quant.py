@@ -120,6 +120,49 @@ def test_fused_q_indexer_rope_hadamard_quant(batch_size):
     torch.testing.assert_close(weights_out.cpu(), ref_weights_out)
 
 
+def test_fused_q_indexer_rope_hadamard_quant_offset_output():
+    """Contiguous FP8 output with storage_offset=1 must stay alignment-safe."""
+    torch.manual_seed(7)
+    batch_size, num_heads, head_dim, rope_dim, max_pos = 4, 4, 128, 64, 64
+    device = torch.device("xpu")
+
+    q_input = torch.randn(batch_size, num_heads, head_dim, dtype=torch.bfloat16)
+    weight = torch.randn(batch_size, num_heads, dtype=torch.bfloat16)
+    freqs_cis = torch.randn(max_pos, rope_dim // 2, dtype=torch.complex64)
+    positions = torch.randint(0, max_pos, (batch_size,), dtype=torch.int64)
+    weight_scale = 0.5
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+
+    ref_q_fp8 = torch.empty(q_input.shape, dtype=torch.float8_e4m3fn)
+    ref_weights_out = torch.empty((*q_input.shape[:-1], 1), dtype=torch.float32)
+    _ref_torch_impl(
+        q_input, ref_q_fp8, weight, ref_weights_out, weight_scale, freqs_real, positions
+    )
+
+    raw_q_fp8 = torch.empty(
+        batch_size * num_heads * head_dim + 1,
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    q_fp8 = raw_q_fp8[1:].view(batch_size, num_heads, head_dim)
+    weights_out = torch.empty(
+        (*q_input.shape[:-1], 1), dtype=torch.float32, device=device
+    )
+
+    fused_q_indexer_rope_hadamard_quant(
+        q_input.to(device=device),
+        q_fp8,
+        weight.to(device=device),
+        weights_out,
+        weight_scale,
+        freqs_real.to(device=device),
+        positions.to(device=device),
+    )
+
+    torch.testing.assert_close(q_fp8.cpu(), ref_q_fp8)
+    torch.testing.assert_close(weights_out.cpu(), ref_weights_out)
+
+
 if __name__ == "__main__":
     import sys
 

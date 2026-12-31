@@ -452,7 +452,7 @@ def test_gated_delta_rule_verify_commit_matches_decode(accepted_len, dtype):
         _assert_close(got, expected, dtype, "snap", "commit")
 
 
-def _run_verify(i, num_spec_tokens, token_indx=None, parents=None):
+def _run_verify(i, num_spec_tokens, token_indx=None, parents=None, sync=True):
     torch.ops.sgl_kernel.gated_delta_rule_verify(
         i["core_attn_out"],
         i["q"],
@@ -470,7 +470,8 @@ def _run_verify(i, num_spec_tokens, token_indx=None, parents=None):
         token_indx,
         parents,
     )
-    torch.xpu.synchronize()
+    if sync:
+        torch.xpu.synchronize()
 
 
 # Per-dtype tolerances, derived from the kernel-vs-reference error measured on
@@ -550,6 +551,17 @@ def _assert_matches_reference(
     assert torch.equal(i["ssm_state"], ssm_before)
 
 
+def _assert_matches_contiguous(
+    i, expected, num_spec_tokens, token_indx=None, parents=None
+):
+    _run_verify(expected, num_spec_tokens, token_indx, parents)
+    _run_verify(i, num_spec_tokens, token_indx, parents)
+    assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
+    assert torch.equal(
+        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
+    )
+
+
 def _pack_qkv_ba(i, dtype, device, total):
     """Replace q/k/v/b/a with strided views into packed buffers, the layout
     SGLang produces for target-verify (one fused qkv+ba output per step)."""
@@ -584,17 +596,7 @@ def test_gated_delta_rule_verify_strided_inputs_match_contiguous():
     assert not (
         i["b"].is_contiguous() or i["a"].is_contiguous() or i["q"].is_contiguous()
     )
-    _run_verify(expected, num_spec_tokens)
-    _run_verify(i, num_spec_tokens)
-    torch.testing.assert_close(
-        i["core_attn_out"], expected["core_attn_out"], rtol=0, atol=0
-    )
-    torch.testing.assert_close(
-        i["intermediate_states_buffer"],
-        expected["intermediate_states_buffer"],
-        rtol=0,
-        atol=0,
-    )
+    _assert_matches_contiguous(i, expected, num_spec_tokens)
 
 
 @pytest.mark.parametrize("head_v_dim", [0, 6])
@@ -658,12 +660,7 @@ def test_gated_delta_rule_verify_strided_single_tensor(which):
     i[which] = packed[:, : t.size(1)]
     assert not i[which].is_contiguous(), f"{which} must be a strided view"
 
-    _run_verify(expected, num_spec_tokens)
-    _run_verify(i, num_spec_tokens)
-    assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
-    assert torch.equal(
-        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
-    )
+    _assert_matches_contiguous(i, expected, num_spec_tokens)
 
 
 def test_gated_delta_rule_verify_inner_stride_falls_back_to_contiguous():
@@ -682,12 +679,7 @@ def test_gated_delta_rule_verify_inner_stride_falls_back_to_contiguous():
     i["q"] = base[:, :, ::3]
     assert i["q"].stride(2) == 3
 
-    _run_verify(expected, num_spec_tokens)
-    _run_verify(i, num_spec_tokens)
-    assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
-    assert torch.equal(
-        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
-    )
+    _assert_matches_contiguous(i, expected, num_spec_tokens)
 
 
 @pytest.mark.parametrize("pad,offset", [(8, 0), (1, 1)])
@@ -710,12 +702,7 @@ def test_gated_delta_rule_verify_strided_padded_and_unaligned(pad, offset):
     if offset:
         assert i["q"].data_ptr() % 16 != 0
 
-    _run_verify(expected, num_spec_tokens)
-    _run_verify(i, num_spec_tokens)
-    assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
-    assert torch.equal(
-        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
-    )
+    _assert_matches_contiguous(i, expected, num_spec_tokens)
 
 
 @pytest.mark.parametrize("case", ["transposed_q", "broadcast_b"])
@@ -746,12 +733,7 @@ def test_gated_delta_rule_verify_strided_transposed_and_broadcast(case):
     for key in ("q", "k", "v", "b", "a"):
         expected[key] = expected[key].contiguous()
 
-    _run_verify(expected, num_spec_tokens)
-    _run_verify(i, num_spec_tokens)
-    assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
-    assert torch.equal(
-        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
-    )
+    _assert_matches_contiguous(i, expected, num_spec_tokens)
 
 
 def test_gated_delta_rule_verify_strided_tree_with_token_indx():
@@ -772,12 +754,7 @@ def test_gated_delta_rule_verify_strided_tree_with_token_indx():
     _pack_qkv_ba(i, torch.bfloat16, device, total)
     assert not i["q"].is_contiguous()
 
-    _run_verify(expected, num_spec_tokens, token_indx, parents)
-    _run_verify(i, num_spec_tokens, token_indx, parents)
-    assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
-    assert torch.equal(
-        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
-    )
+    _assert_matches_contiguous(i, expected, num_spec_tokens, token_indx, parents)
 
 
 # ---------------------------------------------------------------------------
@@ -841,12 +818,7 @@ def test_gated_delta_rule_verify_wide_stride_not_truncated():
     i["q"].copy_(expected["q"])
     assert i["q"].stride(0) > 2**31
 
-    _run_verify(expected, num_spec_tokens)
-    _run_verify(i, num_spec_tokens)
-    assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
-    assert torch.equal(
-        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
-    )
+    _assert_matches_contiguous(i, expected, num_spec_tokens)
 
 
 @pytest.mark.skipif(
@@ -915,27 +887,11 @@ def test_gated_delta_rule_verify_xpu_graph_capture_replay():
 
     # Static strided buffers whose *values* change between replay calls.
     static_qkv, static_ba = _pack_qkv_ba(i, torch.bfloat16, device, total)
-    q, k, v, b, a = i["q"], i["k"], i["v"], i["b"], i["a"]
     out = i["core_attn_out"]
+    snap = i["intermediate_states_buffer"]
 
     def call():
-        torch.ops.sgl_kernel.gated_delta_rule_verify(
-            out,
-            q,
-            k,
-            v,
-            b,
-            a,
-            i["A_log"],
-            i["dt_bias"],
-            i["ssm_state"],
-            i["cache_indices"],
-            i["intermediate_states_buffer"],
-            i["intermediate_state_indices"],
-            num_spec_tokens,
-            None,
-            None,
-        )
+        _run_verify(i, num_spec_tokens, sync=False)
 
     call()  # warm up allocations before capture
     torch.xpu.synchronize()
@@ -951,12 +907,16 @@ def test_gated_delta_rule_verify_xpu_graph_capture_replay():
     torch.xpu.synchronize()
     graph.replay()
     torch.xpu.synchronize()
-    replayed = out.clone()
+    replayed_out, replayed_snap = out.clone(), snap.clone()
 
     out.zero_()
+    snap.zero_()
     call()
     torch.xpu.synchronize()
-    assert torch.equal(replayed, out), "graph replay diverged from eager"
+    assert torch.equal(replayed_out, out), "graph replay output diverged from eager"
+    assert torch.equal(
+        replayed_snap, snap
+    ), "graph replay snapshots diverged from eager"
 
 
 @pytest.mark.parametrize("bad_dtype", [torch.float64, torch.int32])
@@ -995,7 +955,7 @@ def test_gated_delta_rule_verify_empty_tokens_noop():
         1, NUM_V_HEADS, HEAD_V_DIM, dtype=torch.bfloat16, device=device
     )
     i["intermediate_states_buffer"] = torch.zeros(
-        64,
+        i["ssm_state"].size(0),
         cache_steps,
         NUM_V_HEADS,
         HEAD_V_DIM,

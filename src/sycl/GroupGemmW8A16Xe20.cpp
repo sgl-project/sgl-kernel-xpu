@@ -12,6 +12,7 @@
 #include "Utils.h"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/group_array_problem_shape.hpp"
+#include "kernels/moe/xe20/common/entry_validation.hpp"
 #include "kernels/moe/xe20/w8a16/moe_kernel.hpp"
 #include "sgl_kernel_export.h"
 #ifdef USE_MOE_JIT
@@ -142,11 +143,13 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
   TORCH_CHECK(n_experts > 0, "n_experts must be positive");
   CHECK_SHAPE(total_rows_for_experts, n_experts);
 
-  TORCH_CHECK(
-      activations.size(0) <= std::numeric_limits<int32_t>::max() &&
-          activations.size(1) <= std::numeric_limits<int32_t>::max() &&
-          output.size(1) <= std::numeric_limits<int32_t>::max(),
-      "W8A16 M, N, and K must fit in int32");
+  moe_xe20::check_xe2_2d_surface_bounds(
+      "W8A16",
+      activations.size(0),
+      activations.size(1),
+      output.size(1),
+      /*a_elem_bytes=*/2,
+      /*d_elem_bytes=*/2);
   const int total_m = static_cast<int>(activations.size(0));
   const int gemm_k = static_cast<int>(activations.size(1));
   const int gemm_n = static_cast<int>(output.size(1));
@@ -158,52 +161,10 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_w8a16(
       gemm_n >= 64 && gemm_n % 16 == 0 && gemm_k % 32 == 0,
       "W8A16 requires N >= 64 divisible by 16 and K divisible by 32");
 
-  // Resolve Layout B:
-  //   1) Preferred N-major view `[E, N, K]` with `stride(1) == 1` (zero-copy).
-  //   2) Non-square physical `[E, K, N]` with `stride(2) == 1` (zero-copy view).
-  //   3) Legacy K-major `[E, N, K]` with `stride(2) == 1` (converted on stream).
-  at::Tensor weights_b;
-  if (weights.size(1) == gemm_n && weights.size(2) == gemm_k && weights.stride(1) == 1 && weights.stride(2) >= gemm_n &&
-      (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(2))) {
-    weights_b = weights;
-  } else if (
-      gemm_n != gemm_k && weights.size(1) == gemm_k && weights.size(2) == gemm_n && weights.stride(2) == 1 &&
-      weights.stride(1) >= gemm_n &&
-      (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(1))) {
-    weights_b = weights.transpose(1, 2);
-  } else {
-    TORCH_CHECK(
-        weights.size(1) == gemm_n && weights.size(2) == gemm_k && weights.stride(2) == 1,
-        "W8A16 weights shape/stride mismatch: expected [E=",
-        n_experts,
-        ", N=",
-        gemm_n,
-        ", K=",
-        gemm_k,
-        "] with unit N-stride or unit K-stride, got shape ",
-        weights.sizes(),
-        " and stride ",
-        weights.strides());
-    weights_b = weights.transpose(1, 2).contiguous().transpose(1, 2);
-  }
-
-  const int64_t ld_b_64 = weights_b.stride(2);
-  const int64_t expert_stride_b = weights_b.stride(0);
-  // 2D block-load surface pitch / CuTe Stride<_1, int32_t> requires per-expert byte extent <= INT32_MAX (SO-5).
-  TORCH_CHECK(
-      ld_b_64 * gemm_k <= std::numeric_limits<int32_t>::max(),
-      "W8A16 per-expert weight extent exceeds int32 2D block-load surface limit");
-  const int ld_b = static_cast<int>(ld_b_64);
-  const uintptr_t weights_base_addr = reinterpret_cast<uintptr_t>(weights_b.data_ptr());
-  TORCH_CHECK(
-      (weights_base_addr % 64) == 0 && (ld_b % 16) == 0 && (n_experts == 1 || (expert_stride_b % 64) == 0),
-      "W8A16 Layout-B requires 64-byte base alignment, 16-byte pitch alignment (ld_b % 16 == 0), and "
-      "64-byte expert base alignment (expert_stride_b % 64 == 0), got base_mod_64=",
-      (weights_base_addr % 64),
-      ", ld_b=",
-      ld_b,
-      ", expert_stride_b=",
-      expert_stride_b);
+  auto layout_b = moe_xe20::resolve_xe2_8bit_layout_b("W8A16", weights, n_experts, gemm_n, gemm_k);
+  at::Tensor weights_b = std::move(layout_b.weights_b);
+  const int ld_b = layout_b.ld_b;
+  const int64_t expert_stride_b = layout_b.expert_stride_b;
 
   const bool is_mxfp8 =
       (weight_scales.scalar_type() == at::ScalarType::Byte ||

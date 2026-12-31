@@ -3219,6 +3219,37 @@ def test_moe_guard_rails_and_parameter_wrapping():
     )
     torch.testing.assert_close(out_fp8_wide, out_fp8_ref, rtol=0, atol=0)
 
+    # SO-5: Xe2 24-bit 2D block-surface height limit (2^24 rows) must be rejected
+    # on BF16 and W8A16 siblings (N=1, K=1 allocates only ~64 MiB total).
+    over_rows = (1 << 24) + 1
+    over_rows_t = torch.tensor([over_rows], dtype=torch.int32, device=device)
+    over_bf16 = torch.empty((over_rows, 1), dtype=torch.bfloat16, device=device)
+    with pytest.raises(RuntimeError, match="2\\^24"):
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20(
+            over_bf16, over_bf16, w_bf16_e1, None, over_rows_t, 1, 0, False
+        )
+    with pytest.raises(RuntimeError, match="2\\^24"):
+        torch.ops.sgl_kernel.moe_grouped_mm_nt_xe20_w8a16(
+            over_bf16, over_bf16, w_fp8_e1, s_fp8_e1, None, over_rows_t, 1
+        )
+    del over_bf16
+    torch.xpu.empty_cache()
+
+    # prepare_moe_weights normalizes non-contiguous FP8 scales at load time.
+    s1_strided = torch.nn.Parameter(
+        torch.ones((w1_fp8.shape[0] * 2, 1), dtype=torch.float32, device=device)[::2],
+        requires_grad=False,
+    )
+    s2_strided = torch.nn.Parameter(
+        torch.ones((w2_fp8.shape[0] * 2, 1), dtype=torch.float32, device=device)[::2],
+        requires_grad=False,
+    )
+    assert not s1_strided.is_contiguous() and not s2_strided.is_contiguous()
+    prepare_moe_weights(
+        w1_fp8_p, w2_fp8_p, use_fp8_w8a8=True, w1_scale=s1_strided, w2_scale=s2_strided
+    )
+    assert s1_strided.is_contiguous() and s2_strided.is_contiguous()
+
 
 # Derived tolerance for Xe2 BF16/W8A16 MoE outputs vs FP32 reference:
 # BF16 has 7 mantissa bits (1 ULP = 2^-7 = 7.8125e-3); two chained GEMMs +

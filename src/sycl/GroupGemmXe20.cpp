@@ -13,6 +13,7 @@
 #include "cutlass/gemm/group_array_problem_shape.hpp"
 #include "kernels/moe/xe20/bf16/grouped_gemm_dispatch.h"
 #include "kernels/moe/xe20/bf16/moe_kernel.hpp"
+#include "kernels/moe/xe20/common/entry_validation.hpp"
 #ifdef USE_MOE_JIT
 #include "jit/moe_jit.h"
 #endif
@@ -191,11 +192,13 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
 
   const bool is_fused_non_gated_relu2 = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::RELU2));
   const bool is_fused_gpt_oss = (fuse_act && activation_type == static_cast<int64_t>(ActivationType::SWIGLU_GPT_OSS));
-  TORCH_CHECK(
-      activations.size(0) <= std::numeric_limits<int32_t>::max() &&
-          activations.size(1) <= std::numeric_limits<int32_t>::max() &&
-          output.size(1) <= std::numeric_limits<int32_t>::max() / (fuse_act && !is_fused_non_gated_relu2 ? 2 : 1),
-      "BF16 grouped GEMM M, N, and K must fit in int32");
+  moe_xe20::check_xe2_2d_surface_bounds(
+      "BF16 grouped GEMM",
+      activations.size(0),
+      activations.size(1),
+      output.size(1),
+      /*a_elem_bytes=*/2,
+      /*d_elem_bytes=*/2);
   const int total_m = static_cast<int>(activations.size(0));
   const int gemm_k = static_cast<int>(activations.size(1));
   TORCH_CHECK(output.size(0) == total_m, "output must have the same number of rows as activations");
@@ -203,6 +206,13 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
   const int gemm_n =
       (fuse_act && !is_fused_non_gated_relu2) ? static_cast<int>(output.size(1) * 2) : static_cast<int>(output.size(1));
   TORCH_CHECK(gemm_n > 0 && gemm_k > 0, "BF16 grouped GEMM requires positive N and K, got N=", gemm_n, ", K=", gemm_k);
+  TORCH_CHECK(
+      (gemm_k % 8 == 0) && (gemm_n % 8 == 0),
+      "BF16 grouped GEMM 2D block load/store requires N and K to be 16-byte aligned (multiples of 8 BF16 elements), "
+      "got N=",
+      gemm_n,
+      ", K=",
+      gemm_k);
   const int avg_m = static_cast<int>(total_m / n_experts);
 
   at::Tensor weights_b;
@@ -314,32 +324,10 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20(
   at::Tensor atomic_buffer = at::empty({static_cast<long>(1)}, activations.options().dtype(at::kInt));
   bool with_bias = bias.has_value();
   void* bias_ptr = with_bias ? bias->data_ptr() : nullptr;
-  const int64_t ld_b_64 = weights_b.stride(2);
-  const int64_t expert_stride_b = weights_b.stride(0);
-  // 2D block-load surface pitch / CuTe Stride<_1, int32_t> requires per-expert byte extent <= INT32_MAX (SO-5).
-  TORCH_CHECK(
-      ld_b_64 * gemm_k * static_cast<int64_t>(weights_b.element_size()) <= std::numeric_limits<int32_t>::max(),
-      "BF16 per-expert weight extent exceeds int32 2D block-load surface limit");
-  const int ld_b = static_cast<int>(ld_b_64);
-  const uintptr_t weights_base_addr = reinterpret_cast<uintptr_t>(weights_b.data_ptr());
-  const int64_t elem_bytes = static_cast<int64_t>(weights_b.element_size());
-  TORCH_CHECK(
-      (gemm_k * elem_bytes) % 16 == 0 && (gemm_n * elem_bytes) % 16 == 0,
-      "BF16 grouped GEMM 2D block load/store requires N and K to be 16-byte aligned (multiples of 8 BF16 elements), "
-      "got N=",
-      gemm_n,
-      ", K=",
-      gemm_k);
-  TORCH_CHECK(
-      (weights_base_addr % 64) == 0 && (ld_b * elem_bytes) % 16 == 0 &&
-          (n_experts == 1 || (expert_stride_b * elem_bytes) % 64 == 0),
-      "BF16 Layout-B requires 64-byte base alignment, 16-byte pitch alignment, and 64-byte expert base alignment, got "
-      "base_mod_64=",
-      (weights_base_addr % 64),
-      ", ld_b=",
-      ld_b,
-      ", expert_stride_b=",
-      expert_stride_b);
+  auto layout_b = moe_xe20::validate_xe2_layout_b("BF16", std::move(weights_b), n_experts, gemm_k);
+  weights_b = std::move(layout_b.weights_b);
+  const int ld_b = layout_b.ld_b;
+  const int64_t expert_stride_b = layout_b.expert_stride_b;
 
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
   // Grouped GEMM: sum over experts of (m_e, K) @ (K, N). Total M rows summed as total_m.

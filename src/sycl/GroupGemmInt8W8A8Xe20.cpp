@@ -20,6 +20,7 @@
 #include "SGLKernelPerf.h"
 #include "Utils.h"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
+#include "kernels/moe/xe20/common/entry_validation.hpp"
 #include "kernels/moe/xe20/w8a8_int8/moe_kernel.hpp"
 #include "sgl_kernel_export.h"
 
@@ -550,19 +551,13 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
     TORCH_CHECK(b.device() == activations.device(), "bias must be on the same device as activations");
   }
 
-  constexpr int64_t kXe2Block2DMaxDim = int64_t{1} << 24;
-  TORCH_CHECK(
-      activations.size(0) <= kXe2Block2DMaxDim,
-      "INT8 W8A8 M_total (",
+  moe_xe20::check_xe2_2d_surface_bounds(
+      "INT8 W8A8",
       activations.size(0),
-      ") exceeds Xe2 2D block-surface height limit (2^24)");
-  TORCH_CHECK(
-      activations.size(1) <= kXe2Block2DMaxDim && output.size(1) * 2 <= kXe2Block2DMaxDim,
-      "INT8 W8A8 K or N*2 exceeds Xe2 2D block-surface width/pitch limit (2^24 bytes)");
-  TORCH_CHECK(
-      activations.size(0) * output.size(1) <= std::numeric_limits<int32_t>::max() &&
-          activations.size(0) * activations.size(1) <= std::numeric_limits<int32_t>::max(),
-      "INT8 W8A8 M*N and M*K element counts must fit in int32 for 2D surface strides");
+      activations.size(1),
+      output.size(1),
+      /*a_elem_bytes=*/1,
+      /*d_elem_bytes=*/2);
   const int total_m = static_cast<int>(activations.size(0));
   const int gemm_k = static_cast<int>(activations.size(1));
   const int gemm_n = static_cast<int>(output.size(1));
@@ -580,47 +575,10 @@ SGL_KERNEL_EXPORT void moe_grouped_mm_nt_xe20_int8_w8a8(
   const bool output_unaligned = (reinterpret_cast<uintptr_t>(output.data_ptr()) % 64) != 0;
   at::Tensor output_aligned = output_unaligned ? at::empty_like(output) : output;
 
-  at::Tensor weights_b;
-  if (weights.size(1) == gemm_n && weights.size(2) == gemm_k && weights.stride(1) == 1 && weights.stride(2) >= gemm_n &&
-      (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(2))) {
-    weights_b = weights;
-  } else if (
-      gemm_n != gemm_k && weights.size(1) == gemm_k && weights.size(2) == gemm_n && weights.stride(2) == 1 &&
-      weights.stride(1) >= gemm_n &&
-      (n_experts == 1 || weights.stride(0) >= static_cast<int64_t>(gemm_k) * weights.stride(1))) {
-    weights_b = weights.transpose(1, 2);
-  } else {
-    TORCH_CHECK(
-        weights.size(1) == gemm_n && weights.size(2) == gemm_k && weights.stride(2) == 1,
-        "INT8 W8A8 weights shape/stride mismatch: expected [E=",
-        n_experts,
-        ", N=",
-        gemm_n,
-        ", K=",
-        gemm_k,
-        "] with unit N-stride or unit K-stride, got shape ",
-        weights.sizes(),
-        " and stride ",
-        weights.strides());
-    weights_b = weights.transpose(1, 2).contiguous().transpose(1, 2);
-  }
-
-  const int64_t ld_b_64 = weights_b.stride(2);
-  const int64_t expert_stride_b = weights_b.stride(0);
-  TORCH_CHECK(
-      ld_b_64 <= kXe2Block2DMaxDim && ld_b_64 * gemm_k <= std::numeric_limits<int32_t>::max(),
-      "INT8 W8A8 per-expert weight pitch/extent exceeds Xe2 2D block-load surface limit");
-  const int ld_b = static_cast<int>(ld_b_64);
-  const uintptr_t weights_base_addr = reinterpret_cast<uintptr_t>(weights_b.data_ptr());
-  TORCH_CHECK(
-      (weights_base_addr % 64) == 0 && (ld_b % 16) == 0 && (n_experts == 1 || (expert_stride_b % 64) == 0),
-      "INT8 W8A8 Layout-B requires 64-byte base alignment, 16-byte pitch alignment, and "
-      "64-byte expert base alignment, got base_mod_64=",
-      (weights_base_addr % 64),
-      ", ld_b=",
-      ld_b,
-      ", expert_stride_b=",
-      expert_stride_b);
+  auto layout_b = moe_xe20::resolve_xe2_8bit_layout_b("INT8 W8A8", weights, n_experts, gemm_n, gemm_k);
+  at::Tensor weights_b = std::move(layout_b.weights_b);
+  const int ld_b = layout_b.ld_b;
+  const int64_t expert_stride_b = layout_b.expert_stride_b;
 
   using ScaleMode = moe_w8a8_int8::ScaleMode;
   TORCH_CHECK(

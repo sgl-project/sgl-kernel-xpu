@@ -115,14 +115,22 @@ def _reference_verify(
 
 
 def _make_inputs(
-    num_spec_decodes, num_spec_tokens, dtype, device, nk=NUM_K_HEADS, nv=NUM_V_HEADS
+    num_spec_decodes,
+    num_spec_tokens,
+    dtype,
+    device,
+    nk=NUM_K_HEADS,
+    nv=NUM_V_HEADS,
+    hk=HEAD_K_DIM,
+    hv=HEAD_V_DIM,
+    seed=0,
+    rows=None,
 ):
-    hk, hv = HEAD_K_DIM, HEAD_V_DIM
     total = num_spec_decodes * num_spec_tokens
-    cache_bs = max(64, num_spec_decodes * 2)
-    scratch_rows = max(64, num_spec_decodes * 2)
+    cache_bs = rows if rows is not None else max(64, num_spec_decodes * 2)
+    scratch_rows = cache_bs
 
-    g = torch.Generator(device=device).manual_seed(0)
+    g = torch.Generator(device=device).manual_seed(seed)
     rnd = lambda *s: torch.randn(*s, dtype=dtype, device=device, generator=g)
 
     q = rnd(total, nk, hk)
@@ -137,7 +145,7 @@ def _make_inputs(
     # Distinct rows so committed-pool/scratch aliasing bugs surface as
     # mismatches rather than silently canceling out. randperm requires a CPU
     # generator; move the result to `device` afterwards.
-    cpu_g = torch.Generator(device="cpu").manual_seed(0)
+    cpu_g = torch.Generator(device="cpu").manual_seed(seed)
     cache_indices = (
         torch.randperm(cache_bs, generator=cpu_g)[:num_spec_decodes]
         .to(torch.int32)
@@ -230,78 +238,19 @@ def test_gated_delta_rule_verify_strided_inputs(dtype):
     device = torch.device("xpu")
     num_spec_decodes, num_spec_tokens = 3, 4
     inputs = _make_inputs(num_spec_decodes, num_spec_tokens, dtype, device)
-
     q_dim = NUM_K_HEADS * HEAD_K_DIM
     v_dim = NUM_V_HEADS * HEAD_V_DIM
-    packed_qkv = torch.empty(
-        num_spec_decodes * num_spec_tokens,
-        2 * q_dim + v_dim,
-        dtype=dtype,
-        device=device,
-    )
-    packed_qkv[:, :q_dim].copy_(inputs["q"].reshape(-1, q_dim))
-    packed_qkv[:, q_dim : 2 * q_dim].copy_(inputs["k"].reshape(-1, q_dim))
-    packed_qkv[:, 2 * q_dim :].copy_(inputs["v"].reshape(-1, v_dim))
-    inputs["q"] = packed_qkv[:, :q_dim].view(-1, NUM_K_HEADS, HEAD_K_DIM)
-    inputs["k"] = packed_qkv[:, q_dim : 2 * q_dim].view(-1, NUM_K_HEADS, HEAD_K_DIM)
-    inputs["v"] = packed_qkv[:, 2 * q_dim :].view(-1, NUM_V_HEADS, HEAD_V_DIM)
-
-    packed_ba = torch.empty(
-        num_spec_decodes * num_spec_tokens,
-        2 * NUM_V_HEADS,
-        dtype=dtype,
-        device=device,
-    )
-    packed_ba[:, :NUM_V_HEADS].copy_(inputs["b"])
-    packed_ba[:, NUM_V_HEADS:].copy_(inputs["a"])
-    inputs["b"] = packed_ba[:, :NUM_V_HEADS]
-    inputs["a"] = packed_ba[:, NUM_V_HEADS:]
+    _pack_qkv_ba(inputs, dtype, device, num_spec_decodes * num_spec_tokens)
 
     assert not inputs["q"].is_contiguous()
     assert inputs["q"].stride(0) == 2 * q_dim + v_dim
     assert inputs["b"].stride(0) == 2 * NUM_V_HEADS
 
     ssm_state_before = inputs["ssm_state"].clone()
-    torch.ops.sgl_kernel.gated_delta_rule_verify(
-        inputs["core_attn_out"],
-        inputs["q"],
-        inputs["k"],
-        inputs["v"],
-        inputs["b"],
-        inputs["a"],
-        inputs["A_log"],
-        inputs["dt_bias"],
-        inputs["ssm_state"],
-        inputs["cache_indices"],
-        inputs["intermediate_states_buffer"],
-        inputs["intermediate_state_indices"],
-        num_spec_tokens,
-        None,
-        None,
+    _run_verify(inputs, num_spec_tokens)
+    _assert_matches_reference(
+        inputs, ssm_state_before, num_spec_tokens, dtype, "strided"
     )
-    torch.xpu.synchronize()
-
-    reference, reference_snapshots = _reference_verify(
-        inputs["q"],
-        inputs["k"],
-        inputs["v"],
-        inputs["b"],
-        inputs["a"],
-        inputs["A_log"],
-        inputs["dt_bias"],
-        ssm_state_before,
-        inputs["cache_indices"],
-        num_spec_tokens,
-    )
-    _assert_close(inputs["core_attn_out"], reference, dtype, "out", "strided")
-    snapshots = torch.stack(
-        [
-            inputs["intermediate_states_buffer"][int(row)]
-            for row in inputs["intermediate_state_indices"]
-        ]
-    )
-    _assert_close(snapshots, reference_snapshots, dtype, "snap", "strided")
-    torch.testing.assert_close(inputs["ssm_state"], ssm_state_before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -574,6 +523,33 @@ def _assert_close(actual, expected, dtype, kind="out", label=""):
     torch.testing.assert_close(a, e, rtol=rtol, atol=atol)
 
 
+def _assert_matches_reference(
+    i, ssm_before, num_spec_tokens, dtype, label, parents=None, snap_kind="snap"
+):
+    ref_out, ref_snapshots = _reference_verify(
+        i["q"],
+        i["k"],
+        i["v"],
+        i["b"],
+        i["a"],
+        i["A_log"],
+        i["dt_bias"],
+        ssm_before,
+        i["cache_indices"],
+        num_spec_tokens,
+        retrieve_parent_token=parents,
+    )
+    _assert_close(i["core_attn_out"], ref_out, dtype, "out", label)
+    got_snapshots = torch.stack(
+        [
+            i["intermediate_states_buffer"][int(row)]
+            for row in i["intermediate_state_indices"]
+        ]
+    )
+    _assert_close(got_snapshots, ref_snapshots, dtype, snap_kind, label)
+    assert torch.equal(i["ssm_state"], ssm_before)
+
+
 def _pack_qkv_ba(i, dtype, device, total):
     """Replace q/k/v/b/a with strided views into packed buffers, the layout
     SGLang produces for target-verify (one fused qkv+ba output per step)."""
@@ -592,7 +568,7 @@ def _pack_qkv_ba(i, dtype, device, total):
     packed_ba[:, NUM_V_HEADS:].copy_(i["a"])
     i["b"] = packed_ba[:, :NUM_V_HEADS]
     i["a"] = packed_ba[:, NUM_V_HEADS:]
-    return i
+    return packed_qkv, packed_ba
 
 
 def test_gated_delta_rule_verify_strided_inputs_match_contiguous():
@@ -709,6 +685,9 @@ def test_gated_delta_rule_verify_inner_stride_falls_back_to_contiguous():
     _run_verify(expected, num_spec_tokens)
     _run_verify(i, num_spec_tokens)
     assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
+    assert torch.equal(
+        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
+    )
 
 
 @pytest.mark.parametrize("pad,offset", [(8, 0), (1, 1)])
@@ -734,6 +713,9 @@ def test_gated_delta_rule_verify_strided_padded_and_unaligned(pad, offset):
     _run_verify(expected, num_spec_tokens)
     _run_verify(i, num_spec_tokens)
     assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
+    assert torch.equal(
+        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
+    )
 
 
 @pytest.mark.parametrize("case", ["transposed_q", "broadcast_b"])
@@ -790,28 +772,8 @@ def test_gated_delta_rule_verify_strided_tree_with_token_indx():
     _pack_qkv_ba(i, torch.bfloat16, device, total)
     assert not i["q"].is_contiguous()
 
-    def run(inputs, out):
-        torch.ops.sgl_kernel.gated_delta_rule_verify(
-            out,
-            inputs["q"],
-            inputs["k"],
-            inputs["v"],
-            inputs["b"],
-            inputs["a"],
-            inputs["A_log"],
-            inputs["dt_bias"],
-            inputs["ssm_state"],
-            inputs["cache_indices"],
-            inputs["intermediate_states_buffer"],
-            inputs["intermediate_state_indices"],
-            num_spec_tokens,
-            token_indx,
-            parents,
-        )
-        torch.xpu.synchronize()
-
-    run(expected, expected["core_attn_out"])
-    run(i, i["core_attn_out"])
+    _run_verify(expected, num_spec_tokens, token_indx, parents)
+    _run_verify(i, num_spec_tokens, token_indx, parents)
     assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
     assert torch.equal(
         i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
@@ -828,75 +790,27 @@ def test_gated_delta_rule_verify_head_dim_coverage(head_k_dim, head_v_dim):
     1, 2, 4, 8) and a non-power-of-two ``head_v_dim``."""
     device = torch.device("xpu")
     num_spec_decodes, num_spec_tokens = 2, 3
-    nk, nv = 4, 8
-    total = num_spec_decodes * num_spec_tokens
-    rows = max(16, num_spec_decodes * 2)
-    g = torch.Generator(device=device).manual_seed(7)
-    rnd = lambda *s: torch.randn(*s, dtype=torch.bfloat16, device=device, generator=g)
-
-    cpu_g = torch.Generator(device="cpu").manual_seed(7)
-    inputs = dict(
-        q=rnd(total, nk, head_k_dim),
-        k=rnd(total, nk, head_k_dim),
-        v=rnd(total, nv, head_v_dim),
-        b=rnd(total, nv),
-        a=rnd(total, nv),
-        A_log=torch.randn(nv, dtype=torch.float32, device=device, generator=g),
-        dt_bias=rnd(nv),
-        ssm_state=rnd(rows, nv, head_v_dim, head_k_dim),
-        cache_indices=torch.randperm(rows, generator=cpu_g)[:num_spec_decodes]
-        .to(torch.int32)
-        .to(device),
-        intermediate_states_buffer=torch.zeros(
-            rows,
-            num_spec_tokens,
-            nv,
-            head_v_dim,
-            head_k_dim,
-            dtype=torch.bfloat16,
-            device=device,
-        ),
-        intermediate_state_indices=torch.randperm(rows, generator=cpu_g)[
-            :num_spec_decodes
-        ]
-        .to(torch.int32)
-        .to(device),
-        core_attn_out=torch.zeros(
-            total, nv, head_v_dim, dtype=torch.bfloat16, device=device
-        ),
+    inputs = _make_inputs(
+        num_spec_decodes,
+        num_spec_tokens,
+        torch.bfloat16,
+        device,
+        nk=4,
+        nv=8,
+        hk=head_k_dim,
+        hv=head_v_dim,
+        seed=7,
+        rows=16,
     )
     ssm_before = inputs["ssm_state"].clone()
     _run_verify(inputs, num_spec_tokens)
-
-    ref_out, ref_snap = _reference_verify(
-        inputs["q"],
-        inputs["k"],
-        inputs["v"],
-        inputs["b"],
-        inputs["a"],
-        inputs["A_log"],
-        inputs["dt_bias"],
+    _assert_matches_reference(
+        inputs,
         ssm_before,
-        inputs["cache_indices"],
         num_spec_tokens,
-    )
-    _assert_close(
-        inputs["core_attn_out"],
-        ref_out,
         torch.bfloat16,
-        "out",
         f"hk{head_k_dim}/hv{head_v_dim}",
     )
-    snaps = torch.stack(
-        [
-            inputs["intermediate_states_buffer"][int(row)]
-            for row in inputs["intermediate_state_indices"]
-        ]
-    )
-    _assert_close(
-        snaps, ref_snap, torch.bfloat16, "snap", f"hk{head_k_dim}/hv{head_v_dim}"
-    )
-    assert torch.equal(inputs["ssm_state"], ssm_before)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32])
@@ -906,26 +820,7 @@ def test_gated_delta_rule_verify_fp32_activation(dtype):
     i = _make_inputs(num_spec_decodes, num_spec_tokens, dtype, device)
     ssm_before = i["ssm_state"].clone()
     _run_verify(i, num_spec_tokens)
-    ref_out, ref_snap = _reference_verify(
-        i["q"],
-        i["k"],
-        i["v"],
-        i["b"],
-        i["a"],
-        i["A_log"],
-        i["dt_bias"],
-        ssm_before,
-        i["cache_indices"],
-        num_spec_tokens,
-    )
-    _assert_close(i["core_attn_out"], ref_out, dtype, "out", "fp32")
-    snaps = torch.stack(
-        [
-            i["intermediate_states_buffer"][int(row)]
-            for row in i["intermediate_state_indices"]
-        ]
-    )
-    _assert_close(snaps, ref_snap, dtype, "snap", "fp32")
+    _assert_matches_reference(i, ssm_before, num_spec_tokens, dtype, "fp32")
 
 
 # ---------------------------------------------------------------------------
@@ -949,6 +844,9 @@ def test_gated_delta_rule_verify_wide_stride_not_truncated():
     _run_verify(expected, num_spec_tokens)
     _run_verify(i, num_spec_tokens)
     assert torch.equal(i["core_attn_out"], expected["core_attn_out"])
+    assert torch.equal(
+        i["intermediate_states_buffer"], expected["intermediate_states_buffer"]
+    )
 
 
 @pytest.mark.skipif(
@@ -992,28 +890,13 @@ def test_gated_delta_rule_verify_stride_crossing_2gb():
             assert i["q"].stride(0) > 2**31 and i["k"].stride(0) > 2**31
 
             _run_verify(i, num_spec_tokens)
-            ref_out, ref_snap = _reference_verify(
-                i["q"],
-                i["k"],
-                i["v"],
-                i["b"],
-                i["a"],
-                i["A_log"],
-                i["dt_bias"],
+            _assert_matches_reference(
+                i,
                 ssm_before,
-                i["cache_indices"],
                 num_spec_tokens,
+                torch.bfloat16,
+                f"wide_B{num_spec_decodes}_T{num_spec_tokens}",
             )
-            tag = f"wide_B{num_spec_decodes}_T{num_spec_tokens}"
-            _assert_close(i["core_attn_out"], ref_out, torch.bfloat16, "out", tag)
-            snaps = torch.stack(
-                [
-                    i["intermediate_states_buffer"][int(row)]
-                    for row in i["intermediate_state_indices"]
-                ]
-            )
-            _assert_close(snaps, ref_snap, torch.bfloat16, "snap", tag)
-            assert torch.equal(i["ssm_state"], ssm_before)
     finally:
         del flat
 
@@ -1031,24 +914,9 @@ def test_gated_delta_rule_verify_xpu_graph_capture_replay():
     i = _make_inputs(num_spec_decodes, num_spec_tokens, torch.bfloat16, device)
 
     # Static strided buffers whose *values* change between replay calls.
-    q_dim = NUM_K_HEADS * HEAD_K_DIM
-    v_dim = NUM_V_HEADS * HEAD_V_DIM
-    static_qkv = torch.empty(
-        total, 2 * q_dim + v_dim, dtype=torch.bfloat16, device=device
-    )
-    static_qkv[:, :q_dim].copy_(i["q"].reshape(-1, q_dim))
-    static_qkv[:, q_dim : 2 * q_dim].copy_(i["k"].reshape(-1, q_dim))
-    static_qkv[:, 2 * q_dim :].copy_(i["v"].reshape(-1, v_dim))
-    q = static_qkv[:, :q_dim].view(-1, NUM_K_HEADS, HEAD_K_DIM)
-    k = static_qkv[:, q_dim : 2 * q_dim].view(-1, NUM_K_HEADS, HEAD_K_DIM)
-    v = static_qkv[:, 2 * q_dim :].view(-1, NUM_V_HEADS, HEAD_V_DIM)
-    static_ba = torch.cat((i["b"], i["a"]), dim=1)
-    b = static_ba[:, :NUM_V_HEADS]
-    a = static_ba[:, NUM_V_HEADS:]
-
-    out = torch.zeros(
-        total, NUM_V_HEADS, HEAD_V_DIM, dtype=torch.bfloat16, device=device
-    )
+    static_qkv, static_ba = _pack_qkv_ba(i, torch.bfloat16, device, total)
+    q, k, v, b, a = i["q"], i["k"], i["v"], i["b"], i["a"]
+    out = i["core_attn_out"]
 
     def call():
         torch.ops.sgl_kernel.gated_delta_rule_verify(

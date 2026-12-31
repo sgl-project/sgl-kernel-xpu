@@ -137,6 +137,7 @@ suites = {
         TestFile("test_mono_decode_qwen4_rows.py", 60, isolated=True),
         TestFile("test_mono_decode_qwen4_rope.py", 3),
         TestFile("test_gated_delta_rule.py", 12),
+        TestFile("test_gated_delta_rule_verify.py", 5),
         TestFile("minicpm5/test_numerics.py", 3),
         TestFile("minicpm5/test_decode.py", 120, isolated=True),
         TestFile("minicpm5/test_draft.py", 120, isolated=True),

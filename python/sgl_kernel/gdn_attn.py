@@ -251,7 +251,8 @@ def gated_delta_rule_verify(
     ``update_mamba_state_after_mtp_verify``).
 
     Writes results in place into ``core_attn_out`` and
-    ``intermediate_states_buffer``.
+    ``intermediate_states_buffer``. A zero-token call (``q.size(0) == 0``) is
+    validated and is a no-op: nothing is written.
 
     Args:
         core_attn_out: ``[num_spec_decodes * num_spec_tokens, num_v_heads,

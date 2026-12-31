@@ -48,6 +48,9 @@ void gguf_launch(
   static constexpr int kMaxThreadsPerSM = 512;
   TORCH_CHECK(
       kMaxThreadsPerSM % max_threads_per_workgroup == 0, "MaxThreadsPerSM must be divisible by MaxThreadsPerWorkgroup");
+  static_assert(
+      Policy::StealChunk * (kMaxThreadsPerSM / decltype(size(mma))::value) <= kGGUFStealOvershootPerXeCore,
+      "the last steals of an Xe core's work-groups must fit kGGUFStealOvershootPerXeCore");
 
   sycl::range<3> local(1, 1, max_threads_per_workgroup);
   sycl::range<3> global(1, sm_count * kMaxThreadsPerSM / max_threads_per_workgroup, 1);

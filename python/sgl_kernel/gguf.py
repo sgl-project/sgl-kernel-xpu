@@ -32,10 +32,11 @@ logical shape [N, K] of the weight. The prepared planes are read by
   written (the returned tensor is allocated with torch.empty, so they hold
   unspecified values). N must be a multiple of 8, and of 32 with several
   experts. With FP16 input, the K-quants also round each group's scale and
-  minimum to FP16, so the GGUF block scales must keep them finite: |d|, |dmin| <
-  65504 / 63 for Q4_K and Q5_K, |d| < 65504 / 128 for Q6_K (real GGUF weights
-  are orders of magnitude below). Past that bound the output can hold inf or NaN
-  where the exact result is finite.
+  minimum to FP16, so the GGUF block scales must keep them finite: |d|, |dmin| <=
+  1039 for Q4_K and Q5_K, |d| <= 511.75 for Q6_K, the largest FP16 values whose
+  product with the largest scale code (63, -128) is at most 65504 (real GGUF
+  weights are orders of magnitude below). Past that bound the output can hold
+  inf or NaN where the exact result is finite.
 
 Every plane must be 64-byte aligned. The prepare functions allocate the planes
 with torch.empty, which gives such tensors; a view at an offset into one may not

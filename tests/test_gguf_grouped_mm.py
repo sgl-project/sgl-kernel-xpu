@@ -123,9 +123,9 @@ def test_grouped_mm_clamps_rows_per_expert(fmt):
 
 
 def near_bound_raw(fmt, n, k, seed):
-    """K-quant blocks whose group scales and minimums sit just inside the FP16
-    bound of gguf.py (largest d, dmin and scale codes), with codes kept to the
-    two that leave the weight finite in FP16, one of them scaled by 0."""
+    """K-quant blocks whose group scales and minimums sit at the FP16 bound of
+    gguf.py (the largest d, dmin and scale codes it allows), with codes kept to
+    the two that leave the weight finite in FP16, one of them scaled by 0."""
     rng = np.random.default_rng(seed)
     blocks = k // BLOCK_VALUES[fmt]
     raw = np.zeros((n, blocks, BLOCK_BYTES[fmt]), dtype=np.uint8)
@@ -135,7 +135,7 @@ def near_bound_raw(fmt, n, k, seed):
         raw[..., :128] = nibbles[..., :128]
         raw[..., 128:192] = 0xAA
         raw[..., 192:208] = np.int8(-128).view(np.uint8)
-        d = np.float16(511)  # 511 * 128 = 65408 < 65504
+        d = np.float16(511.75)  # 511.75 * 128 = 65504, the largest finite FP16
         raw[..., 208:210] = np.array([d]).view(np.uint8)
     else:
         # All 6-bit scale and minimum codes 63; q = nibble (no high bits) is 0
@@ -156,7 +156,7 @@ def test_grouped_mm_scales_near_fp16_bound(fmt, dtype, rows):
     stay finite, also for the code scaled by 0."""
     experts, n, k = len(rows), 64, 512
     raw = near_bound_raw(fmt, experts * n, k, seed=len(rows))
-    # Weights up to 65472 in magnitude; small inputs keep the output in FP16.
+    # Weights up to 65504 in magnitude; small inputs keep the output in FP16.
     x = inputs(sum(rows), k, dtype, seed=2) * 2.0**-10
     actual = op(fmt, "grouped_mm")(x, prepare(fmt, raw), device_rows(rows))
     assert bool(actual.isfinite().all())

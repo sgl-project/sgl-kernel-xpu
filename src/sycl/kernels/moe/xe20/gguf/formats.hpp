@@ -46,6 +46,16 @@ struct gguf_q6_k {
   using ElementB = uint8_t;
 };
 
+// Tiles past the last one that the work-stealing scheduler (grouped_gemm.hpp)
+// can index: each work-group's last steal may start past the last tile, and
+// later steals only go further, so at most StealChunk x work-groups. The host
+// keeps this many tiles of room below the 32-bit limit.
+constexpr int64_t kGGUFStealOvershoot = int64_t{1} << 16;
+// The same per Xe core, which runs 512 work-items' worth of work-groups: at most
+// StealChunk x 512 / work-group size, static_asserted for every launch policy.
+// The host checks Xe cores x this against kGGUFStealOvershoot.
+constexpr int64_t kGGUFStealOvershootPerXeCore = 16;
+
 // planes: every expert's [E, N, ..] planes, unused ones null. atomic_buffer: one
 // int32, zero on entry (the work-stealing counter).
 template <class Format, class Policy, typename ElementA>

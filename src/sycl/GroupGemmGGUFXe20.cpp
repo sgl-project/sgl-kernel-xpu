@@ -18,6 +18,7 @@
 #include <sycl/sycl.hpp>
 
 #include "sgl_kernel_export.h"
+#include "sycl/Device.h"
 #include "sycl/Utils.h"
 #include "sycl/kernels/gguf/gguf_checks.hpp"
 #include "sycl/kernels/moe/xe20/gguf/formats.hpp"
@@ -68,9 +69,6 @@ using gguf::PlaneSpec;
 
 // A 2D block message addresses a surface of at most 2^24 rows and 2^24 bytes per row.
 constexpr int64_t kBlock2DMaxDim = int64_t{1} << 24;
-// Upper bound on the work-group count of the persistent launch (subslices x 512
-// work-items / work-group size), with room to spare.
-constexpr int64_t kMaxWorkGroups = 1 << 16;
 
 // output [total_m, N], input [total_m, K]; weights and planes [E, N, K/div];
 // rows_per_expert [E]. Returns the launch policy id.
@@ -121,7 +119,7 @@ int check_grouped_mm(
   // 64-bit). The surfaces must fit a 2D block message: A and D are [total_m, K]
   // and [total_m, N] of 2-byte values, B is at most a tile past N rows of at most
   // K bytes. The tile index times the tile width, at most every expert's M tiles
-  // times the padded N plus one steal per work-group, must fit in int.
+  // times the padded N plus the overshoot of the last steals, must fit in int.
   const int policy_id = moe_w4a16::select_w4a16_policy_id(total_m / experts, n, k);
   const int64_t tile_m = moe_w4a16::w4a16_launch_policy_tiles::m[policy_id],
                 tile_n = moe_w4a16::w4a16_launch_policy_tiles::n[policy_id];
@@ -131,7 +129,12 @@ int check_grouped_mm(
       ": total_m must be at most 2^24, and K and N at most 2^23 (2D block surface limits)");
   const int64_t m_tiles = total_m / tile_m + experts;
   TORCH_CHECK(
-      m_tiles <= INT32_MAX / moe_w4a16::w4a16_round_up(n, tile_n) - kMaxWorkGroups,
+      device_subslice_count(input.get_device()) * moe_w4a16::kGGUFStealOvershootPerXeCore <=
+          moe_w4a16::kGGUFStealOvershoot,
+      op,
+      ": too many Xe cores for the work-stealing room of 32-bit tile indexing");
+  TORCH_CHECK(
+      m_tiles <= INT32_MAX / moe_w4a16::w4a16_round_up(n, tile_n) - moe_w4a16::kGGUFStealOvershoot,
       op,
       ": too many tiles for 32-bit tile indexing (total_m / ",
       tile_m,

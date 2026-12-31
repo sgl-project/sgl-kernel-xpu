@@ -297,8 +297,8 @@ struct Decoder {
   using Tile = std::conditional_t<kQ6, TileQ6<TA>, std::conditional_t<kQ5, TileQ5<TA>, TileQ4<TA>>>;
 
   // A tile scale operand: f32 for bf16 A, fp16 bits for fp16 A. fp16 assumes the
-  // group scale and minimum are finite in fp16: |d|, |dmin| < 65504 / 63 (Q4_K, Q5_K)
-  // and |d| < 65504 / 128 (Q6_K).
+  // group scale and minimum are finite in fp16: |d|, |dmin| <= 1039 (Q4_K, Q5_K) and
+  // |d| <= 511.75 (Q6_K), so that d times the largest code (63, -128) is <= 65504.
   static CUTE_DEVICE auto scale_operand(float value) {
     if constexpr (kBF16) {
       return value;
@@ -421,18 +421,22 @@ struct Decoder {
     using SL = decltype(sl0);
     constexpr int values = size(SL{}) / size<0>(SL{});
     static_assert(values == 32, "the GGUF K-quant decode expects 32 B values per work-item");
-    if constexpr (kQ6) {
-      // SGL_KQ6_ATOM* scale fragment values 0 .. 15 (i < 8 of both channels) by
-      // the tile's first 16-value group: in every lane they must hold K 0 .. 15
-      // of the tile (mode 1 of the B fragment's (N, K) coordinates).
-      using TV = decltype(dst.tv_layout());
-      for_each(make_int_sequence<intel::_SGSize::value>{}, [](auto lane) {
-        for_each(make_int_sequence<values>{}, [lane](auto v) {
-          constexpr int k = decltype(get<1>(TV{}(lane, v)))::value;
-          static_assert(k / 16 == decltype(v)::value / 16, "Q6_K fragment values 0 .. 15 must be the tile's K 0 .. 15");
-        });
+    // The scales are picked per (channel, K group) from the B fragment's (N, K)
+    // coordinates as the decode assumes them, so pin those: in every lane,
+    // fragment value v must be in the column of channel v % 2, which gemm.hpp
+    // loads as lane / 2 + 8 * channel of the 16-column n-block; and for Q6_K,
+    // whose SGL_KQ6_ATOM* scale values 0 .. 15 (i < 8 of both channels) by the
+    // tile's first 16-value group, at K 0 .. 15 of the tile for v < 16.
+    using TV = decltype(dst.tv_layout());
+    for_each(make_int_sequence<intel::_SGSize::value>{}, [](auto lane) {
+      for_each(make_int_sequence<values>{}, [lane](auto v) {
+        constexpr int l = decltype(lane)::value, i = decltype(v)::value;
+        constexpr int n = decltype(get<0>(TV{}(lane, v)))::value;
+        constexpr int k = decltype(get<1>(TV{}(lane, v)))::value;
+        static_assert(n == l / 2 + 8 * (i % 2), "K-quant fragment value v must be in the column of channel v % 2");
+        static_assert(!kQ6 || k / 16 == i / 16, "Q6_K fragment values 0 .. 15 must be the tile's K 0 .. 15");
       });
-    }
+    });
     auto rlayout = coalesce(composition(right_inverse(dl0), sl0));
     auto vrlayout = composition(
         composition(Layout<Shape<intel::_SGSize, Int<values>>, Stride<_0, _1>>{}, rlayout),

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Heuristic scanner for int32 stride / offset overflow in src/ and include/ (see SKILL.md).
+"""Heuristic scanner for int32 stride / offset overflow in src/, include/ and
+python/sgl_kernel/jit/ (see SKILL.md).
 
 Checks (C/C++ only):
   SO-1 error  tensor stride stored in / cast to a 32-bit integer
@@ -12,6 +13,9 @@ Hits are candidates: confirm each one in context (a narrow inner stride with
 a documented and guarded bound is fine, SO-4). The rules apply to new and
 changed code: use --diff as the PR check.
 
+Python wrappers (ctypes arg lists): SO-1 warn on `ctypes.c_int32` whose
+comment names a stride-like quantity; use c_int64 unless bounded.
+
 Usage (from anywhere in the repo):
   scan_stride_overflow.py --diff [BASE]   lines added since merge-base with
                                           BASE (default origin/main),
@@ -22,15 +26,16 @@ Usage (from anywhere in the repo):
 Exit status is 1 if any error-level hit is found.
 """
 
-import argparse
 import re
-import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-SCOPE = ("src", "include")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _scan_common import ROOT, diff_lines, report_and_exit, whole_file  # noqa: E402
+
+SCOPE = ("src", "include", "python")
 CPP = {".cpp", ".hpp", ".h", ".cc", ".cxx", ".inl"}
+PY = {".py"}
 
 NARROW = r"(?:int|int32_t|uint32_t|unsigned(?:\s+int)?|short|int16_t|uint16_t)"
 WIDE_CAST = re.compile(
@@ -89,58 +94,50 @@ def strip_comment(line: str) -> str:
     s = line.strip()
     if s.startswith(("//", "/*", "*")):
         return ""
+    line = re.sub(r"/\*.*?\*/", "", line)
     return line.split("//", 1)[0]
 
 
 def scan_lines(path: Path, lines, hits: list) -> None:
-    if path.suffix not in CPP:
+    is_py = path.suffix in PY
+    if not is_py and path.suffix not in CPP:
         return
     rel = path.relative_to(ROOT) if path.is_absolute() else path
     for lineno, raw in lines:
-        code = strip_comment(raw)
-        if not code.strip() or SKIP.search(code):
-            continue
-        seen = set()
-        for rule, sev, pat, msg in RULES:
-            if rule in seen or not pat.search(code):
+        if is_py:
+            if re.search(r"\bctypes\.c_int32\b", raw) and re.search(
+                r"#.*(?:stride|block|page|batch|bid|token|slot|seq)",
+                raw,
+                re.I,
+            ):
+                hits.append(
+                    (
+                        rel,
+                        lineno,
+                        "SO-1",
+                        "warn",
+                        "ctypes.c_int32 for a stride-like arg; use c_int64 "
+                        "unless bounded (SO-4)",
+                        raw,
+                    )
+                )
+        else:
+            code = strip_comment(raw)
+            if not code.strip() or SKIP.search(code):
                 continue
-            if rule == "SO-2" and WIDE_CAST.search(code):
-                continue
-            seen.add(rule)
-            hits.append((rel, lineno, rule, sev, msg, raw))
+            seen = set()
+            for rule, sev, pat, msg in RULES:
+                if rule in seen or not pat.search(code):
+                    continue
+                if rule == "SO-2" and WIDE_CAST.search(code):
+                    continue
+                seen.add(rule)
+                hits.append((rel, lineno, rule, sev, msg, raw))
 
 
-def whole_file(path: Path):
-    return list(enumerate(path.read_text(errors="replace").splitlines(), 1))
+def main():
+    import argparse
 
-
-def git(*args) -> str:
-    return subprocess.run(
-        ["git", "-C", str(ROOT), *args], check=True, capture_output=True, text=True
-    ).stdout
-
-
-def diff_lines(base: str):
-    """Yield (path, [(lineno, text)]) for lines added since merge-base."""
-    mb = git("merge-base", base, "HEAD").strip()
-    out = git("diff", "-U0", "--no-color", "--diff-filter=AMR", mb, "--", *SCOPE)
-    files, cur, lineno = {}, None, 0
-    for line in out.splitlines():
-        if line.startswith("+++ "):
-            cur = None if line.endswith("/dev/null") else Path(line[6:])
-            if cur is not None:
-                files.setdefault(cur, [])
-        elif line.startswith("@@") and cur is not None:
-            lineno = int(re.search(r"\+(\d+)", line).group(1))
-        elif line.startswith("+") and cur is not None:
-            files[cur].append((lineno, line[1:]))
-            lineno += 1
-    for f in git("ls-files", "--others", "--exclude-standard", "--", *SCOPE).split():
-        files[Path(f)] = whole_file(ROOT / f)
-    return files.items()
-
-
-def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--diff", nargs="?", const="origin/main", metavar="BASE")
@@ -159,14 +156,10 @@ def main() -> int:
                 if p.is_file():
                     scan_lines(p, whole_file(p), hits)
     else:
-        for rel, lines in diff_lines(args.diff or "origin/main"):
+        for rel, lines in diff_lines(args.diff or "origin/main", SCOPE):
             scan_lines(ROOT / rel, lines, hits)
 
-    for rel, lineno, rule, sev, msg, raw in hits:
-        print(f"{rel}:{lineno}: [{rule}] {sev}: {msg}\n    {raw.strip()}")
-    n_err = sum(1 for h in hits if h[3] == "error")
-    print(f"{len(hits)} hit(s), {n_err} error(s), {len(hits) - n_err} warning(s)")
-    return 1 if n_err else 0
+    return report_and_exit(hits)
 
 
 if __name__ == "__main__":

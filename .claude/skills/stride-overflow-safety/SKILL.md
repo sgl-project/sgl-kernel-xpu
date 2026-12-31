@@ -1,6 +1,6 @@
 ---
 name: stride-overflow-safety
-description: Keep tensor strides and global offsets in sgl-kernel-xpu kernels and host launchers 64-bit so they never overflow int32 (paged KV block id * stride, batch/head/token/slot offsets, varlen cu_seqlens * stride, params struct stride fields), plus a diff scanner. Use when writing, modifying or reviewing a kernel, launcher or params struct that reads t.stride()/t.size()/numel(), computes pointer offsets, indexes a paged KV cache through a block table, or when a large-shape or long-running serving workload hangs the GPU, reads out of bounds, or returns wrong results only for high block ids.
+description: Keep tensor strides and global offsets in sgl-kernel-xpu kernels, host launchers and ctypes Python wrappers 64-bit so they never overflow int32 (paged KV block id * stride, batch/head/token/slot offsets, varlen cu_seqlens * stride, params struct stride fields, ctypes.c_int32 args), plus a diff scanner. Use when writing, modifying or reviewing a kernel, launcher, params struct or Python wrapper that reads t.stride()/t.size()/numel(), computes pointer offsets, indexes a paged KV cache through a block table, or when a large-shape or long-running serving workload hangs the GPU, reads out of bounds, or returns wrong results only for high block ids.
 ---
 
 # Stride / offset overflow safety

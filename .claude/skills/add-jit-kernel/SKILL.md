@@ -79,8 +79,9 @@ to the AOT kernel.
 ### 3. CUDA references (algorithm reference, not XPU-optimized)
 
 When no SYCL version exists, use the CUDA JIT kernels as the algorithmic
-blueprint and translate with the CUDA -> SYCL mapping table below. In this
-workspace the upstream `sglang` repo sits next to `sgl-kernel-xpu`:
+blueprint and translate with the CUDA -> SYCL mapping table below. If the
+upstream `sglang` repo is checked out next to `sgl-kernel-xpu` (optional —
+skip this section otherwise):
 
 - CUDA JIT Python wrappers: `sglang/python/sglang/jit_kernel/*.py`.
 - CUDA kernel sources: `sglang/sgl-kernel/csrc/**/*.cuh`
@@ -563,3 +564,6 @@ cache) and delete the stale `.so` from the JIT cache directory.
 - [ ] (Optional) Benchmark in `benchmark/bench_jit_<name>.py`
       (remember `import sgl_kernel` for AOT ops).
 - [ ] Verified end-to-end after `source setvars.sh` (so `icpx` is available).
+- [ ] Run the rule scanners on your diff and fix or justify every hit:
+      `python3 .claude/skills/op-coding-rules/scan_op_rules.py --diff`
+      `python3 .claude/skills/stride-overflow-safety/scan_stride_overflow.py --diff`

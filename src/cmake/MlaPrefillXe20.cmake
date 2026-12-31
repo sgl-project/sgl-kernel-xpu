@@ -13,7 +13,7 @@ set(MLA_PREFILL_ELEM_SYCL_TYPES "sycl::half" "sycl::ext::oneapi::bfloat16")
 set(MLA_PREFILL_PAGE_SIZES 16 32 64 128)
 
 set(MLA_PREFILL_TEMPLATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla_prefill_kernel.cpp.in")
+    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla/mla_prefill_kernel.cpp.in")
 
 list(LENGTH MLA_PREFILL_ELEM_TAGS _num_elems)
 math(EXPR _num_elems "${_num_elems} - 1")

@@ -4,7 +4,7 @@
 # device_cpp_xe35 and are compiled only when DPCPP_SYCL_TARGET matches "cri".
 #
 # Both arch buckets instantiate the same (ELEM_TAG, PAGE_SIZE) grid; the device
-# code under sycl/kernels/mla/xe35 starts out identical to its xe20 twin and
+# code under sycl/mla/xe35 starts out identical to its xe20 twin and
 # diverges only where Xe3P needs different tiles/atoms. The arch split exists so
 # that divergence has somewhere to live -- and so CRI stops compiling the Xe2
 # vISA that SYCL_INTEL_TARGET=20 selects inside cutlass-sycl.
@@ -14,7 +14,7 @@ set(MLA_PREFILL_ELEM_SYCL_TYPES "sycl::half" "sycl::ext::oneapi::bfloat16")
 set(MLA_PREFILL_PAGE_SIZES 16 32 64 128)
 
 set(MLA_PREFILL_TEMPLATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla_prefill_kernel.cpp.in")
+    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla/mla_prefill_kernel.cpp.in")
 
 list(LENGTH MLA_PREFILL_ELEM_TAGS _num_elems)
 math(EXPR _num_elems "${_num_elems} - 1")

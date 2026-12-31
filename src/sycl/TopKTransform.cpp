@@ -14,9 +14,9 @@
 #include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
-#include "dsa_topk/topk_dsa.hpp"
-#include "dsa_topk/topk_prefill_medium.hpp"
 #include "sgl_kernel_export.h"
+#include "sycl/dsa/dsa_topk/topk_dsa.hpp"
+#include "sycl/dsa/dsa_topk/topk_prefill_medium.hpp"
 
 namespace {
 // Shared-memory staging buffers are sized for the largest supported topk.

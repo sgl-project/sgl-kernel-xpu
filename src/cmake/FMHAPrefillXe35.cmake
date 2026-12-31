@@ -2,9 +2,9 @@ set(FMHA_XE35_PAGED_HEAD_DIMS 64 128 256)
 set(FMHA_XE35_NOPAGE_HEAD_DIMS 64 72 96 128)
 set(FMHA_XE35_ELEM_TAGS bf16 fp8_e4m3 fp8_e5m2)
 
-set(FMHA_XE35_PREFILL_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/flash_attentionXe35_prefill_kernel.cpp.in")
+set(FMHA_XE35_PREFILL_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/flash_attn/xe35/flash_attention_prefill_kernel.cpp.in")
 set(FMHA_XE35_PREFILL_NOPAGE_TEMPLATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/flash_attentionXe35_prefill_nopage_kernel.cpp.in")
+    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/flash_attn/xe35/flash_attention_prefill_nopage_kernel.cpp.in")
 
 foreach(HEAD_DIM ${FMHA_XE35_PAGED_HEAD_DIMS})
     foreach(ELEM_TAG ${FMHA_XE35_ELEM_TAGS})

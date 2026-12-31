@@ -8,10 +8,10 @@
 set(MLA_SPARSE_DECODE_ELEM_TAGS bf16)
 
 set(MLA_SPARSE_DECODE_TEMPLATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla_sparse_decode_kernel.cpp.in")
+    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla/mla_sparse_decode_kernel.cpp.in")
 
 set(MLA_SPARSE_DECODE_2STAGE_TEMPLATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla_sparse_decode_2stage_kernel.cpp.in")
+    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla/mla_sparse_decode_2stage_kernel.cpp.in")
 
 set(MLA_SPARSE_DECODE_2STAGE_D_QK 512 576)
 set(MLA_SPARSE_DECODE_2STAGE_B_H 8 16 32 64)

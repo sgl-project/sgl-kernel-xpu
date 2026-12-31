@@ -275,17 +275,17 @@ if(TARGET sgl-ops-sycl-minicpm5_decode)
   target_compile_definitions(common_ops PRIVATE USE_MINICPM5_MONO_DECODE)
 endif()
 
-# The FMHA decode/prefill dispatch in flash_attentionXe20.cpp calls the runtime-JIT
+# The FMHA decode/prefill dispatch in flash_attn/xe20/flash_attention.cpp calls the runtime-JIT
 # engine. This must come after the xe20 loop above: `if(TARGET ...)` is evaluated
 # in order, so a check placed before the target exists is silently false and the
 # .so ships with undefined sgl::fmha_jit::* symbols (`import sgl_kernel` fails).
 if(USE_FMHA AND USE_SYCL_JIT)
-  if(NOT TARGET sgl-ops-sycl-flash_attentionXe20)
+  if(NOT TARGET sgl-ops-sycl-flash_attention)
     message(FATAL_ERROR
         "USE_FMHA=ON and USE_SYCL_JIT=ON but target "
-        "sgl-ops-sycl-flash_attentionXe20 was not created; cannot link sgl_jit")
+        "sgl-ops-sycl-flash_attention was not created; cannot link sgl_jit")
   endif()
-  target_link_libraries(sgl-ops-sycl-flash_attentionXe20 PRIVATE sgl_jit)
+  target_link_libraries(sgl-ops-sycl-flash_attention PRIVATE sgl_jit)
 endif()
 # The bf16 grouped GEMM dispatch in GroupGemmXe20.cpp calls the runtime-JIT engine.
 if(USE_MOE AND USE_SYCL_JIT AND TARGET sgl-ops-sycl-GroupGemmXe20)

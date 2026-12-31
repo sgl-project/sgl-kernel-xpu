@@ -9,7 +9,7 @@
 # that option tag in qkv_lora_b_fwd_types.hpp, and extend the dispatch in
 # qkv_lora_b_fwd_dispatch.hpp / QKVLoraBFwd.cpp.
 
-set(QKV_LORA_B_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/qkv_lora_b_fwd_kernel.cpp.in")
+set(QKV_LORA_B_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/lora/qkv_lora_b_fwd_kernel.cpp.in")
 set(QKV_LORA_B_FWD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/qkv_lora_b_fwd")
 set(QKV_LORA_B_FWD_INST_SRCS)
 file(MAKE_DIRECTORY ${QKV_LORA_B_FWD_GEN_DIR})

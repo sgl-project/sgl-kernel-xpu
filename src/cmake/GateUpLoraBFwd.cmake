@@ -9,7 +9,7 @@
 # that option tag in gate_up_lora_b_fwd_types.hpp, and extend the dispatch in
 # gate_up_lora_b_fwd_dispatch.hpp / GateUpLoraBFwd.cpp.
 
-set(GATE_UP_LORA_B_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/gate_up_lora_b_fwd_kernel.cpp.in")
+set(GATE_UP_LORA_B_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/lora/gate_up_lora_b_fwd_kernel.cpp.in")
 set(GATE_UP_LORA_B_FWD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/gate_up_lora_b_fwd")
 set(GATE_UP_LORA_B_FWD_INST_SRCS)
 file(MAKE_DIRECTORY ${GATE_UP_LORA_B_FWD_GEN_DIR})

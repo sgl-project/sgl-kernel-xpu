@@ -1,4 +1,4 @@
-set(GROUP_GEMM_MXFP4_W4A16_XE35_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/GroupGemmMxfp4W4A16Xe35LauncherInstance.cpp.in")
+set(GROUP_GEMM_MXFP4_W4A16_XE35_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/moe/xe35/GroupGemmMxfp4W4A16LauncherInstance.cpp.in")
 set(GROUP_GEMM_MXFP4_W4A16_XE35_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/group_gemm_mxfp4_w4a16_xe35")
 set(GROUP_GEMM_MXFP4_W4A16_XE35_INST_SRCS)
 file(MAKE_DIRECTORY ${GROUP_GEMM_MXFP4_W4A16_XE35_GEN_DIR})
@@ -28,7 +28,7 @@ endfunction()
 # cartesian product. This keeps the AOT-compiled MXFP4 .so count small,
 # which is necessary to keep the Level Zero driver below its per-context
 # module cap under TP>1. Matching dispatch-side prune lives in
-# src/sycl/kernels/moe/xe35/GroupGemmMxfp4W4A16.hpp.
+# src/sycl/moe/xe35/GroupGemmMxfp4W4A16.hpp.
 #   act_type 0 = silu, 4 = swiglu_deepseek_v4 (clamp gate/up then silu*up)
 set(with_bias false)
 foreach(act_type 0 4)

@@ -1,4 +1,4 @@
-set(GROUP_GEMM_XE35_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/GroupGemmXe35LauncherInstance.cpp.in")
+set(GROUP_GEMM_XE35_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/moe/xe35/GroupGemmLauncherInstance.cpp.in")
 set(GROUP_GEMM_XE35_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/group_gemm_xe35")
 set(GROUP_GEMM_XE35_INST_SRCS)
 file(MAKE_DIRECTORY ${GROUP_GEMM_XE35_GEN_DIR})

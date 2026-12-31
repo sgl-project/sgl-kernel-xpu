@@ -9,7 +9,7 @@
 # fused_moe_lora_fwd_types.hpp, and extend the dispatch in fused_moe_lora_fwd_dispatch.hpp /
 # FusedMoeLoraFwd.cpp.
 
-set(FUSED_MOE_LORA_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/fused_moe_lora_fwd_kernel.cpp.in")
+set(FUSED_MOE_LORA_FWD_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/sycl/lora/fused_moe_lora_fwd_kernel.cpp.in")
 set(FUSED_MOE_LORA_FWD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/fused_moe_lora_fwd")
 set(FUSED_MOE_LORA_FWD_INST_SRCS)
 file(MAKE_DIRECTORY ${FUSED_MOE_LORA_FWD_GEN_DIR})

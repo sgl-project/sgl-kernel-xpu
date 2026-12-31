@@ -4,8 +4,8 @@
 
 #include "jit/jit_arch.h"
 #include "jit/sycl_template_jit.h"
-#include "sycl/kernels/moe/xe20/bf16/grouped_gemm_dispatch.h"
-#include "sycl/kernels/moe/xe20/w8a16/scale_mode.h"
+#include "sycl/moe/xe20/bf16/grouped_gemm_dispatch.h"
+#include "sycl/moe/xe20/w8a16/scale_mode.h"
 
 namespace sgl {
 namespace moe_jit {
@@ -72,7 +72,7 @@ KernelFn resolve(int tile_id, int act, bool fuse, bool bias, int arch, std::stri
     }
 
     jit::CompileSpec spec;
-    spec.template_path = cfg.src_root + "/sycl/GroupGemmXe20LauncherInstance.cpp.in";
+    spec.template_path = cfg.src_root + "/sycl/moe/xe20/GroupGemmLauncherInstance.cpp.in";
     spec.subs["TILE"] = kTiles[tile_id].tile;
     spec.subs["SGLAYOUT"] = kTiles[tile_id].sglayout;
     spec.subs["ACT_TYPE"] = std::to_string(act);
@@ -216,7 +216,7 @@ W4A16Fn resolve_w4a16(int policy_id, bool is_int4, bool is_fp16, int arch, std::
     const char* elem_a = is_fp16 ? "cutlass::half_t" : "cutlass::bfloat16_t";
 
     jit::CompileSpec spec;
-    spec.template_path = cfg.src_root + "/sycl/GroupGemmW4A16Xe20LauncherInstance.cpp.in";
+    spec.template_path = cfg.src_root + "/sycl/moe/xe20/GroupGemmW4A16LauncherInstance.cpp.in";
     spec.subs["POLICY"] = policy;
     spec.subs["ELEMENT_A"] = elem_a;
     spec.subs["ELEMENT_S"] = is_int4 ? elem_a : "uint8_t";
@@ -338,7 +338,7 @@ W8A16Fn resolve_w8a16(int tile_id, int arch, std::string* err) {
     }
 
     jit::CompileSpec spec;
-    spec.template_path = cfg.src_root + "/sycl/GroupGemmW8A16Xe20LauncherInstance.cpp.in";
+    spec.template_path = cfg.src_root + "/sycl/moe/xe20/GroupGemmW8A16LauncherInstance.cpp.in";
     spec.subs["TILE"] = kW8A16Tiles[tile_id].tile;
     spec.subs["SGLAYOUT"] = kW8A16Tiles[tile_id].sglayout;
     const jit::ArchSpec arch_spec = jit::arch_spec(static_cast<jit::Arch>(arch), "-DSGL_W8A16_JIT_ENTRY");

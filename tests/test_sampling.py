@@ -420,8 +420,13 @@ def test_top_k_renorm_probs_reduced_precision(dtype, batch_size, vocab_size, use
         probs_lowp, out, maybe_top_k_arr, top_k_val
     )
 
-    rtol, atol = (1e-2, 1e-2) if dtype == torch.bfloat16 else (5e-3, 5e-3)
-    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+    # Radix select finds the exact low-precision pivot; sum and normalization run in FP32
+    # before casting back to `dtype`. Only FP32 reduction order and `val * (1/sum)` vs
+    # `val / sum` (1 ULP in FP32) can differ, which can at most flip a tie-breaking
+    # midpoint by 1 ULP in `dtype` (eps = 9.77e-4 for FP16, 7.81e-3 for BF16).
+    # Observed across all 32 parametrized cases on Arc Pro B60: max_abs = 0, max_rel = 0.
+    eps = torch.finfo(dtype).eps
+    torch.testing.assert_close(out, ref, rtol=eps, atol=1e-5)
 
 
 def test_sampling_empty_vocab_rejected_and_empty_batch_allowed():

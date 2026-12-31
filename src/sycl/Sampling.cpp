@@ -390,6 +390,7 @@ struct TopPRenormProbsRadixWG : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr uint32_t kSubGroupSize = kSamplingSubGroupSize;
   static constexpr uint32_t kNumHistCopies = kWgSize / kSubGroupSize;
   static constexpr uint32_t kHistElems = kNumHistCopies * kRadix;
+  static_assert(kNumHistCopies == kSubGroupSize && kSubGroupSize == 32);
 
   const float* probs;
   float* renorm_probs;
@@ -671,7 +672,7 @@ struct TopKRenormProbsWG : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr uint32_t kNumSubGroups = kWgSize / kSubGroupSize;
   static constexpr uint32_t kVecSize = 16 / sizeof(scalar_t);
   using Vec = aligned_vec<scalar_t, kVecSize>;
-  static_assert(kNumSubGroups == kSubGroupSize);
+  static_assert(kNumSubGroups == kSubGroupSize && kSubGroupSize == 32);
 
   const scalar_t* probs;
   scalar_t* renorm_probs;
@@ -902,6 +903,7 @@ SGL_KERNEL_EXPORT void top_k_top_p_sampling_from_probs(
     std::optional<at::Generator> gen) {
   CHECK_INPUT(2, at::kFloat, probs);
   CHECK_INPUT(1, at::kInt, output);
+  CHECK_SAME_DEVICE(probs, output);
 
   const int64_t batch_size = output.size(0);
   const int64_t vocab_size = probs.size(1);
@@ -912,6 +914,7 @@ SGL_KERNEL_EXPORT void top_k_top_p_sampling_from_probs(
   if (maybe_indices.has_value()) {
     CHECK_INPUT((*maybe_indices));
     CHECK_DTYPE(at::kLong, (*maybe_indices));
+    CHECK_SAME_DEVICE(probs, (*maybe_indices));
     TORCH_CHECK(maybe_indices->size(0) == batch_size, "maybe_indices size must match batch_size");
     indices_ptr = maybe_indices->data_ptr<int64_t>();
   } else {
@@ -922,6 +925,7 @@ SGL_KERNEL_EXPORT void top_k_top_p_sampling_from_probs(
   const int32_t* top_k_ptr = nullptr;
   if (maybe_top_k_arr.has_value()) {
     CHECK_INPUT(1, at::kInt, (*maybe_top_k_arr));
+    CHECK_SAME_DEVICE(probs, (*maybe_top_k_arr));
     TORCH_CHECK(maybe_top_k_arr->size(0) == batch_size, "maybe_top_k_arr size must match batch_size");
     top_k_ptr = maybe_top_k_arr->data_ptr<int32_t>();
   } else {
@@ -931,6 +935,7 @@ SGL_KERNEL_EXPORT void top_k_top_p_sampling_from_probs(
   const float* top_p_ptr = nullptr;
   if (maybe_top_p_arr.has_value()) {
     CHECK_INPUT(1, at::kFloat, (*maybe_top_p_arr));
+    CHECK_SAME_DEVICE(probs, (*maybe_top_p_arr));
     TORCH_CHECK(maybe_top_p_arr->size(0) == batch_size, "maybe_top_p_arr size must match batch_size");
     top_p_ptr = maybe_top_p_arr->data_ptr<float>();
   } else {
@@ -994,6 +999,7 @@ SGL_KERNEL_EXPORT void min_p_sampling_from_probs(
     const std::optional<at::Generator>& gen) {
   CHECK_INPUT(2, at::kFloat, probs);
   CHECK_INPUT(1, at::kInt, output);
+  CHECK_SAME_DEVICE(probs, output);
 
   const int64_t batch_size = output.size(0);
   const int64_t vocab_size = probs.size(1);
@@ -1005,6 +1011,7 @@ SGL_KERNEL_EXPORT void min_p_sampling_from_probs(
     const at::Tensor& indices = maybe_indices.value();
     CHECK_INPUT(indices);
     CHECK_DTYPE(at::kLong, indices);
+    CHECK_SAME_DEVICE(probs, indices);
     TORCH_CHECK(indices.size(0) == batch_size, "maybe_indices size must match batch_size");
     indices_ptr = indices.data_ptr<int64_t>();
   } else {
@@ -1016,6 +1023,7 @@ SGL_KERNEL_EXPORT void min_p_sampling_from_probs(
   if (maybe_min_p_arr.has_value()) {
     const at::Tensor& min_p_arr = maybe_min_p_arr.value();
     CHECK_INPUT(1, at::kFloat, min_p_arr);
+    CHECK_SAME_DEVICE(probs, min_p_arr);
     TORCH_CHECK(min_p_arr.size(0) == batch_size, "maybe_min_p_arr size must match batch_size");
     min_p_ptr = min_p_arr.data_ptr<float>();
   } else {
@@ -1069,10 +1077,12 @@ SGL_KERNEL_EXPORT void top_p_renorm_probs(
     double top_p_val) {
   CHECK_INPUT(2, at::kFloat, probs);
   CHECK_INPUT(2, at::kFloat, renorm_probs);
+  CHECK_SAME_DEVICE(probs, renorm_probs);
   CHECK_SAME_SHAPE(probs, renorm_probs);
 
   if (maybe_top_p_arr.has_value()) {
     CHECK_INPUT(1, at::kFloat, (*maybe_top_p_arr));
+    CHECK_SAME_DEVICE(probs, (*maybe_top_p_arr));
     TORCH_CHECK(maybe_top_p_arr->size(0) == probs.size(0), "maybe_top_p_arr size must match batch_size");
   } else {
     TORCH_CHECK(top_p_val > 0.0 && top_p_val <= 1.0, "top_p_val must be in (0, 1]");
@@ -1114,10 +1124,12 @@ SGL_KERNEL_EXPORT void top_k_renorm_probs(
   CHECK_INPUT(2, probs);
   CHECK_DTYPES(probs, at::kFloat, at::kHalf, at::kBFloat16);
   CHECK_INPUT(2, probs.scalar_type(), renorm_probs);
+  CHECK_SAME_DEVICE(probs, renorm_probs);
   CHECK_SAME_SHAPE(probs, renorm_probs);
 
   if (maybe_top_k_arr.has_value()) {
     CHECK_INPUT(1, at::kLong, (*maybe_top_k_arr));
+    CHECK_SAME_DEVICE(probs, (*maybe_top_k_arr));
     TORCH_CHECK(maybe_top_k_arr->size(0) == probs.size(0), "maybe_top_k_arr size must match batch_size");
   } else {
     TORCH_CHECK(top_k_val > 0, "top_k_val must be positive");

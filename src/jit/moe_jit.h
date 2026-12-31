@@ -64,6 +64,29 @@ bool w4a16_grouped_gemm_launch(
     int arch = 0,  // sgl::jit::Arch code (0=BMG/Xe20, 1=XE3P/Xe35)
     std::string* err = nullptr);
 
+// Launch a GGUF grouped GEMM (sycl/kernels/moe/xe20/gguf). format is the formats.hpp
+// trait name (gguf_q8_0, gguf_q4_k, gguf_q5_k, gguf_q6_k); weights and p0..p2 are
+// its planes, unused ones null; policy_id is selected by GroupGemmGGUFXe20.cpp.
+bool gguf_grouped_gemm_launch(
+    const char* format,
+    int policy_id,
+    bool is_fp16,
+    void* queue,
+    const void* activations,
+    const void* weights,
+    const void* p0,
+    const void* p1,
+    const void* p2,
+    void* outputs,
+    int gemm_n,
+    int gemm_k,
+    const int* rows_per_expert,
+    int total_rows,
+    int num_experts,
+    int* atomic_buffer,
+    int arch = 0,
+    std::string* err = nullptr);
+
 // Launch the W8A16 (8-bit weight, 16-bit activation) grouped GEMM. The tile is selected
 // from the routed M, GEMM shape, and scalar/block scale layout exactly as in
 // GroupGemmW8A16Xe20.cpp.

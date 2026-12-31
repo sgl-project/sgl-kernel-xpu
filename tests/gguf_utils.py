@@ -77,7 +77,11 @@ def reference_magnitude(fmt: str, raw: np.ndarray) -> torch.Tensor:
 
 
 def matmul_error_ratio(
-    actual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, magnitude: torch.Tensor
+    actual: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    magnitude: torch.Tensor,
+    weight_rounded: bool = False,
 ) -> float:
     """The largest |actual - y| / bound over the elements of actual [m, n], for
     y = x [m, k] @ weight [n, k].T.
@@ -100,12 +104,21 @@ def matmul_error_ratio(
     magnitude (reference_magnitude) is |weight| except where the kernel adds the
     K-quant offset as a separate term: there the partial sums are as large as
     code * scale and the offset, even where the two cancel to a small weight.
+
+    weight_rounded: the kernel decodes each weight to the output dtype before an
+    exact multiply (the grouped GEMM's dpas). The decode rounds at most twice per
+    value, the scale or offset and the result, each by u of a term at most
+    magnitude, so a weight is off by at most 2 * u * magnitude. Summed against
+    the random signs of x these errors grow like S, not k * S: the bound adds
+    8 * u * S (the factor 4 as above).
     """
     u = {torch.bfloat16: 2.0**-8, torch.float16: 2.0**-11}[actual.dtype]
     x64, w64 = x.double(), weight.double()
     y = x64 @ w64.T
     s = ((x64**2) @ (magnitude.double() ** 2).T).sqrt()
     tol = u * y.abs() + 4 * 2.0**-24 * x.shape[1] ** 0.5 * s
+    if weight_rounded:
+        tol = tol + 8 * u * s
     err = (actual.double() - y).abs()
     # A row with all terms zero (zero scales and offsets) has S = 0 and y = 0:
     # the output must then be exactly 0.
@@ -115,11 +128,19 @@ def matmul_error_ratio(
 
 
 def assert_matmul_close(
-    actual: torch.Tensor, x: torch.Tensor, fmt: str, raw: np.ndarray
+    actual: torch.Tensor,
+    x: torch.Tensor,
+    fmt: str,
+    raw: np.ndarray,
+    weight_rounded: bool = False,
 ):
     """actual [m, n] is x [m, k] times the GGUF weight of raw blocks [n, ..]."""
     ratio = matmul_error_ratio(
-        actual, x, reference_weight(fmt, raw), reference_magnitude(fmt, raw)
+        actual,
+        x,
+        reference_weight(fmt, raw),
+        reference_magnitude(fmt, raw),
+        weight_rounded,
     )
     assert ratio <= 1, f"max error is {ratio:.2f}x the derived bound ({actual.dtype})"
 

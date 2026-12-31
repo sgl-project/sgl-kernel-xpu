@@ -1,5 +1,6 @@
-# Op-level benchmark for the GGUF prepare, dequantize and gemv ops, on
-# Q4_K / Q5_K / Q6_K / Q8_0 weights (prepared planes are as large as the GGUF ones).
+# Op-level benchmark for the GGUF prepare, dequantize, gemv and grouped_mm ops,
+# on Q4_K / Q5_K / Q6_K / Q8_0 weights (prepared planes are as large as the GGUF
+# ones).
 #
 # Run:
 #   python benchmark/bench_gguf.py [--types q4_k q8_0]
@@ -38,6 +39,19 @@ GEMV_SPEC = BenchSpec(
     shape=ProblemShape(("type", "N", "K"), "x[1, K] @ W[N, K].T, W prepared"),
     metrics=("time_us", "bandwidth_gbs"),
 )
+GROUPED_SPEC = BenchSpec(
+    kernel="gguf_grouped_mm",
+    shape=ProblemShape(
+        ("type", "E", "N", "K", "M"), "x[M, K] @ W_e[N, K].T over E experts, W prepared"
+    ),
+    metrics=("time_us", "tflops"),
+)
+# (E, N, K, top-k) of the Qwen3.6-35B-A3B experts (gate_up and down projections),
+# and the tokens routed per step.
+MOE_SHAPES = [(256, 1024, 2048, 8), (256, 2048, 512, 8)]
+MOE_TOKENS = [1, 128, 2048]
+# Rows of a dense layer (E = 1) on the first dense shape.
+DENSE_ROWS = [8, 128, 512]
 # The GEMV rows cycle through copies of the weights totalling at least this many
 # bytes, so that they are read from memory rather than from the L2 cache.
 ROTATION_BYTES = 256 << 20
@@ -165,6 +179,63 @@ def bench_gemv(name, weight, dense, dtype):
     ]
 
 
+def routed_rows(tokens, experts, top_k):
+    # rows_per_expert of `tokens` tokens routed uniformly to top_k distinct experts.
+    rng = np.random.default_rng(tokens)
+    ids = np.stack([rng.choice(experts, top_k, replace=False) for _ in range(tokens)])
+    counts = np.bincount(ids.ravel(), minlength=experts).astype(np.int32)
+    return torch.from_numpy(counts).to("xpu")
+
+
+def bench_grouped(name, experts, n, k, rows_per_expert, dtype):
+    # The grouped GEMM against the W4A16 MoE GEMM on random INT4 weights with
+    # group 128 (the same tile machinery on 4.1-bit weights), and for a dense layer
+    # (E = 1) against dequantize plus a dense GEMM.
+    qtype, offsets = FORMATS[name]
+    weight = getattr(sgl_kernel, f"gguf_{name}_prepare")(
+        make_raw(qtype, offsets, experts * n, k)
+    )
+    planes = [p.view(experts, n, -1) for p in weight.planes]
+    m = int(rows_per_expert.sum())
+    x = torch.randn((m, k), dtype=dtype, device="xpu")
+    y = torch.empty((m, n), dtype=dtype, device="xpu")
+    ops = torch.ops.sgl_kernel
+    grouped_op = getattr(ops, f"gguf_{name}_grouped_mm")
+    timed = lambda fn: time_us(fn, iters=20, repeats=3)
+    t = timed(lambda: grouped_op(y, x, *planes, rows_per_expert))
+    if experts > 1:
+        packed = torch.randint(
+            0, 256, (experts, n, k // 2), dtype=torch.uint8, device="xpu"
+        )
+        scales = torch.rand((experts, n, k // 128), dtype=dtype, device="xpu") * 0.01
+        provider, t_ref = "w4a16", timed(
+            lambda: ops.moe_grouped_mm_nt_xe20_w4a16(
+                y, x, packed, scales, None, None, rows_per_expert, experts, True, 128
+            )
+        )
+    else:
+        dense = torch.empty((n, k), dtype=dtype, device="xpu")
+        dequant_op = getattr(ops, f"gguf_{name}_dequantize")
+
+        def dequant_matmul():
+            dequant_op(dense, *weight.planes)
+            torch.matmul(x, dense.T, out=y)
+
+        provider, t_ref = "dequantize+matmul", timed(dequant_matmul)
+    return [
+        make_row(
+            GROUPED_SPEC,
+            dtype=dtype,
+            size=(name, experts, n, k, m),
+            time_us=t,
+            tflops=2 * m * n * k / t / 1e6,
+            provider="grouped_mm",
+            reference_provider=provider,
+            reference_time_us=t_ref,
+        )
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -178,6 +249,24 @@ def main():
     for name in args.types:
         for n, k in SHAPES:
             rows += bench(name, n, k, dtype)
+    # The grouped GEMM is built for Xe2 only.
+    if hasattr(torch.ops.sgl_kernel, "gguf_q4_k_grouped_mm"):
+        for name in args.types:
+            for experts, n, k, top_k in MOE_SHAPES:
+                for tokens in MOE_TOKENS:
+                    rows += bench_grouped(
+                        name, experts, n, k, routed_rows(tokens, experts, top_k), dtype
+                    )
+            n, k = SHAPES[0]
+            for m in DENSE_ROWS:
+                rows += bench_grouped(
+                    name,
+                    1,
+                    n,
+                    k,
+                    torch.tensor([m], dtype=torch.int32, device="xpu"),
+                    dtype,
+                )
     print(format_tables(rows))
 
 

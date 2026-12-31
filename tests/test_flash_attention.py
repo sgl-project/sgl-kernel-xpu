@@ -2875,6 +2875,54 @@ def test_flash_attn_decode_offset_past_int32(num_splits, name):
     torch.testing.assert_close(got.clone(), want, rtol=0, atol=1e-3)
 
 
+@pytest.mark.skipif(is_cri_device(), reason="covers the Xe2 decode kernels")
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize(
+    "name,axis,stride",
+    [
+        ("q", 1, 2**23),
+        ("out", 1, 2**23),
+        ("k", 0, 2**23),
+        ("v", 0, 2**23),
+        ("k", 1, 2**30),
+        ("v", 1, 2**30),
+    ],
+)
+def test_flash_attn_decode_rejects_large_strides(paged, name, axis, stride):
+    """Strides the block loads cannot address raise instead of misreading."""
+    from sgl_kernel.flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+
+    nheads, nheads_kv, d, seqlen_k = 8, 2, 64, 64
+    tensors = {}
+    for key in ("q", "k", "v", "out"):
+        shape = (1, nheads, d) if key in ("q", "out") else (seqlen_k, nheads_kv, d)
+        strides = [shape[1] * d, d, 1]
+        if key == name:
+            strides[axis] = stride
+        size = 1 + sum((n - 1) * s for n, s in zip(shape, strides))
+        backing = torch.empty(size, device=device, dtype=torch.bfloat16)
+        tensors[key] = backing.as_strided(shape, strides)
+    q, k, v, out = tensors.values()
+
+    cu_seqlens_q = torch.arange(2, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="stride"):
+        if paged:
+            flash_attn_with_kvcache(
+                q,
+                k[None],
+                v[None],
+                cache_seqlens=cu_seqlens_q[1:] * seqlen_k,
+                page_table=cu_seqlens_q[:1].view(1, 1),
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=1,
+                out=out,
+            )
+        else:
+            flash_attn_varlen_func(
+                q, k, v, cu_seqlens_q, cu_seqlens_q * seqlen_k, 1, seqlen_k, out=out
+            )
+
+
 @pytest.mark.skipif(
     device.type != "xpu", reason="relative attention requires an XPU device"
 )

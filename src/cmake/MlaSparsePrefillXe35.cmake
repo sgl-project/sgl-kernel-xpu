@@ -10,7 +10,7 @@
 set(MLA_SPARSE_PREFILL_ELEM_TAGS bf16)
 
 set(MLA_SPARSE_PREFILL_2STAGE_TEMPLATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla_sparse_prefill_2stage_kernel.cpp.in")
+    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla/mla_sparse_prefill_2stage_kernel.cpp.in")
 
 # The 2-stage template generates one TU per (ELEM_TAG, D_QK, B_H, HAS_ATTN_SINK),
 # mirroring the sparse MLA decode path. D_QK is the QK head dim (prefill supports

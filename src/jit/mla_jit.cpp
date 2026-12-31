@@ -48,7 +48,7 @@ DecodeFn resolve_decode(bool is_fp16, int page_size, int q_tile, int arch, std::
     if (!check_config("MLA decode", berr)) return nullptr;
 
     jit::CompileSpec spec;
-    spec.template_path = jit::default_config().src_root + "/sycl/mla_decode_kernel.cpp.in";
+    spec.template_path = jit::default_config().src_root + "/sycl/mla/mla_decode_kernel.cpp.in";
     spec.subs["ELEM_TAG"] = elem_tag(is_fp16);
     spec.subs["ELEM_SYCL_TYPE"] = elem_sycl_type(is_fp16);
     spec.subs["PAGE_SIZE"] = std::to_string(page_size);
@@ -121,7 +121,7 @@ PrefillFn resolve_prefill(bool is_fp16, int page_size, int arch, std::string* er
     if (!check_config("MLA prefill", berr)) return nullptr;
 
     jit::CompileSpec spec;
-    spec.template_path = jit::default_config().src_root + "/sycl/mla_prefill_kernel.cpp.in";
+    spec.template_path = jit::default_config().src_root + "/sycl/mla/mla_prefill_kernel.cpp.in";
     spec.subs["ELEM_TAG"] = elem_tag(is_fp16);
     spec.subs["ELEM_SYCL_TYPE"] = elem_sycl_type(is_fp16);
     spec.subs["PAGE_SIZE"] = std::to_string(page_size);
@@ -226,7 +226,7 @@ void* resolve_sparse(
     std::string* err) {
   if (!check_config(name_prefix, err)) return nullptr;
   jit::CompileSpec spec;
-  spec.template_path = jit::default_config().src_root + "/sycl/" + template_rel;
+  spec.template_path = jit::default_config().src_root + "/sycl/mla/" + template_rel;
   spec.subs["ELEM_TAG"] = elem_tag(is_fp16);
   spec.subs["ELEM_SYCL_TYPE"] = elem_sycl_type(is_fp16);
   spec.subs["D_QK"] = std::to_string(d_qk);

@@ -15,7 +15,7 @@ set(MLA_DECODE_PAGE_SIZES 16 32 64 128)
 set(MLA_DECODE_Q_TILES 1 8)
 
 set(MLA_DECODE_TEMPLATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla_decode_kernel.cpp.in")
+    "${CMAKE_CURRENT_SOURCE_DIR}/sycl/mla/mla_decode_kernel.cpp.in")
 
 list(LENGTH MLA_DECODE_ELEM_TAGS _num_elems)
 math(EXPR _num_elems "${_num_elems} - 1")

@@ -9,7 +9,6 @@
 #include <sycl/sycl.hpp>
 
 #include "Compress.h"
-#include "FlashMLAKVCache.h"
 #include "Fp4Utils.h"
 #include "QuantUtils.h"
 #include "SGLKernelPerf.h"
@@ -18,6 +17,7 @@
 #include "VecUtils.h"
 #include "sgl_kernel/aligned_vec.h"
 #include "sgl_kernel_export.h"
+#include "sycl/mla/FlashMLAKVCache.h"
 
 namespace at::native::xpu {
 
